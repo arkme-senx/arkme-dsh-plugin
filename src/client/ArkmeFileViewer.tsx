@@ -4,7 +4,7 @@ import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { AttachmentPreviewSurface } from './attachment-preview-window.js'
 import { tr, useArkmeLocale } from './locale.js'
-import { lazy, Suspense, useCallback, useContext, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { lazy, Suspense, useContext, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { ArkmeFileIcon } from './ArkmeFileIcon.js'
@@ -17,42 +17,40 @@ import { arkmeVideoClipboardBridge, copyArkmeVideo } from './video-clipboard.js'
 import {
   canInlineSpreadsheetFile,
   classifySpreadsheetFile,
-  parseSpreadsheetBuffer,
   SPREADSHEET_AUTO_DOWNLOAD_MAX_BYTES,
   SPREADSHEET_MAX_INPUT_BYTES,
-  SpreadsheetParseError,
-  type ParsedSpreadsheet,
 } from './spreadsheet-parser.js'
 import {
   canInlineRichPreviewFile,
   classifyRichPreviewFile,
-  parseDocxBuffer,
-  parsePptxBuffer,
-  parseTextCodeBuffer,
-  parseZipArchiveBuffer,
-  RichPreviewError,
   richPreviewUnsupportedHint,
   shouldAutoDownloadRichPreview,
-  validatePdfBuffer,
-  validateSvgBuffer,
-  type ParsedDocxDocument,
-  type ParsedPptxDocument,
-  type ParsedTextCodeDocument,
-  type ParsedZipArchive,
 } from './rich-file-preview.js'
+import {
+  arkmeClipboardImageBlob,
+  useArkmeFileActionNotice,
+  useArkmeFileDownload,
+  useArkmeImageCopy,
+  useArkmeNativeFileOpen,
+  type ArkmeFileActionNotice,
+  type ArkmeFileActionNoticeHandler,
+  type ArkmeFileActionNoticeKind,
+  type ImageCopySources,
+} from './use-file-save-and-copy.js'
+import { MARKDOWN_PREVIEW_MAX_BYTES, useInlineDocumentLoader } from './use-inline-document-loader.js'
+
+export {
+  arkmeClipboardImageBlob,
+  useArkmeFileActionNotice,
+  type ArkmeFileActionNotice,
+  type ArkmeFileActionNoticeHandler,
+  type ArkmeFileActionNoticeKind,
+}
 
 const LazyArkmePdfViewer = lazy(() => import('./ArkmePdfViewer.js'))
 const LazyArkmeCodeTextViewer = lazy(() => import('./ArkmeCodeTextViewer.js'))
 const LazyArkmeDocxPptxViewer = lazy(() => import('./ArkmeDocxPptxViewer.js'))
 const LazyArkmeZipViewer = lazy(() => import('./ArkmeZipViewer.js'))
-
-type LoadedRichPreview =
-  | { readonly kind: 'pdf'; readonly bytes: Uint8Array }
-  | { readonly kind: 'text-code'; readonly document: ParsedTextCodeDocument }
-  | { readonly kind: 'docx'; readonly document: ParsedDocxDocument }
-  | { readonly kind: 'pptx'; readonly document: ParsedPptxDocument }
-  | { readonly kind: 'zip'; readonly archive: ParsedZipArchive }
-  | { readonly kind: 'svg'; readonly bytes: Uint8Array }
 
 function SafeSvgPreview({ bytes, alt, style }: { bytes: Uint8Array; alt: string; style: CSSProperties }) {
   const [blobUrl, setBlobUrl] = useState<string>()
@@ -103,13 +101,14 @@ function waitForOriginal(identity: string, receive: () => void, signal: AbortSig
     try { receive() } catch (error) { finish(undefined, error) }
   })
 }
+
 export const arkmeLocalFileUrl = (ref: string, download = false): string => sdk.localFileUrl(ref, download)
 export function arkmeFileSize(size: number): string {
   return size >= 1024 * 1024 ? `${(size / 1024 / 1024).toFixed(1)} MB` : size >= 1024 ? `${(size / 1024).toFixed(1)} KB` : `${size} B`
 }
 
 function canPreviewMarkdownFile(block: ArkmeContentBlock): boolean {
-  return /\.(md|markdown)$/i.test(block.fileName) && block.size <= 2 * 1024 * 1024
+  return /\.(md|markdown)$/i.test(block.fileName) && block.size <= MARKDOWN_PREVIEW_MAX_BYTES
 }
 
 export function arkmeCanPreviewFile(block: ArkmeContentBlock): boolean {
@@ -151,14 +150,16 @@ export function useArkmeOriginal(block: ArkmeContentBlock | undefined, autoRecei
     }
   }, [identity, block?.originalRef, block?.localFileRef, block?.size, autoReceive, requested, refreshKey])
   const localRef = block?.localFileRef ?? reception.file?.fileRef
-  return { reception, localRef, receive: () => {
-    if (identity === undefined) return
-    setSnapshot({ identity, value: { state: 'missing', receivedBytes: 0, totalBytes: block?.size ?? 0 } })
-    setRequested({ identity })
-  } }
+  return {
+    reception,
+    localRef,
+    receive: () => {
+      if (identity === undefined) return
+      setSnapshot({ identity, value: { state: 'missing', receivedBytes: 0, totalBytes: block?.size ?? 0 } })
+      setRequested({ identity })
+    },
+  }
 }
-
-type SavePickerWindow = Window & { showSaveFilePicker?: (options: { suggestedName: string }) => Promise<{ createWritable(): Promise<{ write(data: Blob): Promise<void>; close(): Promise<void>; abort(): Promise<void> }> }> }
 
 const filePanelActionStyle: CSSProperties = { flex: '1 1 auto', padding: '10px 16px', border: 0, borderRadius: 999, background: 'var(--dsw-alias-interactive-bg-hover)', color: 'var(--dsw-alias-label-primary)', fontSize: 14, whiteSpace: 'nowrap', cursor: 'pointer' }
 const primaryActionStyle: CSSProperties = { padding: '10px 24px', border: 0, borderRadius: 8, background: 'var(--dsw-alias-state-business-primary, #3964fe)', color: 'white', fontSize: 14, cursor: 'pointer' }
@@ -168,16 +169,8 @@ const fileActionEnabledColor = 'rgba(255,255,255,.90)'
 const fileActionDisabledColor = 'rgba(255,255,255,.28)'
 const fileActionGroupStyle: CSSProperties = { display: 'flex', flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 12, fontSize: 12 }
 const fileActionButtonStyle: CSSProperties = { width: 30, height: 30, flex: 'none', display: 'grid', placeItems: 'center', border: 0, padding: 0, borderRadius: '50%', background: fileActionEnabledBackground, color: fileActionEnabledColor, cursor: 'pointer' }
-const fileActionNavButtonStyle: CSSProperties = { ...fileActionButtonStyle }
 const fileActionWideGapStyle: CSSProperties = { width: 24, flex: 'none' }
 const fileActionToastBubbleStyle: CSSProperties = { maxWidth: 'calc(100% - 40px)', boxSizing: 'border-box', padding: '15px 20px', borderRadius: 5, background: '#fff', color: '#000', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 15, lineHeight: '21px', fontWeight: 400, pointerEvents: 'none' }
-
-export type ArkmeFileActionNoticeKind = 'progress' | 'success' | 'error'
-export interface ArkmeFileActionNotice {
-  message: string
-  kind: ArkmeFileActionNoticeKind
-}
-export type ArkmeFileActionNoticeHandler = (notice: ArkmeFileActionNotice) => void
 
 function fileActionStateStyle(disabled: boolean, busy = false): CSSProperties {
   return {
@@ -186,35 +179,6 @@ function fileActionStateStyle(disabled: boolean, busy = false): CSSProperties {
     color: disabled ? fileActionDisabledColor : fileActionEnabledColor,
     cursor: busy ? 'progress' : disabled ? 'default' : 'pointer',
   }
-}
-
-export function useArkmeFileActionNotice(durationMs = 800) {
-  const [notice, setNotice] = useState<ArkmeFileActionNotice>()
-  const timer = useRef<ReturnType<typeof setTimeout>>()
-  const clearNotice = useCallback(() => {
-    if (timer.current !== undefined) {
-      clearTimeout(timer.current)
-      timer.current = undefined
-    }
-    setNotice(undefined)
-  }, [])
-  const showNotice = useCallback((next: ArkmeFileActionNotice) => {
-    if (timer.current !== undefined) {
-      clearTimeout(timer.current)
-      timer.current = undefined
-    }
-    setNotice(next)
-    if (next.kind !== 'progress') {
-      timer.current = setTimeout(() => {
-        timer.current = undefined
-        setNotice(undefined)
-      }, durationMs)
-    }
-  }, [durationMs])
-  useEffect(() => () => {
-    if (timer.current !== undefined) clearTimeout(timer.current)
-  }, [])
-  return { notice, showNotice, clearNotice }
 }
 
 export function ArkmeFileActionToast({ notice, style }: { notice: ArkmeFileActionNotice | undefined; style?: CSSProperties | undefined }) {
@@ -234,24 +198,6 @@ function fileActionNoun(block: Pick<ArkmeContentBlock, 'kind'>): string {
   return '文件'
 }
 
-export async function arkmeClipboardImageBlob(source: Blob | HTMLImageElement): Promise<Blob> {
-  const canvas = document.createElement('canvas')
-  const image = 'naturalWidth' in source ? source : undefined
-  const bitmap = image === undefined ? await createImageBitmap(source as Blob) : undefined
-  try {
-    canvas.width = image?.naturalWidth ?? bitmap!.width; canvas.height = image?.naturalHeight ?? bitmap!.height
-    const context = canvas.getContext('2d')
-    if (context === null) throw new Error('图片转换失败')
-    context.drawImage(image ?? bitmap!, 0, 0)
-    return await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(value => value === null ? reject(new Error('图片转换失败')) : resolve(value), 'image/png')
-    })
-  } finally {
-    bitmap?.close()
-    canvas.width = 0; canvas.height = 0
-  }
-}
-
 function FileReceptionProgress({ reception, fileName, noun = '文件' }: { reception: ArkmeFileReception; fileName: string; noun?: string }) {
   const percent = reception.totalBytes > 0 ? Math.max(0, Math.min(100, Math.round(reception.receivedBytes / reception.totalBytes * 100))) : undefined
   return <div style={{ width: 220, maxWidth: '100%', margin: '8px 0' }}>
@@ -264,220 +210,6 @@ function FileReceptionProgress({ reception, fileName, noun = '文件' }: { recep
       {percent !== undefined && <div style={{ position: 'relative', height: '100%', width: `${percent}%`, borderRadius: 'inherit', background: 'var(--dsw-alias-state-business-primary, #3964fe)', transition: 'width 180ms ease-out' }} />}
     </div>
   </div>
-}
-
-/** Browser fallback deliberately reports handoff, not an unverifiable disk-save success. */
-function useArkmeFileDownload(block: ArkmeContentBlock, original: ReturnType<typeof useArkmeOriginal>, onNotice?: ArkmeFileActionNoticeHandler | undefined) {
-  const mediaUrl = useArkmeMediaUrl()
-  const previewDocument = useContext(AttachmentPreviewSurface)
-  const document = previewDocument ?? globalThis.document
-  const window = (previewDocument?.defaultView ?? globalThis.window) as SavePickerWindow
-  const [notice, setNotice] = useState('')
-  const [saving, setSaving] = useState(false)
-  const [saved, setSaved] = useState(false)
-  const saveController = useRef<AbortController>()
-  const { localRef } = original
-  const identity = block.fileAssetUid ?? block.localFileRef ?? block.originalRef ?? block.mediaRef
-  useEffect(() => () => { saveController.current?.abort() }, [identity])
-  useEffect(() => { setNotice(''); setSaved(false); setSaving(false) }, [identity])
-  const save = async () => {
-    const directUrl = mediaUrl(block)
-    if ((directUrl === undefined && localRef === undefined && block.originalRef === undefined) || (saveController.current !== undefined && !saveController.current.signal.aborted)) return
-    const controller = new AbortController(); saveController.current = controller
-    setSaving(true); setNotice('')
-    try {
-      const picker = (window as SavePickerWindow).showSaveFilePicker
-      // Choose a destination first. Cancelling must not start reception or fetch bytes.
-      const handle = picker === undefined ? undefined : await picker.call(window, { suggestedName: block.fileName })
-      controller.signal.throwIfAborted()
-      let saveRef = localRef
-      if (saveRef === undefined && directUrl === undefined) {
-        let value = await sdk.receiveFile(block.originalRef!, true, controller.signal)
-        const deadline = Date.now() + 120_000
-        publishReception(block.originalRef!, value)
-        while (value.state === 'receiving' || value.state === 'missing') {
-          if (Date.now() >= deadline) throw new Error('接收文件超时，请重试')
-          await new Promise<void>((resolve, reject) => {
-            const abort = () => { clearTimeout(timer); reject(controller.signal.reason) }
-            const timer = setTimeout(() => { controller.signal.removeEventListener('abort', abort); resolve() }, 750)
-            controller.signal.addEventListener('abort', abort, { once: true })
-            if (controller.signal.aborted) abort()
-          })
-          value = await sdk.receiveFile(block.originalRef!, false, controller.signal)
-          publishReception(block.originalRef!, value)
-        }
-        if (value.state !== 'ready' || value.file === undefined) throw new Error(value.error ?? '原文件不可用')
-        saveRef = value.file.fileRef
-      }
-      controller.signal.throwIfAborted()
-      if (handle !== undefined) {
-        const response = await fetch(directUrl ?? arkmeLocalFileUrl(saveRef!), { signal: controller.signal })
-        if (!response.ok) throw new Error('原文件已不可用，请重新接收')
-        controller.signal.throwIfAborted()
-        const writable = await handle.createWritable()
-        try {
-          controller.signal.throwIfAborted()
-          const data = await response.blob()
-          controller.signal.throwIfAborted()
-          await writable.write(data)
-          controller.signal.throwIfAborted()
-          await writable.close()
-        }
-        catch (error) { await writable.abort().catch(() => {}); throw error }
-        if (!controller.signal.aborted) { setNotice('保存成功'); setSaved(true); onNotice?.({ message: '保存成功', kind: 'success' }) }
-      } else {
-        const link = document.createElement('a')
-        link.href = directUrl ?? arkmeLocalFileUrl(saveRef!, true); link.download = block.fileName
-        document.body.append(link); link.click(); link.remove()
-        setNotice('已交给浏览器下载'); onNotice?.({ message: '已交给浏览器下载', kind: 'success' })
-      }
-    } catch (error) {
-      if (!controller.signal.aborted && !(typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError')) { const message = error instanceof Error ? error.message : '保存失败，请重试'; setNotice(message); onNotice?.({ message, kind: 'error' }) }
-    } finally {
-      if (saveController.current === controller) { saveController.current = undefined; setSaving(false) }
-    }
-  }
-  return { notice, saving, saved, save }
-}
-
-type ImageCopySources = { localOriginalRef: string | undefined; remoteOriginalRef: string | undefined; previewUrl: string | undefined; image?: (() => HTMLImageElement | null) | undefined }
-
-function useArkmeImageCopy(block: ArkmeContentBlock, sources: ImageCopySources, onNotice?: ArkmeFileActionNoticeHandler) {
-  const mediaAccess = useContext(ArkmeMediaAccessContext)
-  const accessUrl = mediaAccess?.url(block)
-  const previewDocument = useContext(AttachmentPreviewSurface)
-  const previewWindow = previewDocument?.defaultView
-  const navigator = previewWindow?.navigator ?? globalThis.navigator
-  const { localOriginalRef, remoteOriginalRef, previewUrl } = sources
-  const imageIdentity = block.fileAssetUid ?? block.mediaRef
-  const [copying, setCopying] = useState(false)
-  const copyController = useRef<AbortController>()
-  useEffect(() => {
-    setCopying(false)
-    return () => { copyController.current?.abort(); copyController.current = undefined }
-  }, [imageIdentity, accessUrl])
-  const copy = async () => {
-    if (block.kind !== 'image' || copyController.current !== undefined) return
-    const clipboardWrite = typeof navigator === 'undefined' ? undefined : navigator.clipboard?.write?.bind(navigator.clipboard)
-    const ClipboardItemConstructor = (previewWindow as (Window & { ClipboardItem?: typeof ClipboardItem }) | null | undefined)?.ClipboardItem ?? (typeof ClipboardItem === 'undefined' ? undefined : ClipboardItem)
-    if (clipboardWrite === undefined || ClipboardItemConstructor === undefined || typeof fetch === 'undefined' || (localOriginalRef === undefined && remoteOriginalRef === undefined && previewUrl === undefined)) {
-      onNotice?.({ message: '复制失败', kind: 'error' })
-      return
-    }
-    const controller = new AbortController()
-    copyController.current = controller
-    setCopying(true)
-    onNotice?.({ message: '复制中...', kind: 'progress' })
-    const auth = arkmeAuthStore.getSnapshot().auth
-    const stopAuth = arkmeAuthStore.subscribe(() => {
-      const next = arkmeAuthStore.getSnapshot().auth
-      if (auth?.status !== next?.status || auth?.userId !== next?.userId || auth?.environment !== next?.environment) controller.abort()
-    })
-    controller.signal.addEventListener('abort', stopAuth, { once: true })
-    try {
-      const urls = [...new Set([
-        localOriginalRef === undefined ? undefined : arkmeLocalFileUrl(localOriginalRef),
-        remoteOriginalRef === undefined ? undefined : `/arkme-self/api/media?ref=${encodeURIComponent(remoteOriginalRef)}`,
-        previewUrl,
-      ].filter((url): url is string => url !== undefined))]
-      const prepare = async () => {
-        for (const url of urls) {
-          try {
-            controller.signal.throwIfAborted()
-            // Reuse only this candidate's fully loaded pixels; a preview never outranks the original.
-            // Guarded sources retain their existing authorized read and revocation owner.
-            const loaded = mediaAccess?.subscribeReadState === undefined ? sources.image?.() : undefined
-            if (loaded?.isConnected && loaded.complete && loaded.naturalWidth > 0 && loaded.naturalHeight > 0) {
-              try {
-                const expected = new URL(url, loaded.ownerDocument.baseURI).href
-                if (loaded.currentSrc === expected && loaded.src === expected) {
-                  const image = await arkmeClipboardImageBlob(loaded)
-                  controller.signal.throwIfAborted()
-                  return image
-                }
-              } catch { controller.signal.throwIfAborted() }
-            }
-            const response = await fetch(url, { signal: controller.signal })
-            if (!response.ok) throw new Error('图片不可用')
-            const blob = await response.blob()
-            controller.signal.throwIfAborted()
-            const image = await arkmeClipboardImageBlob(blob)
-            controller.signal.throwIfAborted()
-            return image
-          } catch (error) {
-            controller.signal.throwIfAborted()
-            if (url === urls.at(-1)) throw error
-          }
-        }
-        throw new Error('图片不可用')
-      }
-      const image = prepare()
-      void image.catch(() => {})
-      await clipboardWrite([new ClipboardItemConstructor({ 'image/png': image })])
-      controller.signal.throwIfAborted()
-      onNotice?.({ message: '已复制', kind: 'success' })
-    } catch (error) {
-      if (!controller.signal.aborted && !(typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError')) onNotice?.({ message: '复制失败', kind: 'error' })
-    } finally {
-      controller.abort()
-      if (copyController.current === controller) {
-        copyController.current = undefined
-        setCopying(false)
-      }
-    }
-  }
-  return { copying, copy }
-}
-
-function useArkmeNativeFileOpen(
-  block: ArkmeContentBlock,
-  original: ReturnType<typeof useArkmeOriginal>,
-  onOpened: () => void,
-) {
-  const [pendingOpenIdentity, setPendingOpenIdentity] = useState<string>()
-  const [opening, setOpening] = useState(false)
-  const [error, setError] = useState('')
-  const openController = useRef<AbortController>()
-  const identity = block.fileAssetUid ?? block.localFileRef ?? block.originalRef ?? block.mediaRef
-  useEffect(() => {
-    setPendingOpenIdentity(undefined); setOpening(false); setError('')
-    return () => openController.current?.abort()
-  }, [identity])
-  const openLocal = async (fileRef: string, target: 'file' | 'folder' = 'file') => {
-    if (openController.current !== undefined && !openController.current.signal.aborted) return
-    const controller = new AbortController(); openController.current = controller
-    setOpening(true); setError('')
-    try {
-      if (target === 'folder') await sdk.openLocalFileFolder(fileRef, controller.signal)
-      else await sdk.openLocalFile(fileRef, controller.signal)
-      if (!controller.signal.aborted && target === 'file') onOpened()
-    } catch (reason) {
-      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : target === 'folder' ? '文件夹打开失败，请重试' : '文件打开失败，请重试')
-    } finally {
-      if (openController.current === controller) {
-        openController.current = undefined
-        if (!controller.signal.aborted) setOpening(false)
-      }
-    }
-  }
-  useEffect(() => {
-    if (pendingOpenIdentity !== identity || original.localRef === undefined) return
-    setPendingOpenIdentity(undefined)
-    void openLocal(original.localRef)
-  }, [pendingOpenIdentity, identity, original.localRef])
-  useEffect(() => {
-    if (pendingOpenIdentity !== identity || original.reception.state !== 'failed') return
-    setPendingOpenIdentity(undefined)
-    setError(original.reception.error ?? '文件接收失败，请重试')
-  }, [pendingOpenIdentity, identity, original.reception.state, original.reception.error])
-  const open = () => {
-    setError('')
-    if (original.localRef !== undefined) { void openLocal(original.localRef); return }
-    if (block.originalRef === undefined) { setError('原文件不可用'); return }
-    setPendingOpenIdentity(identity)
-    original.receive()
-  }
-  return { opening, error, open, openFolder: () => { if (original.localRef !== undefined) void openLocal(original.localRef, 'folder') } }
 }
 
 function FileDownloadAction({ block, original, download, showStatus = true, hideAfterSave = true }: {
@@ -594,7 +326,7 @@ export function ArkmeFileActionNavButton({ label, direction, disabled, onClick }
 
 export function ArkmeFileActions({ block, original, copySourceUrl, copyImage, onImageCopyNotice, onDownloadNotice, showDownloadStatus = true, hideDownloadAfterSave = true, style }: { block: ArkmeContentBlock; original: ReturnType<typeof useArkmeOriginal>; copySourceUrl?: string | undefined; copyImage?: (() => HTMLImageElement | null) | undefined; onImageCopyNotice?: ArkmeFileActionNoticeHandler | undefined; onDownloadNotice?: ArkmeFileActionNoticeHandler | undefined; showDownloadStatus?: boolean; hideDownloadAfterSave?: boolean; style?: CSSProperties | undefined }) {
   useArkmeLocale()
-  const download = useArkmeFileDownload(block, original, onDownloadNotice)
+  const download = useArkmeFileDownload(block, original, onDownloadNotice, publishReception)
   const sources: ImageCopySources = {
     localOriginalRef: original.localRef ?? block.localFileRef,
     remoteOriginalRef: block.originalRef,
@@ -630,15 +362,9 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
   const original = useArkmeOriginal(block, block.kind === 'image' || autoDownloadInlineDoc)
   const nativeOpen = useArkmeNativeFileOpen(block, original, onClose)
   const { notice: actionNotice, showNotice: showActionNotice, clearNotice: clearActionNotice } = useArkmeFileActionNotice(standalone ? 2000 : 800)
-  const download = useArkmeFileDownload(block, original, standalone ? showActionNotice : undefined)
+  const download = useArkmeFileDownload(block, original, standalone ? showActionNotice : undefined, publishReception)
   const panel = useRef<HTMLDivElement>(null)
   const previewImage = useRef<HTMLImageElement>(null)
-  const [text, setText] = useState<string>()
-  const [spreadsheet, setSpreadsheet] = useState<ParsedSpreadsheet>()
-  const [spreadsheetError, setSpreadsheetError] = useState('')
-  const [richPreview, setRichPreview] = useState<LoadedRichPreview>()
-  const [richError, setRichError] = useState('')
-  const [error, setError] = useState('')
   const [openRequested, setOpenRequested] = useState(openLocalFile || autoDownloadInlineDoc ? 1 : 0)
   const [largeFileConfirmed, setLargeFileConfirmed] = useState(false)
   const fileIdentity = block.fileAssetUid ?? block.localFileRef ?? block.originalRef ?? block.mediaRef
@@ -652,6 +378,28 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
     : '文件'
   const largeInlineNeedsConfirm = ((inlineSpreadsheet && !autoDownloadSpreadsheet) || (inlineRich && !autoDownloadRich)) && original.localRef === undefined && !largeFileConfirmed
   const showContent = url !== undefined && browserPreview && !largeInlineNeedsConfirm && (openRequested > 0 || block.kind === 'image' || block.kind === 'video')
+  const {
+    text,
+    error,
+    setError,
+    spreadsheet,
+    spreadsheetError,
+    setSpreadsheetError,
+    richPreview,
+    richError,
+    setRichError,
+  } = useInlineDocumentLoader({
+    fileIdentity,
+    url,
+    markdownFile,
+    inlineSpreadsheet,
+    inlineRich,
+    richKind,
+    showContent,
+    openRequested,
+    fileName: block.fileName,
+    mimeType: block.mimeType,
+  })
   const showSpreadsheetViewer = showContent && inlineSpreadsheet && spreadsheet !== undefined
   const showFullChromeRichViewer = showContent && inlineRich && richPreview !== undefined && richPreview.kind !== 'svg'
   const showFullChromeViewer = showSpreadsheetViewer || showFullChromeRichViewer
@@ -669,11 +417,6 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
   useEffect(() => {
     setOpenRequested(openLocalFile || autoDownloadInlineDoc ? 1 : 0)
     setLargeFileConfirmed(false)
-    setError('')
-    setSpreadsheet(undefined)
-    setSpreadsheetError('')
-    setRichPreview(undefined)
-    setRichError('')
   }, [fileIdentity, openLocalFile, autoDownloadInlineDoc])
   useEffect(() => { clearActionNotice() }, [block.mediaRef, mediaUrl(block), clearActionNotice])
   useEffect(() => {
@@ -685,81 +428,12 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
       previous?.focus()
     }
   }, [])
-  useEffect(() => {
-    setText(undefined); setError('')
-    if (url === undefined || !markdownFile || !showContent) return
-    const controller = new AbortController()
-    void fetch(url, { signal: controller.signal }).then(async response => {
-      if (!response.ok) throw new Error('文件预览失败')
-      const value = await response.text()
-      if (!controller.signal.aborted) setText(value)
-    }).catch(() => { if (!controller.signal.aborted) setError('文件预览失败，请重试或另存为后打开') })
-    return () => controller.abort()
-  }, [url, markdownFile, showContent, openRequested])
-  useEffect(() => {
-    setSpreadsheet(undefined)
-    setSpreadsheetError('')
-    if (url === undefined || !inlineSpreadsheet || !showContent) return
-    const controller = new AbortController()
-    void fetch(url, { signal: controller.signal }).then(async response => {
-      if (!response.ok) throw new Error('表格读取失败，请重试或使用本机应用打开')
-      const buffer = await response.arrayBuffer()
-      controller.signal.throwIfAborted()
-      const parsed = await parseSpreadsheetBuffer(buffer, block.fileName, block.mimeType, controller.signal)
-      if (!controller.signal.aborted) setSpreadsheet(parsed)
-    }).catch(reason => {
-      if (controller.signal.aborted) return
-      if (reason instanceof SpreadsheetParseError) {
-        setSpreadsheetError(reason.message)
-      } else if (reason instanceof Error && reason.message) {
-        setSpreadsheetError(reason.message)
-      } else {
-        setSpreadsheetError('表格预览失败，请重试或使用本机应用打开')
-      }
-    })
-    return () => controller.abort()
-  }, [url, inlineSpreadsheet, showContent, openRequested, block.fileName, block.mimeType])
-  useEffect(() => {
-    setRichPreview(undefined)
-    setRichError('')
-    if (url === undefined || !inlineRich || !showContent || richKind === undefined) return
-    const controller = new AbortController()
-    void fetch(url, { signal: controller.signal }).then(async response => {
-      if (!response.ok) throw new Error('文件读取失败，请重试或使用本机应用打开')
-      const buffer = await response.arrayBuffer()
-      controller.signal.throwIfAborted()
-      let loaded: LoadedRichPreview
-      if (richKind === 'pdf') {
-        loaded = { kind: 'pdf', bytes: validatePdfBuffer(buffer) }
-      } else if (richKind === 'text-code') {
-        loaded = { kind: 'text-code', document: parseTextCodeBuffer(buffer, block.fileName, block.mimeType) }
-      } else if (richKind === 'docx') {
-        loaded = { kind: 'docx', document: await parseDocxBuffer(buffer, controller.signal) }
-      } else if (richKind === 'pptx') {
-        loaded = { kind: 'pptx', document: await parsePptxBuffer(buffer, controller.signal) }
-      } else if (richKind === 'zip') {
-        loaded = { kind: 'zip', archive: parseZipArchiveBuffer(buffer) }
-      } else if (richKind === 'svg') {
-        loaded = { kind: 'svg', bytes: validateSvgBuffer(buffer) }
-      } else {
-        throw new RichPreviewError('invalid-format', '暂不支持此格式的内嵌预览')
-      }
-      if (!controller.signal.aborted) setRichPreview(loaded)
-    }).catch(reason => {
-      if (controller.signal.aborted) return
-      if (reason instanceof RichPreviewError) {
-        setRichError(reason.message)
-      } else if (reason instanceof Error && reason.message) {
-        setRichError(reason.message)
-      } else {
-        setRichError('文件预览失败，请重试或使用本机应用打开')
-      }
-    })
-    return () => controller.abort()
-  }, [url, inlineRich, richKind, showContent, openRequested, block.fileName, block.mimeType])
   const preview = () => {
     if ((inlineSpreadsheet && !autoDownloadSpreadsheet) || (inlineRich && !autoDownloadRich)) setLargeFileConfirmed(true)
-    setOpenRequested(value => browserPreview ? value + 1 : 0); setError(''); setSpreadsheetError(''); setRichError('')
+    setOpenRequested(value => browserPreview ? value + 1 : 0)
+    setError('')
+    setSpreadsheetError('')
+    setRichError('')
     if (original.localRef === undefined) original.receive()
   }
   const contentMaxHeight = filePanel ? 'calc(65vh - 56px)' : '65vh'
