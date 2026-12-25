@@ -24,7 +24,11 @@ import {
   type MiniAppNotificationScheduleSpec,
   type MiniAppThemeTokensV1,
 } from './types.js'
-import type { MockMiniAppBridge } from './mock-bridge.js'
+
+/** Minimal receiver interface for connecting a mock or in-memory bridge to `createNodeMockTransport`. */
+export interface MiniAppMockBridgeReceiver {
+  receive(envelope: MiniAppBridgeRequestEnvelope): MiniAppBridgeResponseEnvelope
+}
 
 export class MiniAppSDKError extends Error {
   public readonly code: MiniAppBridgeErrorCode | 'timeout'
@@ -744,9 +748,9 @@ export function manageDingtalkArchive(
 }
 
 /**
- * Convenience Node/test adapter connecting `MockMiniAppBridge` to `MiniAppBridgeClient`.
+ * Convenience Node/test adapter connecting a mock bridge to `MiniAppBridgeClient`.
  */
-export function createNodeMockTransport(bridge: MockMiniAppBridge): MiniAppBridgeTransport & {
+export function createNodeMockTransport(bridge: MiniAppMockBridgeReceiver): MiniAppBridgeTransport & {
   emitHostEvent(method: string, params: Record<string, unknown>): void
 } {
   const listeners = new Set<(message: MiniAppBridgeResponseEnvelope) => void>()

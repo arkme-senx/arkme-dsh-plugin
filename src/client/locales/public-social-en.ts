@@ -6,7 +6,6 @@ export const publicSocialEnglish: Record<string, string> = Object.fromEntries(`
 暂无待处理的入群申请|No pending join requests
 加载更多申请|Load more requests
 同意|Approve
-拒绝|Reject
 已同意入群申请|Join request approved
 已拒绝入群申请|Join request rejected
 公开群聊|Public groups
@@ -33,7 +32,6 @@ export const publicSocialEnglish: Record<string, string> = Object.fromEntries(`
 其他人可以从你的世界发现并申请加入此群。|Others can discover this group in your world and request to join.
 此群目前未公开，公开后才可以展示在个人世界。|This group is private. It can be shown in a personal world after it becomes public.
 打开群聊|Open group chat
-加入群聊|Join group
 等待审批|Awaiting approval
 进入群聊|Enter group chat
 重新申请|Apply again
@@ -53,7 +51,6 @@ export const publicSocialEnglish: Record<string, string> = Object.fromEntries(`
 暂无群介绍|No group introduction yet
 查看群聊：{v0}|View group: {v0}
 查看用户：{v0}|View person: {v0}
-即我用户|Arkme user
 愿意认识新朋友|Open to meeting new people
 公开资料详情|Public profile details
 返回世界|Back to World
@@ -69,6 +66,5 @@ export const publicSocialEnglish: Record<string, string> = Object.fromEntries(`
 公开群可以被其他用户发现，并显示在你创建的公开群中。|Others can discover public groups, which also appear among the groups you created.
 浏览公开群聊|Browse public groups
 返回创建群聊|Back to creating a group
-操作失败，请重试|The operation failed. Please try again.
 读取失败，请重试|Loading failed. Please try again.
 `.trim().split('\n').map(line => line.split('|') as [string, string]))

@@ -8,8 +8,6 @@ import { describe, expect, it } from 'vitest'
 import {
   ARKME_MINIAPP_LIMITS,
   MiniAppSDKError,
-  MockMiniAppBridge,
-  chunkStorageSetBatches,
   createMiniAppSDK,
   createNodeMockTransport,
   extractMiniAppScopesFromCode,
@@ -21,6 +19,7 @@ import {
   verifyMiniAppDirectory,
   writeMiniAppTemplateProject,
 } from '../../src/miniapps/index.js'
+import { MockMiniAppBridge, chunkStorageSetBatches } from '../helpers/miniapps-mock-bridge.js'
 
 function createValidManifest() {
   return {

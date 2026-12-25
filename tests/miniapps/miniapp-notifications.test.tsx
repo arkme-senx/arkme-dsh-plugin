@@ -10,7 +10,6 @@ import {
   ARKME_MINIAPP_ARKO_SKILL_MD,
   ArkmeDesktopMiniAppRuntime,
   MINIAPP_PLACEHOLDER_ICON_PNG_BASE64,
-  MockMiniAppBridge,
   applyDeterministicManifestFixes,
   createMiniAppSDK,
   createNodeMockTransport,
@@ -20,6 +19,7 @@ import {
   verifyMiniAppDirectory,
   writeMiniAppTemplateProject,
 } from '../../src/miniapps/index.js'
+import { MockMiniAppBridge } from '../helpers/miniapps-mock-bridge.js'
 import { dispatchArkmeHostOperation } from '../../src/host-api.js'
 import { createArkmeSdk } from '../../src/sdk/index.js'
 import { registerArkmeMiniAppTools } from '../../src/tools/miniapps/index.js'

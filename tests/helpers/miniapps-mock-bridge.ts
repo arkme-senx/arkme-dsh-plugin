@@ -11,7 +11,7 @@ import {
   type MiniAppPermissionScope,
   type MiniAppStorageMigrationState,
   type MiniAppThemeTokensV1,
-} from './types.js'
+} from '../../src/miniapps/types.js'
 
 export type MockMiniAppScenario = 'default' | 'empty' | 'stress_1000' | 'edge_text' | 'fault_inject'
 

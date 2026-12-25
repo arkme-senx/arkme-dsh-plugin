@@ -13,7 +13,6 @@ import { DotsThree } from '@phosphor-icons/react/dist/icons/DotsThree'
 import { ArkmeSelfRoleMenu } from './ArkmeSelfRoleMenu.js'
 import type { TeamWorldContext } from '../team-world-contract.js'
 import { IdentityCopyLinkButton } from './IdentityCopyLinkButton.js'
-import { worldPublishSourceLabel } from '../world-publish-source.js'
 import { WorldPublishGuide } from './WorldPublishGuide.js'
 import { PublicSocialDirectory, PublicWorldGroups } from './PublicSocialDirectory.js'
 import { ArkmeGroupCreateDialog } from './ArkmeQuickAdd.js'
@@ -1966,12 +1965,9 @@ function ScopedPublishDialog({ onClose, onPublished, initialTeam, actorName, act
         <h2 style={{ margin: 0, fontSize: 16 }}>{tr('发世界')}</h2>
         <ArkmeCloseButton type="button" style={styles.publishClose} disabled={sending} aria-label={tr('关闭发布窗口')} onClick={onClose} />
       </header>
-      {origin && <p style={{ margin: '0 0 8px', fontSize: 11, color: arkmeTheme.secondary }}>{tr('来自{v0} · 发布副本', { v0: sourceState.snapshot?.sourceLabel ?? worldPublishSourceLabel(origin) })}</p>}
-      {sourceState.loading && <p role="status">{tr('正在读取原内容…')}</p>}
-      {sourceState.error && <p role="alert">{sourceState.error} <button type="button" onClick={() => setSourceRevision(value => value + 1)}>{tr('重试')}</button></p>}
       <input ref={fileInputRef} hidden type="file" accept="image/*" multiple disabled={disabled} aria-label={tr('选择世界图片')}
         onChange={event => { chooseFiles(event.currentTarget.files); event.currentTarget.value = '' }} />
-      <ArkmePublishComposer value={text} textFormat={sourceState.snapshot?.textFormat ?? 'plain'} accountKey={accountKey} disabled={disabled} actionDisabled={sending || sourceState.loading || !!sourceState.error}
+      <ArkmePublishComposer value={text} textFormat="plain" accountKey={accountKey} disabled={disabled} actionDisabled={sending}
         onChange={value => { setText(value); resetMutationId(); setMessage('') }} destination={destination}
         canPublish={!blocked && !!text.trim()} onPublish={() => { void submit() }}
         onAdd={files => { if (files) chooseFiles(files); else fileInputRef.current?.click() }}

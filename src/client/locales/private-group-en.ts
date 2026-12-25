@@ -16,7 +16,6 @@ export const privateGroupEnglish: Record<string, string> = Object.fromEntries(`
 仍然创建群聊|Create group anyway
 发现已有群聊，可以直接打开，也可以选择另建。|An existing group was found. Open it or choose to create another.
 移除 {v0}|Remove {v0}
-已选 {v0} 人|{v0} people selected
 选择群成员|Choose group members
 搜索联系人或最近聊天|Search contacts or recent chats
 选择成员：{v0}|Select person: {v0}

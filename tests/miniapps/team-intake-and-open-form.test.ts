@@ -10,7 +10,7 @@ import {
   openTrustedTaskFormExternalUrl,
   resolveMiniAppTaskFormUrl,
 } from '../../src/miniapps/desktop-runtime.js'
-import { MockMiniAppBridge } from '../../src/miniapps/mock-bridge.js'
+import { MockMiniAppBridge } from '../helpers/miniapps-mock-bridge.js'
 import { verifyMiniAppSDKTypesUpToDate } from '../../src/miniapps/openapi-sync.js'
 import { createMiniAppSDK, createNodeMockTransport } from '../../src/miniapps/sdk-runtime.js'
 import { applyDeterministicManifestFixes } from '../../src/miniapps/self-heal.js'
