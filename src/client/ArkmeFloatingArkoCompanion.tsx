@@ -2258,6 +2258,7 @@ export function ArkmeFloatingArkoCompanion({
   const turnsRef = useRef<FloatingChatTurn[]>(turns)
   turnsRef.current = turns
   const activeRunAbortRef = useRef<AbortController | null>(null)
+  const desktopTaskAbortRef = useRef<AbortController | null>(null)
   const latestDrawerSizeRef = useRef<{ width: number; height: number } | null>(drawerSize)
   latestDrawerSizeRef.current = drawerSize
   const interactionModeRef = useRef<'idle' | 'pending-drag' | 'dragging' | 'resizing'>('idle')
@@ -2318,6 +2319,7 @@ export function ArkmeFloatingArkoCompanion({
       resizeStateRef.current = null
       interactionModeRef.current = 'idle'
       activeRunAbortRef.current?.abort()
+      desktopTaskAbortRef.current?.abort()
       if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
         attachmentsRef.current.forEach(item => { if (item.previewUrl) URL.revokeObjectURL(item.previewUrl) })
         turnsRef.current.forEach(t => t.attachments?.forEach(a => { if (a.previewUrl) URL.revokeObjectURL(a.previewUrl) }))
@@ -2415,6 +2417,8 @@ export function ArkmeFloatingArkoCompanion({
       accountKeyRef.current = accountKey
       activeRunAbortRef.current?.abort()
       activeRunAbortRef.current = null
+      desktopTaskAbortRef.current?.abort()
+      desktopTaskAbortRef.current = null
       sendingRef.current = false
       if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
         turnsRef.current.forEach(t => t.attachments?.forEach(a => { if (a.previewUrl) URL.revokeObjectURL(a.previewUrl) }))
@@ -2715,6 +2719,8 @@ export function ArkmeFloatingArkoCompanion({
     const isActiveDraft = Boolean(cur && (cur.instance.status === 'COLLECTING' || cur.instance.status === 'AWAITING_CONFIRM'))
     const exitEpoch = ++mountEpochRef.current
     const exitOwner = accountKeyRef.current
+    desktopTaskAbortRef.current?.abort()
+    desktopTaskAbortRef.current = null
     setTaskPhase('exiting')
     previewSeqRef.current += 1
     setPendingLinkPreview(null)
@@ -2795,6 +2801,8 @@ export function ArkmeFloatingArkoCompanion({
     const seq = ++turnSeqRef.current
     const uId = `dtu-${Date.now()}-${seq}`
     const aId = `dta-${Date.now()}-${seq}`
+    const controller = new AbortController()
+    desktopTaskAbortRef.current = controller
     setDraft('')
     setTaskError(null)
     taskSendingRef.current = true
@@ -2812,7 +2820,7 @@ export function ArkmeFloatingArkoCompanion({
         text: content,
         waitMillis: 55_000,
         ...(userId ? { expectedUserId: userId } : {}),
-      })
+      }, controller.signal)
       if (mountEpochRef.current !== epoch || accountKeyRef.current !== owner) return
       const needRecoverMessages = res.status === 'stream_timeout' || (res.status !== 'failed' && !(res.text || '').trim())
       const refreshed = await callArkme<DesktopTaskSessionState>('arko.task.session', {
@@ -2820,7 +2828,16 @@ export function ArkmeFloatingArkoCompanion({
         instanceUid: taskState.instance.instance_uid,
         includeMessages: needRecoverMessages,
         ...(userId ? { expectedUserId: userId } : {}),
-      }).catch(() => null)
+      }, controller.signal).catch(() => null)
+      if (controller.signal.aborted) {
+        if (mountEpochRef.current !== epoch || accountKeyRef.current !== owner) return
+        setTaskTurns(prev => prev.map(item => item.id === aId ? {
+          ...item,
+          content: item.content || tr('已停止本次等待，可继续发送消息或返回普通对话。'),
+          status: 'completed',
+        } : item))
+        return
+      }
       if (mountEpochRef.current !== epoch || accountKeyRef.current !== owner) return
       if (refreshed) {
         setTaskState(prev => prev ? { ...refreshed, messages: refreshed.messages?.length ? refreshed.messages : prev.messages } : refreshed)
@@ -2843,12 +2860,23 @@ export function ArkmeFloatingArkoCompanion({
       } : item))
     } catch (error) {
       if (mountEpochRef.current !== epoch || accountKeyRef.current !== owner) return
+      if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        setTaskTurns(prev => prev.map(item => item.id === aId ? {
+          ...item,
+          content: item.content || tr('已停止本次等待，可继续发送消息或返回普通对话。'),
+          status: 'completed',
+        } : item))
+        return
+      }
       setTaskTurns(prev => prev.map(item => item.id === aId ? {
         ...item,
         status: 'failed',
         errorMessage: error instanceof Error ? error.message : tr('发送失败，请稍后重试'),
       } : item))
     } finally {
+      if (desktopTaskAbortRef.current === controller) {
+        desktopTaskAbortRef.current = null
+      }
       if (mountEpochRef.current === epoch) {
         taskSendingRef.current = false
         setTaskSending(false)
@@ -4867,7 +4895,7 @@ export function ArkmeFloatingArkoCompanion({
               {sending || taskSending ? (
                 <button
                   type="button"
-                  onClick={() => activeRunAbortRef.current?.abort()}
+                  onClick={() => (taskSending ? desktopTaskAbortRef.current : activeRunAbortRef.current)?.abort()}
                   style={{
                     height: 34,
                     padding: '0 13px',

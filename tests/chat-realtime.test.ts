@@ -870,4 +870,70 @@ describe('SSE Last-Event-ID resume protocol', () => {
       stop()
     }
   })
+
+  it('retries with backoff on transient refresh failure instead of blocking the access token', async () => {
+    let attempts = 0
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      attempts += 1
+      if (attempts <= 2) return new Response(null, { status: 401 })
+      return new Response(new ReadableStream<Uint8Array>({ start() {} }), {
+        status: 200, headers: { 'Content-Type': 'text/event-stream' },
+      })
+    })
+    const refreshSession = vi.fn(async () => {
+      if (refreshSession.mock.calls.length === 1) throw new Error('network timeout')
+      return { userId: 10001, accessToken: 'tok-renewed', refreshToken: 'ref' }
+    })
+    const runtime = new ArkmeChatRealtimeRuntime({
+      imBaseUrl: 'https://im.example.test',
+      readSession: async () => ({ userId: 10001, accessToken: 'tok-stale', refreshToken: 'ref' }),
+      refreshSession,
+      fetchImpl,
+      retryBaseMs: 5,
+      idlePollMs: 500,
+    })
+    const stop = runtime.start()
+    try {
+      await vi.waitFor(() => expect(runtime.state().connected).toBe(true), { timeout: 2_000 })
+      expect(refreshSession).toHaveBeenCalledTimes(2)
+      expect(fetchImpl).toHaveBeenCalledTimes(3)
+    } finally {
+      stop()
+    }
+  })
+
+  it('clears seenEventUids and lastEventAtMillis on account switch', async () => {
+    const encoder = new TextEncoder()
+    const controllers: Array<ReadableStreamDefaultController<Uint8Array>> = []
+    let activeUser = 10001
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controllers.push(controller) },
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
+    const runtime = new ArkmeChatRealtimeRuntime({
+      imBaseUrl: 'https://im.example.test',
+      readSession: async () => ({ userId: activeUser, accessToken: `tok-${activeUser}`, refreshToken: 'ref' }),
+      fetchImpl,
+      retryBaseMs: 5,
+    })
+    const notices: string[] = []
+    const unsub = runtime.subscribe(notice => {
+      if (notice.projectionInvalidation) notices.push(`${notice.connectionUserId}:${notice.projectionInvalidation.eventUid}`)
+    })
+    const stop = runtime.start()
+    try {
+      await vi.waitFor(() => expect(runtime.state().connected).toBe(true))
+      controllers[0]?.enqueue(encoder.encode('data: {"t":25,"event_uid":"shared-ev","projection":"record","event_at":5555}\n\n'))
+      await vi.waitFor(() => expect(runtime.state().lastEventAtMillis).toBe(5555))
+      activeUser = 20002
+      controllers[0]?.close()
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2))
+      expect(runtime.state().lastEventAtMillis).toBeUndefined()
+      controllers[1]?.enqueue(encoder.encode('data: {"t":25,"event_uid":"shared-ev","projection":"record","event_at":9999}\n\n'))
+      await vi.waitFor(() => expect(runtime.state().lastEventAtMillis).toBe(9999))
+      expect(notices).toEqual(['10001:shared-ev', '20002:shared-ev'])
+    } finally {
+      unsub()
+      stop()
+    }
+  })
 })

@@ -1537,7 +1537,24 @@ export class ServiceRuntime {
 
     const body = stringifyOwnerJson({ items: entries.map(entry => entry.body) })
     if (Buffer.byteLength(body) > 1024 * 1024) return await scalar()
-    const signal = AbortSignal.any(entries.flatMap(entry => entry.signal ? [entry.signal] : []))
+    const batchAbort = new AbortController()
+    const entrySignals = entries.map(entry => entry.signal)
+    const abortCleanups: Array<() => void> = []
+    if (entrySignals.every((item): item is AbortSignal => item !== undefined)) {
+      const checkAllAborted = () => {
+        if (entrySignals.every(item => item.aborted) && !batchAbort.signal.aborted) {
+          batchAbort.abort(entrySignals[0]?.reason)
+        }
+      }
+      checkAllAborted()
+      if (!batchAbort.signal.aborted) {
+        for (const item of entrySignals) {
+          item.addEventListener('abort', checkAllAborted, { once: true })
+          abortCleanups.push(() => item.removeEventListener('abort', checkAllAborted))
+        }
+      }
+    }
+    const signal = batchAbort.signal
     let sent = false, next = 0, halted = false
     try {
       await this.requestCoordinator.run({ scope: this.authenticatedRequestOptions(first.session, 'chat', 'write', {}).scope ?? 'public',
@@ -1631,6 +1648,8 @@ export class ServiceRuntime {
       const known = error instanceof ArkmePluginError ? error
         : new ArkmePluginError('arkme-network-error', '发送确认中断，请先核对消息', true, 502, { cause: error })
       for (; next < entries.length; next++) entries[next]!.reject(sent ? withUnknownWriteOutcome(known) : known)
+    } finally {
+      for (const cleanup of abortCleanups) cleanup()
     }
   }
 

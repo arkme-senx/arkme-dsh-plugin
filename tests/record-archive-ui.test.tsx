@@ -1008,4 +1008,32 @@ describe('Single-record archive UI & store', () => {
     // Card is cleanly rolled back on write failure.
     expect(host.querySelector('[data-arkme-archived-record-id="rec-1"]')).not.toBeNull()
   })
+
+  it('clears protected archived content and notifies revocation on final HTTP 401 / auth-http-401 (R1-007)', async () => {
+    let pageCalls = 0
+    mock.call.mockImplementation(async (operation: string) => {
+      if (operation === 'archives.records.page') {
+        pageCalls += 1
+        if (pageCalls === 1) return recordsPage
+        throw Object.assign(new Error('login expired'), { status: 401, code: 'auth-http-401' })
+      }
+      return {}
+    })
+    const onRevoked = vi.fn()
+    await act(async () => {
+      root.render(
+        <ArkmeArchivedTopicRecordsView
+          sourceRef="topic-reading"
+          topicTitle="读书笔记"
+          topicHierarchyKey="key-reading"
+          mode="embedded"
+          onAccessRevoked={onRevoked}
+        />,
+      )
+    })
+    expect(host.querySelector('[data-arkme-archived-record-id="rec-1"]')).not.toBeNull()
+    await clickButton('刷新已归档快记')
+    expect(host.querySelector('[data-arkme-archived-record-id="rec-1"]')).toBeNull()
+    expect(onRevoked).toHaveBeenCalledOnce()
+  })
 })

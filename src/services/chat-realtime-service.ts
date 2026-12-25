@@ -253,9 +253,19 @@ export class ChatRealtimeService {
         try { return await runtime.refreshAccessToken(session) }
         catch (error) {
           const activeSession = await runtime.sessionStore.read().catch(() => undefined)
-          if (activeSession === undefined || activeSession.userId !== session.userId) this.clearAttentionOwner()
-          console.warn('dsh-arkme: Chat SSE credential refresh paused:', safeFailureMessage(error))
-          return undefined
+          if (activeSession === undefined || activeSession.userId !== session.userId) {
+            this.clearAttentionOwner()
+            console.warn('dsh-arkme: Chat SSE credential refresh paused:', safeFailureMessage(error))
+            return undefined
+          }
+          const permanentAuthFailure = error instanceof ArkmePluginError
+            && ['login-expired', 'account-unavailable', 'arkme-code-1004', 'auth-http-401', 'auth-http-403'].includes(error.code)
+          if (permanentAuthFailure) {
+            console.warn('dsh-arkme: Chat SSE credential refresh paused:', safeFailureMessage(error))
+            return undefined
+          }
+          console.warn('dsh-arkme: Chat SSE credential refresh will retry:', safeFailureMessage(error))
+          throw error
         }
       },
       fetchImpl: runtime.fetchImpl,

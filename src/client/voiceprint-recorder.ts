@@ -51,40 +51,70 @@ export class BrowserPcmVoiceprintRecorder implements ArkmeVoiceprintRecorder {
   private processor: ScriptProcessorNode | undefined
   private chunks: Float32Array[] = []
   private sampleCount = 0
+  private starting = false
+  private startGeneration = 0
 
   async start(): Promise<void> {
-    if (this.context !== undefined) throw new Error('声纹录音已经开始')
+    if (this.context !== undefined || this.starting) throw new Error('声纹录音已经开始')
     if (typeof navigator === 'undefined' || navigator.mediaDevices?.getUserMedia === undefined
       || typeof window === 'undefined' || window.AudioContext === undefined) {
       throw new Error('当前浏览器不支持麦克风录音')
     }
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 }, video: false })
+    const generation = ++this.startGeneration
+    this.starting = true
+    let localStream: MediaStream | undefined
+    let localContext: AudioContext | undefined
+    let localSource: MediaStreamAudioSourceNode | undefined
+    let localProcessor: ScriptProcessorNode | undefined
     try {
-      const context = new window.AudioContext({ sampleRate: 48_000 })
-      const source = context.createMediaStreamSource(stream)
-      const processor = context.createScriptProcessor(4096, 1, 1)
+      localStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 }, video: false })
+      if (generation !== this.startGeneration) {
+        for (const track of localStream.getTracks()) track.stop()
+        return
+      }
+      localContext = new window.AudioContext({ sampleRate: 48_000 })
+      localSource = localContext.createMediaStreamSource(localStream)
+      localProcessor = localContext.createScriptProcessor(4096, 1, 1)
+      const processor = localProcessor
       this.chunks = []
       this.sampleCount = 0
       processor.onaudioprocess = event => {
+        if (this.processor !== processor) return
         const input = event.inputBuffer.getChannelData(0)
         const copy = new Float32Array(input)
         this.chunks.push(copy)
         this.sampleCount += copy.length
       }
-      source.connect(processor)
-      processor.connect(context.destination)
-      this.stream = stream
-      this.context = context
-      this.source = source
+      localSource.connect(processor)
+      processor.connect(localContext.destination)
+      this.stream = localStream
+      this.context = localContext
+      this.source = localSource
       this.processor = processor
-      await context.resume()
+      await localContext.resume()
+      if (generation !== this.startGeneration) {
+        if (this.context === localContext) {
+          await this.releaseLocal(localStream, localContext, localSource, localProcessor)
+        }
+      }
     } catch (error) {
-      for (const track of stream.getTracks()) track.stop()
+      if (this.context === localContext || (this.context === undefined && generation === this.startGeneration)) {
+        await this.releaseLocal(localStream, localContext, localSource, localProcessor).catch(() => undefined)
+      }
+      if (generation !== this.startGeneration) {
+        return
+      }
+      this.chunks = []
+      this.sampleCount = 0
       throw error
+    } finally {
+      if (this.startGeneration === generation) this.starting = false
     }
   }
 
   async stop(): Promise<ArkmeVoiceprintRecording> {
+    this.startGeneration += 1
+    this.starting = false
     const context = this.context
     if (context === undefined) throw new Error('声纹录音尚未开始')
     const sampleRate = context.sampleRate
@@ -95,20 +125,50 @@ export class BrowserPcmVoiceprintRecorder implements ArkmeVoiceprintRecorder {
   }
 
   async cancel(): Promise<void> {
-    await this.release()
+    this.startGeneration += 1
+    this.starting = false
     this.chunks = []
     this.sampleCount = 0
+    await this.release()
+  }
+
+  private async releaseLocal(
+    stream: MediaStream | undefined,
+    context: AudioContext | undefined,
+    source?: MediaStreamAudioSourceNode,
+    processor?: ScriptProcessorNode,
+  ): Promise<void> {
+    if (processor !== undefined) {
+      processor.onaudioprocess = null
+      processor.disconnect()
+    }
+    source?.disconnect()
+    for (const track of stream?.getTracks() ?? []) track.stop()
+    if (context !== undefined && context.state !== 'closed') await context.close()
+    // Also clear instance fields only if they still point to this cancelled generation's handles.
+    if (this.context === context && context !== undefined) {
+      this.stream = undefined
+      this.context = undefined
+      this.source = undefined
+      this.processor = undefined
+    }
   }
 
   private async release(): Promise<void> {
-    this.processor?.disconnect()
-    this.source?.disconnect()
-    for (const track of this.stream?.getTracks() ?? []) track.stop()
+    const processor = this.processor
+    const source = this.source
+    const stream = this.stream
     const context = this.context
     this.stream = undefined
     this.context = undefined
     this.source = undefined
     this.processor = undefined
+    if (processor !== undefined) {
+      processor.onaudioprocess = null
+      processor.disconnect()
+    }
+    source?.disconnect()
+    for (const track of stream?.getTracks() ?? []) track.stop()
     if (context !== undefined && context.state !== 'closed') await context.close()
   }
 }

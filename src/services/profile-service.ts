@@ -184,6 +184,10 @@ export class ProfileService {
   private readonly historicalAvatarUrlCache = new Map<string, { url: string; expiresAtMillis: number }>()
   private readonly historicalAvatarBatches = new Map<string, Promise<void>>()
   private readonly avatarRevisions = new Map<number, number>()
+  private readonly pendingAvatarRefresh = new Map<number, {
+    avatarAssetRef: string
+    updatedAtMillis: number
+  }>()
   private readonly selfDriftRefreshAt = new Map<number, number>()
   private readonly selfDriftInFlight = new Set<number>()
   private readonly mutations = new Set<number>()
@@ -208,11 +212,15 @@ export class ProfileService {
       this.timelineAvatarBatches.clear()
       this.historicalAvatarUrlCache.clear()
       this.historicalAvatarBatches.clear()
+      this.avatarRevisions.clear()
+      this.pendingAvatarRefresh.clear()
       return
     }
     void this.runtime.stateStore?.clearPublicPeople?.(this.runtime.config.environment, userId).catch(() => undefined)
     this.profileCache.delete(userId)
     this.profileInFlight.delete(userId)
+    // Preserve active pendingAvatarRefresh across per-user invalidations (e.g. nickname edits)
+    // so a known stale publicAvatarUrl cannot resurrect before the new avatar propagates.
     this.selfDriftRefreshAt.delete(userId)
     this.selfDriftInFlight.delete(userId)
     const prefix = `${String(userId)}:`
@@ -588,7 +596,13 @@ export class ProfileService {
       const previousAssetRef = previousProfile?.avatarAssetRef?.trim() || undefined
       const previousUrlIdentity = previousProfile?.avatarUrl ? imagePresentationIdentity(previousProfile.avatarUrl) : undefined
       const rawHttpIdentity = /^https?:\/\//i.test(rawAvatarRef) ? imagePresentationIdentity(rawAvatarRef) : undefined
-      const avatarSourceChanged = this.avatarRevisions.has(session.userId)
+      const pendingAvatar = this.pendingAvatarRefresh.get(session.userId)
+      const pendingGuardActive = pendingAvatar !== undefined
+        && Date.now() - pendingAvatar.updatedAtMillis < PROFILE_CACHE_TTL_MS
+      if (pendingAvatar !== undefined && !pendingGuardActive) {
+        this.pendingAvatarRefresh.delete(session.userId)
+      }
+      const avatarSourceChanged = pendingGuardActive
         || (avatarAssetRef !== undefined && previousAssetRef !== undefined && avatarAssetRef !== previousAssetRef)
         || (avatarAssetRef === undefined && previousAssetRef !== undefined)
         || (previousProfile !== null && previousAssetRef === undefined && avatarAssetRef !== undefined)
@@ -603,7 +617,19 @@ export class ProfileService {
         : this.publicProfilesByUserIds([session.userId], session))
         .then(profiles => profiles.get(session.userId)?.avatarUrl)
         .catch(() => undefined)
-      const avatarUrl = this.avatarRevisions.has(session.userId)
+      const pendingAssetId = pendingAvatar?.avatarAssetRef.replace(/^file_asset:\/\//i, '')
+      const publicMatchesPendingAsset = pendingGuardActive
+        && publicAvatarUrl !== undefined
+        && pendingAssetId !== undefined
+        && pendingAssetId.length > 0
+        && publicAvatarUrl.includes(pendingAssetId)
+      if (publicMatchesPendingAsset) {
+        this.pendingAvatarRefresh.delete(session.userId)
+      }
+      // During the post-avatar-mutation guard window, never accept a publicAvatarUrl unless
+      // it can be confirmed to match the latest written avatarAssetRef; this prevents stale
+      // intermediate URLs (A -> B -> C returning A then B) from overwriting the newer edit.
+      const avatarUrl = pendingGuardActive && !publicMatchesPendingAsset
         ? (/^https?:\/\//i.test(rawAvatarRef) ? rawAvatarRef : undefined)
         : publicAvatarUrl ?? (/^https?:\/\//i.test(rawAvatarRef) ? rawAvatarRef : undefined)
       const selfAvatarVersionSource = avatarUrl ?? avatarAssetRef
@@ -709,7 +735,13 @@ export class ProfileService {
       await this.profileInFlight.get(session.userId)?.catch(() => undefined)
       this.invalidate(session.userId)
       this.runtime.requestCoordinator.invalidateKey(this.runtime.requestScope(session.userId), 'profile:self')
-      if (input.field === 'avatar') this.avatarRevisions.set(session.userId, Date.now())
+      if (input.field === 'avatar') {
+        this.avatarRevisions.set(session.userId, Math.max(Date.now(), (this.avatarRevisions.get(session.userId) ?? 0) + 1))
+        this.pendingAvatarRefresh.set(session.userId, {
+          avatarAssetRef: value,
+          updatedAtMillis: Date.now(),
+        })
+      }
       const snapshot = await this.refreshProfileForSession(session)
       await assertOwner()
       return snapshot

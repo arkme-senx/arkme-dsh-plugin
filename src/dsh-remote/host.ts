@@ -276,6 +276,10 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
   private failedAttemptId: string | undefined
   private resumeGeneration: number | undefined
   private started = false
+  private stopping = false
+  private lifecycleEpoch = 0
+  private connectionEpoch = 0
+  private lifecycleTail: Promise<void> = Promise.resolve()
   private connected = false
   private serviceLeaseGeneration = 0
   private revision = 0
@@ -318,6 +322,8 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
   async start(): Promise<void> {
     if (this.started) return
     this.started = true
+    this.stopping = false
+    this.lifecycleEpoch += 1
     if (!this.options.featureEnabled) { this.bump(); return }
     this.stopTransportDisconnect = this.options.realtime.subscribeDisconnect(error => { this.handleTransportDisconnect(error) })
     this.stopHostLease = this.options.realtime.subscribeHostLease?.(generation => {
@@ -352,15 +358,30 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     this.connectionController?.abort()
   }
 
+  private runLifecycleSerialized<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.lifecycleTail.then(work, work)
+    this.lifecycleTail = next.then(() => undefined, () => undefined)
+    return next
+  }
+
   private async stopLifecycle(flushPending: boolean): Promise<void> {
-    if (!this.started) return
+    const wasStarted = this.started
+    // Block new incoming work and abort active connects synchronously before waiting
+    // on the serialized queue. On normal stop() keep started=true strictly while
+    // flushing the final batch so historyOwnerMatches allows turn/end drain.
+    this.lifecycleEpoch += 1
+    this.connectionEpoch += 1
+    this.stopping = true
+    if (!flushPending) {
+      this.started = false
+      this.options.nativeTransport?.close()
+    }
     this.stopApiProxyEvents()
-    if (flushPending) await this.flushPendingSessionEventBatches()
-    else this.clearPendingSessionEventBatches()
-    this.started = false
-    this.options.nativeTransport?.close()
     this.connectionController?.abort()
     this.connectionController = undefined
+    this.connectionFlight = undefined
+    this.turnUploadActivationController?.abort()
+    this.historyObjectBackfillController?.abort()
     this.stopTransportDisconnect?.()
     this.stopTransportDisconnect = undefined
     this.stopHostLease?.(); this.stopHostLease = undefined
@@ -371,8 +392,26 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     if (this.stableConnectionTimer !== undefined) clearTimeout(this.stableConnectionTimer)
     this.stableConnectionTimer = undefined
     this.reconnectAttempt = 0
-    await this.deactivateAccount()
-    this.bump()
+    await this.runLifecycleSerialized(async () => {
+      if (!wasStarted && this.accountId === undefined && this.ledger === undefined && this.sessionLedger === undefined) {
+        this.started = false
+        this.stopping = false
+        return
+      }
+      try {
+        if (flushPending) await this.flushPendingSessionEventBatches()
+        else this.clearPendingSessionEventBatches()
+      } finally {
+        this.started = false
+        this.options.nativeTransport?.close()
+      }
+      try {
+        await this.deactivateAccount()
+        this.bump()
+      } finally {
+        this.stopping = false
+      }
+    })
   }
 
   private readonly desktopSessions = new DesktopSessionPresence()
@@ -594,16 +633,20 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
   }
 
   private async syncSessionSafely(): Promise<void> {
-    try { await this.syncSession() }
+    const epoch = this.lifecycleEpoch
+    try { await this.runLifecycleSerialized(() => this.syncSession(epoch)) }
     catch (error) {
+      if (!this.started || epoch !== this.lifecycleEpoch) return
       this.connectionError = asDshRemoteError(error)
       this.bump()
     }
   }
 
-  private async syncSession(): Promise<void> {
-    if (!this.started || !this.options.featureEnabled) return
+  private async syncSession(epoch = this.lifecycleEpoch): Promise<void> {
+    const isStale = () => !this.started || this.stopping || epoch !== this.lifecycleEpoch
+    if (isStale() || !this.options.featureEnabled) return
     const lifecycle = await this.options.readLifecycle?.()
+    if (isStale()) return
     if (lifecycle !== undefined) {
       const resumed = this.resumeGeneration !== undefined && lifecycle.resumeGeneration !== this.resumeGeneration
       this.resumeGeneration = lifecycle.resumeGeneration
@@ -614,6 +657,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
       }
     }
     const session = await this.options.readSession()
+    if (isStale()) return
     if (session === undefined) {
       if (this.accountId !== undefined) await this.deactivateAccount()
       this.bump()
@@ -622,37 +666,52 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     const accountId = String(session.userId)
     if (this.accountInitialized && this.accountId === accountId && this.clientId === session.clientId && this.runtime !== undefined) {
       await this.ensureAutomaticConnection()
+      if (isStale()) return
       if (this.turnUpload === undefined && this.turnUploadActivationFlight === undefined
         && this.now() >= this.nextTurnUploadActivationAt) {
+        const key = await this.options.secretBroker.ledgerKey(accountId)
+        if (isStale()) return
         this.startTurnUploadActivation(
           accountId,
           this.runtime,
-          await this.options.secretBroker.ledgerKey(accountId),
+          key,
         )
       }
       return
     }
     if (this.accountId !== undefined) await this.deactivateAccount()
+    if (isStale()) return
     this.clientId = session.clientId
     this.accountId = accountId
     this.accountGeneration += 1
     this.projectionController = new AbortController()
     await this.adoptExistingSessions(accountId)
+    if (isStale()) { await this.deactivateAccount(); return }
     const accountKey = await this.options.secretBroker.ledgerKey(accountId)
-    this.ledger = await this.options.ledgerForAccount(accountId, accountKey)
-    this.sessionLedger = this.options.sessionChannel?.ledgerForAccount?.(accountId, accountKey)
-    this.runtime = await this.options.runtimeStore.activateRuntime({
+    if (isStale()) { await this.deactivateAccount(); return }
+    const ledger = await this.options.ledgerForAccount(accountId, accountKey)
+    if (isStale()) { try { ledger.close() } catch { /* best-effort close */ }; await this.deactivateAccount(); return }
+    this.ledger = ledger
+    const sessionLedger = this.options.sessionChannel?.ledgerForAccount?.(accountId, accountKey)
+    if (isStale()) { try { sessionLedger?.close() } catch { /* best-effort close */ }; await this.deactivateAccount(); return }
+    this.sessionLedger = sessionLedger
+    const runtime = await this.options.runtimeStore.activateRuntime({
       accountId,
       profileRef: this.options.profileRef,
       capabilities: this.capabilities(),
       nowMillis: this.now(),
     })
+    if (isStale()) { await this.deactivateAccount(); return }
+    this.runtime = runtime
     this.sessionLedger?.cleanup({ retentionMillis: 7 * 24 * 60 * 60_000, maxCommands: 10_000 })
     await this.reconcileUnsettled()
+    if (isStale()) { await this.deactivateAccount(); return }
     if (this.sessionLedger) await this.reconcileUnsettled(this.sessionLedger)
+    if (isStale()) { await this.deactivateAccount(); return }
     this.ledger.cleanup({ retentionMillis: 7 * 24 * 60 * 60_000, maxCommands: 10_000 })
     this.accountInitialized = true
     await this.ensureAutomaticConnection()
+    if (isStale()) { await this.deactivateAccount(); return }
     this.startTurnUploadActivation(accountId, this.runtime, accountKey)
     this.bump()
   }
@@ -998,9 +1057,15 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
       controller.signal.addEventListener('abort', abort, { once: true })
       removeAbort = () => { controller.signal.removeEventListener('abort', abort) }
     })
-    const flight = Promise.race([this.connectHost(controller.signal), aborted])
+    const connectEpoch = ++this.connectionEpoch
+    const accountGen = this.accountGeneration
+    const rawConnect = this.connectHost(controller.signal, connectEpoch, accountGen)
+    const flight = Promise.race([rawConnect, aborted])
       .catch(error => {
-        if (!controller.signal.aborted || controller.signal.reason === timeoutError) this.handleTransportDisconnect(error)
+        if (this.connectionEpoch === connectEpoch && this.accountGeneration === accountGen
+          && (!controller.signal.aborted || controller.signal.reason === timeoutError)) {
+          this.handleTransportDisconnect(error)
+        }
         throw error
       })
       .finally(() => {
@@ -1016,7 +1081,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
   }
 
   private scheduleSessionSync(): void {
-    if (!this.started || !this.options.featureEnabled || this.sessionTimer !== undefined) return
+    if (!this.started || this.stopping || !this.options.featureEnabled || this.sessionTimer !== undefined) return
     this.sessionTimer = setTimeout(() => {
       this.sessionTimer = undefined
       this.reportLiveDelivery()
@@ -1037,6 +1102,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     this.projectionUpload.clear()
     this.stopApiProxyEvents()
     this.options.nativeTransport?.close()
+    this.connectionEpoch += 1
     this.connectionController?.abort()
     this.connectionController = undefined
     this.connectionFlight = undefined
@@ -1209,7 +1275,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     const runtime = this.runtime
     const manager = this.channelManager
     const accountId = this.accountId
-    if (!this.started || runtime === undefined || accountId === undefined) return
+    if (!this.started || this.stopping || runtime === undefined || accountId === undefined) return
     const issuedAt = this.now()
     if (event.kind === 'session-event') {
       this.deferHistoryObjectBackfill(
@@ -1514,7 +1580,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
   }
 
   private handleTransportDisconnect(error: unknown): void {
-    if (!this.started || this.runtime === undefined) return
+    if (!this.started || this.stopping || this.runtime === undefined) return
     const remote = asDshRemoteError(error)
     if (!this.connected && this.attemptId !== undefined && this.failedAttemptId === this.attemptId) return
     this.failedAttemptId = this.attemptId
@@ -1523,6 +1589,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     this.connected = false
     this.serviceLeaseGeneration = 0
     // An ACK already resolved by the transport can still arrive at the Host after disconnect.
+    this.connectionEpoch += 1
     this.connectionController?.abort(remote)
     this.sessionChannel?.close(); this.sessionChannel = undefined
     if (this.stableConnectionTimer !== undefined) clearTimeout(this.stableConnectionTimer)
@@ -1555,7 +1622,8 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     this.reconnectTimer.unref()
   }
 
-  private async connectHost(signal: AbortSignal): Promise<void> {
+  private async connectHost(signal: AbortSignal, connectEpoch = this.connectionEpoch, accountGen = this.accountGeneration): Promise<void> {
+    const isConnectCurrent = () => this.started && !signal.aborted && this.connectionEpoch === connectEpoch && this.accountGeneration === accountGen
     const localRuntime = this.runtime!
     const accountId = this.accountId!
     const clientId = this.clientId
@@ -1662,6 +1730,8 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
             }
           } } : {}),
           call: async (request, signal) => {
+            this.requireReady()
+            signal.throwIfAborted()
             const native = () => this.options.sessionChannel!.native(request.runtimeRef, request.sessionRef, request.body, signal)
             if (nativeRequestIsRead(request.body)) return native()
             const envelope = parseDshRemoteRequest({ protocol: 'dsh.remote', protocol_major: 1, kind: 'request',
@@ -1678,7 +1748,12 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
         capabilities: this.runtime.capabilities,
         signal,
       })
-      signal.throwIfAborted()
+      if (!isConnectCurrent()) {
+        sessionChannel?.close()
+        await manager.close().catch(() => undefined)
+        signal.throwIfAborted()
+        return
+      }
       manager.activate(registered.serviceLeaseGeneration)
       sessionChannel?.activate(registered.serviceLeaseGeneration)
       this.channelManager = manager
@@ -2373,7 +2448,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
   }
 
   private requireReady(): void {
-    if (!this.started || this.accountId === undefined || this.runtime === undefined) {
+    if (!this.started || this.stopping || this.accountId === undefined || this.runtime === undefined) {
       throw new DshRemoteError('REMOTE_LOGIN_REQUIRED', '请先登录 Arkme 后使用远控')
     }
   }
