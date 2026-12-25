@@ -20,6 +20,7 @@ import { launchHeadlessBrowser, type LaunchedHeadlessBrowser } from './cdp-brows
 import { ARKME_UI_CSS, ARKME_UI_SCRIPT } from './native-ui.generated.js'
 import {
   ARKME_MINIAPP_AI_SLOTS,
+  isMiniAppPullToRefreshEffective,
   MINIAPP_VIEWPORT_BREAKPOINTS,
   type MiniAppManifestV0,
   type MiniAppPermissionScope,
@@ -1854,13 +1855,7 @@ async function runHeadlessRuntimeAudit(params: {
         await new Promise((r) => setTimeout(r, settleMs))
 
         // On first pass, probe pull_to_refresh if declared and not ignored
-        const pullRefreshActive =
-          idx === 0 &&
-          manifest?.display?.pull_to_refresh === true &&
-          !manifest.display.immersive &&
-          manifest.display.orientation !== 'landscape' &&
-          !manifest.display.horizontal_scroll &&
-          !manifest.display.disable_bounce
+        const pullRefreshActive = idx === 0 && isMiniAppPullToRefreshEffective(manifest?.display)
 
         if (pullRefreshActive) {
           await page.cdp.send('Runtime.evaluate', {
