@@ -771,4 +771,191 @@ describe('W3-S3b2b desktop call stack governance', () => {
     })
     expect(outgoingCallRealtimeSignals.isConnected(scope)).toBe(false)
   })
+
+  it.each(['quarantine', 'receiverFailed'] as const)('keeps draining intent C when in-flight claim B is invalidated by %s (R3-001)', async trigger => {
+    const scope = 'test:7'
+    const broker = new ArkmeOutgoingCallBroker()
+    cleanups.push(() => broker.dispose())
+    const receiverPrep = { accountUserId: 7, bootstrap: { sdkAppId: 123, userId: 'me', userSig: 'sig', nickName: '我', avatar: '', outgoingOnly: false } }
+    const makePrepare = (callRequestId: string, sourceRef: string) => ({
+      callRequestId, displayName: sourceRef, bootstrap: { ...receiverPrep.bootstrap, outgoingOnly: true },
+      call: { roomId: `room-${callRequestId}`, mediaType: 'audio', calleeAccounts: ['peer'], calleeName: sourceRef, calleeAvatar: '', callerName: '我', callerAvatar: '', timeoutSec: 30, userData: '{}',
+        offlinePushInfo: { title: '我', description: '语音邀请', extension: '{}', ignoreIOSBadge: true, iOSPushType: 1 } },
+    })
+    const delayedClaimB = deferred<ReturnType<ArkmeOutgoingCallBroker['claim']>>()
+    let receiverPrepCalls = 0
+    let claimCalls = 0
+    const claimedRefs: string[] = []
+    const resolvedB: Array<Record<string, unknown>> = []
+    const preparedRefs: string[] = []
+    const api = vi.fn(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'calls.receiver.prepare') {
+        receiverPrepCalls += 1
+        // Path 'receiverFailed': fail the rebuild prepare triggered right after call A ends!
+        if (trigger === 'receiverFailed' && receiverPrepCalls === 2) {
+          throw new Error('receiver bootstrap temporarily unavailable')
+        }
+        return structuredClone(receiverPrep)
+      }
+      if (operation === 'calls.outgoing.prepare') {
+        preparedRefs.push(String(params?.sourceRef))
+        return makePrepare(String(params?.callRequestId), String(params?.sourceRef))
+      }
+      if (operation === 'calls.outgoing.intent.claim') {
+        claimCalls += 1
+        const claimed = broker.claim(7)
+        if (claimed) claimedRefs.push(claimed.sourceRef)
+        if (claimCalls === 2) return delayedClaimB.promise
+        return claimed
+      }
+      if (operation === 'calls.outgoing.intent.resolve') {
+        if (params?.status === 'failed') resolvedB.push(params)
+        if (params?.status === 'calling') {
+          broker.resolveIntent({
+            userId: 7,
+            intentId: String(params.intentId),
+            claimToken: String(params.claimToken),
+            outcome: { status: 'calling' },
+          })
+        }
+      }
+      return undefined
+    })
+    const controller = new OutgoingCallUiController()
+    const runtime = new OutgoingCallRuntime({ api, controller })
+    cleanups.push(() => runtime.dispose())
+    outgoingCallRealtimeSignals.setConnected(scope, true)
+    runtime.configureReceiver(7, scope)
+    runtime.mount()
+    await flushMicrotasks()
+    runtime.attachFrame({ contentWindow: { __JOTMO_DESKTOP_CALL_HOST__: { onHostMessage: vi.fn() } } } as unknown as HTMLIFrameElement)
+    runtime.handleBridgeMessage({ type: 'ready' })
+    await flushMicrotasks()
+
+    controller.request({ sourceRef: 'call-A', displayName: 'A', mediaType: 'audio' })
+    await flushMicrotasks()
+    if (trigger === 'receiverFailed') {
+      // Force keepIM=false so finish() starts receiver prepare #2, which fails while B claim is in flight.
+      runtime.handleBridgeMessage({ type: 'media_tainted', reason: 'force_rebuild' })
+    }
+    runtime.handleBridgeMessage({ type: 'end' })
+
+    const callB = broker.request({ userId: 7, sourceRef: 'call-B', displayName: 'B', mediaType: 'audio' })
+    const callC = broker.request({ userId: 7, sourceRef: 'call-C', displayName: 'C', mediaType: 'audio' })
+    callB.catch(() => undefined)
+    callC.catch(() => undefined)
+    outgoingCallRealtimeSignals.wake(scope)
+
+    // Finish A -> starts claim #2 (delayed B).
+    await vi.advanceTimersByTimeAsync(700)
+    await flushMicrotasks()
+    expect(claimCalls).toBe(2)
+    expect(claimedRefs).toEqual(['call-B'])
+
+    if (trigger === 'quarantine') {
+      // Late media_tainted arrives on listening frame while B's claim RPC is still in flight.
+      runtime.handleBridgeMessage({ type: 'media_tainted', reason: 'late_taint' })
+      await flushMicrotasks()
+    }
+
+    // Resolve delayed B -> B must be settled as failed/stale, and C MUST immediately drain with NO new push!
+    delayedClaimB.resolve({
+      intentId: 'stale-b', claimToken: 'stale-token-b', callRequestId: 'req-b',
+      sourceRef: 'call-B', displayName: 'B', mediaType: 'audio', expiresAtMillis: Date.now() + 30_000,
+    })
+    await flushMicrotasks()
+
+    expect(resolvedB).toContainEqual(expect.objectContaining({ intentId: 'stale-b', status: 'failed', code: 'call-active' }))
+    expect(claimedRefs).toEqual(['call-B', 'call-C'])
+    expect(preparedRefs).toContain('call-C')
+
+    // Complete call C -> drains null once and stops completely.
+    runtime.handleBridgeMessage({ type: 'calling' })
+    await flushMicrotasks()
+    await expect(callC).resolves.toMatchObject({ status: 'calling', displayName: 'C' })
+    runtime.handleBridgeMessage({ type: 'end' })
+    await vi.advanceTimersByTimeAsync(700)
+    await flushMicrotasks()
+    expect(claimCalls).toBe(4)
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(claimCalls).toBe(4)
+  })
+
+  it.each([true, false])('immediately reconciles on legacy Host after call A ends and retries transient error within 30s TTL (keepIM=%s, R3-002)', async keepIM => {
+    const scope = 'test:42'
+    const broker = new ArkmeOutgoingCallBroker()
+    cleanups.push(() => broker.dispose())
+    const receiverPrep = { accountUserId: 42, bootstrap: { sdkAppId: 123, userId: 'me', userSig: 'sig', nickName: '我', avatar: '', outgoingOnly: false } }
+    const makePrepare = (callRequestId: string, sourceRef: string) => ({
+      callRequestId, displayName: sourceRef, bootstrap: { ...receiverPrep.bootstrap, outgoingOnly: true },
+      call: { roomId: `room-${callRequestId}`, mediaType: 'audio', calleeAccounts: ['peer'], calleeName: sourceRef, calleeAvatar: '', callerName: '我', callerAvatar: '', timeoutSec: 30, userData: '{}',
+        offlinePushInfo: { title: '我', description: '语音邀请', extension: '{}', ignoreIOSBadge: true, iOSPushType: 1 } },
+    })
+    let failNextPostAClaim = true
+    let postAClaims = 0
+    let callAActive = false
+    const api = vi.fn(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'calls.receiver.prepare') return structuredClone(receiverPrep)
+      if (operation === 'calls.outgoing.prepare') return makePrepare(String(params?.callRequestId), String(params?.sourceRef))
+      if (operation === 'calls.outgoing.intent.claim') {
+        if (callAActive) {
+          postAClaims += 1
+          if (failNextPostAClaim) {
+            failNextPostAClaim = false
+            throw new Error('transient claim error after call A')
+          }
+        }
+        return broker.claim(42)
+      }
+      if (operation === 'calls.outgoing.intent.resolve' && params?.status === 'calling') {
+        broker.resolveIntent({
+          userId: 42,
+          intentId: String(params.intentId),
+          claimToken: String(params.claimToken),
+          outcome: { status: 'calling' },
+        })
+      }
+      return undefined
+    })
+    const controller = new OutgoingCallUiController()
+    const runtime = new OutgoingCallRuntime({ api, controller })
+    cleanups.push(() => runtime.dispose())
+    // Legacy Host: never announces outgoingCallIntentEvents (isConnected stays false).
+    runtime.configureReceiver(42, scope)
+    runtime.mount()
+    await flushMicrotasks()
+    runtime.attachFrame({ contentWindow: { __JOTMO_DESKTOP_CALL_HOST__: { onHostMessage: vi.fn() } } } as unknown as HTMLIFrameElement)
+    runtime.handleBridgeMessage({ type: 'ready' })
+    await flushMicrotasks()
+
+    // Reach 5s steady-state backoff on legacy Host.
+    await vi.advanceTimersByTimeAsync(12_000)
+    await flushMicrotasks()
+
+    // Call A runs and ends; intent B is queued while A is busy.
+    controller.request({ sourceRef: 'call-A', displayName: 'A', mediaType: 'audio' })
+    await flushMicrotasks()
+    const callB = broker.request({ userId: 42, sourceRef: 'call-B', displayName: 'B', mediaType: 'audio' })
+    callB.catch(() => undefined)
+    callAActive = true
+    if (!keepIM) runtime.handleBridgeMessage({ type: 'media_tainted', reason: 'force_rebuild' })
+    runtime.handleBridgeMessage({ type: 'end' })
+
+    // Finishing A fires at 650ms and triggers immediate claim (no waiting for 5s fallback) -> transient failure.
+    await vi.advanceTimersByTimeAsync(650)
+    await flushMicrotasks()
+    expect(postAClaims).toBe(1)
+
+    // Short 1s retry succeeds well inside 30s TTL and dials B!
+    await vi.advanceTimersByTimeAsync(999)
+    expect(postAClaims).toBe(1)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushMicrotasks()
+    expect(postAClaims).toBe(2)
+    expect(api).toHaveBeenCalledWith('calls.outgoing.prepare', expect.objectContaining({ sourceRef: 'call-B' }))
+    runtime.handleBridgeMessage({ type: 'calling' })
+    await flushMicrotasks()
+    await expect(callB).resolves.toMatchObject({ status: 'calling', displayName: 'B' })
+  })
 })

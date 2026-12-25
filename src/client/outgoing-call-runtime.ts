@@ -430,6 +430,18 @@ export class OutgoingCallRuntime {
     void this.pollToolIntent().catch(() => undefined)
   }
 
+  private isRealtimeConnected(): boolean {
+    return this.receiverScope !== undefined && outgoingCallRealtimeSignals.isConnected(this.receiverScope)
+  }
+
+  private reconcileIntentsAfterIdle(): void {
+    if (!this.isRealtimeConnected() && this.receiverUserId !== undefined) {
+      this.triggerIntentClaim()
+      return
+    }
+    this.flushIntentReconcile()
+  }
+
   private flushIntentReconcile(): void {
     if (!this.needsIntentReconcile || this.unsubscribeController === undefined || this.claiming) return
     if (this.snapshot.phase !== 'idle' && this.snapshot.phase !== 'listening') return
@@ -478,7 +490,7 @@ export class OutgoingCallRuntime {
     this.stopFallbackPolling()
     if (this.unsubscribeController === undefined) return
     if (this.receiverUserId === undefined) return
-    if (this.receiverScope !== undefined && outgoingCallRealtimeSignals.isConnected(this.receiverScope)) {
+    if (this.isRealtimeConnected()) {
       this.fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
       return
     }
@@ -486,7 +498,7 @@ export class OutgoingCallRuntime {
     this.fallbackPollTimer = this.startTimeout(() => {
       this.fallbackPollTimer = undefined
       if (this.unsubscribeController === undefined || this.receiverUserId === undefined) return
-      if (this.receiverScope !== undefined && outgoingCallRealtimeSignals.isConnected(this.receiverScope)) {
+      if (this.isRealtimeConnected()) {
         this.fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
         return
       }
@@ -662,27 +674,22 @@ export class OutgoingCallRuntime {
     const generation = this.generation
     const scope = this.receiverScope
     const wakeVersionAtStart = this.intentWakeVersion
-    let claimSucceeded = false
-    let claimedIntent = false
     let hadError = false
     try {
       const claim = await this.callApi('calls.outgoing.intent.claim') as ArkmeOutgoingCallIntentClaim | null
-      claimSucceeded = true
+      if (claim === null || claim === undefined) {
+        if (claimEpoch === this.claimEpoch && scope === this.receiverScope && this.intentWakeVersion === wakeVersionAtStart) {
+          this.resetIntentReconcileState()
+        }
+        return
+      }
       if (generation !== this.generation) {
-        if (claim && scope === this.receiverScope && this.unsubscribeController !== undefined) {
-          claimedIntent = true
+        if (scope === this.receiverScope && this.unsubscribeController !== undefined) {
           await this.callApi('calls.outgoing.intent.resolve', { intentId: claim.intentId, claimToken: claim.claimToken,
             status: 'failed', code: 'call-active', message: '通话状态已变化，请重试' })
         }
         return
       }
-      if (claim === null || claim === undefined) {
-        if (this.intentWakeVersion === wakeVersionAtStart) {
-          this.resetIntentReconcileState()
-        }
-        return
-      }
-      claimedIntent = true
       this.clearIntentRetryTimer()
       this.intentRetryDelayMs = INTENT_RECONCILE_RETRY_INITIAL_MS
       if (this.needsIntentReconcile) {
@@ -709,14 +716,10 @@ export class OutgoingCallRuntime {
       if (claimEpoch === this.claimEpoch) {
         this.claiming = false
         if (this.unsubscribeController !== undefined) {
-          if (hadError && this.needsIntentReconcile) {
+          if (hadError) {
             this.scheduleIntentRetry()
-          } else if (this.needsIntentReconcile && (this.snapshot.phase === 'idle' || this.snapshot.phase === 'listening')) {
-            if (!claimSucceeded || this.intentWakeVersion !== wakeVersionAtStart || !claimedIntent) {
-              void this.pollToolIntent().catch(() => undefined)
-            }
-          } else if (claimSucceeded && !claimedIntent && this.intentWakeVersion === wakeVersionAtStart) {
-            this.resetIntentReconcileState()
+          } else {
+            this.flushIntentReconcile()
           }
         }
       }
@@ -1051,7 +1054,7 @@ export class OutgoingCallRuntime {
     if (keepIM) {
       this.update({ visible: false, retainFrame: true, phase: 'listening', callRequestId: this.randomId(), displayName: '', statusText: '等待来电', error: '', compact: false, fullscreen: false })
       if (settled !== undefined) this.controller.notifySettled(settled)
-      this.flushIntentReconcile()
+      this.reconcileIntentsAfterIdle()
       return
     }
     this.update({
@@ -1061,7 +1064,7 @@ export class OutgoingCallRuntime {
     this.diag('finish_done', { code, message, settled })
     if (settled !== undefined) this.controller.notifySettled(settled)
     void this.startReceiver()
-    this.flushIntentReconcile()
+    this.reconcileIntentsAfterIdle()
   }
 
   private async releaseLease(): Promise<void> {
