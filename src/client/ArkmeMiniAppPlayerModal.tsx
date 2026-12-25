@@ -27,6 +27,7 @@ import { isOfficialStatisticsMiniAppId } from './statistics-miniapp-config.js'
 import type { ArkmeSourceItem, ArkmeTimelineItem } from '../types.js'
 import type { LiveDomAuditSnapshot } from '../miniapps/audit-probe.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
+import { isMiniAppPullToRefreshEffective } from '../miniapps/types.js'
 import {
   buildResponsiveUpgradePrompt,
   readPersistedMiniAppSizeMode,
@@ -879,7 +880,7 @@ export function ArkmeMiniAppPlayerModal({
   }
 
   const scopeBadgeLabel = geometry.isDeclaredResponsive ? tr('宽屏小程序') : geometry.resolvedMode === 'landscape-compact' ? tr('横屏小程序') : tr('小程序')
-  const pullToRefreshAvailable = activeSession.display?.pull_to_refresh === true && activeSession.display?.immersive !== true && activeSession.display?.orientation !== 'landscape'
+  const pullToRefreshAvailable = isMiniAppPullToRefreshEffective(activeSession.display)
 
   const handlePullRefreshAction = () => {
     if (nativeModalBusy || pullRefreshing || !iframeReadyRef.current) return
