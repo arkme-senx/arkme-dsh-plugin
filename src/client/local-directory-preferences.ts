@@ -2,6 +2,7 @@
 import { useEffect, useSyncExternalStore } from 'react'
 import { normalizeLocalDirectoryPreferences, type LocalDirectoryPreference, type LocalDirectoryPreferences } from '../local-directory-preferences.js'
 import { callArkme } from './api.js'
+import { registerClientAccountReset } from './client-account-reset.js'
 
 type Transport = (operation: 'directory.preferences.read' | 'directory.preferences.set' | 'directory.preferences.migrate', input: Record<string, unknown>) => Promise<unknown>
 const empty: LocalDirectoryPreferences = Object.freeze({})
@@ -44,6 +45,15 @@ export class LocalDirectoryPreferenceStore {
     private now: () => number = () => Date.now(),
   ) {}
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
+  clearAccount(account: string): void {
+    const normalized = account.trim()
+    if (!normalized) return
+    const hadState = this.states.delete(normalized)
+    const hadError = this.errors.delete(normalized)
+    if (hadState || hadError) {
+      for (const listener of this.listeners) listener()
+    }
+  }
   private state(account: string) {
     let value = this.states.get(account)
     if (!value) {
@@ -70,6 +80,7 @@ export class LocalDirectoryPreferenceStore {
       const entries = normalizeLocalDirectoryPreferences(this.legacy(account))
       operation = Object.keys(entries).length ? 'directory.preferences.migrate' : 'directory.preferences.read'
       const result = await this.transport(operation, { accountKey: account, ...(Object.keys(entries).length ? { entries } : {}) })
+      if (this.states.get(account) !== state) return
       state.saved = normalizeLocalDirectoryPreferences(result)
       state.loaded = true
       state.readFailed = false
@@ -78,6 +89,7 @@ export class LocalDirectoryPreferenceStore {
       this.publish(state)
     })
     state.loading = run.catch(error => {
+      if (this.states.get(account) !== state) return
       console.warn('dsh-arkme: local_directory_preferences_failed', {
         operation, loaded: state.loaded, silent: options?.silent === true, ...preferenceFailureDetails(error),
       })
@@ -107,20 +119,24 @@ export class LocalDirectoryPreferenceStore {
     const run = state.queue.catch(() => {}).then(async () => {
       try {
         const result = await this.transport('directory.preferences.set', { accountKey: account, entries })
+        if (this.states.get(account) !== state) return
         state.saved = normalizeLocalDirectoryPreferences(result)
         state.loaded = true
         state.readFailed = false
         state.lastLoadedAtMillis = this.now()
         this.errors.delete(account)
       } catch (error) {
+        if (this.states.get(account) !== state) return
         console.warn('dsh-arkme: local_directory_preferences_failed', {
           operation: 'directory.preferences.set', loaded: state.loaded, ...preferenceFailureDetails(error),
         })
         this.errors.set(account, '本机设置保存未确认，请重试')
         throw new Error('本机设置保存未确认，请重试')
       } finally {
-        if (state.pending.get(key)?.version === version) state.pending.delete(key)
-        this.publish(state)
+        if (this.states.get(account) === state) {
+          if (state.pending.get(key)?.version === version) state.pending.delete(key)
+          this.publish(state)
+        }
       }
     })
     state.queue = run
@@ -145,6 +161,7 @@ export const localDirectoryPreferences = new LocalDirectoryPreferenceStore(
   (operation, input) => callArkme(operation, input, AbortSignal.timeout(10_000)),
   account => { try { return readLegacyDirectoryPreferences(account, window.localStorage) } catch { return {} } },
 )
+registerClientAccountReset(scope => { localDirectoryPreferences.clearAccount(scope) })
 
 const activeHydrationsByStore = new WeakMap<LocalDirectoryPreferenceStore, Map<string, { count: number; dispose: () => void }>>()
 

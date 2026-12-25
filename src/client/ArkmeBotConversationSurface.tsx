@@ -22,6 +22,7 @@ import {
   useArkmeMessageActions,
   type ArkmeMessageActionViewItem,
 } from './ArkmeMessageActions.js'
+import { useWindowedList } from './use-windowed-list.js'
 
 const styles: Record<string, CSSProperties> = {
   shell: { width: '100%', height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', background: arkmeTheme.base },
@@ -138,6 +139,18 @@ export function ArkmeBotConversationSurface({
       }]
   )), [messages, bot.botRef])
   const messageActions = useArkmeMessageActions({ scopeKey: bot.botRef, items: messageActionItems })
+  const messageActionItemById = useMemo(
+    () => new Map(messageActionItems.map(item => [item.id, item])),
+    [messageActionItems],
+  )
+  const messageWindow = useWindowedList({
+    scrollRef: bodyRef,
+    count: messages.length,
+    estimateRowHeight: 72,
+    overscan: 8,
+    threshold: 40,
+    align: 'end',
+  })
 
   useEffect(() => {
     activeRef.current = true
@@ -247,8 +260,11 @@ export function ArkmeBotConversationSurface({
       {error !== '' && <div role="alert" style={styles.error}>{error}</div>}
       {loading ? <div role="status" style={styles.loading}>{tr("正在加载 Bot 对话…")}</div>
         : messages.length === 0 ? (error === '' && <div style={styles.empty}>{emptyMessage}</div>)
-          : <div style={styles.messages} data-arkme-message-selecting={messageActions.selecting}>{messages.map((message, index) => {
-            const actionItem = messageActionItems.find(candidate => candidate.id === message.messageId)
+          : <div ref={messageWindow.containerRef} style={styles.messages} data-arkme-message-selecting={messageActions.selecting} data-arkme-windowed-list={messageWindow.enabled ? 'bot-messages' : undefined}>
+            {messageWindow.topSpacer > 0 && <div aria-hidden style={{ height: messageWindow.topSpacer }} />}
+            {(messageWindow.enabled ? messages.slice(messageWindow.startIndex, messageWindow.endIndex) : messages).map((message, offset) => {
+            const index = messageWindow.startIndex + offset
+            const actionItem = messageActionItemById.get(message.messageId)
             const selectedForAction = messageActions.selectedIds.has(message.messageId)
             return <div
             key={message.messageId || `${message.role}:${message.createdAtMillis}:${index}`}
@@ -267,7 +283,9 @@ export function ArkmeBotConversationSurface({
             style={{ ...styles.bubble, ...(message.role === 'user' ? styles.bubbleUser : styles.bubbleAssistant) }}
           >
             <ArkmeLinkText text={message.content} />
-          </div></div>})}</div>}
+          </div></div>})}
+            {messageWindow.bottomSpacer > 0 && <div aria-hidden style={{ height: messageWindow.bottomSpacer }} />}
+          </div>}
     </div>
     {messageActions.selecting ? messageActions.selectionBar : privateChatUnavailable || privateChatInboundOnly ? <footer className="arkme-conversation-composer" style={styles.composer}><div className="arkme-conversation-composer-inner" style={styles.composerInner}>
       <div role="note" style={styles.loading}>{privateChatUnavailable ? '当前 Bot 会话暂不可用' : 'Webhook Bot 仅接收外部系统推送'}</div>

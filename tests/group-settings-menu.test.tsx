@@ -695,7 +695,7 @@ describe('group settings menu', () => {
     expect(mocks.callArkme).toHaveBeenCalledWith('group.rename', {
       sourceRef: 'group-renamed-ref',
       title: '服务端最新群名',
-    })
+    }, expect.any(AbortSignal))
     expect(onSourceProjectionUpdated).toHaveBeenCalledOnce()
     expect(onSourceProjectionUpdated).toHaveBeenCalledWith({ ...source, displayName: '服务端最新群名' })
   })
@@ -852,7 +852,7 @@ describe('group settings menu', () => {
     expect(mocks.callArkme).toHaveBeenCalledWith('group.notification.set', {
       sourceRef: settingsSource.sourceRef,
       enabled: true,
-    })
+    }, expect.any(AbortSignal))
     expect(onSourceProjectionUpdated).not.toHaveBeenCalled()
     expect(onMessageDndUpdated).toHaveBeenCalledOnce()
     expect(onMessageDndUpdated).toHaveBeenCalledWith({
@@ -963,12 +963,19 @@ describe('group settings menu', () => {
     await act(async () => {
       leaveButton!.props.onClick()
       await Promise.resolve()
+    })
+    expect(mocks.callArkme.mock.calls.filter(call => call[0] === 'group.leave')).toHaveLength(0)
+    const leaveDialog = renderer!.root.findByProps({ 'data-arkme-confirm-dialog': 'true' })
+    const confirmLeave = leaveDialog.findAllByType('button').find(node => node.children.includes('确认退出'))!
+    await act(async () => {
+      confirmLeave.props.onClick()
+      await Promise.resolve()
       await Promise.resolve()
     })
 
     expect(mocks.callArkme).toHaveBeenCalledWith('group.leave', {
       sourceRef: settingsSource.sourceRef,
-    })
+    }, expect.any(AbortSignal))
     expect(onMembershipChanged).toHaveBeenCalledOnce()
     expect(onMembershipChanged).toHaveBeenCalledWith({
       sourceRef: settingsSource.sourceRef,
@@ -1003,12 +1010,19 @@ describe('group settings menu', () => {
     await act(async () => {
       dissolveButton!.props.onClick()
       await Promise.resolve()
+    })
+    expect(mocks.callArkme.mock.calls.filter(call => call[0] === 'group.dissolve')).toHaveLength(0)
+    const dissolveDialog = renderer!.root.findByProps({ 'data-arkme-confirm-dialog': 'true' })
+    const confirmDissolve = dissolveDialog.findAllByType('button').find(node => node.children.includes('确认解散'))!
+    await act(async () => {
+      confirmDissolve.props.onClick()
+      await Promise.resolve()
       await Promise.resolve()
     })
 
     expect(mocks.callArkme).toHaveBeenCalledWith('group.dissolve', {
       sourceRef: settingsSource.sourceRef,
-    })
+    }, expect.any(AbortSignal))
     expect(onMembershipChanged).toHaveBeenCalledOnce()
     expect(onMembershipChanged).toHaveBeenCalledWith({
       sourceRef: settingsSource.sourceRef,

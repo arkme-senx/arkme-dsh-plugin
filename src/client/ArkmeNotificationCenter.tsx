@@ -10,6 +10,7 @@ import type { RecordingWorkflowNotice } from '../recording-workflow-contract.js'
 import { arkmeEmojiTokenSafePrefix } from '../arkme-emoji-text.js'
 import { ArkmeNotificationMessage } from './ArkmeNotificationMessage.js'
 import { useNotificationScroll, useNotificationVisibleRead } from './use-notification-viewport.js'
+import { useWindowedList } from './use-windowed-list.js'
 import { CONVERSATION_SELECTOR_CSS } from './conversation-selector-style.js'
 import conversationCss from './notification-conversation.css?inline'
 import { readWorldNotifications, type WorldNotificationInteraction } from './world-notification-reader.js'
@@ -529,6 +530,14 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
     .sort((a, b) => a.atMillis - b.atMillis || a.id.localeCompare(b.id)), [items, activeKind])
   const viewKey = `${scope}:${activeKind}`
   const scroll = useNotificationScroll(listRef, filteredItems, viewKey)
+  const notificationWindow = useWindowedList({
+    scrollRef: listRef,
+    count: filteredItems.length,
+    estimateRowHeight: 96,
+    overscan: 8,
+    threshold: 40,
+    align: 'end',
+  })
   const filterLoading = activeKind === 'recording-favorite' ? favorites.loading && !favorites.ready
     : activeKind === 'recording' ? recording.loading && !recording.ready
       : activeKind === 'miniapp' ? miniApp.loading && !miniApp.ready
@@ -754,11 +763,16 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
             {(activeKind === 'miniapp' || activeKind === 'all') && miniApp.nextCursor && <button type="button" className="arkme-notification-link" disabled={miniApp.foregroundLoading} onClick={() => { void miniAppNotifications.more() }}>{tr('加载更多小程序通知')}</button>}
             {(activeKind === 'docs' || activeKind === 'all') && docs.hasMore && <button type="button" className="arkme-notification-link" disabled={docs.foregroundLoading} onClick={() => { void docsNotifications.more() }}>{tr('加载更多文档通知')}</button>}
           </div>
-          <div role="list" aria-label={tr('通知消息')}>
+          <div ref={notificationWindow.containerRef} role="list" aria-label={tr('通知消息')} data-arkme-windowed-list={notificationWindow.enabled ? 'notifications' : undefined}>
             {filteredItems.length === 0 && !filterLoading && <div className="arkme-notification-empty">{activeKind === 'all' ? tr('暂时没有通知') : `${notificationFilterLabel(activeKind)}${tr('暂时没有通知')}`}<br />{tr('新的通知会显示在这里')}</div>}
-            {scope && filteredItems.map((item, index) => <ArkmeNotificationMessage key={item.id} item={item} scope={scope} category={notificationKindLabel(item.kind)}
-              timeLabel={index === 0 || item.atMillis - filteredItems[index - 1]!.atMillis >= 5 * 60_000 || arkmeDayDelta(item.atMillis, filteredItems[index - 1]!.atMillis) !== 0 ? dateLabel(item.atMillis) : ''}
-              readOnly={preview} busy={busyId === item.id} onOpen={item => { void openItem(item) }} />)}
+            {notificationWindow.topSpacer > 0 && <div aria-hidden style={{ height: notificationWindow.topSpacer }} />}
+            {scope && (notificationWindow.enabled ? filteredItems.slice(notificationWindow.startIndex, notificationWindow.endIndex) : filteredItems).map((item, offset) => {
+              const index = notificationWindow.startIndex + offset
+              return <ArkmeNotificationMessage key={item.id} item={item} scope={scope} category={notificationKindLabel(item.kind)}
+                timeLabel={index === 0 || item.atMillis - filteredItems[index - 1]!.atMillis >= 5 * 60_000 || arkmeDayDelta(item.atMillis, filteredItems[index - 1]!.atMillis) !== 0 ? dateLabel(item.atMillis) : ''}
+                readOnly={preview} busy={busyId === item.id} onOpen={item => { void openItem(item) }} />
+            })}
+            {notificationWindow.bottomSpacer > 0 && <div aria-hidden style={{ height: notificationWindow.bottomSpacer }} />}
           </div>
         </div>
       </div>

@@ -2443,16 +2443,6 @@ export function ArkmeNavigation({
     data-arkme-directory-compact={compactDirectory && directory === 'root' ? 'true' : undefined}
     data-arkme-directory-unfocused={directoryUnfocused ? 'true' : undefined}
   >
-    {directoryUnfocused && <style data-arkme-owned="directory-unfocused-style">{`
-      [data-arkme-directory-unfocused="true"] [data-arkme-home-tour-directory="root"] {
-        opacity: 0.86;
-        transition: opacity 150ms ease;
-      }
-      [data-arkme-directory-unfocused="true"]:hover [data-arkme-home-tour-directory="root"],
-      [data-arkme-directory-unfocused="true"]:focus-within [data-arkme-home-tour-directory="root"] {
-        opacity: 1;
-      }
-    `}</style>}
     {directory === 'send_to_self' && <header data-arkme-window-drag-region="conversation" style={styles.header}>
       <button data-arkme-feedback="neutral"
         type="button" style={styles.headerButton} aria-label={tr("返回 Arkme 会话列表")} title={tr("返回")}

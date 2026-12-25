@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useMemo, type RefObject } from 'react'
 import {ArkmeTeamAvatar} from '../../ArkmeTeamAvatar.js'
 import { tr } from '../../locale.js'
 import { arkmePresenceContactLabel, effectiveArkmeCounterpartPresence } from '../../../presence.js'
@@ -5,6 +6,7 @@ import type { ArkmeBotSummary, ArkmeDirectoryItem } from '../../../types.js'
 import { groupContactDirectoryItems } from '../../../contact-directory-presentation.js'
 import { ArkmeDefaultAvatarFrame, ArkmeSourceAvatar, ArkmeUserAvatar } from '../../ArkmeAvatar.js'
 import { ArkmePresenceDot } from '../../ArkmePresenceDot.js'
+import { useWindowedList } from '../../use-windowed-list.js'
 import type { ArkmeDirectorySelection } from './contact-directory-state.js'
 import { UnmarkedSpeakerTokenAvatar } from './UnmarkedSpeakerVisuals.js'
 import { ManualSpeakerAvatar } from './ManualSpeakerAvatar.js'
@@ -131,30 +133,95 @@ export function DirectoryItemRow({
   >{rowContent(item)}</button>
 }
 
+type ContactItem = Extract<ArkmeDirectoryItem, { kind: 'contact' }>
+type AlphabeticalEntry =
+  | { kind: 'letter'; letter: string; key: string }
+  | { kind: 'item'; letter: string; item: ContactItem; key: string }
+
 export function AlphabeticalContactList({
   items,
   selection,
   onSelect,
   onOpenGroup,
   onOpenBot,
+  scrollRef,
+  onJumpToLetterReady,
 }: {
-  items: Extract<ArkmeDirectoryItem, { kind: 'contact' }>[]
+  items: ContactItem[]
   selection: ArkmeDirectorySelection
   onSelect(selection: ArkmeDirectorySelection): void
   onOpenGroup(sourceRef: string): void
   onOpenBot(bot: ArkmeBotSummary): void
+  scrollRef?: RefObject<HTMLElement> | undefined
+  onJumpToLetterReady?: ((jump: (letter: string) => boolean) => void) | undefined
 }) {
-  return <div className="arkme-contact-directory-alphabetical" role="list">
-    {groupContactDirectoryItems(items).map(group => <div key={group.letter} className="arkme-contact-directory-letter-group">
-      <div className="arkme-contact-directory-letter" data-directory-letter={group.letter}>{group.letter}</div>
-      {group.items.map(item => <DirectoryItemRow
-        key={item.contactRef}
-        item={item}
-        selected={selection.kind === 'contact' && selection.contactRef === item.contactRef}
+  const { groups, entries, letterIndex } = useMemo(() => {
+    const grouped = groupContactDirectoryItems(items)
+    const flat: AlphabeticalEntry[] = []
+    const offsets = new Map<string, number>()
+    for (const group of grouped) {
+      offsets.set(group.letter, flat.length)
+      flat.push({ kind: 'letter', letter: group.letter, key: `letter:${group.letter}` })
+      for (const item of group.items) {
+        flat.push({ kind: 'item', letter: group.letter, item, key: `item:${item.contactRef}` })
+      }
+    }
+    return { groups: grouped, entries: flat, letterIndex: offsets }
+  }, [items])
+
+  const windowed = useWindowedList({
+    scrollRef,
+    count: entries.length,
+    estimateRowHeight: 50,
+    overscan: 8,
+    threshold: 40,
+  })
+
+  const jumpToLetter = useCallback((letter: string) => {
+    const index = letterIndex.get(letter)
+    if (index === undefined) return false
+    windowed.scrollToIndex(index)
+    return true
+  }, [letterIndex, windowed.scrollToIndex])
+
+  useEffect(() => {
+    onJumpToLetterReady?.(jumpToLetter)
+  }, [jumpToLetter, onJumpToLetterReady])
+
+  if (!windowed.enabled) {
+    return <div className="arkme-contact-directory-alphabetical" role="list">
+      {groups.map(group => <div key={group.letter} className="arkme-contact-directory-letter-group">
+        <div className="arkme-contact-directory-letter" data-directory-letter={group.letter}>{group.letter}</div>
+        {group.items.map(item => <DirectoryItemRow
+          key={item.contactRef}
+          item={item}
+          selected={selection.kind === 'contact' && selection.contactRef === item.contactRef}
+          onSelect={onSelect}
+          onOpenGroup={onOpenGroup}
+          onOpenBot={onOpenBot}
+        />)}
+      </div>)}
+    </div>
+  }
+
+  const visibleEntries = entries.slice(windowed.startIndex, windowed.endIndex)
+  return <div ref={windowed.containerRef} className="arkme-contact-directory-alphabetical" role="list" data-arkme-windowed-list="contacts">
+    {groups.length > 1 && <div className="arkme-contact-directory-letter-index" aria-label={tr('字母索引')}>
+      {groups.map(group => <button key={group.letter} type="button" data-directory-letter-jump={group.letter}
+        onClick={() => { jumpToLetter(group.letter) }}
+      >{group.letter}</button>)}
+    </div>}
+    {windowed.topSpacer > 0 && <div aria-hidden style={{ height: windowed.topSpacer }} />}
+    {visibleEntries.map(entry => entry.kind === 'letter'
+      ? <div key={entry.key} className="arkme-contact-directory-letter" data-directory-letter={entry.letter}>{entry.letter}</div>
+      : <DirectoryItemRow
+        key={entry.key}
+        item={entry.item}
+        selected={selection.kind === 'contact' && selection.contactRef === entry.item.contactRef}
         onSelect={onSelect}
         onOpenGroup={onOpenGroup}
         onOpenBot={onOpenBot}
       />)}
-    </div>)}
+    {windowed.bottomSpacer > 0 && <div aria-hidden style={{ height: windowed.bottomSpacer }} />}
   </div>
 }
