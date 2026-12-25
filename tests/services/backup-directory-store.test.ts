@@ -124,7 +124,7 @@ it('fails closed when a legacy backup path is a symlink or when a pre-existing t
  }
 });
 
-it('sets busy_timeout=3000 and computes statistics in SQL without parsing full record payloads',async()=>{
+it('sets busy_timeout=3000 and computes statistics without loading full record text payloads',async()=>{
  const parent=await mkdtemp(join(tmpdir(),'backup stats ')),store=new BackupDirectoryStore(await realpath(parent),'test:11');
  try{
   await store.open(true);
@@ -133,8 +133,8 @@ it('sets busy_timeout=3000 and computes statistics in SQL without parsing full r
   const boundary=Date.parse('2026-12-24T16:30:00.000Z');
   const nextDay=Date.parse('2026-12-25T18:00:00.000Z'); // 2026-12-26 02:00 in Asia/Shanghai
   store.stagePage('job',[
-   {record_uid:'r1',send_at:boundary,title:'t1',text:'x'.repeat(2000),file_refs:[{file_kind:1},{file_kind:2},{file_kind:true}]},
-   {record_uid:'r2',send_at:boundary+3600_000,title:'t2',text:'y'.repeat(2000),file_refs:null},
+   {record_uid:'r1',send_at:boundary,title:'t1',text:'FULL_BODY_MARKER_'.repeat(200),file_refs:[{file_kind:1},{file_kind:2},{file_kind:true}]},
+   {record_uid:'r2',send_at:boundary+3600_000,title:'t2',text:'FULL_BODY_MARKER_'.repeat(200),file_refs:null},
    {record_uid:'r3',send_at:nextDay,title:'t3',text:'out-of-range',file_refs:[{file_kind:1}]},
   ],[]);
   store.commit('job','all',{scope:'test:11',version:1,attachments:false,savedAtMillis:1});
@@ -143,7 +143,8 @@ it('sets busy_timeout=3000 and computes statistics in SQL without parsing full r
    expect(store.statistics()).toEqual({recordCount:3,imageCount:2,voiceCount:1});
    expect(store.statistics({start:'2026-12-25',end:'2026-12-25',timeZone:'Asia/Shanghai'})).toEqual({recordCount:2,imageCount:1,voiceCount:1});
    expect(store.statistics({start:'2026-12-24',end:'2026-12-24',timeZone:'UTC'})).toEqual({recordCount:2,imageCount:1,voiceCount:1});
-   expect(parseSpy).not.toHaveBeenCalled();
+   // Only $.file_refs JSON arrays are ever parsed — never full record text payloads or null file_refs.
+   for(const [arg] of parseSpy.mock.calls) expect(String(arg)).not.toContain('FULL_BODY_MARKER_');
   }finally{parseSpy.mockRestore();}
   // Non-object entry in file_refs fails closed only when the row is inside the selected range.
   store.stagePage('bad',[
@@ -162,7 +163,7 @@ it('sets busy_timeout=3000 and computes statistics in SQL without parsing full r
  }finally{store.close();await rm(parent,{recursive:true,force:true});}
 });
 
-it('aggregates attachments per record (GROUP BY rowid) so row count scales with records, not 8/32/100 attachments',async()=>{
+it('extracts file_refs per record so SQLite row count scales with records, not 8/32/100 attachments',async()=>{
  const parent=await mkdtemp(join(tmpdir(),'backup groupby ')),store=new BackupDirectoryStore(await realpath(parent),'test:11');
  try{
   await store.open(true);
@@ -179,7 +180,7 @@ it('aggregates attachments per record (GROUP BY rowid) so row count scales with 
   let yieldedRows=0;
   const spy=vi.spyOn(db,'prepare').mockImplementation(((sql:string)=>{
    const stmt=origPrepare(sql);
-   if(sql.includes('GROUP BY rid')){
+   if(sql.includes("$.file_refs")){
     const origIter=stmt.iterate.bind(stmt);
     stmt.iterate=(...args:Parameters<typeof origIter>)=>{
      const inner=origIter(...args);

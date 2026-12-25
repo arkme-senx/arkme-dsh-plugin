@@ -274,58 +274,55 @@ export class BackupDirectoryStore {
         end: string;
         timeZone: string;
     }) {
-        const isFirstExpr = "CASE WHEN j.key IS NULL OR j.key=0 THEN 1 ELSE 0 END";
-        const kindExpr = "CASE WHEN j.type='object' THEN json_extract(j.value,'$.file_kind') END";
-        const kindTypeExpr = "CASE WHEN j.type='object' THEN json_type(j.value,'$.file_kind') END";
-        // For JSON arrays j.key is integer (0,1,...); file_refs:null emits (key=NULL,type='null').
-        const invalidRefExpr = "CASE WHEN j.key IS NOT NULL AND (typeof(j.key)='text' OR j.type<>'object') THEN 1 WHEN j.key IS NULL AND j.type IS NOT NULL AND j.type<>'null' THEN 1 WHEN j.key IS NULL AND j.type IS NULL AND json_type(r.payload,'$.file_refs') IS NOT NULL AND json_type(r.payload,'$.file_refs') NOT IN ('array','null') THEN 1 ELSE 0 END";
-        const joinSql = "FROM records r LEFT JOIN json_each(r.payload,'$.file_refs') j";
-        if (!dates) {
-            const row = this.db!.prepare(`WITH e AS (SELECT ${isFirstExpr} AS is_first, ${kindExpr} AS k, ${kindTypeExpr} AS kt, ${invalidRefExpr} AS is_invalid ${joinSql}) SELECT COALESCE(SUM(is_first),0) AS record_count, COALESCE(SUM(kt IN ('integer','real') AND k=1),0) AS image_count, COALESCE(SUM(kt IN ('integer','real') AND k=2),0) AS voice_count, COALESCE(SUM(is_invalid),0) AS invalid_refs FROM e`).get() as {
-                record_count: number;
-                image_count: number;
-                voice_count: number;
-                invalid_refs: number;
-            };
-            if (Number(row.invalid_refs) > 0)
-                throw backupFailure('备份数据无效');
-            return {
-                recordCount: Number(row.record_count),
-                imageCount: Number(row.image_count),
-                voiceCount: Number(row.voice_count),
-            };
-        }
-        const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: dates.timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
-        const startAnchor = /^\d{4}-\d{2}-\d{2}$/.test(dates.start) ? Date.parse(`${dates.start}T00:00:00Z`) : NaN;
-        const endAnchor = /^\d{4}-\d{2}-\d{2}$/.test(dates.end) ? Date.parse(`${dates.end}T23:59:59.999Z`) : NaN;
+        const formatter = dates ? new Intl.DateTimeFormat('en-CA', { timeZone: dates.timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }) : undefined;
+        const startAnchor = dates && /^\d{4}-\d{2}-\d{2}$/.test(dates.start) ? Date.parse(`${dates.start}T00:00:00Z`) : NaN;
+        const endAnchor = dates && /^\d{4}-\d{2}-\d{2}$/.test(dates.end) ? Date.parse(`${dates.end}T23:59:59.999Z`) : NaN;
         const padMs = 26 * 60 * 60 * 1000;
-        const hasRange = Number.isFinite(startAnchor) && Number.isFinite(endAnchor);
-        const whereSql = hasRange ? ' WHERE r.send_at>=? AND r.send_at<=?' : '';
-        // Aggregate per record in SQLite so at most 1 row per record crosses the SQLite->JS boundary.
-        const stmt = this.db!.prepare(`WITH e AS (SELECT r.rowid AS rid, r.send_at AS send_at, ${kindExpr} AS k, ${kindTypeExpr} AS kt, ${invalidRefExpr} AS is_invalid ${joinSql}${whereSql}) SELECT send_at, COALESCE(SUM(kt IN ('integer','real') AND k=1),0) AS image_count, COALESCE(SUM(kt IN ('integer','real') AND k=2),0) AS voice_count, COALESCE(MAX(is_invalid),0) AS invalid_flag FROM e GROUP BY rid`);
+        const hasRange = Boolean(dates && Number.isFinite(startAnchor) && Number.isFinite(endAnchor));
+        // Extract only $.file_refs (never full record text) and yield at most 1 row per record.
+        const stmt = this.db!.prepare(
+            hasRange
+                ? "SELECT send_at, json_type(payload,'$.file_refs') AS refs_type, json_extract(payload,'$.file_refs') AS refs_json FROM records WHERE send_at>=? AND send_at<=?"
+                : "SELECT send_at, json_type(payload,'$.file_refs') AS refs_type, json_extract(payload,'$.file_refs') AS refs_json FROM records",
+        );
         const rows = hasRange ? stmt.iterate(startAnchor - padMs, endAnchor + padMs) : stmt.iterate();
         let recordCount = 0, imageCount = 0, voiceCount = 0;
         let lastSendAt: number | undefined;
         let lastInRange = false;
         for (const row of rows) {
-            const sendAt = Number(row.send_at);
-            let inRange: boolean;
-            if (sendAt === lastSendAt) {
-                inRange = lastInRange;
-            } else {
-                const parts = formatter.formatToParts(sendAt);
-                const date = ['year', 'month', 'day'].map(k => parts.find(p => p.type === k)?.value).join('-');
-                inRange = date >= dates.start && date <= dates.end;
-                lastSendAt = sendAt;
-                lastInRange = inRange;
+            if (dates && formatter) {
+                const sendAt = Number(row.send_at);
+                let inRange: boolean;
+                if (sendAt === lastSendAt) {
+                    inRange = lastInRange;
+                } else {
+                    const parts = formatter.formatToParts(sendAt);
+                    const date = ['year', 'month', 'day'].map(k => parts.find(p => p.type === k)?.value).join('-');
+                    inRange = date >= dates.start && date <= dates.end;
+                    lastSendAt = sendAt;
+                    lastInRange = inRange;
+                }
+                if (!inRange)
+                    continue;
             }
-            if (!inRange)
-                continue;
-            if (Number(row.invalid_flag) > 0)
-                throw backupFailure('备份数据无效');
+            const refsType = row.refs_type;
+            if (refsType !== null && refsType !== undefined && refsType !== 'null') {
+                if (refsType !== 'array')
+                    throw backupFailure('备份数据无效');
+                const refs = JSON.parse(String(row.refs_json)) as unknown;
+                if (!Array.isArray(refs))
+                    throw backupFailure('备份数据无效');
+                for (const ref of refs) {
+                    if (!ref || typeof ref !== 'object' || Array.isArray(ref))
+                        throw backupFailure('备份数据无效');
+                    const kind = (ref as { file_kind?: unknown }).file_kind;
+                    if (kind === 1)
+                        imageCount++;
+                    else if (kind === 2)
+                        voiceCount++;
+                }
+            }
             recordCount++;
-            imageCount += Number(row.image_count);
-            voiceCount += Number(row.voice_count);
         }
         return { recordCount, imageCount, voiceCount };
     }
