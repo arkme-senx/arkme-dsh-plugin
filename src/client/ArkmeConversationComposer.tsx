@@ -81,6 +81,7 @@ import {
   type ArkmeComposerEmoji,
   type ArkmeComposerMention,
 } from './composer-draft-store.js'
+import { focusArkmeComposerFromClick } from './composer-focus.js'
 import { useComposerPasteFocus } from './composer-paste-focus.js'
 import {
   arkmeComposerGroupMemberCount,
@@ -89,7 +90,6 @@ import {
 } from './composer-placeholder.js'
 import type { ArkmeComposerSelectionRequest } from './composer-selection-request.js'
 import { arkmeConversationComposerLayout } from './conversation-composer-presentation.js'
-import { useConversationDraftPresence } from './conversation-draft-presence.js'
 import { conversationSending } from './conversation-window-sync.js'
 import { composerAttachmentBlock, localFileBlock } from './file-send-tasks.js'
 import {
@@ -414,7 +414,6 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
       onBlockingOverlayChange,
     } = props
 
-    useConversationDraftPresence(activeConversation ? composerDraftKey : undefined)
     const composerDraft = useSyncExternalStore(
       activeConversation ? arkmeComposerDraftStore.subscribe : NOOP_SUBSCRIBE,
       () => activeConversation ? arkmeComposerDraftStore.get(composerDraftKey) : arkmeComposerDraftStore.get(undefined),
@@ -437,7 +436,10 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
     const articleDraftKey = composerArticleKey(authenticatedAccountKey, composerDraftKey)
     const storedArticle = useComposerArticle(articleDraftKey)
     const pendingArticle = activeRecordReeditComposer === undefined ? storedArticle : undefined
-    const articlePickerOpen = articlePickerScope !== undefined && sameComposerAsyncScope(articlePickerScope) && activeRecordReeditComposer === undefined
+    const articlePickerOpen = articlePickerScope !== undefined
+      && activeConversation
+      && sameComposerAsyncScopeValue(articlePickerScope, composerAsyncScope)
+      && activeRecordReeditComposer === undefined
 
     const overlayOpen = addMenuOpen || articlePickerOpen
     const lastOverlayOpenRef = useRef(overlayOpen)
@@ -478,13 +480,45 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
     const composerStatsVisible = composerInputFocused || composerHasUserContent
     const composerInputStartedAtMillis = recordInputCaptureOwner.getStartedAtMillis(recordInputCaptureDraftKey)
 
+    const syncedCaptureRef = useRef<{
+      owner: ArkmeRecordInputCaptureOwner
+      draftKey: string | undefined
+      isActive: boolean
+      hasUserContent: boolean
+    }>()
     useEffect(() => {
+      if (recordInputCaptureDraftKey === undefined) return
+      return () => {
+        const last = syncedCaptureRef.current
+        if (last?.owner === recordInputCaptureOwner && last.draftKey === recordInputCaptureDraftKey && last.isActive) {
+          recordInputCaptureOwner.sync({
+            draftKey: recordInputCaptureDraftKey,
+            isActive: false,
+            hasUserContent: last.hasUserContent,
+          })
+          syncedCaptureRef.current = {
+            owner: recordInputCaptureOwner,
+            draftKey: recordInputCaptureDraftKey,
+            isActive: false,
+            hasUserContent: last.hasUserContent,
+          }
+        }
+      }
+    }, [recordInputCaptureOwner, recordInputCaptureDraftKey])
+    useEffect(() => {
+      const isActive = !directAdmission.blocked && activeConversation
+        && composerInputFocused && arkmeSourceSupportsRecordInputCapture(source?.kind)
       recordInputCaptureOwner.sync({
         draftKey: recordInputCaptureDraftKey,
-        isActive: !directAdmission.blocked && activeConversation
-          && composerInputFocused && arkmeSourceSupportsRecordInputCapture(source?.kind),
+        isActive,
         hasUserContent: composerHasUserContent,
       })
+      syncedCaptureRef.current = {
+        owner: recordInputCaptureOwner,
+        draftKey: recordInputCaptureDraftKey,
+        isActive,
+        hasUserContent: composerHasUserContent,
+      }
     }, [
       directAdmission.blocked,
       activeConversation,
@@ -499,12 +533,19 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
     ])
 
     const syncComposerUserInput = useCallback((hasUserContent: boolean) => {
+      const isActive = !directAdmission.blocked && activeConversation
+        && composerInputFocused && arkmeSourceSupportsRecordInputCapture(source?.kind)
       recordInputCaptureOwner.sync({
         draftKey: recordInputCaptureDraftKey,
-        isActive: !directAdmission.blocked && activeConversation
-          && composerInputFocused && arkmeSourceSupportsRecordInputCapture(source?.kind),
+        isActive,
         hasUserContent,
       })
+      syncedCaptureRef.current = {
+        owner: recordInputCaptureOwner,
+        draftKey: recordInputCaptureDraftKey,
+        isActive,
+        hasUserContent,
+      }
       if (hasUserContent) recordInputCaptureOwner.beginUserInput(recordInputCaptureDraftKey)
     }, [
       directAdmission.blocked,
@@ -674,6 +715,24 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
       reeditGeneration?: number | undefined
       request: ArkmeComposerSelectionRequest
     }>()
+    const autoFocusedReeditGenerationRef = useRef<number>()
+    useLayoutEffect(() => {
+      const generation = activeRecordReeditComposer?.generation
+      if (generation === undefined) {
+        autoFocusedReeditGenerationRef.current = undefined
+        return
+      }
+      if (!activeConversation || autoFocusedReeditGenerationRef.current === generation) return
+      autoFocusedReeditGenerationRef.current = generation
+      setEditedComposerSelection(current => (
+        current?.reeditGeneration === generation
+        && sameComposerAsyncScopeValue(current.scope, composerAsyncScope)
+      ) ? current : {
+        scope: composerAsyncScope,
+        reeditGeneration: generation,
+        request: { atEnd: true },
+      })
+    }, [activeConversation, activeRecordReeditComposer?.generation, composerAsyncScope])
     const beginPasteFocus = useComposerPasteFocus({
       scope: composerAsyncScope,
       generation: activeRecordReeditComposer?.generation,
@@ -1095,6 +1154,7 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
     // Stable callbacks for ArkmeEmojiPicker so keystrokes never trigger global listener churn.
     const getCaretGeometry = useCallback(() => textareaRef.current?.getCaretGeometry(), [textareaRef])
     const getEditorGeometry = useCallback(() => textareaRef.current?.getEditorGeometry(), [textareaRef])
+    const getComposerAnchorElement = useCallback(() => composerRef.current, [composerRef])
     const handleOpenStickerMarket = useCallback(() => {
       arkmeUi.showMarketplace({ section: 'published', category: 'sticker' })
     }, [])
@@ -1168,12 +1228,7 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
         aria-hidden={activeSelectMode !== undefined || undefined}
         {...(activeSelectMode === undefined ? {} : { inert: '' })}
         style={{ ...styles.composer, ...(activeSelectMode === undefined ? {} : { visibility: 'hidden', pointerEvents: 'none' }) }}
-        onClick={event => {
-          const target = event.target
-          if (target instanceof Element && target.closest('button,a,input,select,textarea,[role=button],[role=menu],[role=menuitem],[role=listbox],[role=option],[data-arkme-composer-resize-handle]')) return
-          if (window.getSelection()?.toString()) return
-          textareaRef.current?.focus({ preventScroll: true })
-        }}
+        onClick={event => { focusArkmeComposerFromClick(textareaRef.current, event) }}
         onDragOver={event => { if (!composerFileAddingDisabled && Array.from(event.dataTransfer.types).includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy' } }}
         onDrop={event => { if (!composerFileAddingDisabled && event.dataTransfer.files.length > 0) { event.preventDefault(); void onSelectFiles(event.dataTransfer.files) } }}
       ><div style={styles.composerStack}>
@@ -1526,6 +1581,7 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
           onLaunchWorkshop={handleLaunchStickerWorkshop}
           getCaretGeometry={getCaretGeometry}
           getEditorGeometry={getEditorGeometry}
+          getAnchorElement={getComposerAnchorElement}
           onSelect={insertEmoji}
           onUploadSticker={handleUploadFavoriteSticker}
           onStickerSent={handleStickerSent}
@@ -1574,7 +1630,7 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
         />}
       </ArkmeComposerCard>}
       </div></footer>}
-      {resourcePicker && sameComposerAsyncScope(resourcePicker.scope) && authenticatedAccountKey && authenticatedUserId !== undefined && composerDraftKey && typeof document !== 'undefined' && createPortal(
+      {resourcePicker && activeConversation && sameComposerAsyncScopeValue(resourcePicker.scope, composerAsyncScope) && authenticatedAccountKey && authenticatedUserId !== undefined && composerDraftKey && typeof document !== 'undefined' && createPortal(
         <ArkmeComposerResourcePicker kind={resourcePicker.kind} accountKey={authenticatedAccountKey} userId={authenticatedUserId}
           limit={Math.max(0, 9 - attachments.length)} existingAssetUids={attachments.flatMap(item => item.asset ? [item.asset.fileAssetUid] : [])}
           onClose={() => { setResourcePicker(undefined); if (sameComposerAsyncScope(resourcePicker.scope)) textareaRef.current?.focus() }}

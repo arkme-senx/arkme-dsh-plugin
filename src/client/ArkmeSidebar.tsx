@@ -1705,6 +1705,7 @@ export function ArkmeSurface({
   } : undefined
   const baseComposerDraftKey = arkmeSourceComposerDraftKey(authenticatedUserId, source)
   const composerDraftKey=baseComposerDraftKey===undefined?undefined:selectedTeamIdentity&&source?.accessKind!=='team_delegation'?`${baseComposerDraftKey}:team:${selectedTeamIdentity.team.key??selectedTeamIdentity.team.jotmoId}`:baseComposerDraftKey
+  useConversationDraftPresence(activeConversation ? composerDraftKey : undefined)
   const directAdmission = useDirectMessageAdmission(authenticatedAccountKey, source,
     activeConversation && source?.directMessageAdmissionApplicable === true)
   const composerAsyncScope = useMemo<ArkmeComposerAsyncScope>(() => ({
@@ -10621,6 +10622,8 @@ export function ArkmeSurface({
       welcomeSuggestionRef={welcomeSuggestionRef}
       timelineActions={timelineActions}
       overlayStore={rowOverlayStore}
+      locale={locale}
+      timeZone={displayTimeZone}
     />
   }, [
     offlineMessageLinks,

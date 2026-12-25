@@ -44,8 +44,8 @@ export const arkmeConversationMessageLayout = {
   meta: { color: arkmeTheme.tertiary, fontSize: 11 },
 } satisfies Record<string, CSSProperties>
 
-export function dayKey(value: number): string {
-  return arkmeDayKey(value)
+export function dayKey(value: number, timeZone?: string): string {
+  return arkmeDayKey(value, timeZone)
 }
 
 export function dayLabel(value: number, nowMillis = Date.now()): string {

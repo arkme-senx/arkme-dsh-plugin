@@ -173,6 +173,8 @@ export interface ConversationMessageRowProps {
   welcomeSuggestionRef: MutableRefObject<{ key: string; text: string } | undefined>
   timelineActions: MutableRefObject<ConversationRowActions>
   overlayStore: ConversationRowOverlayStore
+  locale?: string
+  timeZone?: string
 }
 
 const styles: Record<string, CSSProperties> = {
@@ -226,6 +228,8 @@ const WorldPublicTimelineRow = memo(function WorldPublicTimelineRow({
   authenticatedAccountKey,
   timelineActions,
   overlayStore,
+  locale: _locale,
+  timeZone: _timeZone,
 }: {
   row: Extract<ArkmeConversationDisplayRow, { kind: 'world-public' }>
   startsDay: boolean
@@ -237,6 +241,8 @@ const WorldPublicTimelineRow = memo(function WorldPublicTimelineRow({
   authenticatedAccountKey: string | undefined
   timelineActions: MutableRefObject<ConversationRowActions>
   overlayStore: ConversationRowOverlayStore
+  locale?: string | undefined
+  timeZone?: string | undefined
 }) {
   const selected = useSyncExternalStore(
     overlayStore.subscribe,
@@ -281,11 +287,15 @@ const MomentTimelineRow = memo(function MomentTimelineRow({
   startsDay,
   timelineActions,
   overlayStore,
+  locale: _locale,
+  timeZone: _timeZone,
 }: {
   row: Extract<ArkmeConversationDisplayRow, { kind: 'moment' }>
   startsDay: boolean
   timelineActions: MutableRefObject<ConversationRowActions>
   overlayStore: ConversationRowOverlayStore
+  locale?: string | undefined
+  timeZone?: string | undefined
 }) {
   const highlighted = useSyncExternalStore(
     overlayStore.subscribe,
@@ -767,9 +777,9 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(props
     row, previous, next, source, selfProfile, selfConversationMember, conversationMemberByRef,
     activeSelectMode, archiveReadOnly, authenticatedAccountKey, composerDraftKey,
     composerFilesDisabled, timelineReediting, showMessageAvatars, displayItemsRef, textareaRef,
-    welcomeSuggestionRef, timelineActions, overlayStore,
+    welcomeSuggestionRef, timelineActions, overlayStore, locale, timeZone,
   } = props
-  const startsDay = previous === undefined || dayKey(previous.occurredAtMillis) !== dayKey(row.occurredAtMillis)
+  const startsDay = previous === undefined || dayKey(previous.occurredAtMillis, timeZone) !== dayKey(row.occurredAtMillis, timeZone)
 
   if (row.kind === 'community-welcome') {
     return <Fragment>
@@ -841,6 +851,8 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(props
       authenticatedAccountKey={authenticatedAccountKey}
       timelineActions={timelineActions}
       overlayStore={overlayStore}
+      locale={locale}
+      timeZone={timeZone}
     />
   }
   if (row.kind === 'notice' && row.recall) {
@@ -916,7 +928,7 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(props
     </Fragment>
   }
   if (row.kind === 'moment') {
-    return <MomentTimelineRow row={row} startsDay={startsDay} timelineActions={timelineActions} overlayStore={overlayStore} />
+    return <MomentTimelineRow row={row} startsDay={startsDay} timelineActions={timelineActions} overlayStore={overlayStore} locale={locale} timeZone={timeZone} />
   }
   return <MessageItemTimelineRow {...props} row={row} startsDay={startsDay} />
 })
