@@ -152,6 +152,7 @@ arkoImagesV1?:true
     groupSelfNickname?: true
     commonGroups?: true
     dshAccountSessions?: true
+    localRecorders?: true
     remoteRecordSearch?: true
     contactDirectoryReads?: true
     personRecordsV1?: true

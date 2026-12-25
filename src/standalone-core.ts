@@ -9,8 +9,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { validateSessionEventData, validateSurfaceMetadata } from '@deepseek-ai/dsh-session/surface'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
-import { AntigravityRemoteDispatchController } from './antigravity-remote-dispatch.js'
-import { createArkmePooledFetch, isArkmePooledFetch, tryConfigureIpv4FirstDns, type ArkmePooledFetch } from './services/http-transport.js'
+import type { AntigravityRemoteDispatchController } from './antigravity-remote-dispatch.js'
+import { isArkmePooledFetch, type ArkmePooledFetch } from './services/http-transport.js'
+import {
+  createArkmeAntigravityRemoteController,
+  createArkmeDesktopMiniAppRuntime,
+  createArkmeLocalHardwareOwners,
+  createArkmeTransportFetch,
+  projectProviderFeatureFlags,
+  runArkmeRecordingImportRecovery,
+} from './platform-runtime-factory.js'
 import { setHarnessNodeModulesPath } from './services/sharp-loader.js'
 import { AppMigrationManager, migrationStateRoot } from './app-migration.js'
 import { DshAccountSessions } from './dsh-remote/account-sessions.js'
@@ -20,13 +28,9 @@ import { createArkmeExtensionPreviewReadHandler } from './extensions/preview-rou
 import {
   ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
   resolveExtensionTrustedSigningKeys,
-  resolveOfficialTrustedSigningKeys,
-  resolveSystemTrustedSigningKeys,
 } from './extensions/trusted-signing-keys.js'
 import { configurePersistentArkmeTrustedSigningKeys } from './extensions/trusted-signing-keys.js'
-import { ArkmeDesktopMiniAppRuntime, launchSystemBrowserUrl, openTrustedTaskFormExternalUrl } from './miniapps/desktop-runtime.js'
-import { createDesktopChatArchiveBridge } from './miniapps/chat-import-host-bridge.js'
-import { createDesktopSystemAccountBridge } from './miniapps/system-account-host-bridge.js'
+import { launchSystemBrowserUrl, type ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
 import { createArkmeDocsSsoCompleteHandler } from './docs-sso-routes.js'
 import { createDefaultDshRemoteSocket } from './dsh-remote/default-socket-factory.js'
 import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js'
@@ -40,14 +44,12 @@ import { createStandaloneLocalFileOpener } from './standalone-local-file-opener.
 import { resolveHostPolicy } from './host-policy.js'
 import { createArkmeSessionStore, type ArkmeSessionCredentials, type ArkmeSessionStore } from './keychain-store.js'
 import { ArkmeLocalDatabase } from './local-database.js'
-import { LocalCaseOwner } from './local-case/owner.js'
-import { LocalRecorderOwner } from './local-recorder/owner.js'
 import { createLocalRecorderMediaHandler } from './local-recorder/routes.js'
 import { createOutgoingCallAssetHandler } from './outgoing-call-assets.js'
 import { supportsBackgroundRead } from './read-scheduling.js'
 import { RealtimeDictationSocket } from './realtime-dictation-socket.js'
 import { ArkmeRealtimeEvents } from './realtime-events.js'
-import { createArkmeRecordingImportHandler, scavengeRecordingImportTemporaryFiles } from './recording-import-routes.js'
+import { createArkmeRecordingImportHandler } from './recording-import-routes.js'
 import {
   createArkmeLocalFileHandler,
   createArkmeMediaHandler,
@@ -1099,10 +1101,7 @@ function createArkmeCoreRuntime(params: {
     fetchImpl: providedFetchImpl,
   } = params
 
-  tryConfigureIpv4FirstDns()
-  const fetchMocked = typeof fetch === 'function' && 'mock' in fetch
-  const ownedPooledFetch = providedFetchImpl === undefined && !fetchMocked ? createArkmePooledFetch() : undefined
-  const fetchImpl: FetchLike = providedFetchImpl ?? ownedPooledFetch ?? fetch
+  const { fetchImpl, ownedPooledFetch } = createArkmeTransportFetch(providedFetchImpl)
 
   const stateStore = new ArkmeStateStore(stateDirectory)
   const localDatabase = new ArkmeLocalDatabase(stateDirectory, stateStore)
@@ -1225,7 +1224,15 @@ function createArkmeCoreRuntime(params: {
 
   const config = defaultCoreConfig(environment, stateDirectory, appVersion)
   const service = new ArkmeService(
-    config,
+    {
+      ...config,
+      runtimeCapabilities: () => projectProviderFeatureFlags({
+        externalAiGrants: true,
+        accountSessions: true,
+        localRecorders: !webMode,
+        teamService: true,
+      }),
+    },
     sessionStore,
     localDatabase,
     fetchImpl,
@@ -1272,30 +1279,18 @@ function createArkmeCoreRuntime(params: {
     }
   }
 
-  const localRecorder = webMode
+  const hardwareOwners = webMode
     ? undefined
-    : new LocalRecorderOwner(
-      join(stateDirectory, 'local-recorders'),
+    : createArkmeLocalHardwareOwners({
       service,
-      undefined,
-      undefined,
-      `${environment}:${config.audioBaseUrl}`,
-    )
-  const localCase = webMode
-    ? undefined
-    : new LocalCaseOwner(
-      join(stateDirectory, 'local-cases'),
-      service,
-      undefined,
-      undefined,
-      `${environment}:${config.deviceBaseUrl ?? ''}`,
-    )
-  const stopRecorderScope = (localRecorder || localCase)
-    ? service.accountScope.subscribe(() => {
-      localRecorder?.cancelActive()
-      localCase?.cancelActive()
+      stateDirectory,
+      environment,
+      audioBaseUrl: config.audioBaseUrl,
+      ...(config.deviceBaseUrl === undefined ? {} : { deviceBaseUrl: config.deviceBaseUrl }),
     })
-    : () => undefined
+  const localRecorder = hardwareOwners?.localRecorder
+  const localCase = hardwareOwners?.localCase
+  const stopRecorderScope = hardwareOwners?.unsubscribe ?? (() => undefined)
   const startupAbort = new AbortController()
   const runtimeStartedAtMillis = Date.now()
   let bootstrapEpoch = 0
@@ -1462,22 +1457,14 @@ function createArkmeCoreRuntime(params: {
     }
     stopChatRealtime = service.startChatRealtime()
     void service.resumeRecordingPresence().catch(() => undefined)
-    void (async () => {
-      if (closed || startupAbort.signal.aborted) return
-      const protectedPaths = new Set((await stateStore.listAllRecordingImportJobs())
-        .filter(job => !['accepted', 'cancelled'].includes(job.phase) && job.sourceHandle !== '')
-        .map(job => job.sourceHandle))
-      if (closed || startupAbort.signal.aborted) return
-      startupScavengeTask = scavengeRecordingImportTemporaryFiles(
-        join(stateDirectory, 'recording-imports'),
-        Date.now(),
-        undefined,
-        protectedPaths,
-      ).then(() => undefined, () => undefined)
-      await startupScavengeTask
-      if (closed || startupAbort.signal.aborted) return
-      await service.resumeRecordingImports(startupAbort.signal).catch(() => undefined)
-    })().catch(() => undefined)
+    void runArkmeRecordingImportRecovery({
+      stateStore,
+      stateDirectory,
+      service,
+      signal: startupAbort.signal,
+      isAborted: () => closed || startupAbort.signal.aborted,
+      onScavengePromise: task => { startupScavengeTask = task },
+    }).catch(() => undefined)
   }
 
   const migrationManager = new AppMigrationManager({
@@ -1632,101 +1619,38 @@ function createArkmeCoreRuntime(params: {
     resolveExtensionTrustedSigningKeys(environment, ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS),
   )
   let ownedStandaloneMiniAppRuntime: ArkmeDesktopMiniAppRuntime | undefined
+  let stopMiniAppAccountScope: (() => void) | undefined
   const getStandaloneMiniAppRuntime = (): ArkmeDesktopMiniAppRuntime | undefined => {
     if (webMode) return undefined
     if (params.miniAppDesktopRuntime) return params.miniAppDesktopRuntime
     if (ownedStandaloneMiniAppRuntime === undefined) {
-      ownedStandaloneMiniAppRuntime = new ArkmeDesktopMiniAppRuntime({
-        extensionPost: async <T>(
-          path: string,
-          body: Record<string, unknown>,
-          signal?: AbortSignal,
-          reqOpts?: { headers?: Record<string, string> },
-        ) => await service.extensionPost<T>(
-          path,
-          body,
-          signal,
-          {
-            ...(path === '/api/v1/miniapps/collection/events/wait'
-              ? { lane: 'background-read', requestTimeoutMs: 35_000 }
-              : {}),
-            ...(reqOpts?.headers ? { extraHeaders: reqOpts.headers } : {}),
-          },
-        ),
-        runtimeInvoke: async (body, signal) => await service.extensionRuntimeInvoke(body, signal),
-        currentUserId: async () => (await sessionStore.read())?.userId,
+      const handle = createArkmeDesktopMiniAppRuntime({
+        service,
+        sessionStore,
         webPort: boundPort,
         environment,
-        openExternalUrl: params.openExternalUrl ?? ((url) => openTrustedTaskFormExternalUrl(url)),
-        trustedSigningKeys: resolveExtensionTrustedSigningKeys(environment, ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS),
-        systemTrustedSigningKeys: resolveSystemTrustedSigningKeys(environment),
-        officialTrustedSigningKeys: resolveOfficialTrustedSigningKeys(environment),
-        cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
+        stateDirectory,
+        trustedSigningKeysInput: ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
+        ...(params.openExternalUrl === undefined ? {} : { openExternalUrl: params.openExternalUrl }),
         fetchImpl: fetchImpl as typeof fetch,
-        activityLedger: service.activityLedger,
-        chatArchiveBridge: createDesktopChatArchiveBridge(service),
-        systemAccountBridge: createDesktopSystemAccountBridge(service),
-        resolveCommonGroupTarget: (target, signal) => service.resolveCommonGroupMiniAppTarget(target, signal),
-        loadBoundConversationStats: async ({ conversationContext, timezone, timezoneOffsetMillis, startDate, endDate }, signal) => {
-          const sourceRef = conversationContext.sourceRef?.trim() ?? ''
-          if (!sourceRef) {
-            throw new ArkmePluginError('miniapp-conversation-ref-invalid', '缺少有效的对话引用', false, 400)
-          }
-          const page = await service.calendarChatStatistics({
-            sourceRef,
-            timezone,
-            timezoneOffsetMillis,
-            ...(signal ? { signal } : {}),
-          })
-          const filteredDays = page.days
-            .filter((day) => day.count > 0 && (!startDate || day.bucketDate >= startDate) && (!endDate || day.bucketDate <= endDate))
-            .map((day) => ({ date: day.bucketDate, count: day.count }))
-          const messageCount = filteredDays.reduce((acc, day) => acc + day.count, 0)
-          return {
-            session_kind: conversationContext.kind === 'group' ? 'group' : 'direct',
-            message_count: messageCount,
-            active_days: filteredDays.length,
-            // Preserve server all-time mutual_active_days when unfiltered (parity with iOS localChatStatsProvider).
-            mutual_active_days: !startDate && !endDate ? (page.mutualActiveDays ?? 0) : 0,
-            daily_data: filteredDays,
-          }
-        },
       })
-      service.accountScope.subscribe(() => {
-        ownedStandaloneMiniAppRuntime?.purgeSessionsForAccountSwitch()
-      })
+      ownedStandaloneMiniAppRuntime = handle.runtime
+      stopMiniAppAccountScope = handle.unsubscribe
     }
     return ownedStandaloneMiniAppRuntime
   }
 
   const ownedAntigravityRemoteController = webMode || params.antigravityRemoteController !== undefined
     ? undefined
-    : new AntigravityRemoteDispatchController({
+    : createArkmeAntigravityRemoteController({
       environment,
       stateDirectory,
       teamBaseUrl: config.teamBaseUrl ?? (environment === 'prod' ? 'https://team.jotmo.cc' : 'https://jotmo-team.senguo.me'),
       allowNonLoopback,
       initiallyYieldedToPeer: params.initiallyDshConnected === true,
       fetchImpl: fetchImpl as typeof fetch,
-      service: {
-        currentAccountScope: async () => {
-          const session = await sessionStore.read()
-          if (!session || !Number.isSafeInteger(session.userId) || session.userId <= 0) return undefined
-          return { scope: `${environment}:${String(session.userId)}`, userId: session.userId }
-        },
-        resolveAccessToken: async () => (await service.resolveManagedAccessCredential()).reveal(),
-        listBots: opts => service.listBots(opts),
-        createBot: (input, opts) => service.createBot(input, opts),
-        manageBotProfile: (botRef, opts) => service.manageBotProfile(botRef, opts),
-        revealManagedBotToken: (botRef, opts) => service.revealManagedBotToken(botRef, opts),
-        openBotPrivateChat: async (botRef, signal) => {
-          await service.openBotPrivateChat(botRef, { ...(signal === undefined ? {} : { signal }) })
-        },
-        sendUserMessageToBot: async (botRef, content, signal) => {
-          await service.openBotPrivateChat(botRef, { ...(signal === undefined ? {} : { signal }) })
-          await service.sendBotPrivateChatMessage(botRef, content, { ...(signal === undefined ? {} : { signal }) })
-        },
-      },
+      sessionStore,
+      service,
     })
   const antigravityRemoteController = webMode
     ? undefined
@@ -1873,6 +1797,7 @@ function createArkmeCoreRuntime(params: {
     realtimeEvents.close()
     dictationSocket?.close()
     migrationManager.dispose()
+    stopMiniAppAccountScope?.()
     if (ownedStandaloneMiniAppRuntime) await ownedStandaloneMiniAppRuntime.close().catch(() => undefined)
     if (localRecorder) await localRecorder.dispose().catch(() => undefined)
     if (localCase) await localCase.close().catch(() => undefined)
@@ -1948,10 +1873,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   const keychainPrefix = hostPolicy.credentialServicePrefix ?? 'com.senqisi.dsh-arkme'
   const routePath = '/arkme-self/api'
   const controlToken = options.controlToken ?? (process.env.ARKME_CORE_CONTROL_TOKEN?.trim() || `core-${Date.now()}-${Math.random().toString(16).slice(2)}`)
-  tryConfigureIpv4FirstDns()
-  const fetchMocked = typeof fetch === 'function' && 'mock' in fetch
-  const createPool = options.createPooledFetch ?? createArkmePooledFetch
-  const sharedPooledFetch = options.fetchImpl === undefined && !fetchMocked ? createPool() : undefined
+  const { ownedPooledFetch: sharedPooledFetch } = createArkmeTransportFetch(options.fetchImpl, options.createPooledFetch)
   const runtimeFetchImpl: FetchLike | undefined = options.fetchImpl ?? sharedPooledFetch
   const transportMode: 'pooled' | 'injected' | 'global' = options.fetchImpl !== undefined
     ? 'injected'

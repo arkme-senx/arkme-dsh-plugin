@@ -32,6 +32,7 @@ import type {
   ArkmeEnvironment,
   ArkmeLongArticleDraft,
   ArkmePendingWrite,
+  ArkmeProviderCapabilities,
   ArkmeRecordReeditDraft,
   ArkmeRecordCursor,
   ArkmeSelfRecordList,
@@ -240,6 +241,7 @@ export interface ArkmeServiceConfig {
   recordingImportDirectory?: string
   fileStateDirectory?: string
   recordManifestImportEnabled?: boolean
+  runtimeCapabilities?: () => Partial<ArkmeProviderCapabilities['features']>
 }
 
 export type FetchLike = typeof fetch

@@ -2043,12 +2043,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   private unifiedTimeline!: UnifiedChatTimelineService
 
   providerCapabilities(): ArkmeProviderCapabilities {
-    return {
-      contractVersion: ARKME_PROVIDER_CONTRACT_VERSION,
-      provider: '@senguoyun/dsh-arkme',
-      sdk: '@senguoyun/dsh-arkme/sdk',
-      environment: this.config.environment,
-      features: {
+    const features: ArkmeProviderCapabilities['features'] = {
         ...(this.config.recordingWorkbenchEnabled !== false && this.config.recordingImportDirectory
           ? { recordingFileImport: true as const } : {}),
         recordingTranscriptPages: true,
@@ -2198,7 +2193,21 @@ recordingAnalysisV1: true,
         extensionPublishRecovery: true,
         extensionReviews: true,
         ...(this.relatedRecording.isEnabled() ? { relatedRecordings: true as const } : {}),
-      },
+    }
+    const runtimeFeatures = this.config.runtimeCapabilities?.()
+    if (runtimeFeatures !== undefined) {
+      for (const [key, value] of Object.entries(runtimeFeatures)) {
+        if (value !== undefined) {
+          (features as Record<string, unknown>)[key] = value
+        }
+      }
+    }
+    return {
+      contractVersion: ARKME_PROVIDER_CONTRACT_VERSION,
+      provider: '@senguoyun/dsh-arkme',
+      sdk: '@senguoyun/dsh-arkme/sdk',
+      environment: this.config.environment,
+      features,
       limits: {
         maxTextLength: this.config.maxTextLength,
         maxSearchResults: 30,
