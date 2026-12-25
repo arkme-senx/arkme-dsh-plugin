@@ -155,6 +155,7 @@ export interface RecordingServiceDependencies {
   media?: ArkmeRecordingMediaIssuer
   userCandidates?: ArkmeRecordingUserCandidateReader
   forwardGateway: RecordingForwardGateway
+  managedAccountReset?: boolean
 }
 
 interface RecordingCorrectionItemRefPayload {
@@ -541,9 +542,11 @@ export class RecordingService {
     this.readOwner = new RecordingReadOwner(runtime)
     this.transcriptVersions = new RecordingTranscriptVersions(runtime)
     this.overviewReadOwner = new RecordingReadOwner(runtime, 'background-read')
-    this.unsubscribeSpeakerAccount = runtime.subscribeAccountScope(() => {
-      this.clearAccountState()
-    })
+    this.unsubscribeSpeakerAccount = dependencies.managedAccountReset === true
+      ? () => {}
+      : runtime.subscribeAccountScope(() => {
+          this.clearAccountState()
+        })
     this.profile = dependencies.profile
     this.media = dependencies.media
     this.userCandidates = dependencies.userCandidates

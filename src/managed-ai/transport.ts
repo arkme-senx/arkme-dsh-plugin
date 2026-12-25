@@ -85,7 +85,9 @@ export interface ManagedAiTransportOptions {
   resolveAttachmentReader: () => ManagedImageAttachmentReader | undefined
   fetchImpl: typeof fetch
   resolveBearer: () => Promise<string>
-  refreshBearer?: (staleBearer: string) => Promise<string>
+  resolveBearerSession?: () => Promise<{ bearer: string; sessionKey?: string }>
+  refreshBearer?: (input: { staleBearer: string; sessionKey?: string; signal: AbortSignal }) => Promise<string | undefined>
+  updateOperationBearer?: (operationUid: string, staleBearer: string, nextBearer: string) => void
   resolveAnonymousUserId: () => AnonymousUserId
   prepareOperation?: (request: GenerateOptions, bearer: string) => string | undefined
 }
@@ -837,7 +839,11 @@ export class ManagedAiTransport {
     try {
       const imageAttachments = requestImageAttachments(request)
       assertImageRequestWithinCapability(imageAttachments, capability)
-      let bearer = await this.options.resolveBearer()
+      const resolvedSession = this.options.resolveBearerSession !== undefined
+        ? await this.options.resolveBearerSession()
+        : { bearer: await this.options.resolveBearer() }
+      let bearer = resolvedSession.bearer
+      const sessionKey = resolvedSession.sessionKey
       const operationUid = this.options.prepareOperation?.(request, bearer)
       const imageCapability = capability.image
       let authRetried = false
@@ -894,13 +900,20 @@ export class ManagedAiTransport {
               '',
               { status: response.status },
             )
-            let refreshed = ''
+            let refreshed: string | undefined
             try {
-              refreshed = (await this.options.refreshBearer(bearer)).trim()
+              refreshed = (await this.options.refreshBearer({
+                staleBearer: bearer,
+                ...(sessionKey === undefined ? {} : { sessionKey }),
+                signal,
+              }))?.trim()
             } catch {
               throw authError
             }
-            if (refreshed === '' || refreshed === bearer) throw authError
+            if (!refreshed || refreshed === bearer) throw authError
+            if (operationUid !== undefined) {
+              this.options.updateOperationBearer?.(operationUid, bearer, refreshed)
+            }
             bearer = refreshed
             continue
           }

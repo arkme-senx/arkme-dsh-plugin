@@ -391,12 +391,22 @@ export function apply(ctx: Context, config: Config): void {
         intelligentBaseUrl: config.intelligentBaseUrl,
         credentialOwner: {
           resolveManagedAccessCredential: async () => {
-            await assertAccount(scope)
-            return await service.resolveManagedAccessCredential()
+            const resolved = await service.resolveManagedAccessSessionCredential()
+            if (!resolved.sessionKey.startsWith(`${scope}:`)) {
+              throw new ArkmePluginError('day-recap-account-changed', '账号已变化，请重新打开日历', false, 409)
+            }
+            return resolved.credential
           },
-          refreshManagedAccessCredential: async staleBearer => {
-            await assertAccount(scope)
-            return await service.refreshManagedAccessCredential(staleBearer)
+          resolveManagedAccessSessionCredential: async () => {
+            const resolved = await service.resolveManagedAccessSessionCredential()
+            if (!resolved.sessionKey.startsWith(`${scope}:`)) {
+              throw new ArkmePluginError('day-recap-account-changed', '账号已变化，请重新打开日历', false, 409)
+            }
+            return resolved
+          },
+          refreshManagedAccessSessionCredential: async (sessionKey, staleBearer, signal) => {
+            if (!sessionKey.startsWith(`${scope}:`)) return undefined
+            return await service.refreshManagedAccessSessionCredential(sessionKey, staleBearer, signal)
           },
         },
       }),
@@ -586,6 +596,9 @@ export function apply(ctx: Context, config: Config): void {
       credentialOwner: service,
       resolveAttachmentReader: () => modelCtx.get('attachments'),
       prepareOperation: (request, bearer) => funding.prepare(request, bearer),
+      updateOperationBearer: (operationUid, staleBearer, nextBearer) => {
+        funding.updateOperationBearer(operationUid, staleBearer, nextBearer)
+      },
     })
   })
   registerDSHAgentInputRecordSync(ctx, service, {

@@ -175,7 +175,13 @@ import type {
 import type { ArkmeSessionStore } from './keychain-store.js'
 import type { ArkmeRecordReeditCommitResult, ArkmeRecordReeditDiscardPreparedContext, ArkmeRecordReeditDiscardResult, ArkmeRecordReeditEditorSnapshot, ArkmeRecordReeditPrepareInput, ArkmeRecordReeditPreparedContext } from './record-reedit-contract.js'
 import { createArkmeAccountSessionOwner } from './account-session-owner.js'
-import { managedAccessTokenExpiresWithin, resolveManagedAccessCredential } from './managed-access-credential.js'
+import {
+  managedAccessSessionKey,
+  managedAccessTokenExpiresWithin,
+  resolveManagedAccessCredential,
+  resolveManagedAccessSessionCredential,
+  type ManagedAccessSessionCredential,
+} from './managed-access-credential.js'
 import { ExternalAiService } from './services/external-ai-service.js'
 import type { ExternalAiLocalClientTarget } from './external-ai-local-config.js'
 import type { createOpenClawProvisioner, OpenClawProvisionResult } from './openclaw/index.js'
@@ -946,6 +952,9 @@ export class ArkmeService {
   private readonly recordingPresenceWriter: RecordingPresenceWriter
   private localFileOpener?: (path: string, signal: AbortSignal) => Promise<void>
   private readonly accountResetRegistry = new AccountResetRegistry()
+  private stopAccountResetScope: (() => void) | undefined
+  private activeResetUserId: number | undefined
+  private readonly resetOnLastTransition = new Set<number>()
   private readonly conversationListPreference: ConversationListPreferenceService
   private readonly nativeAnnotationService: NativeAnnotationsService
   private worldVoiceprintInviteVariantIndex = 0
@@ -1368,6 +1377,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       recordingImportSource: new LocalRecordingImportSource(),
       profile: this.profile, media: this.media, userCandidates: this.contactDirectory,
       forwardGateway: new OwnerRecordingForwardGateway(this.runtime, this.source, this.realtime, this.chat),
+      managedAccountReset: true,
     })
     this.recordingDeletionConfirmations = new RecordingDeletionConfirmations(this.recording, config.routePath)
     this.recordingEntitiesOwner = new RecordingEntityService(this.runtime, this.recording)
@@ -1457,6 +1467,16 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       })
     }
     this.registerAccountResetHandlers()
+    this.stopAccountResetScope = this.runtime.subscribeAccountScope(() => {
+      const nextUserId = this.accountScope.readyAccountUserId()
+      const prevUserId = this.activeResetUserId
+      this.activeResetUserId = nextUserId
+      if (nextUserId !== undefined) this.resetOnLastTransition.delete(nextUserId)
+      if (prevUserId !== undefined && prevUserId !== nextUserId) {
+        this.resetOnLastTransition.add(prevUserId)
+        this.accountResetRegistry.resetAll([prevUserId])
+      }
+    })
     void this.fileTransfers?.resume().catch(() => undefined)
   }
 
@@ -1687,7 +1707,15 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   }
 
   private clearAccountState(userIds: readonly number[]): void {
-    this.accountResetRegistry.resetAll(userIds)
+    const remaining = userIds.filter(userId => {
+      if (this.resetOnLastTransition.has(userId)) {
+        this.resetOnLastTransition.delete(userId)
+        return false
+      }
+      return true
+    })
+    if (remaining.length === 0) return
+    this.accountResetRegistry.resetAll(remaining)
   }
 
   startChatRealtime(): () => void {
@@ -1732,10 +1760,21 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   }
 
   async resolveManagedAccessCredential(): Promise<SecretValue> { return await resolveManagedAccessCredential(this.runtime) }
-  async refreshManagedAccessCredential(staleBearer: string): Promise<SecretValue> {
-    const session = await this.runtime.requireSession()
-    if (session.accessToken !== staleBearer) return new SecretValue(session.accessToken)
-    const refreshed = await this.runtime.refreshAccessToken(session)
+  async resolveManagedAccessSessionCredential(): Promise<ManagedAccessSessionCredential> {
+    return await resolveManagedAccessSessionCredential(this.runtime, this.config.environment)
+  }
+  async refreshManagedAccessSessionCredential(
+    sessionKey: string,
+    staleBearer: string,
+    signal?: AbortSignal,
+  ): Promise<SecretValue | undefined> {
+    const current = await this.runtime.requireSession()
+    if (managedAccessSessionKey(this.config.environment, current) !== sessionKey) return undefined
+    if (current.accessToken !== staleBearer) return new SecretValue(current.accessToken)
+    const refreshed = await this.runtime.refreshAccessToken(current, signal)
+    const after = await this.runtime.requireSession()
+    if (managedAccessSessionKey(this.config.environment, after) !== sessionKey) return undefined
+    if (refreshed.accessToken === staleBearer) return undefined
     return new SecretValue(refreshed.accessToken)
   }
   async refreshRealtimeAccessSession(session: import('./keychain-store.js').ArkmeSessionCredentials, signal?: AbortSignal) {
@@ -2268,6 +2307,9 @@ recordingAnalysisV1: true,
   async dingTalkArchiveRollbackExecute(batchId: string, token: string, signal?: AbortSignal): Promise<Record<string, unknown>> { return await this.dingTalkArchive.rollbackExecute(batchId, token, signal) }
   async chatImportDataPost<T>(pathName: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> { return await this.dingTalkArchive.postImportEndpoint<T>(pathName, body, signal) }
   dispose(): void {
+    this.stopAccountResetScope?.()
+    this.stopAccountResetScope = undefined
+    this.resetOnLastTransition.clear()
     this.accountResetRegistry.clear()
     this.selfFeedReads?.clear()
     this.selfFeedReadSeqs?.clear()

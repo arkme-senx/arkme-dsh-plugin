@@ -79,21 +79,6 @@ export function writeOriginIndicatorsPreference(visible: boolean, accountKey?: s
   }
 }
 
-export function clearOriginIndicatorsPreference(
-  accountKey?: string,
-  storage?: Pick<Storage, 'removeItem'>,
-): void {
-  try {
-    const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined)
-    if (!target) return
-    const normalized = accountKey?.trim()
-    if (normalized) target.removeItem(originIndicatorsStorageKey(normalized))
-    target.removeItem(RECORDING_ORIGIN_INDICATORS_STORAGE_KEY)
-  } catch {
-    // Ignore storage access failures in restricted browsing contexts.
-  }
-}
-
 /**
  * Inline per-bubble origin badges and transition dividers only convey information when
  * at least 2 distinct origins are simultaneously visible in the active view.

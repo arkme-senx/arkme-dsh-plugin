@@ -8,14 +8,17 @@ import { join } from 'node:path'
 import { Duplex } from 'node:stream'
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import WebSocket, { WebSocketServer } from 'ws'
 import { AccountResetRegistry } from '../src/account-reset-registry.js'
+import { ArkmeService } from '../src/arkme-service.js'
 import { registerDSHAgentInputRecordSync } from '../src/dsh-agent-input-sync.js'
 import { createDefaultDshRemoteSocket } from '../src/dsh-remote/default-socket-factory.js'
 import { ArkmeRemoteRealtimeTransport } from '../src/dsh-remote/realtime-transport.js'
 import { DshRemoteRuntimeSecretBroker } from '../src/dsh-remote/runtime-secret-broker.js'
 import type { ArkmeSecureValueStore, ArkmeSessionCredentials, ArkmeSessionStore } from '../src/keychain-store.js'
+import { ManagedTurnFunding, turnOperationId } from '../src/managed-ai/operation.js'
 import { ManagedAiTransport, type ManagedModelCapability } from '../src/managed-ai/transport.js'
 import { ArkoService } from '../src/services/arko-service.js'
 import {
@@ -68,14 +71,14 @@ const baseConfig: ArkmeServiceConfig = {
 
 function makeSessionStore(initial: ArkmeSessionCredentials): {
   store: ArkmeSessionStore
-  set: (next: ArkmeSessionCredentials) => void
+  set: (next: ArkmeSessionCredentials | undefined) => void
 } {
-  let current = initial
+  let current: ArkmeSessionCredentials | undefined = initial
   return {
     store: {
       async read() { return current },
       async write(next) { current = next },
-      async delete() {},
+      async delete() { current = undefined },
     },
     set(next) { current = next },
   }
@@ -373,6 +376,39 @@ describe('W2-S1 AccountResetRegistry and Host account-reset gaps', () => {
     expect(inFlight.size).toBe(0)
     expect(store.read).toHaveBeenCalledTimes(2)
   })
+
+  it('triggers AccountResetRegistry once on direct switch, refresh invalidation, and logout, never on access-token renewal', async () => {
+    const sessions = makeSessionStore({ userId: 101, accessToken: 'a-1', refreshToken: 'r-101' })
+    const service = new ArkmeService(baseConfig, sessions.store, makeStateStore())
+    const resetCalls: number[][] = []
+    const registry = (service as unknown as { accountResetRegistry: AccountResetRegistry }).accountResetRegistry
+    registry.register('spy', ids => { resetCalls.push([...ids]) })
+    try {
+      await service.accountScope.start()
+      expect(await service.accountScope.scopedSession()).toMatchObject({ userId: 101 })
+      expect(resetCalls).toEqual([])
+
+      // Normal same-account access token renewal must NOT reset account state.
+      await service.accountScope.updateAccessToken({ userId: 101, accessToken: 'a-1', refreshToken: 'r-101' }, 'a-2')
+      expect(resetCalls).toEqual([])
+
+      // Direct login replacement A -> B triggers exactly one reset for A.
+      await service.accountScope.write({ userId: 202, accessToken: 'b-1', refreshToken: 'r-202' })
+      expect(resetCalls).toEqual([[101]])
+
+      // Refresh-token invalidation (deleteIfCurrent -> guest) triggers exactly one reset for B.
+      await service.accountScope.deleteIfCurrent({ userId: 202, accessToken: 'b-1', refreshToken: 'r-202' })
+      expect(resetCalls).toEqual([[101], [202]])
+
+      // Explicit logout after logging in C triggers exactly one reset (deduped against scope listener).
+      await service.accountScope.write({ userId: 303, accessToken: 'c-1', refreshToken: 'r-303' })
+      const auth = (service as unknown as { auth: { logout(): Promise<unknown> } }).auth
+      await auth.logout()
+      expect(resetCalls).toEqual([[101], [202], [303]])
+    } finally {
+      service.dispose()
+    }
+  })
 })
 
 describe('W2-S1 SSE/WS 401 refresh and Arko SSE line cap', () => {
@@ -402,6 +438,7 @@ describe('W2-S1 SSE/WS 401 refresh and Arko SSE line cap', () => {
       resolveAttachmentReader: () => undefined,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       resolveBearer: async () => 'stale-token',
+      resolveBearerSession: async () => ({ bearer: 'stale-token', sessionKey: 'test:1:refA' }),
       refreshBearer,
       resolveAnonymousUserId: () => 'anon-1' as never,
     })
@@ -416,6 +453,10 @@ describe('W2-S1 SSE/WS 401 refresh and Arko SSE line cap', () => {
     }
     expect(authHeaders).toEqual(['Bearer stale-token', 'Bearer fresh-token'])
     expect(refreshBearer).toHaveBeenCalledTimes(1)
+    expect(refreshBearer).toHaveBeenCalledWith(expect.objectContaining({
+      staleBearer: 'stale-token',
+      sessionKey: 'test:1:refA',
+    }))
     expect(chunks.some(c => c.type === 'text-delta' && c.text === 'ok')).toBe(true)
     expect(cancelledFirstBody).toBe(true)
 
@@ -458,6 +499,89 @@ describe('W2-S1 SSE/WS 401 refresh and Arko SSE line cap', () => {
     })()).rejects.toMatchObject({ code: 'AUTH', failure: expect.objectContaining({ status: 401 }) })
     expect(twiceFetch).toHaveBeenCalledTimes(2)
     expect(twiceRefresh).toHaveBeenCalledTimes(1)
+  })
+
+  it('never replays account A request under account B after mid-flight switch, and updates ManagedTurnFunding bearer on same-session renewal', async () => {
+    const sessions = makeSessionStore({ userId: 1, accessToken: 'tok-a-stale', refreshToken: 'ref-a' })
+    const service = new ArkmeService(baseConfig, sessions.store, makeStateStore(), async () =>
+      new Response(JSON.stringify({ access_token: 'tok-a-fresh' }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    try {
+      const initialA = await service.resolveManagedAccessSessionCredential()
+      // 1. Switch to account B before 401 returns => refresh MUST return undefined and never replay.
+      const switchGate = deferred<Response>()
+      const crossAccountFetch = vi.fn(async () => await switchGate.promise)
+      const crossTransport = new ManagedAiTransport({
+        baseUrl: 'https://ai.test/api/v1/managed-ai',
+        resolveAttachmentReader: () => undefined,
+        fetchImpl: crossAccountFetch as unknown as typeof fetch,
+        resolveBearer: async () => initialA.credential.reveal(),
+        resolveBearerSession: async () => ({ bearer: initialA.credential.reveal(), sessionKey: initialA.sessionKey }),
+        refreshBearer: async ({ staleBearer, sessionKey, signal }) =>
+          (await service.refreshManagedAccessSessionCredential(sessionKey!, staleBearer, signal))?.reveal(),
+        resolveAnonymousUserId: () => 'anon-1' as never,
+      })
+      const pendingCross = (async () => {
+        for await (const _ of crossTransport.stream({
+          provider: 'arkme-managed',
+          model: 'deepseek-v4-flash',
+          messages: [createUserMessage({ content: [{ type: 'text', text: 'secret from A' }], source: { kind: 'user' } })],
+        }, capability)) { /* noop */ }
+      })()
+      await vi.waitFor(() => expect(crossAccountFetch).toHaveBeenCalledTimes(1))
+      sessions.set({ userId: 2, accessToken: 'tok-b', refreshToken: 'ref-b' })
+      switchGate.resolve(new Response(JSON.stringify({ error: { message: 'expired' } }), { status: 401 }))
+      await expect(pendingCross).rejects.toMatchObject({ code: 'AUTH', failure: expect.objectContaining({ status: 401 }) })
+      expect(crossAccountFetch).toHaveBeenCalledTimes(1)
+
+      // 2. Same login session A concurrently rotated => reuses rotated token and updates turn/end bearer.
+      sessions.set({ userId: 1, accessToken: 'tok-a-concurrent', refreshToken: 'ref-a' })
+      const startEvent = { type: 'turn/start', seq: 1, time: 1000, data: { turn: 1 } } as SessionEvent<'turn/start'>
+      const fakeSession = { id: 'sess-turn-1' } as unknown as Session
+      const expectedUid = turnOperationId(fakeSession, startEvent)
+      const closeCalls: Array<{ uid: string; bearer: string }> = []
+      const funding = new ManagedTurnFunding(
+        () => fakeSession,
+        async (uid, bearer) => { closeCalls.push({ uid, bearer }) },
+        () => {},
+      )
+      const fundingCredentials = (funding as unknown as { credentials: Map<string, Set<string>> }).credentials
+      const sameTurnFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const auth = new Headers(init?.headers).get('authorization')
+        if (auth === 'Bearer tok-a-stale') {
+          return new Response(JSON.stringify({ error: { message: 'expired' } }), { status: 401 })
+        }
+        return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      })
+      const sameTurnTransport = new ManagedAiTransport({
+        baseUrl: 'https://ai.test/api/v1/managed-ai',
+        resolveAttachmentReader: () => undefined,
+        fetchImpl: sameTurnFetch as unknown as typeof fetch,
+        resolveBearer: async () => initialA.credential.reveal(),
+        resolveBearerSession: async () => ({ bearer: initialA.credential.reveal(), sessionKey: initialA.sessionKey }),
+        prepareOperation: (_req, bearer) => {
+          fundingCredentials.set(expectedUid, new Set([bearer]))
+          return expectedUid
+        },
+        updateOperationBearer: (uid, stale, next) => funding.updateOperationBearer(uid, stale, next),
+        refreshBearer: async ({ staleBearer, sessionKey, signal }) =>
+          (await service.refreshManagedAccessSessionCredential(sessionKey!, staleBearer, signal))?.reveal(),
+        resolveAnonymousUserId: () => 'anon-1' as never,
+      })
+      for await (const _ of sameTurnTransport.stream({
+        provider: 'arkme-managed',
+        model: 'deepseek-v4-flash',
+        sessionId: 'sess-turn-1' as never,
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })],
+      }, capability)) { /* noop */ }
+      expect(sameTurnFetch).toHaveBeenCalledTimes(2)
+      expect([...(fundingCredentials.get(expectedUid) ?? [])]).toEqual(['tok-a-concurrent'])
+      expect(closeCalls).toEqual([])
+    } finally {
+      service.dispose()
+    }
   })
 
   it('rejects oversized Arko SSE lines and cancels the underlying stream', async () => {
@@ -541,9 +665,50 @@ describe('W2-S1 SSE/WS 401 refresh and Arko SSE line cap', () => {
         { refreshAccessToken: stuckRefresh },
       )
       await expect(failingTransport.connect({ profileRef: 'p1', clientRef: 'c1', signal: new AbortController().signal }))
-        .rejects.toMatchObject({ code: 'REMOTE_LOGIN_REQUIRED' })
+        .rejects.toMatchObject({ code: 'REMOTE_LOGIN_REQUIRED', retryable: false })
       expect(stuckRefresh).toHaveBeenCalledTimes(1)
       expect(seenAuth).toEqual(['Bearer stale-ws', 'Bearer stale-ws'])
+
+      // Transient refresh error (503) MUST remain retryable so Host backoff reconnect recovers.
+      let attempt = 0
+      let transientToken = 'stale-ws'
+      const transientTransport = new ArkmeRemoteRealtimeTransport(
+        ({ signal }) => createDefaultDshRemoteSocket({
+          realtimeBaseUrl: 'https://example.invalid/',
+          accessToken: transientToken,
+          signal,
+        }),
+        5_000,
+        {
+          refreshAccessToken: async () => {
+            attempt += 1
+            if (attempt === 1) throw new ArkmePluginError('arkme-http-error', 'service unavailable', true, 503)
+            transientToken = 'fresh-ws'
+            return true
+          },
+        },
+      )
+      await expect(transientTransport.connect({ profileRef: 'p1', clientRef: 'c1', signal: new AbortController().signal }))
+        .rejects.toMatchObject({ code: 'REMOTE_TRANSPORT_FAILED', retryable: true })
+      await transientTransport.connect({ profileRef: 'p1', clientRef: 'c1', signal: new AbortController().signal })
+      await transientTransport.disconnect()
+
+      // Definitive refresh failure (login-expired) stays non-retryable REMOTE_LOGIN_REQUIRED.
+      const expiredTransport = new ArkmeRemoteRealtimeTransport(
+        ({ signal }) => createDefaultDshRemoteSocket({
+          realtimeBaseUrl: 'https://example.invalid/',
+          accessToken: 'stale-ws',
+          signal,
+        }),
+        5_000,
+        {
+          refreshAccessToken: async () => {
+            throw new ArkmePluginError('login-expired', 'Arkme 登录已失效', false, 401)
+          },
+        },
+      )
+      await expect(expiredTransport.connect({ profileRef: 'p1', clientRef: 'c1', signal: new AbortController().signal }))
+        .rejects.toMatchObject({ code: 'REMOTE_LOGIN_REQUIRED', retryable: false })
     } finally {
       wsFixture.endpoint = ''
       for (const client of wss.clients) client.terminate()
@@ -554,11 +719,16 @@ describe('W2-S1 SSE/WS 401 refresh and Arko SSE line cap', () => {
 })
 
 describe('W2-S1 standalone-core proxy timeouts and teardown', () => {
-  it('returns 504 on HTTP header timeout while keeping active SSE streams open', async () => {
+  it('leaves default DSH RPC forwarding free of a 30s header cutoff while keeping explicit timeouts and client abort intact', async () => {
     const upstreamSockets = new Set<Socket>()
+    const cancelledOnClientDrop = deferred<void>()
     const upstreamServer = createServer((req: IncomingMessage, res: ServerResponse) => {
       if (req.url === '/hang') {
         req.socket.on('close', () => { /* observed */ })
+        return
+      }
+      if (req.url === '/cancel-me') {
+        req.on('close', () => cancelledOnClientDrop.resolve())
         return
       }
       if (req.url === '/sse') {
@@ -568,6 +738,14 @@ describe('W2-S1 standalone-core proxy timeouts and teardown', () => {
           res.write('data: alive\n\n')
           res.end()
         }, 120)
+        res.on('close', () => clearTimeout(timer))
+        return
+      }
+      if (req.url === '/long-rpc') {
+        const timer = setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, op: req.headers['x-op'] }))
+        }, 100)
         res.on('close', () => clearTimeout(timer))
       }
     })
@@ -580,7 +758,8 @@ describe('W2-S1 standalone-core proxy timeouts and teardown', () => {
     const upstreamPort = (upstreamServer.address() as AddressInfo).port
 
     const proxyServer = createServer((req, res) => {
-      proxyHttpRequest(req, res, { origin: `http://127.0.0.1:${upstreamPort}` }, undefined, undefined, undefined, undefined, 50)
+      const explicitTimeout = req.url === '/hang' ? 50 : undefined
+      proxyHttpRequest(req, res, { origin: `http://127.0.0.1:${upstreamPort}` }, undefined, undefined, undefined, undefined, explicitTimeout)
     })
     proxyServer.listen(0, '127.0.0.1')
     await once(proxyServer, 'listening')
@@ -591,11 +770,30 @@ describe('W2-S1 standalone-core proxy timeouts and teardown', () => {
       expect(hangRes.status).toBe(504)
       expect(await hangRes.json()).toMatchObject({ ok: false, error: { code: 'dsh-engine-timeout' } })
 
+      // Long-running RPCs (import-manifest.run, extensions.publish.resume) complete without 30s header cutoff.
+      const importRes = await fetch(`http://127.0.0.1:${proxyPort}/long-rpc`, { headers: { 'x-op': 'records.import-manifest.run' } })
+      expect(importRes.status).toBe(200)
+      expect(await importRes.json()).toEqual({ ok: true, op: 'records.import-manifest.run' })
+
+      const publishRes = await fetch(`http://127.0.0.1:${proxyPort}/long-rpc`, { headers: { 'x-op': 'extensions.publish.resume' } })
+      expect(publishRes.status).toBe(200)
+      expect(await publishRes.json()).toEqual({ ok: true, op: 'extensions.publish.resume' })
+
       const sseRes = await fetch(`http://127.0.0.1:${proxyPort}/sse`)
       expect(sseRes.status).toBe(200)
       expect(await sseRes.text()).toContain('data: alive')
+
+      // Client disconnect still cancels upstream immediately.
+      const abortController = new AbortController()
+      const cancelPromise = fetch(`http://127.0.0.1:${proxyPort}/cancel-me`, { signal: abortController.signal }).catch(() => undefined)
+      await new Promise(resolve => setTimeout(resolve, 25))
+      abortController.abort()
+      await cancelPromise
+      await cancelledOnClientDrop.promise
     } finally {
       for (const s of upstreamSockets) s.destroy()
+      proxyServer.closeAllConnections?.()
+      upstreamServer.closeAllConnections?.()
       await new Promise<void>(resolve => proxyServer.close(() => resolve()))
       await new Promise<void>(resolve => upstreamServer.close(() => resolve()))
     }
@@ -709,4 +907,48 @@ describe('W2-S1 standalone-core proxy timeouts and teardown', () => {
       }
     })
   }, 2_000)
+
+  it('absorbs async downstream socket errors during timeout and non-101 writes without uncaughtException', async () => {
+    const uncaught: unknown[] = []
+    const onUncaught = (error: unknown) => { uncaught.push(error) }
+    process.on('uncaughtException', onUncaught)
+    try {
+      for (const mode of ['timeout', 'non101'] as const) {
+        const upstreamClosed = deferred<void>()
+        const upstreamServer = createServer()
+        upstreamServer.on('upgrade', (_req, socket) => {
+          socket.on('close', () => upstreamClosed.resolve())
+          socket.on('end', () => { if (!socket.destroyed) socket.destroy() })
+          if (mode === 'non101') {
+            socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden')
+          }
+        })
+        upstreamServer.listen(0, '127.0.0.1')
+        await once(upstreamServer, 'listening')
+        const upstreamPort = (upstreamServer.address() as AddressInfo).port
+
+        const fakeClientSocket = new Duplex({
+          read() {},
+          write(_chunk, _enc, cb) {
+            queueMicrotask(() => { fakeClientSocket.emit('error', new Error('EPIPE')) })
+            cb()
+          },
+        })
+        proxyUpgradeRequest(
+          { url: `/${mode}`, method: 'GET', headers: { upgrade: 'websocket', connection: 'Upgrade' } } as IncomingMessage,
+          fakeClientSocket,
+          Buffer.alloc(0),
+          { origin: `http://127.0.0.1:${upstreamPort}` },
+          mode === 'timeout' ? 40 : 5_000,
+        )
+        await upstreamClosed.promise
+        await new Promise(resolve => setTimeout(resolve, 20))
+        expect(fakeClientSocket.destroyed).toBe(true)
+        await new Promise<void>(resolve => upstreamServer.close(() => resolve()))
+      }
+      expect(uncaught).toEqual([])
+    } finally {
+      process.off('uncaughtException', onUncaught)
+    }
+  }, 3_000)
 })

@@ -171,6 +171,27 @@ function wireTarget(target: DshRemoteRuntimeTarget): Record<string, unknown> {
   }
 }
 
+const DEFINITIVE_AUTH_REFRESH_ERROR_CODES = new Set([
+  'login-expired',
+  'login-required',
+  'account-unavailable',
+  'login-context-changed',
+  'auth-http-401',
+  'auth-http-403',
+])
+
+function isDefinitiveAuthRefreshError(error: unknown): boolean {
+  if (error instanceof DshRemoteError) {
+    return error.code === 'REMOTE_LOGIN_REQUIRED' && !error.retryable
+  }
+  if (typeof error !== 'object' || error === null) return false
+  const source = error as { code?: unknown; retryable?: unknown; httpStatus?: unknown }
+  if (typeof source.code === 'string' && DEFINITIVE_AUTH_REFRESH_ERROR_CODES.has(source.code)) {
+    return true
+  }
+  return source.retryable === false && (source.httpStatus === 401 || source.httpStatus === 403)
+}
+
 /** Exact adapter for jotmo-realtime's login-only DSH Remote contract. */
 export class ArkmeRemoteRealtimeTransport implements DshRemoteRealtimeTransport {
   private socket: DshRemoteSocketLike | undefined
@@ -354,8 +375,17 @@ export class ArkmeRemoteRealtimeTransport implements DshRemoteRealtimeTransport 
           let refreshed = false
           try {
             refreshed = await this.options.refreshAccessToken({ status, signal: input.signal })
-          } catch {
-            throw error
+          } catch (refreshError) {
+            if (isDefinitiveAuthRefreshError(refreshError)) throw error
+            throw new DshRemoteError(
+              'REMOTE_TRANSPORT_FAILED',
+              refreshError instanceof Error && refreshError.message.trim() !== ''
+                ? refreshError.message
+                : 'Realtime 凭据续期暂时失败',
+              true,
+              { status, reason: 'auth_refresh_transient' },
+              { cause: refreshError },
+            )
           }
           if (refreshed && !input.signal.aborted && this.lifecycleGeneration === retryGeneration) {
             continue

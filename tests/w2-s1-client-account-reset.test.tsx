@@ -39,7 +39,9 @@ import {
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { InMemoryArkmeAvatarImageStore } from '../src/client/avatar-image-store.js'
 import { clearClientAccountState } from '../src/client/client-account-reset.js'
-import { clearFileSendAdmissionsForAccount } from '../src/client/file-send-admission.js'
+import { DetailExtensionSendQueue } from '../src/client/detail-extension-send.js'
+import { clearFileSendAdmissionsForAccount, forgetFileSendAdmissions, rememberFileSendAdmission } from '../src/client/file-send-admission.js'
+import { RecordReeditBackgroundQueue } from '../src/client/record-reedit-background.js'
 import {
   RECORDING_ORIGIN_INDICATORS_STORAGE_KEY,
   readOriginIndicatorsPreference,
@@ -112,47 +114,88 @@ describe('W2-S1 client account reset and stale async guards', () => {
     expect(persistentCache.clearScope).toHaveBeenCalledTimes(2)
   })
 
-  it('selectively clears only departed account entries across all 5 localStorage journals and tolerates storage errors', () => {
+  it('preserves unconfirmed delivery journals and persistent account preferences across A -> B -> A while clearing rebuildable caches', async () => {
     window.localStorage.setItem('unrelated-pref', 'keep')
-    window.localStorage.setItem('arkme.detail-extension-sends.v1', JSON.stringify([
-      { accountKey: 'test:1', sourceKey: 's1', recordUid: 'r1' },
-      { accountKey: 'test:2', sourceKey: 's2', recordUid: 'r2' },
-    ]))
-    window.localStorage.setItem('arkme.record-reedit.pending.v1', JSON.stringify([
-      { accountKey: 'test:1', sourceKey: 's1', view: { itemUid: 'i1' }, phase: 'failed' },
-      { accountKey: 'test:2', sourceKey: 's2', view: { itemUid: 'i2' }, phase: 'failed' },
-    ]))
-    window.localStorage.setItem('arkme.file-send-admission.v1:t1', JSON.stringify({ scope: 'test:1', params: { recordUid: 'r1' }, task: { taskRef: 't1', recordUid: 'r1' } }))
-    window.localStorage.setItem('arkme.file-send-admission.v1:t2', JSON.stringify({ scope: 'test:2', params: { recordUid: 'r2' }, task: { taskRef: 't2', recordUid: 'r2' } }))
     window.localStorage.setItem('arkme:video-durations:v1', JSON.stringify([
       ['test:1\0vid-1', 12],
       ['test:2\0vid-2', 34],
     ]))
     writeOriginIndicatorsPreference(false, 'test:1')
-    writeOriginIndicatorsPreference(false, 'test:2')
-    expect(readOriginIndicatorsPreference('test:1')).toBe(false)
-    expect(readOriginIndicatorsPreference('test:2')).toBe(false)
+    writeOriginIndicatorsPreference(true, 'test:2')
+
+    // Durable file-send-admission uses real production JSON composite scope [accountKey, sourceKey].
+    const scopeA = JSON.stringify(['test:1', 'src-a'])
+    const scopeB = JSON.stringify(['test:2', 'src-b'])
+    rememberFileSendAdmission(scopeA, { recordUid: 'r1' }, {
+      taskRef: 'local-admission.r1', sourceRef: 's-a', recordUid: 'r1', relationUid: 'rel-1',
+      fileRefs: [], files: [], content: { sendAtMillis: 1 }, createdAtMillis: 1, state: 'uncertain',
+    })
+    rememberFileSendAdmission(scopeB, { recordUid: 'r2' }, {
+      taskRef: 'local-admission.r2', sourceRef: 's-b', recordUid: 'r2', relationUid: 'rel-2',
+      fileRefs: [], files: [], content: { sendAtMillis: 2 }, createdAtMillis: 2, state: 'uncertain',
+    })
+
+    // Durable extension sends & record reedit entries stay intact on disk across A -> B -> A.
+    const extQueue = new DetailExtensionSendQueue(window.localStorage)
+    window.localStorage.setItem('arkme.detail-extension-sends.v1', JSON.stringify([
+      {
+        accountKey: 'test:1', sourceKey: 'src-a', sourceRef: 's-a', rootRecordUid: 'root-1',
+        parent: { itemUid: 'p1', senderName: 'A', isMe: true, sendAtMillis: 1, title: '', textContent: 'p', status: 1 },
+        messageActionRef: 'act-1', recordUid: 'ext-uid-1', relationUid: 'rel-1', textContent: 'draft A', fileRefs: [],
+        extension: { recordUid: 'ext-uid-1', senderDisplayName: 'A', sendAtMillis: 1, title: '', textContent: 'draft A' },
+        state: 'sending',
+      },
+      {
+        accountKey: 'test:2', sourceKey: 'src-b', sourceRef: 's-b', rootRecordUid: 'root-2',
+        parent: { itemUid: 'p2', senderName: 'B', isMe: true, sendAtMillis: 2, title: '', textContent: 'p', status: 1 },
+        messageActionRef: 'act-2', recordUid: 'ext-uid-2', relationUid: 'rel-2', textContent: 'draft B', fileRefs: [],
+        extension: { recordUid: 'ext-uid-2', senderDisplayName: 'B', sendAtMillis: 2, title: '', textContent: 'draft B' },
+        state: 'failed', error: 'fail B',
+      },
+    ]))
+    const extRestored = new DetailExtensionSendQueue(window.localStorage)
+    extRestored.clearAccount('test:1')
+    expect(extRestored.views('test:2', 'src-b').map(t => t.recordUid)).toEqual(['ext-uid-2'])
+    expect(extRestored.views('test:1', 'src-a').map(t => [t.recordUid, t.state])).toEqual([['ext-uid-1', 'uncertain']])
+    void extQueue
+
+    const reeditQueue = new RecordReeditBackgroundQueue(window.localStorage)
+    const reeditGate = deferred<never>()
+    reeditQueue.start({
+      accountKey: 'test:1',
+      sourceKey: 'src-a',
+      view: {
+        submissionId: 'sub-1', itemUid: 'item-a', baseVersion: 1, title: 'T', textContent: 'Body A',
+        attachments: [], state: 'pending', updatedAtMillis: 1,
+      },
+      run: () => reeditGate.promise,
+      failed: () => {},
+    })
+    await Promise.resolve()
+    reeditQueue.clearAccount('test:1')
+    expect(reeditQueue.views('test:2', 'src-a')).toEqual([])
+    expect(JSON.parse(window.localStorage.getItem('arkme.record-reedit.pending.v1')!)[0].view.itemUid).toBe('item-a')
+    expect(reeditQueue.views('test:1', 'src-a').map(v => [v.itemUid, v.state])).toEqual([['item-a', 'uncertain']])
 
     clearClientAccountState('test:1', window.localStorage)
     clearRememberedVideoDurationsForAccount('test:1', window.localStorage)
-    clearFileSendAdmissionsForAccount('test:1', window.localStorage)
+    clearFileSendAdmissionsForAccount('test:1')
 
     expect(window.localStorage.getItem('unrelated-pref')).toBe('keep')
-    expect(JSON.parse(window.localStorage.getItem('arkme.detail-extension-sends.v1')!)).toHaveLength(1)
-    expect(JSON.parse(window.localStorage.getItem('arkme.detail-extension-sends.v1')!)[0].accountKey).toBe('test:2')
-    expect(JSON.parse(window.localStorage.getItem('arkme.record-reedit.pending.v1')!)[0].accountKey).toBe('test:2')
-    expect(window.localStorage.getItem('arkme.file-send-admission.v1:t1')).toBeNull()
-    expect(window.localStorage.getItem('arkme.file-send-admission.v1:t2')).not.toBeNull()
     expect(JSON.parse(window.localStorage.getItem('arkme:video-durations:v1')!)).toEqual([['test:2\0vid-2', 34]])
-    expect(readOriginIndicatorsPreference('test:1')).toBe(true)
-    expect(readOriginIndicatorsPreference('test:2')).toBe(false)
-
-    // Legacy global origin indicator key falls back cleanly and is cleared on logout.
-    window.localStorage.removeItem(`${RECORDING_ORIGIN_INDICATORS_STORAGE_KEY}:test:2`)
+    // Unconfirmed file-send-admission records stay persisted on disk for both A and B.
+    expect(window.localStorage.getItem('arkme.file-send-admission.v1:local-admission.r1')).not.toBeNull()
+    expect(window.localStorage.getItem('arkme.file-send-admission.v1:local-admission.r2')).not.toBeNull()
+    // Persistent recording-origin preference survives logout/re-login for A.
+    expect(readOriginIndicatorsPreference('test:1')).toBe(false)
+    expect(readOriginIndicatorsPreference('test:2')).toBe(true)
+    // Legacy global key still falls back cleanly when scoped key is absent.
     window.localStorage.setItem(RECORDING_ORIGIN_INDICATORS_STORAGE_KEY, '0')
     expect(readOriginIndicatorsPreference('test:3')).toBe(false)
-    clearClientAccountState('test:3', window.localStorage)
-    expect(window.localStorage.getItem(RECORDING_ORIGIN_INDICATORS_STORAGE_KEY)).toBeNull()
+    expect(readOriginIndicatorsPreference('test:2')).toBe(false)
+    // Cleanup shared module-level admissions created in this test.
+    forgetFileSendAdmissions(scopeA, new Set(['r1']))
+    forgetFileSendAdmissions(scopeB, new Set(['r2']))
 
     // Throwing storage must never throw out of clearClientAccountState.
     const throwingStorage = {
@@ -304,5 +347,49 @@ describe('W2-S1 client account reset and stale async guards', () => {
     expect(host.textContent).not.toContain('OLD_WARNING')
     const textareaAfter = host.querySelector('textarea')
     if (textareaAfter) expect(textareaAfter.value).toBe('')
+  })
+
+  it('skips 3.5s silent polls while a slow initial read (>3.5s) is still in flight so loading converges', async () => {
+    vi.useFakeTimers()
+    try {
+      const slowRead = deferred<Record<string, unknown>>()
+      const signals: AbortSignal[] = []
+      callArkmeMock.mockImplementation((op: string, _params: unknown, signal?: AbortSignal) => {
+        if (op === 'remote.session.read') {
+          if (signal) signals.push(signal)
+          return slowRead.promise
+        }
+        return Promise.resolve({})
+      })
+
+      await act(async () => {
+        root.render(<ArkmeWebRemoteSessionSurface runtimeRef="rt_1" sessionRef="s_1" accountScope="test:1" />)
+      })
+      expect(signals).toHaveLength(1)
+
+      // Advance past the 3.5s silent polling tick while the initial read is still in flight.
+      await act(async () => { await vi.advanceTimersByTimeAsync(4_000) })
+      expect(signals).toHaveLength(1)
+      expect(signals[0]!.aborted).toBe(false)
+
+      await act(async () => {
+        slowRead.resolve({
+          online: true,
+          complete: true,
+          nodes: [{
+            node_ref: 'n-slow',
+            kind: 'assistant',
+            presentation: { title: 'SLOW_READ_COMPLETED' },
+            anchor_seq: 1,
+            ordinal: 0,
+            time: 1,
+          }],
+        })
+        await Promise.resolve()
+      })
+      expect(host.textContent).toContain('SLOW_READ_COMPLETED')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -229,6 +229,7 @@ export function ArkmeWebRemoteSessionSurface({
   const accountScopeRef = useRef(accountScope)
   accountScopeRef.current = accountScope
   const loadAbortRef = useRef<AbortController | undefined>(undefined)
+  const foregroundLoadingRef = useRef(false)
   const loadOlderAbortRef = useRef<AbortController | undefined>(undefined)
   const mutationAbortRef = useRef<AbortController | undefined>(undefined)
 
@@ -252,22 +253,31 @@ export function ArkmeWebRemoteSessionSurface({
 
   const loadLatest = useCallback(async (options?: { silent?: boolean; forceHost?: boolean; resetPages?: boolean }) => {
     const silent = options?.silent === true
+    const forceHost = options?.forceHost === true
+    const resetPages = options?.resetPages === true
+    // Background 3.5s polls never abort an active foreground or slow read.
+    if (silent && !forceHost && !resetPages && loadAbortRef.current !== undefined) {
+      return
+    }
     const requestScope = accountScope
     loadAbortRef.current?.abort()
     const controller = new AbortController()
     loadAbortRef.current = controller
-    if (!silent) setLoading(true)
-    setError('')
+    const tracksLoading = !silent || foregroundLoadingRef.current
+    if (!silent || resetPages) {
+      foregroundLoadingRef.current = true
+      setLoading(true)
+    }
+    if (!silent) setError('')
     try {
       const next = await callArkme<DshAccountSessionHistory>('remote.session.read', {
         runtimeRef,
         sessionRef,
-        ...(options?.forceHost ? { source: 'host' } : {}),
+        ...(forceHost ? { source: 'host' } : {}),
       }, controller.signal)
       if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
       setHistoryOnline(next.online)
       setWarning(next.warning)
-      const resetPages = options?.resetPages === true
       if (resetPages) {
         shouldScrollBottomRef.current = true
         setNodes(next.nodes)
@@ -289,8 +299,13 @@ export function ArkmeWebRemoteSessionSurface({
       if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
       setError(caught instanceof Error ? caught.message : tr('无法读取远程会话内容'))
     } finally {
-      if (loadAbortRef.current === controller) loadAbortRef.current = undefined
-      if (!silent && !controller.signal.aborted && accountScopeRef.current === requestScope) setLoading(false)
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = undefined
+        if (tracksLoading && !controller.signal.aborted && accountScopeRef.current === requestScope) {
+          foregroundLoadingRef.current = false
+          setLoading(false)
+        }
+      }
     }
   }, [accountScope, runtimeRef, sessionRef, loadedOlderPages])
 
@@ -336,10 +351,13 @@ export function ArkmeWebRemoteSessionSurface({
     setSending(false)
     setCancelling(false)
     prevCanExecuteRef.current = undefined
+    foregroundLoadingRef.current = false
     shouldScrollBottomRef.current = true
     void loadLatest({ silent: false, resetPages: true })
     return () => {
+      foregroundLoadingRef.current = false
       loadAbortRef.current?.abort()
+      loadAbortRef.current = undefined
       loadOlderAbortRef.current?.abort()
       mutationAbortRef.current?.abort()
     }

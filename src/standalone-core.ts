@@ -745,7 +745,7 @@ function shouldTrackDesktopHttpMethod(method: string | undefined): boolean {
   return normalized !== 'GET' && normalized !== 'HEAD' && normalized !== 'OPTIONS'
 }
 
-const PROXY_HTTP_HEADER_TIMEOUT_MS = 30_000
+const PROXY_HTTP_CONNECT_TIMEOUT_MS = 10_000
 const PROXY_UPGRADE_TIMEOUT_MS = 10_000
 
 export function proxyHttpRequest(
@@ -756,7 +756,8 @@ export function proxyHttpRequest(
   onUpstreamError?: (error: NodeJS.ErrnoException) => boolean,
   extraHeaders?: Readonly<Record<string, string>>,
   onUpstreamResponse?: (upstreamRes: IncomingMessage) => void,
-  headerTimeoutMs = PROXY_HTTP_HEADER_TIMEOUT_MS,
+  headerTimeoutMs = 0,
+  connectTimeoutMs = PROXY_HTTP_CONNECT_TIMEOUT_MS,
 ): void {
   const safeReqUrl = (req.url ?? '/').replace(/^\/+/, '/')
   const targetUrl = new URL(safeReqUrl, target.origin)
@@ -792,6 +793,8 @@ export function proxyHttpRequest(
   let timedOut = false
   let activeUpstreamRes: IncomingMessage | undefined
   let headerTimer: ReturnType<typeof setTimeout> | undefined
+  let connectTimer: ReturnType<typeof setTimeout> | undefined
+  let cleanupConnectListeners = () => {}
   let cleanupClientListeners = () => {}
   const clearHeaderTimer = () => {
     if (headerTimer !== undefined) {
@@ -799,11 +802,34 @@ export function proxyHttpRequest(
       headerTimer = undefined
     }
   }
+  const clearConnectTimer = () => {
+    if (connectTimer !== undefined) {
+      clearTimeout(connectTimer)
+      connectTimer = undefined
+    }
+    cleanupConnectListeners()
+  }
   const abortClientResponse = () => {
+    clearConnectTimer()
     clearHeaderTimer()
     cleanupClientListeners()
     if (!res.writableEnded && !res.destroyed) {
       res.destroy()
+    }
+  }
+  const failWithTimeout = (message: string) => {
+    if (clientAborted || timedOut || activeUpstreamRes !== undefined) return
+    timedOut = true
+    clearConnectTimer()
+    clearHeaderTimer()
+    cleanupClientListeners()
+    if (bufferedBody === undefined) req.unpipe(upstream)
+    upstream.destroy()
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+      res.writeHead(504, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ ok: false, error: { code: 'dsh-engine-timeout', message, retryable: true } }))
+    } else {
+      abortClientResponse()
     }
   }
   const upstream = httpRequest({
@@ -814,8 +840,9 @@ export function proxyHttpRequest(
     path: `${targetUrl.pathname}${targetUrl.search}`,
     headers,
   }, upstreamRes => {
-    // Clear the header-stage timeout once response headers arrive so active SSE
-    // streams stay open for their full lifetime.
+    // Clear pre-response timers once response headers arrive so active SSE
+    // streams and long-running DSH RPCs stay open for their full lifetime.
+    clearConnectTimer()
     clearHeaderTimer()
     activeUpstreamRes = upstreamRes
     upstreamRes.on('error', () => {
@@ -836,26 +863,36 @@ export function proxyHttpRequest(
     res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders)
     upstreamRes.pipe(res)
   })
+  if (connectTimeoutMs > 0 && Number.isFinite(connectTimeoutMs)) {
+    upstream.once('socket', sock => {
+      if (!sock.connecting) return
+      const onConnected = () => { clearConnectTimer() }
+      cleanupConnectListeners = () => {
+        sock.off('connect', onConnected)
+        sock.off('close', onConnected)
+        sock.off('error', onConnected)
+      }
+      sock.once('connect', onConnected)
+      sock.once('close', onConnected)
+      sock.once('error', onConnected)
+      connectTimer = setTimeout(() => {
+        connectTimer = undefined
+        failWithTimeout('连接 DSH 引擎超时')
+      }, connectTimeoutMs)
+      connectTimer.unref?.()
+    })
+  }
   if (headerTimeoutMs > 0 && Number.isFinite(headerTimeoutMs)) {
     headerTimer = setTimeout(() => {
       headerTimer = undefined
-      if (clientAborted || activeUpstreamRes !== undefined) return
-      timedOut = true
-      cleanupClientListeners()
-      if (bufferedBody === undefined) req.unpipe(upstream)
-      upstream.destroy()
-      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-        res.writeHead(504, { 'Content-Type': 'application/json; charset=utf-8' })
-        res.end(JSON.stringify({ ok: false, error: { code: 'dsh-engine-timeout', message: 'DSH 引擎响应超时', retryable: true } }))
-      } else {
-        abortClientResponse()
-      }
+      failWithTimeout('DSH 引擎响应超时')
     }, headerTimeoutMs)
     headerTimer.unref?.()
   }
   const onClientClose = () => {
     if (res.writableFinished) return
     clientAborted = true
+    clearConnectTimer()
     clearHeaderTimer()
     cleanupClientListeners()
     if (bufferedBody === undefined) req.unpipe(upstream)
@@ -863,6 +900,7 @@ export function proxyHttpRequest(
     if (!upstream.destroyed) upstream.destroy()
   }
   const onResponseFinish = () => {
+    clearConnectTimer()
     clearHeaderTimer()
     cleanupClientListeners()
   }
@@ -875,6 +913,7 @@ export function proxyHttpRequest(
   res.once('finish', onResponseFinish)
   clientSocket?.once('close', onClientClose)
   upstream.on('error', (error: NodeJS.ErrnoException) => {
+    clearConnectTimer()
     clearHeaderTimer()
     if (clientAborted || timedOut) return
     if (!res.headersSent && !res.writableEnded && !res.destroyed) {
@@ -919,6 +958,8 @@ export function proxyUpgradeRequest(
     headers,
   })
   let settled = false
+  let tornDown = false
+  let activeUpstreamSocket: Duplex | undefined
   let upgradeTimer: ReturnType<typeof setTimeout> | undefined
   const clearUpgradeTimer = () => {
     if (upgradeTimer !== undefined) {
@@ -926,53 +967,48 @@ export function proxyUpgradeRequest(
       upgradeTimer = undefined
     }
   }
-  const onPreUpgradeClientClose = () => {
-    if (settled) return
+  const teardown = () => {
+    if (tornDown) return
+    tornDown = true
     settled = true
     clearUpgradeTimer()
+    if (activeUpstreamSocket && !activeUpstreamSocket.destroyed) activeUpstreamSocket.destroy()
     if (!upstream.destroyed) upstream.destroy()
+    if (!socket.destroyed) socket.destroy()
   }
-  socket.once('close', onPreUpgradeClientClose)
-  socket.once('error', onPreUpgradeClientClose)
+  // Keep the downstream error listener attached even after 'close' so deferred
+  // async stream errors during 504/non-101 teardown never go uncaught.
+  const onSocketError = () => { teardown() }
+  const onSocketClose = () => { teardown() }
+  socket.on('error', onSocketError)
+  socket.once('close', onSocketClose)
   if (handshakeTimeoutMs > 0 && Number.isFinite(handshakeTimeoutMs)) {
     upgradeTimer = setTimeout(() => {
       if (settled) return
       settled = true
       clearUpgradeTimer()
-      socket.off('close', onPreUpgradeClientClose)
-      socket.off('error', onPreUpgradeClientClose)
-      upstream.destroy()
+      if (!upstream.destroyed) upstream.destroy()
       if (!socket.destroyed && socket.writable) {
         socket.end('HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n', () => {
-          if (!socket.destroyed) socket.destroy()
+          teardown()
         })
       } else {
-        socket.destroy()
+        teardown()
       }
     }, handshakeTimeoutMs)
     upgradeTimer.unref?.()
   }
   upstream.on('upgrade', (upstreamRes, upstreamSocket, upstreamHead) => {
     clearUpgradeTimer()
-    socket.off('close', onPreUpgradeClientClose)
-    socket.off('error', onPreUpgradeClientClose)
     if (settled || socket.destroyed || !socket.writable) {
       upstreamSocket.destroy()
       upstream.destroy()
       return
     }
     settled = true
-    let tornDown = false
-    const teardown = () => {
-      if (tornDown) return
-      tornDown = true
-      if (!upstreamSocket.destroyed) upstreamSocket.destroy()
-      if (!socket.destroyed) socket.destroy()
-    }
+    activeUpstreamSocket = upstreamSocket
     upstreamSocket.once('error', teardown)
     upstreamSocket.once('close', teardown)
-    socket.once('error', teardown)
-    socket.once('close', teardown)
     const statusLine = `HTTP/1.1 ${String(upstreamRes.statusCode ?? 101)} ${upstreamRes.statusMessage ?? 'Switching Protocols'}\r\n`
     const headerLines = Object.entries(upstreamRes.headers)
       .flatMap(([key, value]) => value === undefined ? [] : Array.isArray(value) ? value.map(v => `${key}: ${v}`) : [`${key}: ${value}`])
@@ -985,8 +1021,6 @@ export function proxyUpgradeRequest(
   })
   upstream.on('response', upstreamRes => {
     clearUpgradeTimer()
-    socket.off('close', onPreUpgradeClientClose)
-    socket.off('error', onPreUpgradeClientClose)
     const statusCode = upstreamRes.statusCode ?? 502
     const statusMessage = upstreamRes.statusMessage || 'Bad Gateway'
     upstreamRes.on('error', () => undefined)
@@ -997,20 +1031,15 @@ export function proxyUpgradeRequest(
     settled = true
     if (!socket.destroyed && socket.writable) {
       socket.end(`HTTP/1.1 ${String(statusCode)} ${statusMessage}\r\nConnection: close\r\n\r\n`, () => {
-        if (!socket.destroyed) socket.destroy()
+        teardown()
       })
     } else {
-      socket.destroy()
+      teardown()
     }
   })
   upstream.on('error', () => {
     clearUpgradeTimer()
-    socket.off('close', onPreUpgradeClientClose)
-    socket.off('error', onPreUpgradeClientClose)
-    if (settled) return
-    settled = true
-    if (!upstream.destroyed) upstream.destroy()
-    if (!socket.destroyed) socket.destroy()
+    teardown()
   })
   upstream.end()
 }

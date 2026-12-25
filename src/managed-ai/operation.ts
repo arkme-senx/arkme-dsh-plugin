@@ -33,6 +33,14 @@ export class ManagedTurnFunding {
     return uid
   }
 
+  /** Replace an expired bearer on the same active turn after a same-session renewal. */
+  updateOperationBearer(operationUid: string, staleBearer: string, nextBearer: string): void {
+    const credentials = this.credentials.get(operationUid)
+    if (credentials === undefined || nextBearer === '') return
+    credentials.delete(staleBearer)
+    credentials.add(nextBearer)
+  }
+
   async ended(session: Session, event: SessionEvent): Promise<void> {
     if (event.type !== 'turn/end') return
     const start = readSessionEvents(session).findLast(item => item.type === 'turn/start' && item.data.turn === event.data.turn)
