@@ -3688,7 +3688,7 @@ export class ChatService {
     options: { signal?: AbortSignal } = {},
   ): Promise<ArkmeMessageReadReceiptSummaryList> {
     const session = await this.runtime.requireSession()
-    const source = await this.requirePersonalReadReceiptSource(sourceRef, session.userId)
+    const source = await this.requireReadReceiptChatSource(sourceRef, session.userId)
     const items = this.requireReadReceiptItems(rawItems)
     const data = await this.sourceChatPost<Record<string, unknown>>(source,
       '/api/v1/chats/read-receipts/summary-list',
@@ -3728,7 +3728,7 @@ export class ChatService {
         readCount,
         unreadCount,
         totalMemberCount,
-        status: unreadCount === 0 ? 'read' : readCount === 0 ? 'unread' : 'partially_read',
+        status: totalMemberCount === 0 ? 'unread' : unreadCount === 0 ? 'read' : readCount === 0 ? 'unread' : 'partially_read',
       })
     }
     if (summaries.size !== items.length) {
@@ -3748,7 +3748,7 @@ export class ChatService {
     options: { signal?: AbortSignal; basicOnly?: boolean } = {},
   ): Promise<ArkmeMessageReadReceiptDetail> {
     const session = await this.runtime.requireSession()
-    const source = await this.requirePersonalReadReceiptSource(sourceRef, session.userId)
+    const source = await this.requireReadReceiptChatSource(sourceRef, session.userId)
     if (source.kind !== 'group_chat') {
       throw new ArkmePluginError('message-read-receipt-group-required', '成员已读详情只支持群聊消息；私聊请查询消息已读状态', false, 400)
     }
@@ -3857,12 +3857,6 @@ export class ChatService {
       totalMemberCount: members.length,
       items: members,
     }
-  }
-
-  private async requirePersonalReadReceiptSource(sourceRef: string, userId: number) {
-    const source = await this.requireReadReceiptChatSource(sourceRef, userId)
-    if (source.groupDelegation) throw new ArkmePluginError('message-read-receipt-unavailable', '团队代理来源不提供个人群成员的已读状态', false, 403)
-    return source
   }
 
   private async requireReadReceiptChatSource(sourceRef: string, userId: number): Promise<ArkmeSourceRefPayload & {

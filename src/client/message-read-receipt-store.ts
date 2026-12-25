@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/team-group-read-receipts.md
 import type {
   ArkmeMessageReadReceiptDetail,
   ArkmeMessageReadReceiptSummary,
@@ -16,6 +17,8 @@ const MAX_CACHED_SUMMARIES = 2_000
 export interface ArkmeMessageReadReceiptTarget {
   sourceRef: string
   sourceKey: string
+  canonicalSourceKey?: string
+  accessKind?: 'personal_membership' | 'team_delegation'
   conversationKind: 'private_chat' | 'group_chat'
   itemUid: string
   sequence: number
@@ -34,6 +37,8 @@ export interface ArkmeMessageReadReceiptEntry {
   status: ArkmeMessageReadReceiptEntryStatus
   /** Local send feedback survives transport state changes until receipt truth arrives. */
   provisionalUnread?: true
+  /** Non-retryable failures (e.g. revoked delegation / 403) stop background polling until explicit retry or invalidation. */
+  nonRetryable?: true
   summary?: ArkmeMessageReadReceiptSummary
 }
 
@@ -82,15 +87,43 @@ function validTarget(target: ArkmeMessageReadReceiptTarget): boolean {
     && Number.isSafeInteger(target.sequence) && target.sequence > 0
 }
 
+function normalizeTarget(target: ArkmeMessageReadReceiptTarget): ArkmeMessageReadReceiptTarget {
+  const canonicalSourceKey = target.canonicalSourceKey?.trim()
+  const accessKind = target.accessKind === 'personal_membership' || target.accessKind === 'team_delegation'
+    ? target.accessKind
+    : undefined
+  return {
+    sourceRef: target.sourceRef.trim(),
+    sourceKey: target.sourceKey.trim(),
+    ...(canonicalSourceKey ? { canonicalSourceKey } : {}),
+    ...(accessKind === undefined ? {} : { accessKind }),
+    conversationKind: target.conversationKind,
+    itemUid: target.itemUid.trim(),
+    sequence: target.sequence,
+  }
+}
+
+function matchesInvalidationKey(target: ArkmeMessageReadReceiptTarget, normalizedKey: string): boolean {
+  return target.sourceKey === normalizedKey || target.canonicalSourceKey === normalizedKey
+}
+
+function isNonRetryableReadReceiptError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const candidate = error as { retryable?: unknown; body?: { retryable?: unknown } }
+  return candidate.retryable === false || candidate.body?.retryable === false
+}
+
 function needsRefresh(entry: ArkmeMessageReadReceiptEntry | undefined): boolean {
+  if (entry?.status === 'error' && entry.nonRetryable === true) return false
   return entry === undefined || entry.status === 'unknown' || entry.status === 'provisional'
     || entry.status === 'stale' || entry.status === 'error'
 }
 
 function shouldPoll(entry: ArkmeMessageReadReceiptEntry | undefined): boolean {
+  if (entry?.status === 'error' && entry.nonRetryable === true) return false
   if (entry?.status !== 'ready' || entry.summary === undefined) return true
   const summary = entry.summary
-  if (summary.totalMemberCount <= 0) return true
+  if (summary.totalMemberCount <= 0) return entry.target.accessKind !== 'team_delegation'
   return summary.status !== 'read' || summary.unreadCount > 0
 }
 
@@ -166,12 +199,7 @@ export class ArkmeMessageReadReceiptStore {
 
   register(target: ArkmeMessageReadReceiptTarget): { setVisible(visible: boolean): void; dispose(): void } {
     if (!validTarget(target)) return { setVisible: () => undefined, dispose: () => undefined }
-    const normalized = {
-      ...target,
-      sourceRef: target.sourceRef.trim(),
-      sourceKey: target.sourceKey.trim(),
-      itemUid: target.itemUid.trim(),
-    }
+    const normalized = normalizeTarget(target)
     const key = targetKey(normalized)
     const tracked = this.tracked.get(key) ?? { target: normalized, registrations: new Set<symbol>(), visibleRegistrations: new Set<symbol>() }
     const token = Symbol()
@@ -180,7 +208,13 @@ export class ArkmeMessageReadReceiptStore {
     this.tracked.set(key, tracked)
     const entry = this.entries.get(key)
     if (entry === undefined) this.entries.set(key, { target: normalized, status: 'unknown' })
-    else if (entry.target.sourceRef !== normalized.sourceRef) this.entries.set(key, { ...entry, target: normalized, status: 'stale' })
+    else if (entry.target.sourceRef !== normalized.sourceRef) {
+      const { nonRetryable: _cleared, ...rest } = entry
+      this.entries.set(key, { ...rest, target: normalized, status: 'stale' })
+    } else if (entry.target.canonicalSourceKey !== normalized.canonicalSourceKey || entry.target.accessKind !== normalized.accessKind) {
+      // Update metadata in place so an in-flight flush response fenced by entry identity is not discarded.
+      entry.target = normalized
+    }
     const setVisible = (visible: boolean) => {
       // Visibility belongs to a mounted consumer, while cached truth belongs to the message.
       if (this.tracked.get(key) !== tracked || !tracked.registrations.has(token)) return
@@ -208,13 +242,15 @@ export class ArkmeMessageReadReceiptStore {
 
   provision(target: ArkmeMessageReadReceiptTarget): void {
     if (!validTarget(target) || this.accountUserId === undefined) return
-    const key = targetKey(target)
+    const normalized = normalizeTarget(target)
+    const key = targetKey(normalized)
     const current = this.entries.get(key)
-    if (current?.provisionalUnread || (current?.summary?.totalMemberCount ?? 0) > 0) return
+    if (current?.provisionalUnread || (current?.summary?.totalMemberCount ?? 0) > 0
+      || (current?.status === 'ready' && current.summary !== undefined && current.summary.totalMemberCount === 0 && current.target.accessKind === 'team_delegation')) return
     // This presentation hint must not invalidate an in-flight authoritative read.
     // Keep its entry identity, which flush uses to fence obsolete responses.
     if (current) current.provisionalUnread = true
-    else this.entries.set(key, { target, status: 'provisional', provisionalUnread: true })
+    else this.entries.set(key, { target: normalized, status: 'provisional', provisionalUnread: true })
     this.trimCache()
     this.publish()
   }
@@ -223,7 +259,8 @@ export class ArkmeMessageReadReceiptStore {
     const key = targetKey(target)
     const current = this.entries.get(key)
     if (current === undefined) return
-    this.entries.set(key, { ...current, status: 'stale' })
+    const { nonRetryable: _cleared, ...rest } = current
+    this.entries.set(key, { ...rest, status: 'stale' })
     this.publish()
     if (this.visible.has(key)) this.scheduleFlush(0)
   }
@@ -233,17 +270,18 @@ export class ArkmeMessageReadReceiptStore {
     if (normalizedKey === '' || !Number.isSafeInteger(throughSequence) || throughSequence <= 0) return
     let changed = false
     for (const [key, entry] of this.entries) {
-      if (entry.target.sourceKey !== normalizedKey || entry.target.sequence > throughSequence) continue
+      if (!matchesInvalidationKey(entry.target, normalizedKey) || entry.target.sequence > throughSequence) continue
+      if (entry.status === 'error' && entry.nonRetryable === true) continue
       this.entries.set(key, { ...entry, status: 'stale' })
       changed = true
     }
     for (const [key, entry] of this.detailCache) {
-      if (entry.target.sourceKey === normalizedKey && entry.target.sequence <= throughSequence) {
+      if (matchesInvalidationKey(entry.target, normalizedKey) && entry.target.sequence <= throughSequence) {
         this.invalidateDetail(key)
       }
     }
     for (const [key, observer] of this.detailObservers) {
-      if (observer.target.sourceKey === normalizedKey && observer.target.sequence <= throughSequence) this.invalidateDetail(key)
+      if (matchesInvalidationKey(observer.target, normalizedKey) && observer.target.sequence <= throughSequence) this.invalidateDetail(key)
     }
     if (!changed) return
     this.publish()
@@ -258,7 +296,7 @@ export class ArkmeMessageReadReceiptStore {
     let changed = false
     for (const key of this.visible) {
       const entry = this.entries.get(key)
-      if (entry === undefined) continue
+      if (entry === undefined || (entry.status === 'error' && entry.nonRetryable === true)) continue
       this.entries.set(key, { ...entry, status: 'stale' })
       this.invalidateDetail(key)
       changed = true
@@ -348,7 +386,7 @@ export class ArkmeMessageReadReceiptStore {
         const summary: ArkmeMessageReadReceiptSummary = {
           itemUid: result.itemUid, sequence: result.sequence, readCount: result.readCount,
           unreadCount: result.unreadCount, totalMemberCount: result.totalMemberCount,
-          status: result.unreadCount === 0 ? 'read' : result.readCount === 0 ? 'unread' : 'partially_read',
+          status: result.totalMemberCount === 0 ? 'unread' : result.unreadCount === 0 ? 'read' : result.readCount === 0 ? 'unread' : 'partially_read',
         }
         this.entries.set(key, { target, status: 'ready', summary })
         this.publish()
@@ -438,6 +476,7 @@ export class ArkmeMessageReadReceiptStore {
       groups.set(groupKey, group)
     }
     let failed = false
+    let succeeded = false
     try {
       for (const group of groups.values()) {
         for (let index = 0; index < group.length; index += ARKME_MESSAGE_READ_RECEIPT_MAX_ITEMS) {
@@ -454,32 +493,40 @@ export class ArkmeMessageReadReceiptStore {
             for (const item of chunk) {
               const current = loadingEntries.get(item.key)
               if (current === undefined || this.entries.get(item.key) !== current) continue
-              const target = item.tracked.target
+              // Preserve metadata updated in place on the loading entry across dispose->register churn.
+              const target = current.target
               const summary = result.sourceRef === target.sourceRef
                 ? summaries.get(JSON.stringify([target.itemUid, target.sequence]))
                 : undefined
               this.entries.set(item.key, summary === undefined
                 ? { ...current, status: 'error' }
-                : summary.totalMemberCount > 0 ? { target, status: 'ready', summary }
+                : (summary.totalMemberCount > 0 || target.accessKind === 'team_delegation')
+                  ? { target, status: 'ready', summary }
                   : { ...current, target, status: 'stale', summary: current.summary ?? summary })
               if (summary !== undefined && item.entry.summary !== undefined
                 && (summary.readCount !== item.entry.summary.readCount || summary.totalMemberCount !== item.entry.summary.totalMemberCount)) {
                 this.invalidateDetail(item.key)
               }
               if (summary === undefined) failed = true
+              else succeeded = true
             }
           } catch (error) {
             if (generation !== this.generation || controller.signal.aborted) return
-            failed = true
+            const nonRetryable = isNonRetryableReadReceiptError(error)
+            if (!nonRetryable) failed = true
             for (const item of chunk) {
               const current = loadingEntries.get(item.key)
-              if (current !== undefined && this.entries.get(item.key) === current) this.entries.set(item.key, { ...current, status: 'error' })
+              if (current !== undefined && this.entries.get(item.key) === current) {
+                const { nonRetryable: _cleared, ...rest } = current
+                this.entries.set(item.key, { ...rest, status: 'error', ...(nonRetryable ? { nonRetryable: true as const } : {}) })
+              }
             }
           }
         }
       }
       if (generation === this.generation) {
-        this.failureCount = failed ? Math.min(this.failureCount + 1, 3) : 0
+        if (failed) this.failureCount = Math.min(this.failureCount + 1, 3)
+        else if (succeeded) this.failureCount = 0
         this.publish()
       }
     } finally {
