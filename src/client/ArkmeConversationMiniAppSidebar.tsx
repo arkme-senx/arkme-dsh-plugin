@@ -3,14 +3,12 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { ArrowsClockwise } from '@phosphor-icons/react/dist/icons/ArrowsClockwise'
 import type { DesktopMiniAppBridgeCallResult, DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
 import type { ArkmeSourceItem } from '../types.js'
-import type { RecordOwnerId } from '../record-owner-id.js'
-import { recordingBatchOffset } from '../recording-time.js'
 import { callArkme } from './api.js'
 import { ArkmeDetailShell } from './ArkmeDetailShell.js'
 import { arkmeTheme } from './arkme-theme.js'
+import { mapConversationLocateErrorCode, resolveAndLocateConversationMessage } from './conversation-miniapp-locate.js'
 import { useArkmeEffectiveTimeZone } from './display-time-zone.js'
 import { tr, useArkmeLocale } from './locale.js'
-import { arkmeUi } from './ui-controller.js'
 
 const SUPPORTED_CONVERSATION_SIDEBAR_ACTIONS = ['locate_message'] as const
 
@@ -29,14 +27,6 @@ function detectHostDarkTheme(): boolean {
 
 function asTrimmedString(v: unknown): string {
   return typeof v === 'string' ? v.trim() : ''
-}
-
-interface ResolvedConversationLocateTarget {
-  mode: 'date' | 'analysis_source'
-  messageUid: string
-  sendAtMillis: number
-  recordOwnerUserId?: RecordOwnerId
-  systemRef?: string
 }
 
 export interface ArkmeConversationMiniAppSidebarProps {
@@ -237,90 +227,16 @@ export function ArkmeConversationMiniAppSidebar({
     dismiss: boolean,
   ): Promise<{ status: string }> => {
     const signal = lifecycleAbortRef.current?.signal
-    const isStillCurrent = () => !signal?.aborted && sessionRef.current?.sessionId === sessionId
-    if (!isStillCurrent()) return { status: 'cancelled' }
-
-    const mode = asTrimmedString(payload.mode)
-    const activeTz = timezoneRef.current
-    let resolved: ResolvedConversationLocateTarget
-
-    if (mode === 'date' || (!mode && asTrimmedString(payload.date) !== '')) {
-      const date = asTrimmedString(payload.date)
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-        throw new Error(tr('无效的定位日期'))
-      }
-      const rawOffset = typeof payload.tz_offset_millis === 'number' && Number.isSafeInteger(payload.tz_offset_millis)
-        ? payload.tz_offset_millis
-        : recordingBatchOffset(Date.now(), activeTz)
-      resolved = await callArkme<ResolvedConversationLocateTarget>(
-        'miniapps.desktop.resolve-conversation-locate',
-        {
-          sessionId,
-          mode: 'date',
-          date,
-          timezone: activeTz,
-          timezoneOffsetMillis: rawOffset,
-        },
-        signal,
-      )
-    } else if (mode === 'analysis_source') {
-      const scope = asTrimmedString(payload.scope)
-      const resultId = asTrimmedString(payload.result_id)
-      const messageSourceRef = asTrimmedString(payload.source_ref)
-      const tz = asTrimmedString(payload.time_zone) || activeTz
-      const sender = asTrimmedString(payload.sender) || 'all'
-      const fromDate = typeof payload.from_date === 'string' && payload.from_date.trim() !== '' ? payload.from_date.trim() : null
-      const toDate = typeof payload.to_date === 'string' && payload.to_date.trim() !== '' ? payload.to_date.trim() : null
-      const hour = typeof payload.hour === 'number' && Number.isInteger(payload.hour) ? payload.hour : undefined
-      const weekday = typeof payload.weekday === 'number' && Number.isInteger(payload.weekday) ? payload.weekday : null
-      resolved = await callArkme<ResolvedConversationLocateTarget>(
-        'miniapps.desktop.resolve-conversation-locate',
-        {
-          sessionId,
-          mode: 'analysis_source',
-          scope,
-          resultId,
-          messageSourceRef,
-          timezone: tz,
-          fromDate,
-          toDate,
-          sender,
-          ...(hour === undefined ? {} : { hour }),
-          weekday,
-        },
-        signal,
-      )
-    } else {
-      return { status: 'unsupported' }
-    }
-
-    if (!isStillCurrent()) return { status: 'cancelled' }
-
-    const currentSource = sourceRefLatest.current
-    if (resolved.systemRef) {
-      arkmeUi.showConversationTarget(
-        currentSource,
-        resolved.messageUid,
-        resolved.sendAtMillis,
-        undefined,
-        undefined,
-        false,
-        false,
-        undefined,
-        resolved.systemRef,
-      )
-    } else {
-      arkmeUi.showConversationTarget(
-        currentSource,
-        resolved.messageUid,
-        resolved.sendAtMillis,
-        resolved.recordOwnerUserId,
-      )
-    }
-    if (dismiss) {
-      onCloseRef.current()
-    }
-    return { status: 'executed' }
+    return await resolveAndLocateConversationMessage({
+      sessionId,
+      payload,
+      dismiss,
+      timezone: timezoneRef.current,
+      getCurrentSource: () => sourceRefLatest.current,
+      isStillCurrent: () => !signal?.aborted && sessionRef.current?.sessionId === sessionId,
+      signal,
+      onDismiss: () => onCloseRef.current(),
+    })
   }, [])
 
   useEffect(() => {
@@ -372,24 +288,7 @@ export function ArkmeConversationMiniAppSidebar({
                 result: { ok: true, data: res, error: null, meta: {} },
               })
             }).catch(err => {
-              const rawCode = typeof (err as { code?: unknown })?.code === 'string'
-                ? String((err as { code: string }).code).trim().toLowerCase()
-                : ''
-              const status = typeof (err as { status?: unknown })?.status === 'number'
-                ? (err as { status: number }).status
-                : undefined
-              let errorCode = 'locate_failed'
-              if ((err instanceof Error && err.name === 'AbortError') || rawCode.includes('abort') || rawCode.includes('cancel')) {
-                errorCode = 'cancelled'
-              } else if (status === 403 || rawCode.includes('session-required') || rawCode.includes('permission') || rawCode.includes('denied')) {
-                errorCode = 'permission_denied'
-              } else if (status === 400 || rawCode.includes('invalid')) {
-                errorCode = 'invalid_request'
-              } else if (status === 404 || rawCode.includes('not-found') || rawCode.includes('not_found') || rawCode.includes('empty')) {
-                errorCode = 'not_found'
-              } else if (status === 503 || status === 502 || rawCode.includes('unavailable')) {
-                errorCode = 'upstream_unavailable'
-              }
+              const errorCode = mapConversationLocateErrorCode(err)
               postReply(sid, {
                 v: 1, type: 'response', id: reqId, source: 'host', target: 'web', method,
                 result: {

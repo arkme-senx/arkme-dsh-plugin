@@ -297,6 +297,7 @@ const CLOUD_FALLBACK_READ_OPERATIONS = new Set([
   'extensions.my-list',
   'miniapps.team.list',
   'miniapps.recent.list',
+  'miniapps.conversation.resolve',
   'extensions.mine.list',
   'extensions.share.detail',
   'extensions.share.resolve',
@@ -326,6 +327,7 @@ function canFallbackOperationToCloud(operation: unknown, error: NodeJS.ErrnoExce
   // For mutating remote.session.command or local antigravity-remote bridge operations, only fall back if TCP connection never reached DSH.
   if (
     operation === 'remote.session.command'
+    || operation === 'miniapps.conversation.hide'
     || operation.startsWith('external-ai.antigravity-remote.')
   ) {
     return typeof error.code === 'string' && PRE_DELIVERY_CONNECT_ERROR_CODES.has(error.code)
@@ -2464,7 +2466,11 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
               }
               if (dshTarget === undefined) {
                 if (typeof parsedOp === 'string' && (
-                  (parsedOp.startsWith('miniapps.') && !parsedOp.startsWith('miniapps.desktop.'))
+                  (
+                    parsedOp.startsWith('miniapps.')
+                    && !parsedOp.startsWith('miniapps.desktop.')
+                    && !parsedOp.startsWith('miniapps.conversation.')
+                  )
                   || parsedOp.startsWith('records.import-manifest.')
                 )) {
                   res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({

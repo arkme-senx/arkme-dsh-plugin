@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, create, type ReactTestRenderer } from 'react-test-renderer'
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({ call: vi.fn() }))
 vi.mock('../src/client/api.js', () => ({ callArkme: mocks.call }))
@@ -204,7 +204,10 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     expect(runningText).toContain('升级进行中，请勿拔出 USB 数据线或断开电源')
     expect(runningText).toContain('暂未升级')
     expect(runningText).toContain('待重新核对')
-    expect(findButton('正在升级…').props.disabled).toBe(true)
+    // Progress is expressed once by the stepper/progress bar; no dead "正在升级…" button competes with it.
+    expect(findButton('正在升级…')).toBeUndefined()
+    expect(runningText).toContain('正在升级至最新正式版')
+    expect(runningText).toContain('升级中，请勿拔线')
 
     // Case up_to_date with allPendantsUpToDate=false MUST NOT claim "当前已是最新正式版固件" / "均无需更新"!
     await act(async () => renderer?.unmount())
@@ -262,7 +265,8 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     const mpText = JSON.stringify(renderer!.toJSON())
     expect(mpText).toContain('请通过即我手机 App 更新充电盒')
     expect(mpText).not.toContain('再使用电脑端 USB 升级')
-    expect(findButton('一键升级至最新固件').props.disabled).toBe(true)
+    // Not upgradeable over USB: no dead primary button, the copy carries the next step instead.
+    expect(findButton('一键升级至最新固件')).toBeUndefined()
 
     // Post-commit outcome unknown MUST keep do-not-unplug banner AND disable direct retry button!
     await act(async () => renderer?.unmount())
@@ -433,7 +437,217 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     expect(uiText).not.toContain('供电状态正常')
     expect(uiText).not.toContain('较早固件未上报存储卡详情')
     expect(uiText).not.toContain('后台空闲')
-    expect(findButton('一键升级至最新固件').props.disabled).toBe(true)
+    // Restricted state collapses into one explanation: no telemetry strip, firmware CTA or bay placeholders.
+    expect(findButton('一键升级至最新固件')).toBeUndefined()
+    expect(uiText).not.toContain('电量与供电')
+    expect(uiText).not.toContain('槽位')
+    expect(findButton('刷新状态').props.disabled).toBe(false)
+    expect(findButton('导出诊断').props.disabled).toBe(false)
+  })
+
+  it('maps pendants onto physical bays without claiming unproven bay numbers and keeps unknown telemetry quiet and honest', async () => {
+    const textOf = (node: ReactTestInstance | string): string =>
+      typeof node === 'string' ? node : node.children.map(child => textOf(child)).join('')
+    const bayTexts = () =>
+      renderer!.root
+        .findAll(node => node.type === 'li' && String(node.props.className ?? '').startsWith('arkme-case-bay '))
+        .map(node => textOf(node))
+    const pendant = (shortId: string, bay: number | null) => ({
+      pendantRef: `ref_${shortId}_opaque`,
+      shortId,
+      usbLive: true,
+      bay,
+      firmwareVersion: '2.3.1',
+      displayVersion: '2.3.1',
+      recoveryMode: false,
+      readState: 'ok',
+      readReason: null,
+      plan: { action: 'up_to_date' as const, available: true, targetVersion: null, targetDisplayVersion: null, reasonCode: null },
+    })
+
+    mocks.call.mockResolvedValue(
+      caseSnapshot({
+        power: { externalPower: null, batteryPct: null, batteryMv: null, charging: null, rail: null },
+        dockedPendants: [pendant('B222', 2)],
+      }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    const known = bayTexts()
+    expect(known).toHaveLength(2)
+    expect(known[0]).toContain('槽位 1')
+    expect(known[0]).toContain('未放入吊坠')
+    expect(known[1]).toContain('槽位 2')
+    expect(known[1]).toContain('B222')
+    const uiText = JSON.stringify(renderer!.toJSON())
+    expect(uiText).toContain('当前固件未提供电量信息')
+    expect(uiText).not.toContain('供电状态正常')
+
+    // Bay positions unknown (hub boards): pendants fill slots in order and no slot claims a bay number.
+    await act(async () => renderer?.unmount())
+    mocks.call.mockResolvedValue(caseSnapshot({ dockedPendants: [pendant('N0BA', null)] }))
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    const unknown = bayTexts()
+    expect(unknown).toHaveLength(2)
+    expect(unknown[0]).toContain('N0BA')
+    expect(unknown[1]).toContain('空槽位')
+    expect(unknown.join('|')).not.toMatch(/槽位 \d/)
+  })
+
+  it('never fabricates empty bays or live activity for identity-only, rail-off and offline cached cases', async () => {
+    // Production-locked identity snapshot: storage/network/bays are unobserved, the only action is the mobile app.
+    mocks.call.mockResolvedValue(
+      caseSnapshot({
+        power: { externalPower: true, batteryPct: null, batteryMv: null, charging: null, rail: null },
+        wifi: { connected: null, configured: null, ssid: null },
+        sd: { mounted: null, state: null, health: null, totalBytes: null, freeBytes: null },
+        dockedPendants: [],
+        firmwarePlan: {
+          checkedAtMillis: 1_700_000_000_000,
+          environment: 'production',
+          caseAction: 'require_mobile_ota_first',
+          caseAvailable: false,
+          caseCurrentDisplayVersion: '1.3.0',
+          caseTargetVersion: null,
+          caseTargetDisplayVersion: null,
+          caseReleaseId: null,
+          caseReleaseNotes: null,
+          caseReasonCode: 'mp_mobile_ota_required',
+          hasUpgradeablePendant: false,
+          hasRecoveryPendant: false,
+          allPendantsUpToDate: false,
+          errorMessage: null,
+        },
+      }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    const mpText = JSON.stringify(renderer!.toJSON())
+    expect(mpText).toContain('请通过即我手机 App 更新充电盒')
+    expect(mpText).toContain('电脑端仅可读取设备身份')
+    expect(mpText).not.toContain('未放入吊坠')
+    expect(mpText).not.toContain('较早固件未上报存储卡详情')
+    expect(mpText).not.toContain('后台空闲')
+
+    // Pendant rail off (including Mux boards where usb_snapshot_valid=false sets usbScanPending=true):
+    // bays are "unpowered", never "empty" or "scanning", and up-to-date case does not misreport ineligible pendants.
+    await act(async () => renderer?.unmount())
+    mocks.call.mockResolvedValue(
+      caseSnapshot({
+        power: { externalPower: false, batteryPct: 4, batteryMv: 3300, charging: false, rail: 'off' },
+        usbScanPending: true,
+        dockedPendants: [],
+        firmwarePlan: {
+          checkedAtMillis: 1_700_000_000_000,
+          environment: 'production',
+          caseAction: 'up_to_date',
+          caseAvailable: false,
+          caseCurrentDisplayVersion: '1.4.2',
+          caseTargetVersion: null,
+          caseTargetDisplayVersion: null,
+          caseReleaseId: null,
+          caseReleaseNotes: null,
+          caseReasonCode: null,
+          hasUpgradeablePendant: false,
+          hasRecoveryPendant: false,
+          allPendantsUpToDate: false,
+          errorMessage: null,
+        },
+      }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    const railText = JSON.stringify(renderer!.toJSON())
+    expect(railText).toContain('槽位未供电')
+    expect(railText).toContain('暂时无法检测在仓吊坠')
+    expect(railText).toContain('充电盒已是最新，槽位未供电暂未核对吊坠')
+    expect(railText).not.toContain('未放入吊坠')
+    expect(railText).not.toContain('当前未检测到在仓吊坠')
+    expect(railText).not.toContain('扫描中')
+    expect(railText).not.toContain('部分在仓吊坠暂不可升级或待核对')
+
+    // Offline cached snapshot: no replayed live activity and no unclickable upgrade button; reconnect is primary.
+    await act(async () => renderer?.unmount())
+    mocks.call.mockResolvedValue(
+      caseSnapshot({ connected: false, syncRunning: true, uploadRunning: true, otaState: 'pending_verify', ownershipWiping: true }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    const offlineText = JSON.stringify(renderer!.toJSON())
+    expect(offlineText).toContain('上次连接时的数据')
+    expect(offlineText).toContain('重新连接 USB 后即可一键升级')
+    expect(offlineText).not.toContain('充电中')
+    expect(offlineText).not.toContain('正在同步吊坠')
+    expect(offlineText).not.toContain('请保持供电与 USB 连接约 30 秒')
+    expect(offlineText).not.toContain('充电盒正在执行解绑清理')
+    expect(findButton('一键升级至最新固件')).toBeUndefined()
+    expect(String(findButton('重新连接').props.className)).toContain('arkme-rec-primary')
+    expect(findButton('重新连接').props['data-arkme-hover']).toBe('none')
+
+    // Offline early firmware that only reported external power: no replayed supply state, no "电池电量" label.
+    await act(async () => renderer?.unmount())
+    mocks.call.mockResolvedValue(
+      caseSnapshot({ connected: false, power: { externalPower: true, batteryPct: null, batteryMv: null, charging: null, rail: 'host' } }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    const offlinePowerText = JSON.stringify(renderer!.toJSON())
+    expect(offlinePowerText).not.toContain('外接供电')
+    expect(offlinePowerText).not.toContain('电池电量')
+    expect(offlinePowerText).toContain('当前固件未提供电量信息')
+  })
+
+  it('does not replay a persisted completion receipt once the current snapshot has new work again', async () => {
+    const completedJob = {
+      state: 'completed' as const,
+      stage: 'done' as const,
+      doNotUnplug: false,
+      progressPct: 100,
+      currentStepLabel: '已升级至最新正式版',
+      detail: '充电盒与在仓吊坠均已升级至最新官方正式版并核验通过。',
+      targetCaseDisplayVersion: '1.4.2',
+      caseDone: true,
+      pendantResults: [],
+      startedAtMillis: 1_700_000_000_000,
+      updatedAtMillis: 1_700_000_005_000,
+      errorCode: null,
+    }
+    mocks.call.mockResolvedValue(
+      caseSnapshot({
+        upgradeJob: completedJob,
+        firmwarePlan: {
+          checkedAtMillis: 1_700_000_000_000,
+          environment: 'production',
+          caseAction: 'up_to_date',
+          caseAvailable: false,
+          caseCurrentDisplayVersion: '1.4.2',
+          caseTargetVersion: null,
+          caseTargetDisplayVersion: null,
+          caseReleaseId: null,
+          caseReleaseNotes: null,
+          caseReasonCode: null,
+          hasUpgradeablePendant: true,
+          hasRecoveryPendant: false,
+          allPendantsUpToDate: false,
+          errorMessage: null,
+        },
+      }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    const text = JSON.stringify(renderer!.toJSON())
+    expect(text).toContain('在仓吊坠有可用新固件')
+    expect(text).not.toContain('已升级至最新正式版')
+    expect(text).not.toContain('progressbar')
+    expect(findButton('一键升级在仓吊坠').props['data-arkme-hover']).toBe('none')
   })
 
   it('renders honest scanning state for usbScanPending (live empty, partial 1/2, offline cached) and shows real status for parked Mux pendants (usbLive=false)', async () => {
@@ -547,5 +761,125 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     expect(offlineText).toContain('充电盒已是最新，上次在仓扫描未完成')
     expect(offlineText).toContain('上次连接时在仓吊坠扫描尚未完成')
     expect(offlineText).not.toContain('正在扫描在仓吊坠')
+  })
+
+  it('places firmware & diagnostics in bottom maintenance by default with a hero jump cue, and promotes active/failed/blocked jobs above status', async () => {
+    const sectionOrder = () =>
+      renderer!.root
+        .findAll(node => node.type === 'section' && typeof node.props['aria-label'] === 'string' && node.props['aria-label'] !== '本地设备')
+        .map(node => String(node.props['aria-label']))
+
+    // 1. Update available (idle): status -> docked pendants -> maintenance at bottom, plus hero jump cue.
+    mocks.call.mockResolvedValue(caseSnapshot())
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    expect(sectionOrder()).toEqual(['设备状态', '在仓吊坠', '设备维护'])
+    const jump = findButton('跳转到固件更新')
+    expect(jump).toBeDefined()
+    expect(jump.props['data-arkme-hover']).toBe('none')
+    expect(JSON.stringify(renderer!.toJSON())).toContain('可更新 1.4.2')
+
+    // 2. Running job: firmware section promotes above status, hero jump cue hides, diagnostics stays in maintenance.
+    await act(async () => renderer?.unmount())
+    mocks.call.mockResolvedValue(
+      caseSnapshot({
+        upgradeJob: {
+          state: 'running',
+          stage: 'flashing_case',
+          doNotUnplug: true,
+          progressPct: 38,
+          currentStepLabel: '正在写入充电盒固件',
+          detail: '已写入 1.0 MB / 2.6 MB',
+          targetCaseDisplayVersion: '1.4.2',
+          caseDone: false,
+          pendantResults: [],
+          startedAtMillis: 1_700_000_000_000,
+          updatedAtMillis: 1_700_000_005_000,
+          errorCode: null,
+        },
+      }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    expect(sectionOrder()).toEqual(['固件更新', '设备状态', '在仓吊坠', '设备维护'])
+    expect(findButton('跳转到固件更新')).toBeUndefined()
+    expect(findButton('导出诊断').props.disabled).toBe(false)
+
+    // 3. Failed job: stays promoted above status so error detail and retry CTA remain in first viewport.
+    await act(async () => renderer?.unmount())
+    mocks.call.mockResolvedValue(
+      caseSnapshot({
+        upgradeJob: {
+          state: 'failed',
+          stage: 'error',
+          doNotUnplug: false,
+          progressPct: 20,
+          currentStepLabel: '充电盒固件写入失败',
+          detail: '供电不足，请接通稳定 USB 电源后重试。',
+          targetCaseDisplayVersion: '1.4.2',
+          caseDone: false,
+          pendantResults: [],
+          startedAtMillis: 1_700_000_000_000,
+          updatedAtMillis: 1_700_000_005_000,
+          errorCode: 'E8007',
+        },
+      }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    expect(sectionOrder()).toEqual(['固件更新', '设备状态', '在仓吊坠', '设备维护'])
+    expect(findButton('一键升级至最新固件').props.disabled).toBe(false)
+    expect(findButton('跳转到固件更新')).toBeUndefined()
+
+    // 4. Persisted historical failed job once the case is now fullyUpToDate: cleared from UI & returns to bottom maintenance.
+    await act(async () => renderer?.unmount())
+    mocks.call.mockResolvedValue(
+      caseSnapshot({
+        displayVersion: '1.4.2',
+        firmwareVersion: '1.4.2',
+        dockedPendants: [],
+        firmwarePlan: {
+          checkedAtMillis: 1_700_000_000_000,
+          environment: 'production',
+          caseAction: 'up_to_date',
+          caseAvailable: false,
+          caseCurrentDisplayVersion: '1.4.2',
+          caseTargetVersion: null,
+          caseTargetDisplayVersion: null,
+          caseReleaseId: null,
+          caseReleaseNotes: null,
+          caseReasonCode: null,
+          hasUpgradeablePendant: false,
+          hasRecoveryPendant: false,
+          allPendantsUpToDate: true,
+          errorMessage: null,
+        },
+        upgradeJob: {
+          state: 'failed',
+          stage: 'error',
+          doNotUnplug: false,
+          progressPct: 20,
+          currentStepLabel: '充电盒固件写入失败',
+          detail: '供电不足，请接通稳定 USB 电源后重试。',
+          targetCaseDisplayVersion: '1.4.2',
+          caseDone: false,
+          pendantResults: [],
+          startedAtMillis: 1_700_000_000_000,
+          updatedAtMillis: 1_700_000_005_000,
+          errorCode: 'E8007',
+        },
+      }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    expect(sectionOrder()).toEqual(['设备状态', '在仓吊坠', '设备维护'])
+    const resolvedText = JSON.stringify(renderer!.toJSON())
+    expect(resolvedText).toContain('当前已是最新正式版固件')
+    expect(resolvedText).not.toContain('充电盒固件写入失败')
+    expect(resolvedText).not.toContain('progressbar')
   })
 })

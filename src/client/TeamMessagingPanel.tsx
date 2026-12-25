@@ -1503,7 +1503,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       style={{...composerLayout.composer, flexDirection: 'column', ...(selection.ids ? { visibility: 'hidden', pointerEvents: 'none' } : {})}}
       aria-hidden={selection.ids ? true : undefined} {...(selection.ids ? { inert: '' } : {})} data-team-composer={editing ? 'reedit' : 'message'}>
       <ArkmeComposerInfoRow destination={current.side === 'team' ? `${current.visitor?.nickname ?? tr('用户')}（${current.channel.name}）` : current.channel.name} focused={composerFocused}
-        shortcuts={!editing ? <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+        shortcuts={!editing ? <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 auto', minWidth: 0 }}>
           <ArkmeConversationArrangements teamConversation={current} accountScope={accountKey} active refreshRevision={current.revision} />
           {!isReadOnlyChannel && !current.blocked && <ArkmeConversationMiniAppStrip
             accountKey={accountKey}

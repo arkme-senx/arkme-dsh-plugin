@@ -128,4 +128,96 @@ describe('desktop call host bridge', () => {
       requestId: 'media-1', microphoneGranted: true, cameraGranted: false, granted: true,
     })
   })
+
+  it('accepts media_tainted events from the active call frame', () => {
+    const { event, expectedSource } = bridgeEvent({
+      type: 'media_tainted',
+      reason: 'camera_open_timeout',
+      message: 'openCamera timeout after 4000ms',
+    })
+    expect(parseDesktopCallBridgeEvent(event, {
+      expectedSource: expectedSource as Window,
+      expectedOrigin: 'http://127.0.0.1:3210',
+      callRequestId: 'request-1',
+    })).toMatchObject({
+      type: 'media_tainted',
+      reason: 'camera_open_timeout',
+      message: 'openCamera timeout after 4000ms',
+    })
+  })
+
+  it('uses native macOS media permission IPC when supported without redundant getUserMedia calls', async () => {
+    const getUserMedia = vi.fn()
+    const requestMediaPermissions = vi.fn().mockResolvedValue({
+      supported: true,
+      platform: 'darwin',
+      cameraStatus: 'denied',
+      microphoneStatus: 'granted',
+      cameraGranted: false,
+      microphoneGranted: true,
+    })
+
+    const result = await requestDesktopCallMediaPermissions(
+      { requestId: 'media-native-1', camera: true, microphone: true },
+      { getUserMedia },
+      { nativeBridge: { requestMediaPermissions }, isMacOS: true },
+    )
+
+    expect(requestMediaPermissions).toHaveBeenCalledWith({ camera: true, microphone: true })
+    expect(getUserMedia).not.toHaveBeenCalled()
+    expect(result).toMatchObject({
+      requestId: 'media-native-1',
+      microphoneGranted: true,
+      cameraGranted: false,
+      cameraStatus: 'denied',
+      microphoneStatus: 'granted',
+      granted: true,
+    })
+    expect(result.message).toContain('已关闭本地画面继续通话')
+  })
+
+  it('skips camera getUserMedia on legacy macOS Electron clients while preserving video call audio permission', async () => {
+    const micTrack = { stop: vi.fn() }
+    const getUserMedia = vi.fn().mockResolvedValueOnce({ getTracks: () => [micTrack] })
+
+    const result = await requestDesktopCallMediaPermissions(
+      { requestId: 'media-legacy-mac', camera: true, microphone: true },
+      { getUserMedia },
+      { nativeBridge: {}, isMacOS: true },
+    )
+
+    expect(getUserMedia).toHaveBeenCalledTimes(1)
+    expect(getUserMedia).toHaveBeenCalledWith({ audio: true, video: false })
+    expect(micTrack.stop).toHaveBeenCalledOnce()
+    expect(result).toMatchObject({
+      requestId: 'media-legacy-mac',
+      microphoneGranted: true,
+      cameraGranted: false,
+      cameraStatus: 'unsupported-client',
+      granted: true,
+      message: '当前桌面端版本需更新才能开启摄像头，已关闭本地画面继续通话',
+    })
+  })
+
+  it('keeps standard camera probing on Windows clients and macOS web browsers without native permission IPC', async () => {
+    for (const env of [
+      { nativeBridge: {}, isMacOS: false },
+      { nativeBridge: null, isMacOS: true },
+    ]) {
+      const tracks = [{ stop: vi.fn() }, { stop: vi.fn() }]
+      const getUserMedia = vi.fn()
+        .mockResolvedValueOnce({ getTracks: () => [tracks[0]] })
+        .mockResolvedValueOnce({ getTracks: () => [tracks[1]] })
+
+      const result = await requestDesktopCallMediaPermissions(
+        { requestId: 'media-std', camera: true, microphone: true },
+        { getUserMedia },
+        env,
+      )
+
+      expect(getUserMedia).toHaveBeenNthCalledWith(1, { audio: true, video: false })
+      expect(getUserMedia).toHaveBeenNthCalledWith(2, { audio: false, video: true })
+      expect(result).toMatchObject({ microphoneGranted: true, cameraGranted: true, granted: true })
+    }
+  })
 })

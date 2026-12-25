@@ -35,6 +35,7 @@ import {
   subscribeMiniAppHostEvents,
 } from './miniapp-window.js'
 import { handleMiniAppInstalledOrGranted } from './common-groups-miniapp-config.js'
+import { mapConversationLocateErrorCode } from './conversation-miniapp-locate.js'
 import { isOfficialStatisticsMiniAppId } from './statistics-miniapp-config.js'
 import type {
   ArkmeMiniAppNotificationRule,
@@ -234,6 +235,17 @@ export function buildLivePlayerAuditSummary(params: {
         message: `检测到顶部疑似自绘重复标题栏「${snapshot.duplicateNavbar.text ?? session.name}」，建议交由宿主顶栏管理`,
       }, 'snap:dup_nav')
     }
+    if (snapshot.duplicateBackBar?.detected && session.display?.immersive !== true) {
+      push({
+        severity: 'warning',
+        domain: 'ux_baseline',
+        code: 'runtime_duplicate_backbar',
+        source: 'runtime',
+        ...(snapshot.duplicateBackBar.selector ? { selector: snapshot.duplicateBackBar.selector } : {}),
+        message: `检测到${snapshot.duplicateBackBar.source === 'hidden_view' ? '二级视图' : '内容区顶部'}疑似自绘重复返回栏「${snapshot.duplicateBackBar.text ?? '返回'}」，与宿主左上角返回键重复并浪费首行高度`,
+        suggestion: '移除页内返回行并改由宿主 mp.ui.setBackButton + mp.ui.setTitle + nav.back 托管（用户明确要求时可加 data-arkme-allow-inline-back 豁免）',
+      }, 'snap:dup_backbar')
+    }
   }
 
   for (const cap of session.platformCapabilities ?? []) {
@@ -308,6 +320,13 @@ export interface ArkmeMiniAppPlayerModalProps {
   onTitleChange?: (title: string) => void
   onPopOutToWindow?: () => void
   onOpenConversationSource?: (source: import('../types.js').ArkmeSourceItem, dismiss: boolean) => void
+  conversationReadingDate?: string | undefined
+  onLocateConversationMessage?: (
+    sessionId: string,
+    payload: Record<string, unknown>,
+    dismiss: boolean,
+    signal?: AbortSignal,
+  ) => Promise<{ status: string }>
   onSizeModeChange?: (
     geometry: Pick<MiniAppPlayerShellGeometry, 'resolvedMode' | 'fallbackViewportWidth' | 'fallbackViewportHeight'>,
     devPreviewOpen: boolean,
@@ -883,6 +902,8 @@ export function ArkmeMiniAppPlayerModal({
   onTitleChange,
   onPopOutToWindow,
   onOpenConversationSource,
+  conversationReadingDate,
+  onLocateConversationMessage,
   onSizeModeChange,
   onVisitStarted,
   onPrefillArko,
@@ -905,6 +926,7 @@ export function ArkmeMiniAppPlayerModal({
   const [title, setTitle] = useState(session.name)
   const [companionStateSnapshot, setCompanionStateSnapshot] = useState<Record<string, string>>({})
   const [backVisible, setBackVisible] = useState(false)
+  const backVisibleRef = useRef(false)
   const [pullRefreshing, setPullRefreshing] = useState(false)
   const [nativeModalBusy, setNativeModalBusy] = useState(false)
   const nativeModalBusyRef = useRef(false)
@@ -913,6 +935,8 @@ export function ArkmeMiniAppPlayerModal({
   const [diagOpen, setDiagOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<'audit' | 'diag'>('audit')
   const [devPreviewOpen, setDevPreviewOpen] = useState<boolean>(() => resolveInitialDevPreviewOpen(session.sourceKind))
+  const devPreviewOpenRef = useRef<boolean>(devPreviewOpen)
+  devPreviewOpenRef.current = devPreviewOpen
   const [sizeMode, setSizeMode] = useState<MiniAppPlayerSizeMode>(() =>
     readPersistedMiniAppSizeMode(session, resolvedAccountKey),
   )
@@ -927,7 +951,7 @@ export function ArkmeMiniAppPlayerModal({
   const readHostThemeMode = (displayTheme?: string): 'light' | 'dark' => {
     if (displayTheme === 'dark') return 'dark'
     if (displayTheme === 'light') return 'light'
-    if (typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme')) {
+    if (typeof document !== 'undefined' && typeof document.body?.hasAttribute === 'function' && document.body.hasAttribute('data-ds-dark-theme')) {
       return 'dark'
     }
     return 'light'
@@ -956,7 +980,18 @@ export function ArkmeMiniAppPlayerModal({
   const [runtimeAuditEvents, setRuntimeAuditEvents] = useState<PlayerRuntimeAuditEvent[]>([])
   const auditReqSeqRef = useRef(0)
   const auditTimerRef = useRef<number | undefined>(undefined)
+  const whiteScreenTimerRef = useRef<number | undefined>(undefined)
   const whiteScreenPendingRef = useRef(false)
+  const whiteScreenDeadlineRef = useRef(0)
+  const resetWhiteScreenConfirmation = useCallback(() => {
+    whiteScreenPendingRef.current = false
+    whiteScreenDeadlineRef.current = 0
+    if (whiteScreenTimerRef.current !== undefined) {
+      window.clearTimeout(whiteScreenTimerRef.current)
+      whiteScreenTimerRef.current = undefined
+    }
+    setWhiteScreenConfirmed(false)
+  }, [])
   const auditEventSeqRef = useRef(0)
   const [diagEntries, setDiagEntries] = useState<MiniAppDiagEntry[]>([])
   const [copiedNotice, setCopiedNotice] = useState(false)
@@ -1012,6 +1047,11 @@ export function ArkmeMiniAppPlayerModal({
   const taskMountNonceRef = useRef<number>(0)
   const pendingTaskMountReplyRef = useRef<Map<number, { reply: Record<string, unknown>; envelopeId: string; method: string; callSessionId: string; startedAt: number }>>(new Map())
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const conversationReadingDateRef = useRef<string | undefined>(conversationReadingDate)
+  conversationReadingDateRef.current = conversationReadingDate
+  const lastPushedReadingDateRef = useRef<string | undefined>(undefined)
+  const onLocateConversationMessageRef = useRef(onLocateConversationMessage)
+  onLocateConversationMessageRef.current = onLocateConversationMessage
   const toastTimerRef = useRef<number | undefined>(undefined)
   const copiedTimerRef = useRef<number | undefined>(undefined)
   const diagSeqRef = useRef(0)
@@ -1052,13 +1092,13 @@ export function ArkmeMiniAppPlayerModal({
     activeSessionIdRef.current = session.sessionId
     setActiveSession(session)
     setTitle(session.name)
+    backVisibleRef.current = false
     setBackVisible(false)
     if (switchedSession) {
       setCompanionStateSnapshot({})
       setDiagEntries([])
       setLiveAuditSnapshot(undefined)
-      setWhiteScreenConfirmed(false)
-      whiteScreenPendingRef.current = false
+      resetWhiteScreenConfirmation()
       setRuntimeAuditEvents([])
       setHighlightOverflow(false)
       manualPreviewThemeRef.current = null
@@ -1166,7 +1206,7 @@ export function ArkmeMiniAppPlayerModal({
     }
   }, [activeSession.sessionId, reloadSeq])
 
-  useEffect(() => { setBackVisible(false); setPullRefreshing(false); setNativeModalBusy(false); nativeModalBusyRef.current = false }, [activeSession.sessionId, reloadSeq])
+  useEffect(() => { backVisibleRef.current = false; setBackVisible(false); setPullRefreshing(false); setNativeModalBusy(false); nativeModalBusyRef.current = false }, [activeSession.sessionId, reloadSeq])
   useEffect(() => {
     if (!pullRefreshing) return
     const timer = window.setTimeout(() => setPullRefreshing(false), 30_000)
@@ -1187,7 +1227,7 @@ export function ArkmeMiniAppPlayerModal({
     )
   }
 
-  const triggerLiveAudit = useCallback((opts?: { themeMode?: 'light' | 'dark'; highlight?: boolean }) => {
+  const triggerLiveAudit = useCallback((opts?: { themeMode?: 'light' | 'dark'; highlight?: boolean; backVisible?: boolean }) => {
     const win = iframeRef.current?.contentWindow
     if (!win) return
     auditReqSeqRef.current += 1
@@ -1199,12 +1239,13 @@ export function ArkmeMiniAppPlayerModal({
         appName: title,
         themeMode: opts?.themeMode ?? previewTheme,
         highlightOverflow: opts?.highlight ?? highlightOverflow,
+        backButtonVisible: opts?.backVisible ?? backVisibleRef.current,
       },
       '*',
     )
   }, [highlightOverflow, previewTheme, title])
 
-  const scheduleLiveAudit = useCallback((delayMs: number, opts?: { themeMode?: 'light' | 'dark'; highlight?: boolean }) => {
+  const scheduleLiveAudit = useCallback((delayMs: number, opts?: { themeMode?: 'light' | 'dark'; highlight?: boolean; backVisible?: boolean }) => {
     if (auditTimerRef.current !== undefined) {
       window.clearTimeout(auditTimerRef.current)
       auditTimerRef.current = undefined
@@ -1220,8 +1261,7 @@ export function ArkmeMiniAppPlayerModal({
     previewThemeRef.current = nextMode
     setPreviewTheme(nextMode)
     setLiveAuditSnapshot(undefined)
-    setWhiteScreenConfirmed(false)
-    whiteScreenPendingRef.current = false
+    resetWhiteScreenConfirmation()
     auditReqSeqRef.current += 1
     const win = iframeRef.current?.contentWindow
     if (win) {
@@ -1423,10 +1463,9 @@ export function ArkmeMiniAppPlayerModal({
     setMeasuredViewport(undefined)
     measuredViewportRef.current = undefined
     setLiveAuditSnapshot(undefined)
-    setWhiteScreenConfirmed(false)
-    whiteScreenPendingRef.current = false
+    resetWhiteScreenConfirmation()
     auditReqSeqRef.current += 1
-  }, [])
+  }, [resetWhiteScreenConfirmation])
 
   const applySizeMode = useCallback((nextMode: MiniAppPlayerSizeMode, persist = false) => {
     setSizeMode(nextMode)
@@ -1484,6 +1523,10 @@ export function ArkmeMiniAppPlayerModal({
       if (auditTimerRef.current !== undefined) {
         window.clearTimeout(auditTimerRef.current)
         auditTimerRef.current = undefined
+      }
+      if (whiteScreenTimerRef.current !== undefined) {
+        window.clearTimeout(whiteScreenTimerRef.current)
+        whiteScreenTimerRef.current = undefined
       }
     }
   }, [viewportPreset, sizeMode, devPreviewOpen, highlightOverflow, activeSession.sessionId, activeSession.grantsConfirmed, activeSession.permissions.length, reloadSeq, scheduleLiveAudit])
@@ -1645,6 +1688,16 @@ export function ArkmeMiniAppPlayerModal({
       if (res.session) {
         setActiveSession(res.session)
         setSelectedGrants(buildInitialSelectedGrants(res.session))
+      } else if (
+        typeof res.conversationChatReadAuthorized === 'boolean' &&
+        activeSessionRef.current.conversationChatReadAuthorized !== res.conversationChatReadAuthorized
+      ) {
+        const synced = {
+          ...activeSessionRef.current,
+          conversationChatReadAuthorized: res.conversationChatReadAuthorized,
+        }
+        activeSessionRef.current = synced
+        setActiveSession(synced)
       }
       if (res.reply) {
         const result = res.reply.result && typeof res.reply.result === 'object' ? res.reply.result as Record<string, unknown> : undefined
@@ -1791,7 +1844,38 @@ export function ArkmeMiniAppPlayerModal({
           ...(typeof err?.message === 'string' ? { message: err.message } : {}),
           durationMs: Math.max(0, Date.now() - startedAt),
         })
-        postReplyToIframe(res.reply, callSessionId)
+        let outboundReply: Record<string, unknown> = res.reply
+        const liveChatReadAuthorized = ok && res.conversationChatReadAuthorized === true
+        if (!ok && err?.code === 'upstream_unavailable' && activeSessionRef.current.conversationChatReadAuthorized === true) {
+          const revoked = { ...activeSessionRef.current, conversationChatReadAuthorized: false }
+          activeSessionRef.current = revoked
+          setActiveSession(revoked)
+        }
+        if (
+          ok &&
+          method === 'mp.host.getSupportedActions' &&
+          onLocateConversationMessageRef.current &&
+          liveChatReadAuthorized &&
+          (activeSessionRef.current.conversationKind === 'direct' || activeSessionRef.current.conversationKind === 'group')
+        ) {
+          const rawData = result?.data && typeof result.data === 'object' ? (result.data as Record<string, unknown>) : {}
+          const existingActions = Array.isArray(rawData.actions)
+            ? rawData.actions.filter((a): a is string => typeof a === 'string')
+            : []
+          if (!existingActions.includes('locate_message')) {
+            outboundReply = {
+              ...res.reply,
+              result: {
+                ...result,
+                data: {
+                  ...rawData,
+                  actions: [...existingActions, 'locate_message'],
+                },
+              },
+            }
+          }
+        }
+        postReplyToIframe(outboundReply, callSessionId)
         if (ok && res.refreshSurfaces === true) {
           const auth = arkmeAuthStore.getSnapshot().auth
           const scope = accountKey?.trim() || (auth?.status === 'authenticated' && auth.userId !== undefined ? `${auth.environment}:${auth.userId}` : '')
@@ -1852,10 +1936,22 @@ export function ArkmeMiniAppPlayerModal({
             miniAppNotifications.invalidate(`${auth.environment}:${auth.userId}`, 'foreground')
           }
         }
-        if (envelope.type === 'ready' && bridgeGenRef.current === callGen && activeSessionIdRef.current === callSessionId) {
+        if (ok && envelope.type === 'ready' && bridgeGenRef.current === callGen && activeSessionIdRef.current === callSessionId) {
           iframeReadyRef.current = true
           setIframeReadyState(true)
           flushPendingCollectionNotice(callSessionId)
+          const initialReadingDate = conversationReadingDateRef.current
+          if (initialReadingDate && liveChatReadAuthorized) {
+            lastPushedReadingDateRef.current = initialReadingDate
+            postReplyToIframe({
+              v: 1,
+              type: 'event',
+              source: 'host',
+              target: 'web',
+              event: 'context.reading_date',
+              payload: { reading_date: initialReadingDate },
+            }, callSessionId)
+          }
           if (pendingLaunchParamsRef.current && iframeRef.current?.contentWindow) {
             const pending = pendingLaunchParamsRef.current
             pendingLaunchParamsRef.current = null
@@ -1891,6 +1987,72 @@ export function ArkmeMiniAppPlayerModal({
   }
 
   useEffect(() => {
+    lastPushedReadingDateRef.current = undefined
+  }, [activeSession.sessionId])
+
+  useEffect(() => {
+    if (!iframeReadyState || !iframeReadyRef.current) return
+    if (activeSession.conversationChatReadAuthorized !== true) return
+    if (!conversationReadingDate || conversationReadingDate === lastPushedReadingDateRef.current) return
+    const targetSessionId = activeSession.sessionId
+    const targetDate = conversationReadingDate
+    const controller = new AbortController()
+    // Re-verify live host authorization before pushing reading_date so sibling-session
+    // grant revocation/narrowing takes effect immediately without leaking scroll dates.
+    void callArkme<{ authorized?: boolean }>(
+      'miniapps.desktop.resolve-conversation-locate',
+      { sessionId: targetSessionId, mode: 'authorize_only' },
+      controller.signal,
+    ).then((check) => {
+      if (
+        controller.signal.aborted ||
+        !iframeReadyRef.current ||
+        activeSessionIdRef.current !== targetSessionId ||
+        conversationReadingDateRef.current !== targetDate
+      ) {
+        return
+      }
+      if (check?.authorized !== true) {
+        if (activeSessionRef.current.conversationChatReadAuthorized !== false) {
+          const revoked = { ...activeSessionRef.current, conversationChatReadAuthorized: false }
+          activeSessionRef.current = revoked
+          setActiveSession(revoked)
+        }
+        return
+      }
+      if (lastPushedReadingDateRef.current === targetDate) return
+      lastPushedReadingDateRef.current = targetDate
+      postReplyToIframe({
+        v: 1,
+        type: 'event',
+        source: 'host',
+        target: 'web',
+        event: 'context.reading_date',
+        payload: { reading_date: targetDate },
+      }, targetSessionId)
+    }).catch((err: unknown) => {
+      if (controller.signal.aborted || activeSessionIdRef.current !== targetSessionId) return
+      const errObj = err && typeof err === 'object'
+        ? (err as { body?: { code?: unknown }; code?: unknown })
+        : undefined
+      const errCode = typeof errObj?.body?.code === 'string'
+        ? errObj.body.code
+        : (typeof errObj?.code === 'string' ? errObj.code : '')
+      const explicitDenial =
+        errCode === 'miniapp-conversation-session-required'
+        || errCode === 'miniapp-conversation-unsupported'
+        || errCode === 'unauthorized'
+        || errCode === 'forbidden'
+      if (explicitDenial && activeSessionRef.current.conversationChatReadAuthorized !== false) {
+        const revoked = { ...activeSessionRef.current, conversationChatReadAuthorized: false }
+        activeSessionRef.current = revoked
+        setActiveSession(revoked)
+      }
+    })
+    return () => controller.abort()
+  }, [conversationReadingDate, activeSession.sessionId, activeSession.conversationChatReadAuthorized, iframeReadyState])
+
+  useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       if (iframeRef.current?.contentWindow === null || event.source !== iframeRef.current?.contentWindow) return
       const data = event.data as Record<string, unknown> | null
@@ -1900,6 +2062,55 @@ export function ArkmeMiniAppPlayerModal({
         const envelope = (data.envelope && typeof data.envelope === 'object' ? data.envelope : {}) as Record<string, unknown>
         const method = typeof envelope.method === 'string' ? envelope.method : (typeof envelope.type === 'string' ? envelope.type : 'unknown')
         const startedAt = typeof data.startedAt === 'number' ? data.startedAt : Date.now()
+        if (method === 'mp.host.dispatchAction') {
+          const params = (envelope.params && typeof envelope.params === 'object' && !Array.isArray(envelope.params)
+            ? envelope.params
+            : {}) as Record<string, unknown>
+          const action = typeof params.action === 'string' ? params.action.trim() : ''
+          if (action === 'locate_message') {
+            const reqId = typeof envelope.id === 'string' ? envelope.id : ''
+            const callSessionId = activeSessionIdRef.current
+            const callGen = bridgeGenRef.current
+            const locateHandler = onLocateConversationMessageRef.current
+            if (!locateHandler) {
+              pushDiag({ method, ok: true, durationMs: Math.max(0, Date.now() - startedAt) })
+              postReplyToIframe({
+                v: 1, type: 'response', id: reqId, source: 'host', target: 'web', method,
+                result: { ok: true, data: { status: 'unsupported' }, error: null, meta: {} },
+              }, callSessionId)
+              return
+            }
+            const actionPayload = (params.payload && typeof params.payload === 'object' && !Array.isArray(params.payload)
+              ? params.payload
+              : {}) as Record<string, unknown>
+            const dismiss = params.dismiss === true
+            void locateHandler(callSessionId, actionPayload, dismiss, bridgeAbortRef.current?.signal)
+              .then((locateRes) => {
+                if (bridgeGenRef.current !== callGen || activeSessionIdRef.current !== callSessionId) return
+                pushDiag({ method, ok: true, durationMs: Math.max(0, Date.now() - startedAt) })
+                postReplyToIframe({
+                  v: 1, type: 'response', id: reqId, source: 'host', target: 'web', method,
+                  result: { ok: true, data: locateRes, error: null, meta: {} },
+                }, callSessionId)
+              })
+              .catch((err) => {
+                if (bridgeGenRef.current !== callGen || activeSessionIdRef.current !== callSessionId) return
+                const errorCode = mapConversationLocateErrorCode(err)
+                const message = err instanceof Error ? err.message : tr('消息定位失败')
+                pushDiag({ method, ok: false, code: errorCode, message, durationMs: Math.max(0, Date.now() - startedAt) })
+                postReplyToIframe({
+                  v: 1, type: 'response', id: reqId, source: 'host', target: 'web', method,
+                  result: {
+                    ok: false,
+                    data: null,
+                    error: { code: errorCode, message },
+                    meta: {},
+                  },
+                }, callSessionId)
+              })
+            return
+          }
+        }
         void executeHostBridge(envelope, method, startedAt)
         return
       }
@@ -2141,7 +2352,17 @@ export function ArkmeMiniAppPlayerModal({
         if (method === 'mp.ui.modalState' && typeof params.active === 'boolean') {
           nativeModalBusyRef.current = params.active; setNativeModalBusy(params.active)
         } else if (method === 'mp.ui.setBackButton' && typeof params.visible === 'boolean') {
+          const prevVisible = backVisibleRef.current
+          backVisibleRef.current = params.visible
           setBackVisible(params.visible)
+          if (prevVisible !== params.visible && devPreviewOpenRef.current) {
+            if (auditTimerRef.current !== undefined) {
+              window.clearTimeout(auditTimerRef.current)
+              auditTimerRef.current = undefined
+            }
+            auditReqSeqRef.current += 1
+            scheduleLiveAudit(params.visible ? 220 : 120)
+          }
         } else if (method === 'mp.ui.stopPullRefresh') {
           setPullRefreshing(false)
         } else if (method === 'mp.ui.setTitle' && typeof params.title === 'string' && params.title.trim() !== '') {
@@ -2256,16 +2477,29 @@ export function ArkmeMiniAppPlayerModal({
         if (!sanitized) return
         setLiveAuditSnapshot(sanitized)
         if (sanitized.whiteScreen) {
+          const now = Date.now()
           if (!whiteScreenPendingRef.current) {
             whiteScreenPendingRef.current = true
+            whiteScreenDeadlineRef.current = now + 2_200
             setWhiteScreenConfirmed(false)
-            scheduleLiveAudit(2_200)
-          } else {
+            if (whiteScreenTimerRef.current !== undefined) {
+              window.clearTimeout(whiteScreenTimerRef.current)
+            }
+            whiteScreenTimerRef.current = window.setTimeout(() => {
+              whiteScreenTimerRef.current = undefined
+              triggerLiveAudit()
+            }, 2_200)
+          } else if (now >= whiteScreenDeadlineRef.current) {
             setWhiteScreenConfirmed(true)
+          } else if (whiteScreenTimerRef.current === undefined) {
+            const remainingMs = Math.max(50, whiteScreenDeadlineRef.current - now)
+            whiteScreenTimerRef.current = window.setTimeout(() => {
+              whiteScreenTimerRef.current = undefined
+              triggerLiveAudit()
+            }, remainingMs)
           }
         } else {
-          whiteScreenPendingRef.current = false
-          setWhiteScreenConfirmed(false)
+          resetWhiteScreenConfirmation()
         }
         return
       }

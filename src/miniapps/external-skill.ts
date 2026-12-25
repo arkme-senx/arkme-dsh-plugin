@@ -17,7 +17,7 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
 即我小程序采用 **「代码与数据彻底分离」** 范式：代码运行在 100% 离线零外网沙箱中，永远绑定使用者本人的即我个人数据与私有云同步存储。
 
 
-原生组件：DSH/CLI 默认 display.ui_kit="none"，按需开启 arkme-v1；CLI init --blueprint 可选 habit-tracker / ledger-list / insight-dashboard / ai-utility / arcade-game / party-room。窗口 UI 优先使用随包 window.arkmeUI.confirm({title,message})->{confirmed}、actionSheet/pickOption({options:[{id,label}]})->{cancelled,value?}、pickTime({value:"09:00"})、pickDate({value:"2026-11-28"})，自动兼容旧宿主。二级页 setBackButton({visible:true})+onBack(fn)，根页隐藏，禁止双顶栏。底层原生接口是 mp.ui 同名方法。verify --fix 可修复 viewport 建议，不修改业务布局与权限。
+原生组件：DSH/CLI 默认 display.ui_kit="none"，按需开启 arkme-v1；CLI init --blueprint 可选 habit-tracker / ledger-list / insight-dashboard / ai-utility / arcade-game / party-room。窗口 UI 优先使用随包 window.arkmeUI.confirm({title,message})->{confirmed}、actionSheet/pickOption({options:[{id,label}]})->{cancelled,value?}、pickTime({value:"09:00"})、pickDate({value:"2026-11-28"})，自动兼容旧宿主。二级页统一交由宿主顶栏托管返回与标题：调用 setBackButton({visible:true})+mp.ui.setTitle({title})+onBack(fn)，回根页设 visible:false，严禁在内容区再画重复返回行或双顶栏。底层原生接口是 mp.ui 同名方法。verify --fix 可修复 viewport 建议，不修改业务布局与权限。
 
 ## 1. 不可妥协的安全与沙箱红线
 
@@ -47,13 +47,14 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
      - 文档/阅读类整页选字：\`"allow_selection": true\`（或局部元素加 \`data-selectable\` / \`user-select: text\`）；
      - 图纸/地图整页捏合缩放：\`"allow_zoom": true\`。
      - **桌面端与大屏自适应（\`"layout": "responsive"\`）**：凡统计看板、账本/表格、个人维度档案、知识整理、AI 工具、思维导图或宽画布类小程序，推荐在 \`manifest.json#display\` 声明 \`"layout": "responsive"\`（轻打卡与竖屏休闲小游戏保持省略或 \`"compact"\`）。桌面端与大屏宿主将自动以宽屏展开（默认约 \`1120px\`，并支持原位切换紧凑/宽屏/全屏不重载页面），同步提供 \`mp.device.getInfo()\`、\`mp.device.getLayout()\`、\`mp.onEvent('layout.changed', ...)\` 以及根节点 \`data-arkme-host="desktop"\` / \`data-arkme-size-class="compact|medium|expanded"\` / \`--arkme-viewport-width\`。启用 \`arkme-v1\` 时可直接组合 \`.arkme-container\`、\`.arkme-prose\`、\`.arkme-canvas\`、\`.arkme-grid\`、\`.arkme-kpi-grid\`、\`.arkme-split\`、\`.arkme-split-equal\` 与 \`.arkme-toolbar\`（基于标准 Flexbox/Grid 与 \`@media (min-width: 768px)\`，100% 兼容 iOS 15.5+，禁止 \`@container\`/\`:has()\`/\`color-mix()\`）。
-     - **推荐消费级体验习惯（非硬阻断，按产品形态选用）**：顶栏由宿主托管（\`mp.ui.setTitle\`，避免双顶栏）；竖屏 \`375–430px\` 无横向溢出（声明 \`responsive\` 时 \`1080px\` 宽屏亦无横溢且缩放保留输入）；触控热区 ≥ \`44px\`；输入框 \`font-size >= 16px\`；底部弹层打开时锁背景滚动；打卡/开关/操作成功可用 \`window.mp?.device?.haptic?.({ style: 'light' | 'success' })\`（免权限，桌面端安全降级）提升原生手感；避免在首页堆砌“测试/手动同步”等工程调试按钮。
+     - **宿主导航所有权与二级页简约红线（默认强约定）**：非沉浸模式下，宿主壳顶部已完整提供 \`[ ‹ 返回 ]\`（左上角，iOS 同步支持左边缘右滑返回）+ 动态标题（\`mp.ui.setTitle\`）+ 右上角 \`[ ··· | ✕ ]\` 胶囊。进入/退出二级页必须严格配对调用且每次入栈/退栈同步标题（二选一，勿重复订阅）：① 启用 \`display.ui_kit="arkme-v1"\`（存在 \`window.arkmeUI\`）时使用 \`window.arkmeUI.setBackButton({ visible: true })\` + \`window.arkmeUI.onBack(fn)\`（同时覆盖原生 \`nav.back\` 与旧宿主降级按钮，勿再监听 \`mp.onEvent('nav.back')\`）；② 未启用 \`arkme-v1\` 时使用 \`mp.ui.setBackButton({ visible: true })\` + \`mp.onEvent('nav.back', fn)\`；回根页一律设 \`visible: false\` 并恢复主标题。**严禁在二级页内容区顶部再画一行「← 返回 / ‹ 返回列表 / Back」固定/粘性或普通流返回条与重复标题栏**，也不要为了“兜底旧宿主”手写页内返回条（启用 \`arkme-v1\` 时由 \`window.arkmeUI.setBackButton\` 自动降级）；二级页首屏应直接展示核心内容，若顶部确需业务操作条，只放筛选/搜索/保存等业务动作，不放返回键。仅 4 类场景豁免：① 用户明确要求页内放返回/上一步按钮（在对应容器或按钮加 \`data-arkme-allow-inline-back\` 即可豁免体检告警）；② \`display.immersive: true\` 全屏游戏/画板；③ 局部弹窗/底部抽屉自身的关闭取消；④ 桌面宽屏（\`layout: "responsive"\` 且 \`>= 768px\`）多栏视图中仅宽屏显示的面包屑。
+     - **推荐消费级体验习惯（非硬阻断，按产品形态选用）**：竖屏 \`375–430px\` 无横向溢出（声明 \`responsive\` 时 \`1080px\` 宽屏亦无横溢且缩放保留输入）；触控热区 ≥ \`44px\`；输入框 \`font-size >= 16px\`；底部弹层打开时锁背景滚动；打卡/开关/操作成功可用 \`window.mp?.device?.haptic?.({ style: 'light' | 'success' })\`（免权限，桌面端安全降级）提升原生手感；避免在首页堆砌“测试/手动同步”等工程调试按钮。
 
 ## 2. \`window.mp\` 核心能力域与权限 Scope 速查
 
 | 能力域 | 权限 Scope | 常用方法 | 关键边界 |
 | :--- | :--- | :--- | :--- |
-| **原生 UI（免声明权限）** | 无需声明 | \`mp.ui.toast / setTitle / getTheme / shareMiniApp / saveImage / openTaskForm / close\` | \`shareMiniApp()\` 零参数；\`saveImage\` data_url ≤ 200 KiB；\`openTaskForm({ code })\` 仅接受 \`^[A-Za-z0-9_-]{4,64}$\` |
+| **原生 UI（免声明权限）** | 无需声明 | \`mp.ui.toast / setTitle / setBackButton / getTheme / shareMiniApp / saveImage / openTaskForm / close\` + 事件 \`nav.back\` | 二级页 \`setBackButton({ visible: true })\` + \`onEvent('nav.back')\`（禁自绘返回行）；\`shareMiniApp()\` 零参数；\`saveImage\` data_url ≤ 200 KiB；\`openTaskForm({ code })\` 仅接受 \`^[A-Za-z0-9_-]{4,64}$\` |
 | **私有 KV 存储** | \`storage:private\` | \`mp.storage.get / set / remove / listKeys / getMeta / commitMigration\` | 单值 ≤ 64 KiB，总计 ≤ 1 MiB / 500 keys |
 | **结构化多端同步集合** | \`storage:private\` | \`mp.collection.upsert / delete / query / sync / resync\` | 适合账本/打卡/清单/存档；写操作带 \`expected_version\` 与 \`idempotency_key\` |
 | **团队共享结构化集合** | \`storage:team\` | \`mp.teamCollection.upsert / delete / query / sync / resync\` | \`default_range\` 支持 \`selected_teams\`（推荐最小授权）或 \`all\`；可在 \`manifest.json#team_storage.collections\`（≤16 集合）声明 \`write_policy\`（\`admin_only\` / \`creator_or_admin\` / \`any_member\`）与 \`delete_policy\`（\`admin_only\` / \`creator_only\` / \`creator_or_admin\` / \`any_member\`）；可与 \`team_agent:*\` 共存，严禁与 \`room:*\` / \`conversation:state\` 共存 |

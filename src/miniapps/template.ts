@@ -37,7 +37,7 @@ description: 在 DSH 中为用户开发符合即我（Arkme）零外网安全规
    - 安排数据使用语义主键 \`arrangement_uid\`，支持 6 个操作（\`query\` / \`batchGet\` / \`create\` / \`update\` / \`transition\` / \`delete\`）。
    - 更新必须带观察到的 \`version\` 处理 \`version_conflict\`；删除与 >5 条批量修改会触发原生确认，必须优雅处理 \`confirmation_rejected\`。
    - 订阅 \`data.changed\` 事件，切回前台或主 App 变更时静默重查；遇到 \`rate_limited\` 由 SDK 按 \`meta.retry_after_ms\` 自动退避重试。
-5. **原生视觉与安全区**：使用 \`--arkme-*\` 主题变量（对齐 \`arkme.theme.v1\`），顶部标题交给原生壳（\`mp.ui.setTitle\`），底部操作栏适配 \`env(safe-area-inset-bottom)\`。
+5. **原生视觉、安全区与二级页导航（禁双返回栏）**：使用 \`--arkme-*\` 主题变量（对齐 \`arkme.theme.v1\`），底部操作栏适配 \`env(safe-area-inset-bottom)\`。非沉浸模式下宿主壳已完整托管顶栏 \`[ ‹ 返回 ] [ 动态标题 ] [ ··· | ✕ ]\`（iOS 含边缘右滑返回）：进入二级页请复用 \`src/sdk/nav.ts\` 的 \`createMiniAppNav\`（或直接调 \`uiSetTitle\` + \`uiSetBackButton({ visible: true })\` + 监听 \`nav.back\`），回根页设 \`visible: false\`；**严禁在二级页内容区顶部再画一行「← 返回 / ‹ 返回列表」固定/粘性或普通流返回条**，首屏直接展示业务核心内容（仅用户明确要求并标注 \`data-arkme-allow-inline-back\`、沉浸全屏游戏、局部弹层关闭或桌面宽屏多栏面包屑例外）。
 6. **可选通知与云端定时提醒（\`notification:send\`）**：
    - 即我小程序原生支持可选通知与云端定时提醒（聚合到「通知」对话并支持系统推送），**禁止**声称没有通知权限或用「安排」替代小程序提醒。
    - 在 \`manifest.json#permissions\` 中声明 \`{ "scope": "notification:send", "required": false, "default_range": "all", "reason": "..." }\`（**必须 \`required: false\`**，安装默认关闭、拒绝不阻断核心功能）。
@@ -418,6 +418,9 @@ export function uiPickDate(params: { title?: string; value?: string; min?: strin
 }
 export function uiPickOption(params: { title?: string; options: Array<{ id: string; label: string }>; value?: string }): Promise<{ cancelled: true } | { cancelled: false; value: string }> {
   return defaultClient.call('mp.ui.pickOption', params, 600_000)
+}
+export function uiSetTitle(params: { title: string }): Promise<{ title?: string }> {
+  return defaultClient.call('mp.ui.setTitle', params)
 }
 export function uiSetBackButton(params: { visible: boolean }): Promise<{ visible: boolean }> {
   return defaultClient.call('mp.ui.setBackButton', params)
@@ -1167,6 +1170,196 @@ html, body {
 }
 `,
     'src/sdk/mp.ts': TEMPLATE_SDK_MP_TS,
+    'src/sdk/nav.ts': `import { onHostEvent, uiSetBackButton, uiSetTitle } from './mp'
+
+export interface MiniAppNavEntry<TState = unknown> {
+  id: string
+  title: string
+  state?: TState
+}
+
+export interface MiniAppBackUiKit {
+  setBackButton?: (params: { visible: boolean }) => Promise<unknown>
+  onBack?: (handler: () => void) => (() => void) | void
+}
+
+export interface MiniAppNavOptions {
+  /** 显式传入兼容 UI Kit（默认自动检测 window.arkmeUI）；存在时优先使用其降级返回能力且不重复订阅 nav.back */
+  uiKit?: MiniAppBackUiKit | null
+  /** 非 arkme-v1 模式下宿主不支持 mp.ui.setBackButton 时回调，便于按需展示兜底返回入口 */
+  onBackUnavailable?: (unavailable: boolean) => void
+}
+
+const FALLBACK_ERROR_CODES = new Set(['method_not_found', 'not_supported', 'bridge_unsupported'])
+let activeBackOwnerToken = 0
+
+function isUnsupportedBackError(err: unknown): boolean {
+  const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined
+  return typeof code === 'string' && FALLBACK_ERROR_CODES.has(code)
+}
+
+/**
+ * 轻量二级页视图栈助手：统一交由宿主左上角返回键 + 动态标题托管，避免内容区重复渲染返回行。
+ * - 存在 arkmeUI（ui_kit: "arkme-v1"）时自动配对 arkmeUI.setBackButton + arkmeUI.onBack，兼容旧宿主降级按钮且避免重复订阅；
+ * - 非 arkme-v1 模式走 mp.ui.setBackButton + nav.back，并在旧宿主返回不支持错误时通过 onBackUnavailable 显式通知调用方；
+ * - 对返回键同步做串行合并队列与实例所有权校验，防止旧宿主乱序响应或 dispose 延迟清理污染新状态。
+ */
+export function createMiniAppNav<TState = unknown>(
+  root: MiniAppNavEntry<TState>,
+  onChange: (entry: MiniAppNavEntry<TState>, depth: number) => void,
+  options?: MiniAppNavOptions,
+) {
+  const stack: Array<MiniAppNavEntry<TState>> = [root]
+  const ownerToken = ++activeBackOwnerToken
+  const resolvedUiKit = options && 'uiKit' in options
+    ? options.uiKit
+    : (typeof window !== 'undefined' ? (window as Window & { arkmeUI?: MiniAppBackUiKit }).arkmeUI : undefined)
+  const useArkmeUI = Boolean(
+    resolvedUiKit &&
+    typeof resolvedUiKit.setBackButton === 'function' &&
+    typeof resolvedUiKit.onBack === 'function',
+  )
+  let disposed = false
+  let backSyncInFlight = false
+  let desiredBackVisible: boolean | null = null
+  let lastSentBackVisible: boolean | null = null
+  let backVisibleOwned = false
+
+  const resolveHostMp = () =>
+    typeof window !== 'undefined'
+      ? (window as unknown as {
+          mp?: {
+            ui?: {
+              setTitle?: (params: { title: string }) => Promise<unknown>
+              setBackButton?: (params: { visible: boolean }) => Promise<unknown>
+            }
+            onEvent?: (event: string, listener: (payload: unknown) => void) => (() => void) | void
+          }
+        }).mp
+      : undefined
+
+  // 当页面运行在仅注入 __ARKME_MOCK_BRIDGE_SEND__ 的预览环境或未挂 ui 桥的壳中且启用了 arkmeUI 时，
+  // 补齐 window.mp.ui.{setTitle,setBackButton} 与 onEvent 委托，避免 arkmeUI 误判旧宿主而降级。
+  if (typeof window !== 'undefined' && useArkmeUI) {
+    const win = window as unknown as { mp?: Record<string, unknown> }
+    const existing = (win.mp && typeof win.mp === 'object' ? win.mp : {}) as Record<string, unknown>
+    const existingUi = (existing.ui && typeof existing.ui === 'object' ? existing.ui : {}) as Record<string, unknown>
+    const nextUi = {
+      ...existingUi,
+      ...(typeof existingUi.setTitle === 'function' ? {} : { setTitle: uiSetTitle }),
+      ...(typeof existingUi.setBackButton === 'function' ? {} : { setBackButton: uiSetBackButton }),
+    }
+    win.mp = {
+      ...existing,
+      ...(typeof existing.onEvent === 'function' ? {} : { onEvent: onHostEvent }),
+      ui: nextUi,
+    }
+  }
+
+  const flushBackSync = () => {
+    if (backSyncInFlight || desiredBackVisible === null) return
+    if (ownerToken !== activeBackOwnerToken) return
+    const targetVisible = desiredBackVisible
+    backSyncInFlight = true
+    lastSentBackVisible = targetVisible
+    if (targetVisible) backVisibleOwned = true
+
+    const hostMp = resolveHostMp()
+    const callSetBack = hostMp?.ui?.setBackButton ?? uiSetBackButton
+    const req = useArkmeUI
+      ? Promise.resolve(resolvedUiKit!.setBackButton!({ visible: targetVisible }))
+      : Promise.resolve(callSetBack({ visible: targetVisible }))
+
+    void req
+      .then(() => {
+        if (!useArkmeUI && !disposed && ownerToken === activeBackOwnerToken && desiredBackVisible === targetVisible) {
+          options?.onBackUnavailable?.(false)
+        }
+      })
+      .catch((err) => {
+        if (!useArkmeUI && !disposed && ownerToken === activeBackOwnerToken && targetVisible && desiredBackVisible === true && isUnsupportedBackError(err)) {
+          options?.onBackUnavailable?.(true)
+        }
+      })
+      .finally(() => {
+        backSyncInFlight = false
+        if (ownerToken !== activeBackOwnerToken) return
+        if (desiredBackVisible !== null && desiredBackVisible !== lastSentBackVisible) {
+          flushBackSync()
+        } else if (desiredBackVisible === false) {
+          backVisibleOwned = false
+        }
+      })
+  }
+
+  const queueBackSync = (visible: boolean) => {
+    if (ownerToken !== activeBackOwnerToken) return
+    desiredBackVisible = visible
+    if (!useArkmeUI && !visible && !disposed) options?.onBackUnavailable?.(false)
+    flushBackSync()
+  }
+
+  const syncHost = () => {
+    if (disposed) return
+    const current = stack[stack.length - 1]!
+    const isSecondary = stack.length > 1
+    const hostMp = resolveHostMp()
+    const callSetTitle = hostMp?.ui?.setTitle ?? uiSetTitle
+    void Promise.resolve(callSetTitle({ title: current.title })).catch(() => undefined)
+    queueBackSync(isSecondary)
+    onChange(current, stack.length)
+  }
+
+  const handleBack = () => {
+    if (disposed || stack.length <= 1) return
+    stack.pop()
+    syncHost()
+  }
+
+  const hostMpAtInit = resolveHostMp()
+  const rawOff = useArkmeUI
+    ? resolvedUiKit!.onBack!(handleBack)
+    : (hostMpAtInit?.onEvent
+        ? hostMpAtInit.onEvent('nav.back', handleBack)
+        : onHostEvent('nav.back', handleBack))
+  const offBack = typeof rawOff === 'function' ? rawOff : () => undefined
+
+  syncHost()
+  return {
+    current: () => stack[stack.length - 1]!,
+    depth: () => stack.length,
+    push(entry: MiniAppNavEntry<TState>) {
+      if (disposed) return
+      stack.push(entry)
+      syncHost()
+    },
+    pop(): boolean {
+      if (disposed || stack.length <= 1) return false
+      stack.pop()
+      syncHost()
+      return true
+    },
+    replace(entry: MiniAppNavEntry<TState>) {
+      if (disposed) return
+      stack[stack.length - 1] = entry
+      syncHost()
+    },
+    reset() {
+      if (disposed) return
+      stack.splice(1)
+      syncHost()
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      offBack()
+      if (ownerToken === activeBackOwnerToken && (backVisibleOwned || desiredBackVisible === true || lastSentBackVisible === true)) {
+        queueBackSync(false)
+      }
+    },
+  }
+}
+`,
     'src/main.tsx': `import { render } from 'preact'
 import { useEffect, useState } from 'preact/hooks'
 import {
@@ -1179,12 +1372,24 @@ import {
 } from './sdk/mp'
 import './styles/theme.css'
 
-// 将本小程序已声明的能力挂载到 window.mp，便于页面内统一访问（按需装配以保证 Tree-Shaking 与权限对齐）
+// 将本小程序已声明的能力增量合并到 window.mp（按需装配以保证 Tree-Shaking 与权限对齐），
+// 同时完整保留宿主注入的 ui / onEvent / device 等桥接方法，避免覆盖导致导航或 UI Kit 误降级
+const hostMp = ((window as unknown as { mp?: Record<string, unknown> }).mp ?? {}) as Record<string, unknown>
+const hostEvents = (hostMp.events && typeof hostMp.events === 'object' ? hostMp.events : {}) as Record<string, unknown>
+const hostStorage = (hostMp.storage && typeof hostMp.storage === 'object' ? hostMp.storage : {}) as Record<string, unknown>
+const hostActivity = (hostMp.activity && typeof hostMp.activity === 'object' ? hostMp.activity : {}) as Record<string, unknown>
+const hostData = (hostMp.data && typeof hostMp.data === 'object' ? hostMp.data : {}) as Record<string, unknown>
 const mp = {
-  events: { on: onHostEvent },
-  storage: { get: storageGet },
-  activity: { emit: activityEmit },
+  ...hostMp,
+  onEvent: typeof hostMp.onEvent === 'function' ? hostMp.onEvent : onHostEvent,
+  events: {
+    ...hostEvents,
+    on: typeof hostEvents.on === 'function' ? hostEvents.on : onHostEvent,
+  },
+  storage: { ...hostStorage, get: storageGet },
+  activity: { ...hostActivity, emit: activityEmit },
   data: {
+    ...hostData,
     arrangement: {
       query: queryArrangements,
     },
@@ -1299,9 +1504,10 @@ const mimeMap = {
   '.svg': 'image/svg+xml',
 }
 
-// 内置轻量预览 Mock 桥，确保 DSH 预览打开即能渲染真实结构的安排与私有存储数据
+// 内置轻量预览 Mock 桥，确保 DSH 预览打开即能渲染真实结构的安排、私有存储与宿主顶栏导航
 const storage = new Map([['view_mode', 'list']])
 const seenRequestIds = new Set()
+const mockNavState = { title: '', backVisible: false }
 const mockItems =
   scenario === 'empty'
     ? []
@@ -1313,12 +1519,26 @@ const mockItems =
 function handleMockBridgeMessage(raw) {
   const req = JSON.parse(raw)
   if (req.type === 'ready') {
-    return JSON.stringify({ v: 1, type: 'capabilities', source: 'host', target: 'web', method: 'capabilities.changed', params: { platform: 'ios', bridgeVersion: '1.0.0' } })
+    return JSON.stringify({ v: 1, type: 'capabilities', source: 'host', target: 'web', method: 'capabilities.changed', params: { platform: 'ios', bridgeVersion: '2.0.0' } })
   }
   if (seenRequestIds.has(req.id)) {
     return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: false, data: null, error: { code: 'duplicate_request', message: 'Duplicate request' }, meta: {} } })
   }
   seenRequestIds.add(req.id)
+  if (req.method === 'mp.ui.setTitle') {
+    mockNavState.title = typeof req.params?.title === 'string' ? req.params.title : ''
+    return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: true, data: { title: mockNavState.title }, error: null, meta: {} } })
+  }
+  if (req.method === 'mp.ui.setBackButton') {
+    mockNavState.backVisible = Boolean(req.params?.visible)
+    return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: true, data: { visible: mockNavState.backVisible }, error: null, meta: {} } })
+  }
+  if (req.method === 'mp.ui.toast') {
+    return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: true, data: { shown: true }, error: null, meta: {} } })
+  }
+  if (req.method === 'mp.ui.stopPullRefresh') {
+    return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: true, data: { stopped: true }, error: null, meta: {} } })
+  }
   if (req.method === 'mp.data.arrangement.query') {
     return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: true, data: { items: mockItems, has_more: false }, error: null, meta: {} } })
   }
@@ -1380,6 +1600,18 @@ server.listen(port, '127.0.0.1', async () => {
       if (frame === page.mainFrame()) seenRequestIds.clear()
     })
     await page.exposeFunction('__ARKME_MOCK_BRIDGE_SEND__', (payload) => handleMockBridgeMessage(payload))
+    await page.exposeFunction('__ARKME_MOCK_GET_NAV_STATE__', () => ({ ...mockNavState }))
+    await page.addInitScript(() => {
+      window.addEventListener('keydown', (ev) => {
+        if (ev.altKey && ev.key === 'ArrowLeft') {
+          void window.__ARKME_MOCK_GET_NAV_STATE__?.().then((st) => {
+            if (st && st.backVisible && typeof window.__ARKME_BRIDGE_RECEIVE__ === 'function') {
+              window.__ARKME_BRIDGE_RECEIVE__({ v: 1, type: 'event', source: 'host', target: 'web', event: 'nav.back', payload: { source: 'button' } })
+            }
+          })
+        }
+      })
+    })
     await page.goto(url)
   } catch {
     console.log('[miniapp-preview] Playwright WebKit 未安装，请安装 playwright 后自动拉起 iPhone 视口并接入 Mock 桥。')

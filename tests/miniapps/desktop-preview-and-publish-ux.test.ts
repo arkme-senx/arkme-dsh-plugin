@@ -161,6 +161,27 @@ describe('Desktop standalone-core miniapps forwarding & CSP frame-ancestors', ()
     expect(openBody.error.code).not.toBe('dsh-engine-not-ready')
     expect(openBody.error.code).not.toBe('miniapp-runtime-unavailable')
 
+    // 3b. miniapps.conversation.resolve and hide also execute locally without DSH (NOT blocked by dsh-engine-not-ready)
+    const convResolveRes = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ operation: 'miniapps.conversation.resolve', params: { kind: 'group', sourceRef: '' } }),
+    })
+    const convResolveBody = await convResolveRes.json() as { ok: boolean; error: { code: string } }
+    expect(convResolveRes.status).toBe(400)
+    expect(convResolveBody.ok).toBe(false)
+    expect(convResolveBody.error.code).toBe('miniapp-conversation-invalid')
+
+    const convHideRes = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ operation: 'miniapps.conversation.hide', params: { kind: 'group', extensionId: '' } }),
+    })
+    const convHideBody = await convHideRes.json() as { ok: boolean; error: { code: string } }
+    expect(convHideRes.status).toBe(400)
+    expect(convHideBody.ok).toBe(false)
+    expect(convHideBody.error.code).toBe('miniapp-extension-id-required')
+
     // 4. DSH-only legacy plugin operations still cleanly report extension-runtime-unavailable without DSH
     const installedRes = await fetch(`${baseUrl}/arkme-self/api`, {
       method: 'POST',
@@ -348,6 +369,92 @@ describe('Desktop standalone-core miniapps forwarding & CSP frame-ancestors', ()
     expect(csp).toContain(`http://127.0.0.1:${dshPort}`)
     expect(csp).toContain(`http://127.0.0.1:${core.port}`)
     expect(csp).toContain(`http://localhost:${core.port}`)
+  })
+
+  it('routes miniapps.conversation.* locally without DSH and enforces safe proxy fallback for resolve vs hide (R3-F3)', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'arkme-conv-routing-'))
+    cleanupFns.push(() => rmSync(tmpDir, { recursive: true, force: true }))
+    const sessionStore = createMemorySessionStore()
+    await sessionStore.write({
+      userId: 101,
+      accessToken: 'test-token-conv-routing',
+      refreshToken: 'test-refresh-conv-routing',
+      expiresAt: Date.now() + 3600_000,
+    })
+
+    const core = await startArkmeStandaloneCore({
+      port: 0,
+      environment: 'prod',
+      sessionStore,
+      pendingSessionStore: createMemorySessionStore(),
+      stateDirectory: path.join(tmpDir, 'state'),
+      dshHome: path.join(tmpDir, 'dsh'),
+    })
+    cleanupFns.push(() => core.close())
+    const baseUrl = core.url.replace(/\/+$/, '')
+
+    // 1. Without DSH: miniapps.conversation.resolve & hide run locally; DSH-only miniapps.notifications.summary stays 503.
+    const gatedRes = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ operation: 'miniapps.notifications.summary', params: {} }),
+    })
+    expect(gatedRes.status).toBe(503)
+    expect(((await gatedRes.json()) as { error: { code: string } }).error.code).toBe('dsh-engine-not-ready')
+
+    // 2. With unreachable DSH (ECONNREFUSED): both resolve (read) and hide (pre-delivery connect failure) fall back locally.
+    const closedServer = createServer()
+    await new Promise<void>((resolve) => closedServer.listen(0, '127.0.0.1', () => resolve()))
+    const closedPort = (closedServer.address() as { port: number }).port
+    await new Promise<void>((resolve) => closedServer.close(() => resolve()))
+    core.setDshEngineTarget({ origin: `http://127.0.0.1:${closedPort}` })
+
+    const refResolveRes = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ operation: 'miniapps.conversation.resolve', params: { kind: 'group', sourceRef: '' } }),
+    })
+    expect(refResolveRes.status).toBe(400)
+    expect(((await refResolveRes.json()) as { error: { code: string } }).error.code).toBe('miniapp-conversation-invalid')
+
+    const refHideRes = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ operation: 'miniapps.conversation.hide', params: { kind: 'group', extensionId: '' } }),
+    })
+    expect(refHideRes.status).toBe(400)
+    expect(((await refHideRes.json()) as { error: { code: string } }).error.code).toBe('miniapp-extension-id-required')
+
+    // 3. With a DSH server that accepts the request and resets the socket (ECONNRESET after delivery):
+    //    resolve (idempotent read) still falls back locally, while hide (mutation) MUST NOT replay locally.
+    const resetServer = createServer((req) => {
+      req.on('data', () => undefined)
+      req.on('end', () => {
+        req.socket.destroy()
+      })
+    })
+    await new Promise<void>((resolve) => resetServer.listen(0, '127.0.0.1', () => resolve()))
+    cleanupFns.push(() => new Promise<void>((resolve) => resetServer.close(() => resolve())))
+    const resetPort = (resetServer.address() as { port: number }).port
+    core.setDshEngineTarget({ origin: `http://127.0.0.1:${resetPort}` })
+
+    const resetResolveRes = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ operation: 'miniapps.conversation.resolve', params: { kind: 'group', sourceRef: '' } }),
+    })
+    expect(resetResolveRes.status).toBe(400)
+    expect(((await resetResolveRes.json()) as { error: { code: string } }).error.code).toBe('miniapp-conversation-invalid')
+
+    const resetHideRes = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ operation: 'miniapps.conversation.hide', params: { kind: 'group', extensionId: '' } }),
+    })
+    expect(resetHideRes.status).toBe(502)
+    const resetHideBody = await resetHideRes.json() as { ok: boolean; error: { code: string } }
+    expect(resetHideBody.ok).toBe(false)
+    expect(resetHideBody.error.code).not.toBe('miniapp-extension-id-required')
   })
 })
 

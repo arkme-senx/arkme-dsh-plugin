@@ -1,6 +1,6 @@
-# 跨端「对话日历 v2.0」与「对话统计 v1.0」公开小程序契约 v2
+# 跨端「对话日历 v2.0」与「对话统计 v1.0」公开小程序契约 v3
 
-> 最新编辑时间：2026-12-23 20:11 (UTC-08:00)
+> 最新编辑时间：2026-12-25 02:18 (UTC+08:00)
 
 本契约定义官方公开小程序 **「对话日历 v2.0.0」**（PROD `mp-ed1a7c71e6d94147aa2b65e903ce38ae` / TEST `mp-80db86f1f9af4a31b0e0b5effd508996`）与 **「对话统计 v1.0.0」**（PROD `mp-004a442a66c741398f633de45a622e3a` / TEST `mp-789e3f45f7a147d2bde12386dafde325`）在桌面端（`arkme-dsh-plugin`）与移动端（`jotmo-frontend-ios`）统一替代原生会话日历与会话统计的后端委托、安全红线、交互边界与踩坑清单。
 
@@ -12,7 +12,11 @@
    - 严禁向小程序 WebView 暴露 `chat_session_uid`、`session_uid`、`record_owner_user_id`、`first_record_uid`、`message_uid`、`user_id`；
    - 绑定对话工具（`conversation:mount + chat:read`）强走 Current-Conversation Fence：拒绝跨会话枚举（`listConversations`/`queryConversations`/`resolveConversations`/`listMessageSources`）、强制注入宿主 `chat_session_uid` 并递归剥离响应中 `chat_session_uid`/`session_uid`；
    - `locate_message` 仅允许 `mode="date"`（宿主查本地统计锚点）或 `mode="analysis_source"`（宿主内存持绑定 `chat_session_uid` 调 `/api/v1/chats/{word-frequency|activity-time}/source` 解析），严禁信任前端伪造裸 `(record_uid, owner_user_id)`。
-4. **桌面端可逆灰度与零破坏**：桌面端保留顶栏 `[📅]` / `[📊]` 图标，通过按账号可逆开关路由至右侧可调宽侧边栏（`ArkmeDetailShell`）；保留原生 `ArkmeChatCalendar` / `ConversationAnalysis` / SDK / Tools 与 `arkme-dsh-client` 零改动；`interwovenMoments` Phase 1 不并入权威消息计数。
+4. **桌面端唯一入口、统一侧栏宿主与受限会话边界**：
+   - **常规私聊（`private_chat`）与常规群聊（`group_chat`）**：彻底移除顶栏右上角 `[📅]` / `[📊]` 图标（不受历史 `localStorage` 回滚标记影响），统一由输入框上方 `ArkmeConversationMiniAppStrip` 提供唯一快捷入口（固定排序：`相关安排` → `对话日历` → `对话统计` → `共同群聊`(仅私聊) → 动态挂载小程序；窄窗超宽折叠为带 `maxHeight` + 纵向滚动的 `+N` 弹出菜单）；
+   - **未显式挂载保底与卸载联动**：在 `direct` / `group` 会话中，只要官方日历/统计未在市集卸载，即使尚未手动挂载也自动展示保底芯片；市集卸载/重装经 `handleMiniAppUninstalled` / `handleMiniAppInstalledOrGranted` 实时联动隐藏/恢复并关闭已开侧栏；
+   - **统一右侧半屏侧栏与授权边界**：点击日历/统计（含用户「改一改」衍生版）统一打开 `ArkmeMiniAppSidebarPanel` → `ArkmeMiniAppPlayerModal`；**仅当节点宿主 `hasBoundConversationChatRead` 校验通过（`grantsConfirmed === true` 且 `chat:read` 范围覆盖当前绑定会话）并下发 `conversationChatReadAuthorized: true` 时**，才允许注入/推送 `reading_date`（含启动脚本、`getContext` 与实时 `context.reading_date` 滚动事件）并在 `mp.host.getSupportedActions` 中合并 `locate_message`；
+   - **受限会话与发给自己边界**：`privacyLocked` 私聊与 `team_delegation` 群聊严格不挂载输入区小程序条，仅在此两类受限会话的顶栏保留原生 `<ArkmeChatCalendar>` / `<ConversationAnalysis>` 兜底；「发给自己 / 主题」顶栏零改动；`arkme-dsh-client` 零改动；`interwovenMoments` Phase 1 不并入权威消息计数。
 5. **零新增权限 + 写操作限流**：复用 `chat:read`（允许与 `conversation:mount` 共存，禁与 `conversation:state`/`conversation.collections` 混用）；`words.create` 由 `jotmo-openapi` 强制 `3/min/(user,session)` 与 `60/24h/user` 限流。
 
 ## 2. 8 项对话分析委托原语
@@ -41,7 +45,7 @@
 - `jotmo-openapi`: `gin/api/internal_delegate_analytics.go`
 - `jotmo-backend`: `internal/extensionruntime/miniapp_chat_analysis_policy.go`
 - `jotmo-extension-publish`: `examples/conversation-calendar/`、`examples/conversation-statistics/`、`internal/publication/miniapp_validator.go`
-- `arkme-dsh-plugin`: `src/client/ArkmeConversationMiniAppSidebar.tsx`、`src/client/conversation-miniapp-pref.ts`、`src/miniapps/desktop-runtime.ts`、`src/host-api.ts`
+- `arkme-dsh-plugin`: `src/client/ArkmeConversationMiniAppStrip.tsx`、`src/client/ArkmeMiniAppSidebarPanel.tsx`、`src/client/ArkmeMiniAppPlayerModal.tsx`、`src/client/conversation-miniapp-locate.ts`、`src/client/ArkmeSidebar.tsx`、`src/miniapps/desktop-runtime.ts`、`src/host-api.ts`
 - `jotmo-frontend-ios`: `Sources/JotmoCore/MiniAppBuiltInCalendarPackage.swift`、`Sources/JotmoCore/MiniAppBridge.swift`、`App/NativeChatVisualStatisticsHost.swift`、`App/NativeChatView.swift`、`App/NativeMiniAppShellView.swift`
 
 ## 5. 实测与评审踩坑清单（Gotchas）
@@ -56,5 +60,6 @@
 ## 6. 跨端验收检查项
 
 - [ ] 私聊与旧迁移群聊下 8 个分析原语全通，响应零敏感 ID 字段泄露，`privacyLocked` 返回统一 404 且隐藏入口；
-- [ ] 桌面端顶栏 `[📅]` / `[📊]` 打开右侧可调宽侧边栏，滚动同步 `reading_date`，点击定位保持侧边栏打开；
+- [ ] 桌面端常规私聊与常规群聊顶栏无 `[📅]` / `[📊]` 图标，统一从输入框上方快捷条打开右侧半屏侧栏，滚动实时同步 `reading_date`（未获确认 `chat:read` 授权的小程序零泄露），点击定位保持侧栏打开；
+- [ ] 隐私锁私聊与团队委托群聊不渲染输入区小程序条，仅顶栏保留原生兜底；「发给自己/主题」顶栏不变；
 - [ ] iOS 物理真机对话底部 Dock 展示 `[对话日历]` 与 `[对话统计]`，Sheet 打开/钻取/定位闭环且全过程 0 `即我 xxx ms` 卡顿。

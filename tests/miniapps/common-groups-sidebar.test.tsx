@@ -15,6 +15,14 @@ import {
   isCommonGroupsShortcutDismissed,
   resolveCommonGroupsMiniAppExtensionId,
 } from '../../src/client/common-groups-miniapp-config.js'
+import {
+  arkmeConversationCalendarMiniAppPref,
+  OFFICIAL_CONVERSATION_CALENDAR_PROD_ID,
+} from '../../src/client/conversation-calendar-miniapp-config.js'
+import {
+  arkmeConversationStatisticsMiniAppPref,
+  OFFICIAL_CONVERSATION_STATISTICS_PROD_ID,
+} from '../../src/client/conversation-statistics-miniapp-config.js'
 import { ArkmePluginError } from '../../src/services/service.js'
 import type { ArkmeSourceItem } from '../../src/types.js'
 
@@ -638,20 +646,32 @@ describe('Desktop conversation strip & half-screen sidebar MiniApp UI', () => {
         />,
       )
     })
-    expect(host.textContent).toContain('共同群聊')
+    expect([...host.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual(['对话日历', '对话统计', '共同群聊'])
     expect(resolveCommonGroupsMiniAppExtensionId('prod:11')).toBe(TEST_EXT_ID)
 
     await act(async () => {
       handleMiniAppUninstalled(TEST_EXT_ID, 'prod:11')
     })
     expect(isCommonGroupsShortcutDismissed('prod:11')).toBe(true)
+    expect([...host.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual(['对话日历', '对话统计'])
+
+    await act(async () => {
+      handleMiniAppUninstalled(OFFICIAL_CONVERSATION_CALENDAR_PROD_ID, 'prod:11')
+      handleMiniAppUninstalled(OFFICIAL_CONVERSATION_STATISTICS_PROD_ID, 'prod:11')
+    })
+    expect(arkmeConversationCalendarMiniAppPref.isUninstalled('prod:11')).toBe(true)
+    expect(arkmeConversationStatisticsMiniAppPref.isUninstalled('prod:11')).toBe(true)
     expect(host.querySelectorAll('button')).toHaveLength(0)
 
     await act(async () => {
       handleMiniAppInstalledOrGranted(TEST_EXT_ID, 'prod:11')
+      handleMiniAppInstalledOrGranted(OFFICIAL_CONVERSATION_CALENDAR_PROD_ID, 'prod:11')
+      handleMiniAppInstalledOrGranted(OFFICIAL_CONVERSATION_STATISTICS_PROD_ID, 'prod:11')
     })
     expect(isCommonGroupsShortcutDismissed('prod:11')).toBe(false)
-    expect(host.textContent).toContain('共同群聊')
+    expect(arkmeConversationCalendarMiniAppPref.isUninstalled('prod:11')).toBe(false)
+    expect(arkmeConversationStatisticsMiniAppPref.isUninstalled('prod:11')).toBe(false)
+    expect([...host.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual(['对话日历', '对话统计', '共同群聊'])
 
     // R2-F1: Switching direct conversation while fullscreen modal open is in flight must destroy stale modal session and never mount over chat B
     callArkmeMock.mockResolvedValue({
@@ -914,5 +934,159 @@ describe('Desktop conversation strip & half-screen sidebar MiniApp UI', () => {
     })
     expect(callArkmeMock).not.toHaveBeenCalledWith('miniapps.desktop.destroy-session', { sessionId: 'sess-sidebar-2' })
     trigger.remove()
+  })
+
+  it('supports kind="group" in strip, strictly excludes common-groups even if server returns it, preserves deterministic ordering, and folds overflow chips into a +N portal menu', async () => {
+    const onOpenSidebar = vi.fn()
+    callArkmeMock.mockResolvedValue({
+      conversationKind: 'group',
+      items: [
+        {
+          extensionId: 'mp-965403c4bd78403fba4f4c864a00da9b',
+          name: '对话待办',
+          iconRef: '',
+          presentation: 'fullscreen',
+          sheetExpandable: false,
+          isInstalled: true,
+          mountedBySelf: true,
+          badgeCount: 2,
+          hasConversationState: true,
+        },
+        {
+          // Even if server erroneously returns common-groups for group, client MUST drop it.
+          extensionId: TEST_EXT_ID,
+          name: '共同群聊',
+          iconRef: '',
+          presentation: 'sheet',
+          sheetExpandable: true,
+          isInstalled: true,
+          mountedBySelf: true,
+          badgeCount: 0,
+          hasConversationState: false,
+        },
+        {
+          extensionId: OFFICIAL_CONVERSATION_STATISTICS_PROD_ID,
+          name: '对话统计',
+          iconRef: '',
+          presentation: 'sheet',
+          sheetExpandable: true,
+          isInstalled: true,
+          mountedBySelf: true,
+          badgeCount: 0,
+          hasConversationState: false,
+        },
+        {
+          extensionId: 'mp-ed57dbe868e34095bf30fe303308012d',
+          name: '批了么',
+          iconRef: '',
+          presentation: 'fullscreen',
+          sheetExpandable: false,
+          isInstalled: true,
+          mountedBySelf: true,
+          badgeCount: 1,
+          hasConversationState: true,
+        },
+      ],
+    })
+
+    await act(async () => {
+      root.render(
+        <ArkmeConversationMiniAppStrip
+          active
+          kind="group"
+          sourceRef="group-src-42"
+          accountKey="prod:11"
+          onOpenSidebar={onOpenSidebar}
+        />,
+      )
+    })
+
+    expect(callArkmeMock).toHaveBeenCalledWith(
+      'miniapps.conversation.resolve',
+      { kind: 'group', sourceRef: 'group-src-42' },
+      expect.any(AbortSignal),
+    )
+
+    // Deterministic order: 对话日历 (fallback) -> 对话统计 -> 对话待办 -> 批了么; NEVER 共同群聊
+    const labels = [...host.querySelectorAll('button')].map((b) => b.textContent?.trim())
+    expect(labels).toEqual(['对话日历', '对话统计', '对话待办2', '批了么1'])
+    expect(host.querySelector('[data-arkme-common-groups-entry="true"]')).toBeNull()
+
+    // Clicking fullscreen chip passes group conversationContext
+    openWindowOrFallbackMock.mockClear()
+    await act(async () => {
+      const todoBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('对话待办'))
+      todoBtn?.click()
+    })
+    expect(openWindowOrFallbackMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        extensionId: 'mp-965403c4bd78403fba4f4c864a00da9b',
+        conversationContext: { kind: 'group', sourceRef: 'group-src-42' },
+      }),
+    )
+
+    // Simulate narrow container width -> excess chips fold into +N portal menu
+    let resizeCallback: (() => void) | undefined
+    const origResizeObserver = globalThis.ResizeObserver
+    globalThis.ResizeObserver = class {
+      constructor(cb: () => void) {
+        resizeCallback = cb
+      }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    } as unknown as typeof ResizeObserver
+
+    try {
+      // Mount a fresh strip while ResizeObserver is active so observer registers on mount
+      await act(async () => {
+        root.render(null)
+      })
+      await act(async () => {
+        root.render(
+          <ArkmeConversationMiniAppStrip
+            active
+            kind="group"
+            sourceRef="group-src-42"
+            accountKey="prod:11"
+            activeExtensionId={OFFICIAL_CONVERSATION_CALENDAR_PROD_ID}
+            onOpenSidebar={onOpenSidebar}
+          />,
+        )
+      })
+      const stripEl = host.querySelector('[data-arkme-conversation-miniapps="true"]') as HTMLDivElement
+      Object.defineProperty(stripEl, 'clientWidth', { configurable: true, value: 230 })
+      const measureChips = [...stripEl.querySelectorAll<HTMLElement>('[data-measure-chip="true"]')]
+      for (const el of measureChips) {
+        Object.defineProperty(el, 'offsetWidth', { configurable: true, value: 84 })
+      }
+      await act(async () => {
+        resizeCallback?.()
+      })
+
+      const overflowBtn = host.querySelector('[data-arkme-conversation-miniapps-overflow="true"]') as HTMLButtonElement | null
+      expect(overflowBtn).not.toBeNull()
+      expect(overflowBtn?.textContent?.trim()).toBe('+2')
+      expect([...host.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual(['对话日历', '对话统计', '+2'])
+
+      // Open overflow portal popover -> displays folded chips with bounded scrollable height (F6)
+      await act(async () => {
+        overflowBtn?.click()
+      })
+      const menu = document.body.querySelector('[data-arkme-conversation-miniapps-overflow-menu="true"]') as HTMLElement | null
+      expect(menu).not.toBeNull()
+      expect(menu?.style.overflowY).toBe('auto')
+      expect(Number.parseInt(menu?.style.maxHeight || '0', 10)).toBeGreaterThanOrEqual(80)
+      const menuItems = [...(menu?.querySelectorAll('button[role="menuitem"]') ?? [])]
+      expect(menuItems.map((b) => b.textContent?.trim())).toEqual(['对话待办2', '批了么1'])
+
+      // Escape dismisses overflow popover
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      expect(document.body.querySelector('[data-arkme-conversation-miniapps-overflow-menu="true"]')).toBeNull()
+    } finally {
+      globalThis.ResizeObserver = origResizeObserver
+    }
   })
 })

@@ -1874,6 +1874,8 @@ export function verifyMiniAppDirectory(
   const relativeFiles: string[] = []
   const seenLowerPaths = new Set<string>()
   const nonCommentJsSources: Array<{ path: string; code: string }> = []
+  const nonCommentHtmlSources: Array<{ path: string; code: string }> = []
+  const nonCommentCssSources: Array<{ path: string; code: string }> = []
   let hasHtmlCanvas = false
   let anyCssUsesArkmeToken = false
   const hardcodedThemeCssFiles: string[] = []
@@ -1977,6 +1979,7 @@ export function verifyMiniAppDirectory(
         errors.push({ severity: 'error', code: 'miniapp_iframe_forbidden', path: rel, message: 'HTML 禁止 <iframe>（CSP 拦截会导致白屏）' })
       }
       const htmlVisible = stripHTMLComments(html)
+      nonCommentHtmlSources.push({ path: rel, code: htmlVisible })
       if (/<\s*canvas\b/i.test(htmlVisible)) {
         hasHtmlCanvas = true
       }
@@ -2037,6 +2040,7 @@ export function verifyMiniAppDirectory(
       }
     } else if (ext === 'css') {
       const css = readFileSync(full, 'utf8')
+      nonCommentCssSources.push({ path: rel, code: stripCSSComments(css) })
       if (/url\s*\(\s*["']?\s*(?:https?:|\/\/)/i.test(css) || /@import\s+(?:url\s*\()?\s*["']?\s*(?:https?:|\/\/)/i.test(css)) {
         errors.push({ severity: 'error', code: 'css_external_url_forbidden', path: rel, message: 'CSS 禁止引用外部 URL 或 @import 外链' })
       }
@@ -2105,6 +2109,180 @@ export function verifyMiniAppDirectory(
       code: 'mobile_back_button_missing_listener',
       message: '代码调用了 mp.ui.setBackButton，但未检测到对 nav.back 事件的监听，点击宿主返回键或右滑返回可能无响应',
     })
+  }
+
+  if (manifest?.display?.immersive !== true) {
+    const isBundledArkmeUI = (relPath: string): boolean => /(?:^|\/)arkme-ui\.(?:js|css)$/i.test(relPath)
+    const authorJs = nonCommentJsSources.filter((s) => !isBundledArkmeUI(s.path))
+    const authorCss = nonCommentCssSources.filter((s) => !isBundledArkmeUI(s.path))
+    const authorSources = [...nonCommentHtmlSources, ...authorJs]
+    const authorMarkup = authorSources.map((s) => s.code).join('\n')
+    const authorCssText = authorCss.map((s) => s.code).join('\n')
+    const voidHtmlTags = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'])
+
+    const extractMobileHiddenBreadcrumbClasses = (css: string): Set<string> => {
+      const hidden = new Set<string>()
+      if (!/breadcrumb/i.test(css)) return hidden
+      // Keep only top-level CSS plus @media blocks that cover standard mobile viewports (max-width >= 430px, never print/min-width/narrow-only).
+      const mobileApplicableCss = css.replace(
+        /@media\s*([^{]+)\{((?:[^{}]|\{[^{}]*\})*)\}/gi,
+        (_match, cond: string, body: string) => {
+          if (/\bprint\b|\bmin-width\b/i.test(cond)) return ' '
+          const maxW = /\bmax-width\s*:\s*(\d+(?:\.\d+)?)px/i.exec(cond)
+          if (maxW && Number(maxW[1]) >= 430) return ` ${body} `
+          return ' '
+        },
+      )
+      // Match only rules where the breadcrumb class itself is the target of a selector (no descendant/child combinator after it) with display:none.
+      const ruleBlockRe = /([^{}@]+)\{([^{}]*)\}/g
+      let rb: RegExpExecArray | null
+      while ((rb = ruleBlockRe.exec(mobileApplicableCss)) !== null) {
+        const selectorList = rb[1] ?? ''
+        const decls = rb[2] ?? ''
+        if (!/\bdisplay\s*:\s*none\b/i.test(decls)) continue
+        for (const rawSel of selectorList.split(',')) {
+          const sel = rawSel.trim()
+          const targetMatch = /\.([a-z0-9_-]*breadcrumb[a-z0-9_-]*)(?:\[[a-z0-9_-]+(?:=[^\]]*)?\]|:(?:not|is|where)\([^)]*\))*$/i.exec(sel)
+          if (targetMatch?.[1]) hidden.add(targetMatch[1].toLowerCase())
+        }
+      }
+      return hidden
+    }
+    const mobileHiddenBreadcrumbClasses = extractMobileHiddenBreadcrumbClasses(authorCssText)
+
+    const stripBalancedElementsByOpenTag = (src: string, openTagRe: RegExp): string => {
+      let out = src
+      let guard = 0
+      while (guard < 64) {
+        guard += 1
+        openTagRe.lastIndex = 0
+        const m = openTagRe.exec(out)
+        if (!m) break
+        const tagName = m[1]!.toLowerCase()
+        const startIdx = m.index
+        const openEnd = startIdx + m[0].length
+        let removeEnd = openEnd
+        if (!/\/\s*>$/.test(m[0]) && !voidHtmlTags.has(tagName)) {
+          const tokenRe = new RegExp(`<(\\/)?${tagName}\\b[^>]*>`, 'gi')
+          tokenRe.lastIndex = openEnd
+          let depth = 1
+          let tm: RegExpExecArray | null
+          while ((tm = tokenRe.exec(out)) !== null) {
+            const isClose = tm[1] === '/'
+            const isSelfClose = !isClose && /\/\s*>$/.test(tm[0])
+            if (isClose) depth -= 1
+            else if (!isSelfClose) depth += 1
+            if (depth === 0) {
+              removeEnd = tm.index + tm[0].length
+              break
+            }
+          }
+        }
+        out = `${out.slice(0, startIdx)} ${out.slice(removeEnd)}`
+      }
+      return out
+    }
+
+    const stripOptedOutInlineBackRegions = (src: string, isJs: boolean): string => {
+      let out = src
+      // 1) Strip balanced HTML/JSX elements carrying data-arkme-allow-inline-back
+      if (/data-arkme-allow-inline-back/i.test(out)) {
+        out = stripBalancedElementsByOpenTag(
+          out,
+          /<([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*\bdata-arkme-allow-inline-back\b[^>]*>/gi,
+        )
+      }
+      // 2) Strip local modal/dialog/sheet containers (including native <dialog>) matching runtime hasExemptBackAncestor exemptions
+      if (/<dialog\b/i.test(out)) {
+        out = stripBalancedElementsByOpenTag(out, /<(dialog)\b[^>]*>/gi)
+      }
+      if (/(?:role\s*=\s*["'](?:dialog|alertdialog)|aria-modal\s*=\s*["']true|(?:modal|dialog|sheet|drawer|overlay|backdrop|popup))/i.test(out)) {
+        out = stripBalancedElementsByOpenTag(
+          out,
+          /<([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*(?:\brole\s*=\s*["'](?:dialog|alertdialog)["']|\baria-modal\s*=\s*["']true["']|\b(?:class|className|id)\s*=\s*["'](?:[^"']*[-_\s])?(?:modal|dialog|sheet|drawer|overlay|backdrop|popup)(?:[-_\s][^"']*)?["'])[^>]*>/gi,
+        )
+      }
+      // 3) Strip provably desktop-only breadcrumb containers hidden on compact mobile via CSS
+      if (mobileHiddenBreadcrumbClasses.size > 0 && /breadcrumb/i.test(out)) {
+        const escapedClasses = [...mobileHiddenBreadcrumbClasses]
+          .map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+          .join('|')
+        out = stripBalancedElementsByOpenTag(
+          out,
+          new RegExp(`<([a-zA-Z][a-zA-Z0-9-]*)\\b[^>]*\\b(?:class|className)\\s*=\\s*["'](?:[^"']*\\s)?(?:${escapedClasses})(?:\\s[^"']*)?["'][^>]*>`, 'gi'),
+        )
+      }
+
+      // 4) For imperative JS builders (e.g. nav.setAttribute('data-arkme-allow-inline-back', ...)),
+      //    scope exemption strictly to the innermost enclosing { ... } block (<= 4000 chars).
+      if (isJs && /data-arkme-allow-inline-back|arkmeAllowInlineBack/i.test(out)) {
+        const jsOptRe = /(?:setAttribute\s*\(\s*['"`]data-arkme-allow-inline-back['"`]|dataset\s*\.\s*arkmeAllowInlineBack)/gi
+        let jsGuard = 0
+        while (jsGuard < 32) {
+          jsGuard += 1
+          jsOptRe.lastIndex = 0
+          const jm = jsOptRe.exec(out)
+          if (!jm) break
+          let openBrace = -1
+          let depth = 0
+          for (let i = jm.index - 1; i >= 0; i -= 1) {
+            const ch = out[i]
+            if (ch === '}') depth += 1
+            else if (ch === '{') {
+              if (depth === 0) { openBrace = i; break }
+              depth -= 1
+            }
+          }
+          let closeBrace = -1
+          if (openBrace >= 0) {
+            depth = 0
+            for (let i = jm.index + jm[0].length; i < out.length; i += 1) {
+              const ch = out[i]
+              if (ch === '{') depth += 1
+              else if (ch === '}') {
+                if (depth === 0) { closeBrace = i + 1; break }
+                depth -= 1
+              }
+            }
+          }
+          if (openBrace >= 0 && closeBrace > openBrace && closeBrace - openBrace <= 4000) {
+            out = `${out.slice(0, openBrace)}{ }${out.slice(closeBrace)}`
+          } else {
+            out = `${out.slice(0, jm.index)} ${out.slice(jm.index + jm[0].length)}`
+          }
+        }
+      }
+      // 5) Exclude return-to-top labels per-occurrence so they never false-positive while keeping real back buttons detectable
+      out = out.replace(/(?:[‹←◀]\s*)?(?:返回顶部|回到顶部|back\s+to\s+top\b)/gi, ' ')
+      return out
+    }
+
+    const callsHostBack = /\b(?:mp(?:\?\.|\.)ui(?:\?\.|\.)setBackButton|arkmeUI(?:\?\.|\.)setBackButton|uiSetBackButton)\b|['"]mp\.ui\.setBackButton['"]/.test(authorMarkup)
+    const backBarNameRe = /\b(?:[a-z0-9_-]*[-_])?(?:subnav|back[-_]?bar|sub[-_]?header|detail[-_]?header|page[-_]?header|top[-_]?back|nav[-_]?bar)\b/i
+    const backLabelRe = /(?:[‹←◀]\s*(?:返回(?:[\u4e00-\u9fa5A-Za-z0-9]{0,6})?(?=[\s"'`<]|$)|Back(?:\s+to\s+\w{1,12})?(?=[\s"'`<]|$)|上一页|上一步|列表|首页|主页|总览|全部[\u4e00-\u9fa5]{0,4})|['"`>]\s*(?:返回列表|返回上一页|返回首页|返回主页|返回总览|‹\s*返回|←\s*返回)\s*['"`<])/i
+    const stickyTopBackBarCssRe = /\.[a-z0-9_-]*(?:subnav|back[-_]?bar|sub[-_]?header|detail[-_]?header|page[-_]?header|top[-_]?back|nav[-_]?bar)[a-z0-9_-]*[^{]*\{[^}]*position\s*:\s*(?:fixed|sticky)[^}]*top\s*:\s*0(?:\b|px)/i
+    const stickyTopInlineStyleRe = /position\s*:\s*(?:fixed|sticky)[^"'`<>]{0,120}top\s*:\s*0(?:\b|px)/i
+    const hasStickyCssRule = stickyTopBackBarCssRe.test(authorCssText)
+
+    let hitFile: string | undefined
+    for (const src of authorSources) {
+      const isJs = /\.(?:m?js|cjs|tsx?|jsx)$/i.test(src.path)
+      const cleaned = stripOptedOutInlineBackRegions(src.code, isJs)
+      if (!backLabelRe.test(cleaned)) continue
+      const hasSubnavMarkup = backBarNameRe.test(cleaned) || stickyTopInlineStyleRe.test(cleaned) || /<(?:header|nav)\b/i.test(cleaned)
+      if ((callsHostBack && hasSubnavMarkup) || hasStickyCssRule) {
+        hitFile = src.path
+        break
+      }
+    }
+    if (hitFile) {
+      warnings.push({
+        severity: 'warning',
+        code: 'mobile_duplicate_back_bar',
+        path: hitFile,
+        message: '检测到二级页内容区疑似自绘重复返回栏（与宿主左上角返回键冲突并浪费首行高度）；请移除页内返回行并统一由 mp.ui.setBackButton({ visible: true }) + mp.ui.setTitle + nav.back 托管（若为用户明确要求，请在该元素添加 data-arkme-allow-inline-back 豁免）',
+      })
+    }
   }
 
   // Bidirectional mp.* permission alignment

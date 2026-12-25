@@ -3,10 +3,11 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
+import ts from 'typescript'
 import {
   auditMiniAppDirectory,
   buildServerContractManifest,
@@ -16,9 +17,13 @@ import {
   type MiniAppManifestV0,
 } from '../../src/miniapps/index.js'
 import { buildAuditMockBridgeScript } from '../../src/miniapps/audit.js'
+import { ARKME_UI_SCRIPT } from '../../src/miniapps/native-ui.generated.js'
+import { buildLiveDomAuditEvaluatorSource, sanitizeLiveDomAuditSnapshot } from '../../src/miniapps/audit-probe.js'
+import { ARKME_MINIAPP_ARKO_SKILL_MD } from '../../src/miniapps/arko-skill.js'
+import { EXTERNAL_AGENT_MINIAPP_SKILL_MD } from '../../src/miniapps/external-skill.js'
 import { runCli } from '../../src/miniapps/cli.js'
 import { writeMiniAppBlueprint } from '../../src/miniapps/blueprints.js'
-import { MINIAPP_PLACEHOLDER_ICON_PNG_BASE64 } from '../../src/miniapps/template.js'
+import { ARKME_MINIAPP_SKILL_MD, MINIAPP_PLACEHOLDER_ICON_PNG_BASE64, writeMiniAppTemplateProject } from '../../src/miniapps/template.js'
 import { registerArkmeMiniAppTools } from '../../src/tools/miniapps/index.js'
 import { ArkmeMiniAppPlayerModal, buildLivePlayerAuditSummary } from '../../src/client/ArkmeMiniAppPlayerModal.js'
 import { arkmeUi } from '../../src/client/ui-controller.js'
@@ -744,6 +749,975 @@ describe('DSH Desktop Player live Health Audit drawer UI', () => {
       const tabText = document.querySelector('[data-miniapp-drawer-tab="audit"]')?.textContent ?? ''
       expect(tabText).toContain('100/100')
     } finally {
+      await act(async () => { root.unmount() })
+      host.remove()
+    }
+  })
+
+  it('detects duplicate secondary-page back bars statically & at runtime while honoring exemptions and bundled arkme-ui.js', async () => {
+    // 1) Skill & template guidance parity + scaffold nav helper
+    expect(ARKME_MINIAPP_ARKO_SKILL_MD).toContain('data-arkme-allow-inline-back')
+    expect(EXTERNAL_AGENT_MINIAPP_SKILL_MD).toContain('setBackButton')
+    expect(EXTERNAL_AGENT_MINIAPP_SKILL_MD).toContain('data-arkme-allow-inline-back')
+    expect(ARKME_MINIAPP_SKILL_MD).toContain('createMiniAppNav')
+
+    const tplDir = makeTempDir('arkme-tpl-nav-')
+    writeMiniAppTemplateProject(tplDir, { name: '二级页模板', description: '验证导航助手' })
+    const navSrc = readFileSync(path.join(tplDir, 'src/sdk/nav.ts'), 'utf8')
+    expect(navSrc).toContain('export function createMiniAppNav')
+    expect(navSrc).toContain('uiSetBackButton')
+    expect(navSrc).toContain('uiSetTitle')
+
+    // 2) Static validator catches duplicate secondary back bar (and ignores bundled arkme-ui.js / opt-out / immersive)
+    const makeApp = (appJs: string, css = '', display?: Record<string, unknown>, includeArkmeUI = false) => {
+      const dir = makeTempDir('arkme-dup-back-')
+      mkdirSync(path.join(dir, 'assets'), { recursive: true })
+      writeFileSync(path.join(dir, 'icon.png'), VALID_128_PNG_HEADER)
+      writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+        format: 'arkme-miniapp',
+        format_version: 1,
+        name: '记事详情',
+        version: '1.0.0',
+        min_bridge_version: '1.0.0',
+        description: '验证二级页返回栏检测',
+        entry: 'index.html',
+        icon: 'icon.png',
+        ...(display ? { display } : {}),
+        permissions: [],
+        allowed_external_urls: [],
+      }))
+      writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"></head><body><div id="app"></div><script type="module" src="./assets/app.js"></script></body></html>')
+      if (css) writeFileSync(path.join(dir, 'assets/style.css'), css)
+      if (includeArkmeUI) {
+        writeFileSync(path.join(dir, 'assets/arkme-ui.js'), "var back = document.createElement('button'); back.textContent = '‹ 返回'; window.mp.ui.setBackButton({ visible: true });")
+      }
+      writeFileSync(path.join(dir, 'assets/app.js'), appJs)
+      return verifyMiniAppDirectory(dir)
+    }
+
+    const badReport = makeApp(`
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<div class="todo-subnav"><button>← 返回列表</button><h1>详情</h1></div>';
+    `)
+    expect(badReport.warnings.map((w) => w.code)).toContain('mobile_duplicate_back_bar')
+
+    const stickyCssReport = makeApp(
+      `const html = '<div class="detail-header"><button>‹ 返回</button></div>';`,
+      `.detail-header { position: sticky; top: 0; height: 48px; }`,
+    )
+    expect(stickyCssReport.warnings.map((w) => w.code)).toContain('mobile_duplicate_back_bar')
+
+    const optOutReport = makeApp(`
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<div class="todo-subnav" data-arkme-allow-inline-back><button>← 返回列表</button></div>';
+    `)
+    expect(optOutReport.warnings.map((w) => w.code)).not.toContain('mobile_duplicate_back_bar')
+
+    // F4: Single opt-out element in the same file MUST NOT silence another un-exempt back bar
+    const sameFileMixedReport = makeApp(`
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const wizard = '<div class="wizard-nav" data-arkme-allow-inline-back="wizard"><button>‹ 上一步</button></div>';
+      const detail = '<div class="todo-subnav"><button>← 返回列表</button></div>';
+    `)
+    expect(sameFileMixedReport.warnings.map((w) => w.code)).toContain('mobile_duplicate_back_bar')
+
+    // F4: Cross-file opt-out in one file MUST NOT disable check in another file
+    const crossFileDir = makeTempDir('arkme-dup-back-cross-')
+    mkdirSync(path.join(crossFileDir, 'assets'), { recursive: true })
+    writeFileSync(path.join(crossFileDir, 'icon.png'), VALID_128_PNG_HEADER)
+    writeFileSync(path.join(crossFileDir, 'manifest.json'), JSON.stringify({
+      format: 'arkme-miniapp',
+      format_version: 1,
+      name: '跨文件混排测试',
+      version: '1.0.0',
+      min_bridge_version: '1.0.0',
+      description: '跨文件豁免隔离',
+      entry: 'index.html',
+      icon: 'icon.png',
+      permissions: [],
+      allowed_external_urls: [],
+    }))
+    writeFileSync(path.join(crossFileDir, 'index.html'), '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div class="wizard" data-arkme-allow-inline-back="wizard"><button>‹ 上一步</button></div><script src="./assets/detail.js"></script></body></html>')
+    writeFileSync(path.join(crossFileDir, 'assets/detail.js'), `
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const view = '<div class="todo-subnav"><button>← 返回列表</button></div>';
+    `)
+    const crossFileReport = verifyMiniAppDirectory(crossFileDir)
+    const crossWarn = crossFileReport.warnings.find((w) => w.code === 'mobile_duplicate_back_bar')
+    expect(crossWarn).toBeDefined()
+    expect(crossWarn?.path).toBe('assets/detail.js')
+
+    // F4: Imperative DOM opt-out scopes strictly to its own block (official legacy-fallback passes, un-exempt sibling fails)
+    const imperativeCleanReport = makeApp(`
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      function syncFallback(show) {
+        if (show) {
+          var nav = document.createElement('div');
+          nav.className = 'todo-subnav';
+          nav.setAttribute('data-arkme-allow-inline-back', 'legacy-fallback');
+          var btn = document.createElement('button');
+          btn.textContent = '‹ 返回全部待办';
+          nav.appendChild(btn);
+        }
+      }
+    `)
+    expect(imperativeCleanReport.warnings.map((w) => w.code)).not.toContain('mobile_duplicate_back_bar')
+
+    const imperativeMixedReport = makeApp(`
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      function syncFallback() {
+        var nav = document.createElement('div');
+        nav.className = 'todo-subnav';
+        nav.setAttribute('data-arkme-allow-inline-back', 'legacy-fallback');
+        nav.textContent = '‹ 返回全部待办';
+      }
+      function renderDetail() {
+        return '<div class="detail-header"><button>← 返回列表</button></div>';
+      }
+    `)
+    expect(imperativeMixedReport.warnings.map((w) => w.code)).toContain('mobile_duplicate_back_bar')
+
+    // R2-F2: Arrow + "返回顶部" / "Back to top" must NOT trigger static warning, while coexisting real back button still triggers
+    const returnToTopStaticReport = makeApp(`
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<header class="page-header"><button>← 返回顶部</button><button>← Back to top</button></header>';
+    `)
+    expect(returnToTopStaticReport.warnings.map((w) => w.code)).not.toContain('mobile_duplicate_back_bar')
+
+    const returnToTopMixedStaticReport = makeApp(`
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<header class="page-header"><button>← 返回顶部</button><button>← 返回列表</button></header>';
+    `)
+    expect(returnToTopMixedStaticReport.warnings.map((w) => w.code)).toContain('mobile_duplicate_back_bar')
+
+    // R2-F4: Local dialog/modal and provably desktop-only breadcrumb are exempted statically without silencing sibling violations
+    const dialogOnlyReport = makeApp(`
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<div role="dialog"><header><button>← 返回</button></header></div>';
+    `)
+    expect(dialogOnlyReport.warnings.map((w) => w.code)).not.toContain('mobile_duplicate_back_bar')
+
+    const dialogPlusBadBarReport = makeApp(`
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<div role="dialog"><header><button>← 返回</button></header></div><div class="todo-subnav"><button>← 返回列表</button></div>';
+    `)
+    expect(dialogPlusBadBarReport.warnings.map((w) => w.code)).toContain('mobile_duplicate_back_bar')
+
+    const desktopOnlyBreadcrumbReport = makeApp(
+      `
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<nav class="desktop-breadcrumb" aria-label="breadcrumb"><a href="#">‹ 返回列表</a></nav>';
+      `,
+      `.desktop-breadcrumb { display: none; } @media (min-width: 768px) { .desktop-breadcrumb { display: flex; } }`,
+    )
+    expect(desktopOnlyBreadcrumbReport.warnings.map((w) => w.code)).not.toContain('mobile_duplicate_back_bar')
+
+    const alwaysVisibleBreadcrumbReport = makeApp(
+      `
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<nav class="mobile-breadcrumb" aria-label="breadcrumb"><a href="#">‹ 返回列表</a></nav>';
+      `,
+      `.mobile-breadcrumb { display: flex; }`,
+    )
+    expect(alwaysVisibleBreadcrumbReport.warnings.map((w) => w.code)).toContain('mobile_duplicate_back_bar')
+
+    // R3-F3: Native <dialog> element without class/role is exempted statically, while sibling violation outside dialog is caught
+    const nativeDialogOnlyReport = makeApp(`
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<dialog hidden><header><button>← 返回</button></header></dialog>';
+    `)
+    expect(nativeDialogOnlyReport.warnings.map((w) => w.code)).not.toContain('mobile_duplicate_back_bar')
+
+    const nativeDialogPlusBadReport = makeApp(`
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<dialog><header><button>← 返回</button></header></dialog><div class="todo-subnav"><button>← 返回列表</button></div>';
+    `)
+    expect(nativeDialogPlusBadReport.warnings.map((w) => w.code)).toContain('mobile_duplicate_back_bar')
+
+    // R3-F5: Child-only hide, print media hide, and ultra-narrow (<430px) hide must NOT exempt mobile breadcrumb
+    const childHiddenBreadcrumbReport = makeApp(
+      `
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<nav class="mobile-breadcrumb" aria-label="breadcrumb"><a href="#">‹ 返回列表</a><span class="separator">/</span></nav>';
+      `,
+      `.mobile-breadcrumb .separator { display: none; }`,
+    )
+    expect(childHiddenBreadcrumbReport.warnings.map((w) => w.code)).toContain('mobile_duplicate_back_bar')
+
+    const printHiddenBreadcrumbReport = makeApp(
+      `
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<nav class="mobile-breadcrumb" aria-label="breadcrumb"><a href="#">‹ 返回列表</a></nav>';
+      `,
+      `@media print { .mobile-breadcrumb { display: none; } }`,
+    )
+    expect(printHiddenBreadcrumbReport.warnings.map((w) => w.code)).toContain('mobile_duplicate_back_bar')
+
+    const narrowOnlyHiddenBreadcrumbReport = makeApp(
+      `
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<nav class="mobile-breadcrumb" aria-label="breadcrumb"><a href="#">‹ 返回列表</a></nav>';
+      `,
+      `@media (max-width: 320px) { .mobile-breadcrumb { display: none; } }`,
+    )
+    expect(narrowOnlyHiddenBreadcrumbReport.warnings.map((w) => w.code)).toContain('mobile_duplicate_back_bar')
+
+    const max767HiddenBreadcrumbReport = makeApp(
+      `
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<nav class="desktop-breadcrumb" aria-label="breadcrumb"><a href="#">‹ 返回列表</a></nav>';
+      `,
+      `@media (max-width: 767px) { .desktop-breadcrumb { display: none; } }`,
+    )
+    expect(max767HiddenBreadcrumbReport.warnings.map((w) => w.code)).not.toContain('mobile_duplicate_back_bar')
+
+    const cleanReport = makeApp(`
+      mp.ui.setTitle({ title: '详情' });
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<section class="card"><h1>核心内容</h1></section>';
+    `, '', { ui_kit: 'arkme-v1' }, true)
+    expect(cleanReport.warnings.map((w) => w.code)).not.toContain('mobile_duplicate_back_bar')
+
+    const immersiveReport = makeApp(`
+      mp.ui.setBackButton({ visible: true });
+      mp.onEvent('nav.back', () => {});
+      const html = '<div class="top-back"><button>← 返回</button></div>';
+    `, '', { immersive: true })
+    expect(immersiveReport.warnings.map((w) => w.code)).not.toContain('mobile_duplicate_back_bar')
+
+    // 3) Runtime DOM probe catches visible secondary back bar & hidden [data-view] back bar, and respects exemptions
+    const evalFn = new Function(`return ${buildLiveDomAuditEvaluatorSource()}`)() as (opts: Record<string, unknown>) => Record<string, unknown>
+    const stage = document.createElement('div')
+    document.body.appendChild(stage)
+    try {
+      // Hidden secondary view with .subnav back bar
+      stage.innerHTML = '<div data-view="home"><main>首页</main></div><div data-view="detail" hidden><div class="todo-subnav"><button type="button">← 返回列表</button></div><p>正文</p></div>'
+      const hiddenSnap = sanitizeLiveDomAuditSnapshot(evalFn({ appName: '记事详情', themeMode: 'light', backButtonVisible: false }))
+      expect(hiddenSnap?.duplicateBackBar?.detected).toBe(true)
+      expect(hiddenSnap?.duplicateBackBar?.source).toBe('hidden_view')
+
+      // Opt-out via data-arkme-allow-inline-back suppresses detection
+      stage.innerHTML = '<div data-view="detail" hidden><div class="todo-subnav" data-arkme-allow-inline-back><button type="button">← 返回列表</button></div></div>'
+      const optOutSnap = sanitizeLiveDomAuditSnapshot(evalFn({ appName: '记事详情', themeMode: 'light', backButtonVisible: false }))
+      expect(optOutSnap?.duplicateBackBar?.detected).toBe(false)
+
+      // Modal dialog (role="dialog" and native <dialog>) & "返回顶部" must NOT be flagged
+      stage.innerHTML = '<div data-view="detail" hidden><div role="dialog"><header><button type="button">← 返回</button></header></div></div><dialog hidden><header><button type="button">← 返回</button></header></dialog><div data-view="other" hidden><div class="page-header"><button type="button">返回顶部</button></div></div>'
+      const exemptSnap = sanitizeLiveDomAuditSnapshot(evalFn({ appName: '记事详情', themeMode: 'light', backButtonVisible: false }))
+      expect(exemptSnap?.duplicateBackBar?.detected).toBe(false)
+
+      // F1 & F6: Visible top bar (390x44) with SVG filter buttons, "返回顶部", or hidden back control must NOT false-positive
+      const mockRect = (el: Element | null, rect: Partial<DOMRect>) => {
+        if (!el) return
+        Object.defineProperty(el, 'getBoundingClientRect', {
+          configurable: true,
+          value: () => ({
+            top: 0,
+            left: 0,
+            right: 390,
+            bottom: 44,
+            width: 390,
+            height: 44,
+            x: 0,
+            y: 0,
+            toJSON: () => ({}),
+            ...rect,
+          }),
+        })
+      }
+      Object.defineProperty(document.documentElement, 'clientWidth', { configurable: true, value: 390 })
+      Object.defineProperty(document.documentElement, 'clientHeight', { configurable: true, value: 844 })
+
+      // F1: SVG filter button "全部" / "列表" / "首页" & SVG "返回顶部" must NOT trigger
+      stage.innerHTML = '<header class="filter-bar"><button id="f-all" type="button"><svg width="14" height="14"></svg>全部</button><button id="f-list" type="button"><svg width="14" height="14"></svg>列表</button><button id="f-top" type="button"><svg width="14" height="14"></svg>返回顶部</button></header>'
+      mockRect(stage.querySelector('header'), { top: 0, width: 390, height: 44 })
+      mockRect(stage.querySelector('#f-all'), { top: 4, width: 72, height: 36 })
+      mockRect(stage.querySelector('#f-list'), { top: 4, left: 80, width: 72, height: 36 })
+      mockRect(stage.querySelector('#f-top'), { top: 4, left: 160, width: 96, height: 36 })
+      const svgFilterSnap = sanitizeLiveDomAuditSnapshot(evalFn({ appName: '记事详情', themeMode: 'light', backButtonVisible: false }))
+      expect(svgFilterSnap?.duplicateBackBar?.detected).toBe(false)
+
+      // F1: Real SVG back button ("返回" or aria-label="返回") MUST still trigger
+      stage.innerHTML = '<header class="sub-header"><button id="real-back" type="button"><svg width="14" height="14"></svg>返回</button></header>'
+      mockRect(stage.querySelector('header'), { top: 0, width: 390, height: 44 })
+      mockRect(stage.querySelector('#real-back'), { top: 4, width: 72, height: 36 })
+      const svgBackSnap = sanitizeLiveDomAuditSnapshot(evalFn({ appName: '记事详情', themeMode: 'light', backButtonVisible: true }))
+      expect(svgBackSnap?.duplicateBackBar?.detected).toBe(true)
+      expect(svgBackSnap?.duplicateBackBar?.source).toBe('visible')
+
+      // R2-F3: Icon-only aria-label="返回" back bars (no visible text nodes) MUST trigger in both visible & hidden_view paths, while non-back icon buttons do not
+      stage.innerHTML = '<header class="icon-back-bar"><button id="icon-back" type="button" aria-label="返回"><svg width="14" height="14"></svg></button></header>'
+      mockRect(stage.querySelector('header'), { top: 0, width: 390, height: 44 })
+      mockRect(stage.querySelector('#icon-back'), { top: 4, width: 40, height: 36 })
+      const visibleIconBackSnap = sanitizeLiveDomAuditSnapshot(evalFn({ appName: '记事详情', themeMode: 'light', backButtonVisible: true }))
+      expect(visibleIconBackSnap?.duplicateBackBar?.detected).toBe(true)
+      expect(visibleIconBackSnap?.duplicateBackBar?.source).toBe('visible')
+      expect(visibleIconBackSnap?.duplicateBackBar?.text).toBe('返回')
+
+      stage.innerHTML = '<div data-view="detail" hidden><header><button type="button" aria-label="返回"><svg width="14" height="14"></svg></button></header></div>'
+      const hiddenIconBackSnap = sanitizeLiveDomAuditSnapshot(evalFn({ appName: '记事详情', themeMode: 'light', backButtonVisible: false }))
+      expect(hiddenIconBackSnap?.duplicateBackBar?.detected).toBe(true)
+      expect(hiddenIconBackSnap?.duplicateBackBar?.source).toBe('hidden_view')
+      expect(hiddenIconBackSnap?.duplicateBackBar?.text).toBe('返回')
+
+      stage.innerHTML = '<header class="icon-filter-bar"><button id="icon-filter" type="button" aria-label="筛选"><svg width="14" height="14"></svg></button></header>'
+      mockRect(stage.querySelector('header'), { top: 0, width: 390, height: 44 })
+      mockRect(stage.querySelector('#icon-filter'), { top: 4, width: 40, height: 36 })
+      const nonBackIconSnap = sanitizeLiveDomAuditSnapshot(evalFn({ appName: '记事详情', themeMode: 'light', backButtonVisible: true }))
+      expect(nonBackIconSnap?.duplicateBackBar?.detected).toBe(false)
+
+      // F6: Visible header containing a hidden back button + visible search content must NOT trigger source:visible
+      stage.innerHTML = '<header class="top-bar"><button id="hid-back" type="button" style="display:none">返回列表</button><input id="q" placeholder="搜索" /></header>'
+      mockRect(stage.querySelector('header'), { top: 0, width: 390, height: 48 })
+      mockRect(stage.querySelector('#hid-back'), { top: 0, width: 0, height: 0 })
+      const hiddenCtrlInVisibleHeaderSnap = sanitizeLiveDomAuditSnapshot(evalFn({ appName: '记事详情', themeMode: 'light', backButtonVisible: true }))
+      expect(hiddenCtrlInVisibleHeaderSnap?.duplicateBackBar?.detected).toBe(false)
+
+      // F6: Responsive desktop-only hidden back button inside hidden [data-view] must NOT trigger
+      stage.innerHTML = '<div data-view="detail" hidden><div class="detail-header"><button class="desktop-only" style="display:none" type="button">← 返回列表</button><span>详情</span></div></div>'
+      const hiddenRespCtrlSnap = sanitizeLiveDomAuditSnapshot(evalFn({ appName: '记事详情', themeMode: 'light', backButtonVisible: false }))
+      expect(hiddenRespCtrlSnap?.duplicateBackBar?.detected).toBe(false)
+    } finally {
+      stage.remove()
+    }
+
+    // 4) Player live audit summary maps duplicateBackBar to runtime_duplicate_backbar warning
+    const summary = buildLivePlayerAuditSummary({
+      session: {
+        sessionId: 'sess_dup_back',
+        sourceKind: 'local',
+        extensionId: 'mp-0123456789abcdef0123456789abcdef',
+        name: '记事详情',
+        description: '验证二级页重复返回提示',
+        version: '1.0.0',
+        entry: 'index.html',
+        previewUrl: 'http://127.0.0.1:19999/miniapp-preview/sess_dup_back/index.html',
+        storageSchemaVersion: 1,
+        grantsConfirmed: true,
+        grantedPermissions: [],
+        permissions: [],
+        createdAt: Date.now(),
+      },
+      snapshot: {
+        viewportWidth: 390,
+        viewportHeight: 844,
+        themeMode: 'light',
+        whiteScreen: false,
+        rootTextChars: 30,
+        mediaCount: 0,
+        documentScrollWidth: 390,
+        documentClientWidth: 390,
+        horizontalOverflowPx: 0,
+        overflowNodes: [],
+        smallTouchTargets: [],
+        smallInputFonts: [],
+        lowContrastNodes: [],
+        duplicateNavbar: { detected: false },
+        duplicateBackBar: { detected: true, source: 'visible', selector: 'div.todo-subnav', text: '← 返回列表' },
+        capturedAt: Date.now(),
+      },
+      runtimeEvents: [],
+      diagEntries: [],
+      viewportPreset: '390',
+      themeMode: 'light',
+    })
+    expect(summary.warnings.map((w) => w.code)).toContain('runtime_duplicate_backbar')
+  })
+
+  it('executes scaffold createMiniAppNav across native, arkmeUI legacy fallback, unavailable callback, dispose, and preview mock bridge (F3)', async () => {
+    const tplDir = makeTempDir('arkme-tpl-nav-exec-')
+    writeMiniAppTemplateProject(tplDir, { name: '导航运行时验证', description: '验证 createMiniAppNav 与 preview mock' })
+    const navTs = readFileSync(path.join(tplDir, 'src/sdk/nav.ts'), 'utf8')
+    const transpiled = ts.transpileModule(navTs, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText
+
+    const loadNavModule = (mpMock: {
+      uiSetTitle: (p: { title: string }) => Promise<unknown>
+      uiSetBackButton: (p: { visible: boolean }) => Promise<unknown>
+      onHostEvent: (ev: string, fn: () => void) => () => void
+    }) => {
+      const mod: { exports: Record<string, unknown> } = { exports: {} }
+      const fn = new Function('require', 'exports', 'module', transpiled)
+      fn((id: string) => {
+        if (id === './mp') return mpMock
+        throw new Error(`Unexpected import: ${id}`)
+      }, mod.exports, mod)
+      return mod.exports as {
+        createMiniAppNav: <T = unknown>(
+          root: { id: string; title: string; state?: T },
+          onChange: (entry: { id: string; title: string; state?: T }, depth: number) => void,
+          options?: {
+            uiKit?: { setBackButton?: (p: { visible: boolean }) => Promise<unknown>; onBack?: (fn: () => void) => (() => void) | void } | null
+            onBackUnavailable?: (unavailable: boolean) => void
+          },
+        ) => {
+          current: () => { id: string; title: string; state?: T }
+          depth: () => number
+          push: (entry: { id: string; title: string; state?: T }) => void
+          pop: () => boolean
+          dispose: () => void
+        }
+      }
+    }
+
+    // 1) Native host mode (no arkmeUI): push/pop & nav.back & dispose
+    const titles: string[] = []
+    const backVisibles: boolean[] = []
+    const hostBackListeners = new Set<() => void>()
+    const { createMiniAppNav } = loadNavModule({
+      uiSetTitle: async (p) => { titles.push(p.title); return p },
+      uiSetBackButton: async (p) => { backVisibles.push(p.visible); return p },
+      onHostEvent: (ev, cb) => {
+        if (ev === 'nav.back') hostBackListeners.add(cb)
+        return () => { hostBackListeners.delete(cb) }
+      },
+    })
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve()
+    }
+    const seenIds: string[] = []
+    const nav1 = createMiniAppNav({ id: 'home', title: '首页' }, (entry) => seenIds.push(entry.id), { uiKit: null })
+    await flushMicrotasks()
+    nav1.push({ id: 'detail', title: '详情' })
+    await flushMicrotasks()
+    expect(nav1.depth()).toBe(2)
+    expect(titles).toEqual(['首页', '详情'])
+    expect(backVisibles).toEqual([false, true])
+    for (const cb of [...hostBackListeners]) cb()
+    await flushMicrotasks()
+    expect(nav1.depth()).toBe(1)
+    expect(titles).toEqual(['首页', '详情', '首页'])
+    expect(backVisibles).toEqual([false, true, false])
+    nav1.push({ id: 'detail-2', title: '详情2' })
+    await flushMicrotasks()
+    nav1.dispose()
+    await flushMicrotasks()
+    expect(hostBackListeners.size).toBe(0)
+    // R3-F4: dispose() on secondary page must hide host back button
+    expect(backVisibles[backVisibles.length - 1]).toBe(false)
+    for (const cb of [...hostBackListeners]) cb()
+    expect(nav1.depth()).toBe(2)
+
+    // 2) Legacy host without arkmeUI: method_not_found triggers onBackUnavailable(true) and clears on pop
+    const unavailableEvents: boolean[] = []
+    const { createMiniAppNav: createLegacyNav } = loadNavModule({
+      uiSetTitle: async (p) => p,
+      uiSetBackButton: async () => { throw Object.assign(new Error('unsupported'), { code: 'method_not_found' }) },
+      onHostEvent: () => () => undefined,
+    })
+    const navLegacy = createLegacyNav(
+      { id: 'home', title: '首页' },
+      () => undefined,
+      { uiKit: null, onBackUnavailable: (v) => unavailableEvents.push(v) },
+    )
+    navLegacy.push({ id: 'detail', title: '详情' })
+    await flushMicrotasks()
+    expect(unavailableEvents).toContain(true)
+    navLegacy.pop()
+    await flushMicrotasks()
+    expect(unavailableEvents[unavailableEvents.length - 1]).toBe(false)
+    navLegacy.dispose()
+    await flushMicrotasks()
+
+    // 3) arkmeUI paired mode: uses arkmeUI.setBackButton + arkmeUI.onBack ONLY (never double-subscribes nav.back)
+    let rawBackCalls = 0
+    let rawEventSubscriptions = 0
+    const arkmeBackCalls: boolean[] = []
+    const arkmeListeners = new Set<() => void>()
+    const { createMiniAppNav: createKitNav } = loadNavModule({
+      uiSetTitle: async (p) => p,
+      uiSetBackButton: async (p) => { rawBackCalls += 1; return p },
+      onHostEvent: () => { rawEventSubscriptions += 1; return () => undefined },
+    })
+    const navKit = createKitNav(
+      { id: 'home', title: '首页' },
+      () => undefined,
+      {
+        uiKit: {
+          setBackButton: async (p) => { arkmeBackCalls.push(p.visible); return p },
+          onBack: (fn) => { arkmeListeners.add(fn); return () => { arkmeListeners.delete(fn) } },
+        },
+      },
+    )
+    navKit.push({ id: 'step1', title: '一级详情' })
+    await flushMicrotasks()
+    navKit.push({ id: 'step2', title: '二级详情' })
+    await flushMicrotasks()
+    expect(rawBackCalls).toBe(0)
+    expect(rawEventSubscriptions).toBe(0)
+    expect(arkmeBackCalls).toEqual([false, true, true])
+    // Triggering fallback button pops exactly ONCE (depth 3 -> 2, not 3 -> 1)
+    for (const fn of [...arkmeListeners]) fn()
+    await flushMicrotasks()
+    expect(navKit.depth()).toBe(2)
+    navKit.dispose()
+    await flushMicrotasks()
+    expect(arkmeListeners.size).toBe(0)
+    expect(arkmeBackCalls[arkmeBackCalls.length - 1]).toBe(false)
+
+    // 4) scripts/preview-webkit.mjs handleMockBridgeMessage supports mp.ui.setTitle and mp.ui.setBackButton
+    const previewSrc = readFileSync(path.join(tplDir, 'scripts/preview-webkit.mjs'), 'utf8')
+    const fnMatch = previewSrc.match(/const storage = new Map[\s\S]*?function handleMockBridgeMessage\(raw\) \{[\s\S]*?\n\}/)
+    expect(fnMatch).not.toBeNull()
+    const sandbox = { scenario: 'default' }
+    const handleMockBridgeMessage = vm.runInNewContext(`${fnMatch![0]}; handleMockBridgeMessage`, sandbox) as (raw: string) => string
+    const titleRes = JSON.parse(handleMockBridgeMessage(JSON.stringify({ id: 'r1', method: 'mp.ui.setTitle', params: { title: '详情页' } })))
+    expect(titleRes.result.ok).toBe(true)
+    expect(titleRes.result.data.title).toBe('详情页')
+    const backRes = JSON.parse(handleMockBridgeMessage(JSON.stringify({ id: 'r2', method: 'mp.ui.setBackButton', params: { visible: true } })))
+    expect(backRes.result.ok).toBe(true)
+    expect(backRes.result.data.visible).toBe(true)
+
+    // 5) R2-F1: Real generated main.tsx + mp.ts + nav.ts + real ARKME_UI_SCRIPT integration on modern & legacy hosts
+    const runRealScaffoldIntegration = async (mode: 'modern' | 'legacy') => {
+      const prevMp = (window as unknown as Record<string, unknown>).mp
+      const prevArkmeUI = (window as unknown as Record<string, unknown>).arkmeUI
+      const appMount = document.createElement('div')
+      appMount.id = 'app'
+      document.body.appendChild(appMount)
+      const nativeTitles: string[] = []
+      const nativeBackCalls: boolean[] = []
+      const navBackHandlers = new Set<(payload: unknown) => void>()
+      try {
+        ;(window as unknown as Record<string, unknown>).mp = {
+          ui: {
+            setTitle: async (p: { title: string }) => { nativeTitles.push(p.title); return { title: p.title } },
+            setBackButton: async (p: { visible: boolean }) => {
+              nativeBackCalls.push(p.visible)
+              if (mode === 'legacy') throw Object.assign(new Error('unsupported'), { code: 'method_not_found' })
+              return { visible: p.visible }
+            },
+          },
+          onEvent: (ev: string, fn: (payload: unknown) => void) => {
+            if (ev === 'nav.back') navBackHandlers.add(fn)
+            return () => { navBackHandlers.delete(fn) }
+          },
+        }
+        delete (window as unknown as Record<string, unknown>).arkmeUI
+        new Function(ARKME_UI_SCRIPT)()
+
+        const mpTs = readFileSync(path.join(tplDir, 'src/sdk/mp.ts'), 'utf8')
+        const mainTsx = readFileSync(path.join(tplDir, 'src/main.tsx'), 'utf8')
+        const compileCjs = (src: string, jsx = false) => ts.transpileModule(src, {
+          compilerOptions: {
+            module: ts.ModuleKind.CommonJS,
+            target: ts.ScriptTarget.ES2020,
+            ...(jsx ? { jsx: ts.JsxEmit.ReactJSX, jsxImportSource: 'preact' } : {}),
+          },
+        }).outputText
+
+        const mpMod: { exports: Record<string, unknown> } = { exports: {} }
+        new Function('require', 'exports', 'module', compileCjs(mpTs))(() => { throw new Error('unexpected') }, mpMod.exports, mpMod)
+
+        // Execute generated main.tsx setup with stubbed preact/theme so window.mp merge runs verbatim
+        const mainMod: { exports: Record<string, unknown> } = { exports: {} }
+        new Function('require', 'exports', 'module', compileCjs(mainTsx, true))((id: string) => {
+          if (id === './sdk/mp') return mpMod.exports
+          if (id === 'preact') return { render: () => undefined, h: () => null }
+          if (id === 'preact/jsx-runtime') return { jsx: () => null, jsxs: () => null, Fragment: () => null }
+          if (id === 'preact/hooks') return { useEffect: () => undefined, useState: (v: unknown) => [v, () => undefined] }
+          if (id === './styles/theme.css') return {}
+          throw new Error(`Unexpected main.tsx import: ${id}`)
+        }, mainMod.exports, mainMod)
+
+        const navMod: { exports: Record<string, unknown> } = { exports: {} }
+        new Function('require', 'exports', 'module', transpiled)((id: string) => {
+          if (id === './mp') return mpMod.exports
+          throw new Error(`Unexpected nav.ts import: ${id}`)
+        }, navMod.exports, navMod)
+
+        const createNav = navMod.exports.createMiniAppNav as typeof createMiniAppNav
+        const nav = createNav({ id: 'home', title: '首页' }, () => undefined)
+        await flushMicrotasks()
+        nav.push({ id: 'detail', title: '详情页' })
+        await flushMicrotasks()
+
+        expect(nativeTitles).toEqual(['首页', '详情页'])
+        expect(nativeBackCalls).toEqual([false, true])
+
+        const fallbackBtn = appMount.querySelector('button.arkme-button') as HTMLButtonElement | null
+        if (mode === 'modern') {
+          expect(fallbackBtn).toBeNull()
+          expect(navBackHandlers.size).toBe(1)
+          for (const h of [...navBackHandlers]) h({ source: 'button' })
+          await flushMicrotasks()
+          expect(nav.depth()).toBe(1)
+          expect(nativeTitles).toEqual(['首页', '详情页', '首页'])
+          expect(nativeBackCalls).toEqual([false, true, false])
+        } else {
+          expect(fallbackBtn).not.toBeNull()
+          fallbackBtn!.click()
+          await flushMicrotasks()
+          expect(nav.depth()).toBe(1)
+          expect(appMount.querySelector('button.arkme-button')).toBeNull()
+        }
+        nav.dispose()
+        await flushMicrotasks()
+      } finally {
+        appMount.remove()
+        if (prevMp === undefined) delete (window as unknown as Record<string, unknown>).mp
+        else (window as unknown as Record<string, unknown>).mp = prevMp
+        if (prevArkmeUI === undefined) delete (window as unknown as Record<string, unknown>).arkmeUI
+        else (window as unknown as Record<string, unknown>).arkmeUI = prevArkmeUI
+      }
+    }
+    await runRealScaffoldIntegration('modern')
+    await runRealScaffoldIntegration('legacy')
+
+    // 6) R3-F2 & R3-F4: Serialized/coalesced UI Kit sync prevents out-of-order legacy fallback bugs + clean dispose & instance handoff
+    const runOutOfOrderLegacyTest = async () => {
+      const prevMp = (window as unknown as Record<string, unknown>).mp
+      const prevArkmeUI = (window as unknown as Record<string, unknown>).arkmeUI
+      const appMount = document.createElement('div')
+      appMount.id = 'app'
+      document.body.appendChild(appMount)
+      const deferreds: Array<{ visible: boolean; reject: (err: unknown) => void }> = []
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 6; i += 1) await Promise.resolve()
+      }
+      try {
+        ;(window as unknown as Record<string, unknown>).mp = {
+          ui: {
+            setTitle: async (p: { title: string }) => p,
+            setBackButton: (p: { visible: boolean }) => new Promise((_res, rej) => {
+              deferreds.push({ visible: p.visible, reject: rej })
+            }),
+          },
+          onEvent: () => () => undefined,
+        }
+        delete (window as unknown as Record<string, unknown>).arkmeUI
+        new Function(ARKME_UI_SCRIPT)()
+
+        const navMod: { exports: Record<string, unknown> } = { exports: {} }
+        new Function('require', 'exports', 'module', transpiled)((id: string) => {
+          if (id === './mp') {
+            return {
+              uiSetTitle: async (p: { title: string }) => p,
+              uiSetBackButton: async (p: { visible: boolean }) => p,
+              onHostEvent: () => () => undefined,
+            }
+          }
+          throw new Error(`Unexpected import: ${id}`)
+        }, navMod.exports, navMod)
+        const createNav = navMod.exports.createMiniAppNav as typeof createMiniAppNav
+
+        // Case A: init -> push -> pop while init is still in-flight: final state MUST be root (no fallback button)
+        const navA = createNav({ id: 'home', title: '首页' }, () => undefined)
+        navA.push({ id: 'detail', title: '详情' })
+        navA.pop()
+        expect(deferreds.length).toBe(1) // coalesced while init in-flight
+        deferreds.shift()!.reject(Object.assign(new Error('unsupported'), { code: 'method_not_found' }))
+        await flushMicrotasks()
+        expect(deferreds.length).toBe(0)
+        expect(navA.depth()).toBe(1)
+        expect(appMount.querySelector('button.arkme-button')).toBeNull()
+
+        // Case B: init -> push while init in-flight: serialized sync sends visible:true AFTER init settles -> fallback button present
+        navA.push({ id: 'detail-2', title: '详情2' })
+        expect(deferreds.length).toBe(1)
+        expect(deferreds[0]!.visible).toBe(true)
+        deferreds.shift()!.reject(Object.assign(new Error('unsupported'), { code: 'method_not_found' }))
+        await flushMicrotasks()
+        expect(appMount.querySelector('button.arkme-button')).not.toBeNull()
+
+        // Case C (R3-F4): dispose() at depth=2 removes fallback button cleanly
+        navA.dispose()
+        expect(deferreds.length).toBe(1)
+        expect(deferreds[0]!.visible).toBe(false)
+        deferreds.shift()!.reject(Object.assign(new Error('unsupported'), { code: 'method_not_found' }))
+        await flushMicrotasks()
+        expect(appMount.querySelector('button.arkme-button')).toBeNull()
+
+        // Case D (R3-F4 handoff): old nav disposed AFTER new nav created MUST NOT overwrite new nav's back button
+        const navOld = createNav({ id: 'home', title: '旧首页' }, () => undefined)
+        deferreds.shift()!.reject(Object.assign(new Error('unsupported'), { code: 'method_not_found' }))
+        await flushMicrotasks()
+        navOld.push({ id: 'old-detail', title: '旧详情' })
+        deferreds.shift()!.reject(Object.assign(new Error('unsupported'), { code: 'method_not_found' }))
+        await flushMicrotasks()
+
+        const navNew = createNav({ id: 'home', title: '新首页' }, () => undefined)
+        navNew.push({ id: 'new-detail', title: '新详情' })
+        navOld.dispose() // old owner token is stale, must not queue visible:false over navNew
+        while (deferreds.length > 0) {
+          deferreds.shift()!.reject(Object.assign(new Error('unsupported'), { code: 'method_not_found' }))
+          await flushMicrotasks()
+        }
+        expect(navNew.depth()).toBe(2)
+        expect(appMount.querySelector('button.arkme-button')).not.toBeNull()
+        navNew.dispose()
+        while (deferreds.length > 0) {
+          deferreds.shift()!.reject(Object.assign(new Error('unsupported'), { code: 'method_not_found' }))
+          await flushMicrotasks()
+        }
+      } finally {
+        appMount.remove()
+        if (prevMp === undefined) delete (window as unknown as Record<string, unknown>).mp
+        else (window as unknown as Record<string, unknown>).mp = prevMp
+        if (prevArkmeUI === undefined) delete (window as unknown as Record<string, unknown>).arkmeUI
+        else (window as unknown as Record<string, unknown>).arkmeUI = prevArkmeUI
+      }
+    }
+    await runOutOfOrderLegacyTest()
+  })
+
+  it('captures transient secondary-page duplicate back bar during headless CLI audit before returning to root (F2)', async () => {
+    const dir = makeTempDir('arkme-audit-secondary-transient-')
+    mkdirSync(path.join(dir, 'assets'), { recursive: true })
+    writeFileSync(path.join(dir, 'icon.png'), VALID_128_PNG_HEADER)
+    writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+      format: 'arkme-miniapp',
+      format_version: 1,
+      name: '瞬态二级页测试',
+      version: '1.0.0',
+      min_bridge_version: '1.0.0',
+      description: '进入二级页后返回根页仍应捕获历史重复返回栏',
+      entry: 'index.html',
+      icon: 'icon.png',
+      permissions: [],
+      allowed_external_urls: [],
+    }))
+    writeFileSync(
+      path.join(dir, 'index.html'),
+      `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { margin: 0; font-family: sans-serif; background: var(--arkme-page, #fff); color: var(--arkme-primary-text, #222); }
+    .detail-bar { display: flex; align-items: center; height: 44px; padding: 0 12px; }
+  </style>
+</head>
+<body>
+  <div id="app"><main>首页内容</main></div>
+  <script src="./assets/app.js"></script>
+</body>
+</html>`,
+    )
+    writeFileSync(
+      path.join(dir, 'assets/app.js'),
+      `
+      (function () {
+        var root = document.getElementById('app');
+        window.mp.onEvent('nav.back', function () {});
+        // Immediately enter secondary page with a visible duplicate back bar
+        root.innerHTML = '<div class="detail-bar"><button type="button" style="height:36px">← 返回列表</button><span>详情</span></div><main>二级页正文</main>';
+        window.mp.ui.setBackButton({ visible: true });
+        // Stay longer than the 60ms probe delay, then pop back to root BEFORE settleMs completes
+        setTimeout(function () {
+          root.innerHTML = '<main style="padding:16px">首页稳定正文</main>';
+          window.mp.ui.setBackButton({ visible: false });
+        }, 160);
+      })();
+      `,
+    )
+    const report = await auditMiniAppDirectory(dir, {
+      settleMs: 420,
+      viewports: [{ name: '390x844', width: 390, height: 844, theme: 'light' }],
+    })
+    if (report.runtime.status !== 'skipped') {
+      expect(report.runtime.status).toBe('issues_found')
+      expect(report.runtime.passes.length).toBeGreaterThan(0)
+      const codes = report.issues.map((i) => i.code)
+      expect(codes).toContain('runtime_duplicate_backbar')
+      const pass = report.runtime.passes[0]
+      expect(pass?.telemetry.backButtonVisible).toBe(false)
+      expect(pass?.telemetry.secondaryBackBar?.detected).toBe(true)
+    }
+  }, 30_000)
+
+  it('cancels stale secondary-page audit timer on rapid pop and respects devPreviewOpen gate in player modal (F5)', async () => {
+    vi.useFakeTimers()
+    const baseSession: DesktopMiniAppSessionSummary = {
+      sessionId: 'sess_back_race',
+      sourceKind: 'local',
+      extensionId: 'mp-0123456789abcdef0123456789abcdef',
+      name: '退栈竞态测试',
+      description: '验证快速退栈与 devPreviewOpen 门控',
+      version: '1.0.0',
+      entry: 'index.html',
+      previewUrl: 'http://127.0.0.1:19999/miniapp-preview/sess_back_race/index.html',
+      storageSchemaVersion: 1,
+      grantsConfirmed: true,
+      grantedPermissions: [],
+      permissions: [],
+      createdAt: Date.now(),
+    }
+
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      // 1) devPreviewOpen=true (local): rapid push -> pop cancels stale visible:true scan and scans with false
+      await act(async () => {
+        root.render(<ArkmeMiniAppPlayerModal session={baseSession} onClose={() => {}} />)
+      })
+      const iframe = document.querySelector('iframe')!
+      const posted: Array<Record<string, unknown>> = []
+      const postSpy = vi.fn((msg: unknown) => {
+        if (msg && typeof msg === 'object') posted.push(msg as Record<string, unknown>)
+      })
+      Object.defineProperty(iframe, 'contentWindow', {
+        configurable: true,
+        value: { postMessage: postSpy },
+      })
+      // Flush initial mount audit timer
+      await act(async () => { vi.advanceTimersByTime(300) })
+      posted.length = 0
+
+      await act(async () => {
+        window.dispatchEvent(new MessageEvent('message', {
+          source: iframe.contentWindow,
+          data: { __arkme_miniapp_ui__: true, sessionId: 'sess_back_race', method: 'mp.ui.setBackButton', params: { visible: true } },
+        }))
+      })
+      await act(async () => { vi.advanceTimersByTime(80) })
+      await act(async () => {
+        window.dispatchEvent(new MessageEvent('message', {
+          source: iframe.contentWindow,
+          data: { __arkme_miniapp_ui__: true, sessionId: 'sess_back_race', method: 'mp.ui.setBackButton', params: { visible: false } },
+        }))
+      })
+      await act(async () => { vi.advanceTimersByTime(300) })
+      const auditRuns = posted.filter((m) => m.__arkme_miniapp_audit_cmd__ === 'run')
+      expect(auditRuns.length).toBe(1)
+      expect(auditRuns[0]?.backButtonVisible).toBe(false)
+
+      // 2) devPreviewOpen=false (installed): setBackButton(true) MUST NOT schedule DOM audit scan
+      const installedSession: DesktopMiniAppSessionSummary = {
+        ...baseSession,
+        sessionId: 'sess_installed_closed',
+        sourceKind: 'installed',
+      }
+      await act(async () => {
+        root.render(<ArkmeMiniAppPlayerModal session={installedSession} onClose={() => {}} />)
+      })
+      const iframe2 = document.querySelector('iframe')!
+      const posted2: Array<Record<string, unknown>> = []
+      Object.defineProperty(iframe2, 'contentWindow', {
+        configurable: true,
+        value: {
+          postMessage: (msg: unknown) => {
+            if (msg && typeof msg === 'object') posted2.push(msg as Record<string, unknown>)
+          },
+        },
+      })
+      await act(async () => { vi.advanceTimersByTime(300) })
+      posted2.length = 0
+      await act(async () => {
+        window.dispatchEvent(new MessageEvent('message', {
+          source: iframe2.contentWindow,
+          data: { __arkme_miniapp_ui__: true, sessionId: 'sess_installed_closed', method: 'mp.ui.setBackButton', params: { visible: true } },
+        }))
+      })
+      await act(async () => { vi.advanceTimersByTime(400) })
+      expect(posted2.filter((m) => m.__arkme_miniapp_audit_cmd__ === 'run')).toHaveLength(0)
+
+      // 3) R3-F1: setBackButton scan during 2200ms white-screen confirmation window MUST NOT confirm white screen early
+      const wsSession: DesktopMiniAppSessionSummary = {
+        ...baseSession,
+        sessionId: 'sess_ws_guard',
+        sourceKind: 'local',
+      }
+      await act(async () => {
+        root.render(<ArkmeMiniAppPlayerModal session={wsSession} onClose={() => {}} />)
+      })
+      const iframe3 = document.querySelector('iframe')!
+      const posted3: Array<Record<string, unknown>> = []
+      Object.defineProperty(iframe3, 'contentWindow', {
+        configurable: true,
+        value: {
+          postMessage: (msg: unknown) => {
+            if (msg && typeof msg === 'object') posted3.push(msg as Record<string, unknown>)
+          },
+        },
+      })
+      await act(async () => { vi.advanceTimersByTime(300) })
+      const firstRun = posted3.filter((m) => m.__arkme_miniapp_audit_cmd__ === 'run').pop()
+      expect(firstRun).toBeDefined()
+      const makeSnap = (whiteScreen: boolean) => ({
+        viewportWidth: 390,
+        viewportHeight: 844,
+        themeMode: 'light',
+        whiteScreen,
+        rootTextChars: whiteScreen ? 0 : 40,
+        mediaCount: 0,
+        documentScrollWidth: 390,
+        documentClientWidth: 390,
+        horizontalOverflowPx: 0,
+        overflowNodes: [],
+        smallTouchTargets: [],
+        smallInputFonts: [],
+        lowContrastNodes: [],
+        duplicateNavbar: { detected: false },
+        capturedAt: Date.now(),
+      })
+
+      // First blank snapshot starts the 2200ms confirmation window
+      await act(async () => {
+        window.dispatchEvent(new MessageEvent('message', {
+          source: iframe3.contentWindow,
+          data: { __arkme_miniapp_audit_result__: true, sessionId: 'sess_ws_guard', requestId: firstRun!.requestId, snapshot: makeSnap(true) },
+        }))
+      })
+      // 50ms later, navigation updates back button -> triggers 220ms scan (at t=270ms, well before 2200ms)
+      await act(async () => { vi.advanceTimersByTime(50) })
+      await act(async () => {
+        window.dispatchEvent(new MessageEvent('message', {
+          source: iframe3.contentWindow,
+          data: { __arkme_miniapp_ui__: true, sessionId: 'sess_ws_guard', method: 'mp.ui.setBackButton', params: { visible: true } },
+        }))
+      })
+      await act(async () => { vi.advanceTimersByTime(220) })
+      const earlyRun = posted3.filter((m) => m.__arkme_miniapp_audit_cmd__ === 'run').pop()
+      expect(earlyRun).toBeDefined()
+      // Still blank at t=270ms: MUST NOT prematurely confirm white screen (only -1 info pending -> 99/100, NOT confirmed white-screen error)
+      await act(async () => {
+        window.dispatchEvent(new MessageEvent('message', {
+          source: iframe3.contentWindow,
+          data: { __arkme_miniapp_audit_result__: true, sessionId: 'sess_ws_guard', requestId: earlyRun!.requestId, snapshot: makeSnap(true) },
+        }))
+      })
+      const earlyAuditText = document.querySelector('[data-miniapp-drawer-tab="audit"]')?.textContent ?? ''
+      expect(earlyAuditText).toContain('99/100')
+      expect(earlyAuditText).not.toContain('75/100')
+      expect(earlyAuditText).not.toContain('60/100')
+
+      // Dedicated 2200ms confirmation timer STILL fires after remaining ~1930ms and recovers cleanly when real content renders
+      await act(async () => { vi.advanceTimersByTime(2000) })
+      const confirmRun = posted3.filter((m) => m.__arkme_miniapp_audit_cmd__ === 'run').pop()
+      expect(confirmRun).toBeDefined()
+      expect(confirmRun!.requestId).not.toBe(earlyRun!.requestId)
+      await act(async () => {
+        window.dispatchEvent(new MessageEvent('message', {
+          source: iframe3.contentWindow,
+          data: { __arkme_miniapp_audit_result__: true, sessionId: 'sess_ws_guard', requestId: confirmRun!.requestId, snapshot: makeSnap(false) },
+        }))
+      })
+      expect(document.querySelector('[data-miniapp-drawer-tab="audit"]')?.textContent ?? '').toContain('100/100')
+    } finally {
+      vi.useRealTimers()
       await act(async () => { root.unmount() })
       host.remove()
     }

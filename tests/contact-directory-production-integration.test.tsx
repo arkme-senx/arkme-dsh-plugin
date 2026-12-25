@@ -257,7 +257,7 @@ it.each(['close', 'escape', 'backdrop'])('keeps the Contacts page, search and se
   expect(text(directory)).not.toContain('测试群')
   await act(async () => { renderer.root.findByProps({ 'aria-label': '添加联系人、群聊、发起通话或添加 Bot' }).props.onClick() })
   const menu = renderer.root.findByProps({ role: 'menu', 'aria-label': '添加' })
-  expect(menu.findAllByProps({ role: 'menuitem' }).map(text)).toEqual(['添加联系人', '创建群聊', '添加 Bot', '发起通话'])
+  expect(menu.findAllByProps({ role: 'menuitem' }).map(text)).toEqual(['添加联系人', '写邮件', '创建群聊', '添加 Bot', '发起通话'])
   await act(async () => { menu.findAllByProps({ role: 'menuitem' })[0]!.props.onClick() })
   expect(arkmeUi.getSnapshot()).toMatchObject({ mode: 'source', productMode: 'contacts' })
   expect(renderer.root.findByProps({ 'aria-label': '联系人目录' })).toBe(directory)

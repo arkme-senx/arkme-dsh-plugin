@@ -85,6 +85,7 @@ import type {
   DesktopMiniAppGrantInput,
   DesktopMiniAppSessionSummary,
 } from './miniapps/desktop-runtime.js'
+import { isOfficialCommonGroupsMiniAppExtensionId } from './miniapps/official-conversation-tools.js'
 import { DESKTOP_MINIAPP_BRIDGE_VERSION, type DesktopMiniAppConversationContext } from './miniapps/types.js'
 import { createDesktopSystemAccountBridge } from './miniapps/system-account-host-bridge.js'
 
@@ -3150,88 +3151,6 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       requestSignal,
       backgroundSoundExpectedUserIdParam(params),
     )
-    case 'wechat.query': {
-      const op = stringParam(params, 'op')
-      const cursor = params.cursor === undefined ? undefined : stringParam(params, 'cursor')
-      const limit = params.limit === undefined ? undefined : numberParam(params, 'limit', Number.NaN)
-      if (limit !== undefined && (!Number.isFinite(limit) || limit <= 0)) {
-        throw new ArkmePluginError('invalid-params', '分页条数参数无效', false, 400)
-      }
-      switch (op) {
-        case 'conversations': {
-          if (params.includeBound !== undefined && typeof params.includeBound !== 'boolean') {
-            throw new ArkmePluginError('invalid-params', 'includeBound 参数无效', false, 400)
-          }
-          return await service.wechatQuery({
-            op: 'conversations',
-            ...(limit === undefined ? {} : { limit }),
-            ...(cursor === undefined ? {} : { cursor }),
-            ...(params.includeBound === undefined ? {} : { includeBound: params.includeBound }),
-          }, requestSignal)
-        }
-        case 'messages': {
-          const messageType = params.messageType === undefined ? undefined : stringParam(params, 'messageType')
-          const callType = params.callType === undefined ? undefined : stringParam(params, 'callType')
-          const allowedMessageTypes = new Set(['all', 'image', 'voice', 'video', 'emoji', 'location', 'location_share', 'call', 'chat_record', 'reply'])
-          const allowedCallTypes = new Set(['all', 'audio', 'video'])
-          if (messageType !== undefined && !allowedMessageTypes.has(messageType)) {
-            throw new ArkmePluginError('invalid-params', '消息类型筛选参数无效', false, 400)
-          }
-          if (callType !== undefined && !allowedCallTypes.has(callType)) {
-            throw new ArkmePluginError('invalid-params', '通话类型筛选参数无效', false, 400)
-          }
-          return await service.wechatQuery({
-            op: 'messages',
-            conversationRef: stringParam(params, 'conversationRef'),
-            ...(limit === undefined ? {} : { limit }),
-            ...(cursor === undefined ? {} : { cursor }),
-            ...(messageType === undefined ? {} : { messageType: messageType as import('./types.js').ArkmeWechatMessageFilter }),
-            ...(callType === undefined ? {} : { callType: callType as import('./types.js').ArkmeWechatCallFilter }),
-          }, requestSignal)
-        }
-        case 'detail':
-          return await service.wechatQuery({
-            op: 'detail',
-            conversationRef: stringParam(params, 'conversationRef'),
-          }, requestSignal)
-        case 'groupMembers':
-          return await service.wechatQuery({
-            op: 'groupMembers',
-            conversationRef: stringParam(params, 'conversationRef'),
-            ...(limit === undefined ? {} : { limit }),
-            ...(cursor === undefined ? {} : { cursor }),
-          }, requestSignal)
-        case 'phones':
-          return await service.wechatQuery({
-            op: 'phones',
-            ...(limit === undefined ? {} : { limit }),
-            ...(cursor === undefined ? {} : { cursor }),
-          }, requestSignal)
-        case 'commonGroups':
-          return await service.wechatQuery({
-            op: 'commonGroups',
-            ...(limit === undefined ? {} : { limit }),
-            ...(cursor === undefined ? {} : { cursor }),
-          }, requestSignal)
-        case 'conversationPhones':
-          return await service.wechatQuery({
-            op: 'conversationPhones',
-            conversationRef: stringParam(params, 'conversationRef'),
-          }, requestSignal)
-        case 'conversationCommonGroups':
-          return await service.wechatQuery({
-            op: 'conversationCommonGroups',
-            conversationRef: stringParam(params, 'conversationRef'),
-          }, requestSignal)
-        case 'openBoundChat':
-          return await service.wechatQuery({
-            op: 'openBoundChat',
-            conversationRef: stringParam(params, 'conversationRef'),
-          }, requestSignal)
-        default:
-          throw new ArkmePluginError('invalid-params', '不支持的微信导入查询操作', false, 400)
-      }
-    }
     case 'user.arkme-id.check': return await service.checkArkmeIdAvailability(stringParam(params, 'arkmeId'))
     case 'user.arkme-id.set': return await service.setArkmeIdOnce(stringParam(params, 'arkmeId'))
     case 'image.read': {
@@ -4584,50 +4503,6 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       ...(stringParam(params, 'cursor').trim() === '' ? {} : { cursor: stringParam(params, 'cursor').trim() }),
       includeRecentContacts: params.includeRecentContacts !== false,
     })
-    case 'dingtalk.archive.summary': return await service.dingTalkArchiveSummary(requestSignal)
-    case 'dingtalk.archive.chats': {
-      const kindRaw = stringParam(params, 'kind').trim()
-      const kind = kindRaw === 'direct' || kindRaw === 'group' || kindRaw === 'unknown' ? kindRaw : undefined
-      const q = stringParam(params, 'q').trim()
-      const cursor = stringParam(params, 'cursor').trim()
-      return await service.dingTalkArchiveChats({
-        ...(kind ? { kind } : {}),
-        ...(q ? { q } : {}),
-        ...(cursor ? { cursor } : {}),
-        includeUploading: params.includeUploading !== false,
-      }, requestSignal)
-    }
-    case 'dingtalk.archive.messages': {
-      const scope = stringParam(params, 'scope').trim()
-      const cid = stringParam(params, 'cid').trim()
-      const q = stringParam(params, 'q').trim()
-      const sender = stringParam(params, 'sender').trim()
-      const cursor = stringParam(params, 'cursor').trim()
-      const from = typeof params.from === 'number' && Number.isSafeInteger(params.from) && params.from > 0 ? params.from : undefined
-      const to = typeof params.to === 'number' && Number.isSafeInteger(params.to) && params.to > 0 ? params.to : undefined
-      return await service.dingTalkArchiveMessages({
-        ...(scope ? { scope } : {}),
-        ...(cid ? { cid } : {}),
-        ...(q ? { q } : {}),
-        ...(sender ? { sender } : {}),
-        ...(from !== undefined ? { from } : {}),
-        ...(to !== undefined ? { to } : {}),
-        hideNotifications: params.hideNotifications === true,
-        includeUploading: params.includeUploading !== false,
-        ...(cursor ? { cursor } : {}),
-      }, requestSignal)
-    }
-    case 'dingtalk.archive.context': return await service.dingTalkArchiveContext({
-      scope: stringParam(params, 'scope').trim(),
-      cid: stringParam(params, 'cid').trim(),
-      around: stringParam(params, 'around').trim(),
-      includeUploading: params.includeUploading !== false,
-    }, requestSignal)
-    case 'dingtalk.archive.download-chunk': return await service.dingTalkArchiveDownloadChunk(
-      stringParam(params, 'sha256').trim(),
-      typeof params.offset === 'number' && Number.isSafeInteger(params.offset) ? params.offset : -1,
-      requestSignal,
-    )
     case 'dingtalk.bound.status': return await service.dingTalkBoundStatus(
       Array.isArray(params.bindingIds) ? params.bindingIds.filter((x): x is string => typeof x === 'string') : [],
       requestSignal,
@@ -5201,12 +5076,16 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         const rawConv = params.conversationContext as Record<string, unknown>
         const convKind = typeof rawConv.kind === 'string' ? rawConv.kind.trim() : ''
         const titleHint = typeof rawConv.titleHint === 'string' ? rawConv.titleHint.trim() : undefined
-        if (convKind === 'direct') {
+        if (convKind === 'direct' || convKind === 'group') {
           const sourceRef = typeof rawConv.sourceRef === 'string' ? rawConv.sourceRef.trim() : ''
-          resolvedConversationContext = await service.resolveConversationMiniAppContext(
-            { kind: 'direct', sourceRef, ...(titleHint ? { titleHint } : {}) },
+          const resolved = await service.resolveConversationMiniAppContext(
+            { kind: convKind, sourceRef, ...(titleHint ? { titleHint } : {}) },
             requestSignal,
           )
+          resolvedConversationContext = {
+            ...resolved,
+            ...(readingDate ? { readingDate } : {}),
+          }
         } else if (convKind === 'team_channel') {
           const conversationRef = typeof rawConv.conversationRef === 'string' ? rawConv.conversationRef.trim() : ''
           const rawSide = typeof rawConv.teamSide === 'string' ? rawConv.teamSide.trim() : ''
@@ -5293,9 +5172,9 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'miniapps.conversation.resolve': {
       const kind = stringParam(params, 'kind').trim()
       let ctx: DesktopMiniAppConversationContext
-      if (kind === 'direct') {
+      if (kind === 'direct' || kind === 'group') {
         const sourceRef = stringParam(params, 'sourceRef').trim()
-        ctx = await service.resolveConversationMiniAppContext({ kind: 'direct', sourceRef }, requestSignal)
+        ctx = await service.resolveConversationMiniAppContext({ kind, sourceRef }, requestSignal)
       } else if (kind === 'team_channel') {
         const conversationRef = stringParam(params, 'conversationRef').trim()
         const rawSide = stringParam(params, 'teamSide').trim()
@@ -5305,7 +5184,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
           requestSignal,
         )
       } else {
-        throw new ArkmePluginError('miniapp-conversation-unsupported', '仅支持查询 direct 或 team_channel 对话小程序', false, 400)
+        throw new ArkmePluginError('miniapp-conversation-unsupported', '仅支持查询 direct、group 或 team_channel 对话小程序', false, 400)
       }
       const raw = await service.extensionPost<{
         conversation_kind?: string
@@ -5331,7 +5210,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
             mountedBySelf: item.mounted_by_self === true,
             badgeCount: typeof item.badge_count === 'number' && Number.isFinite(item.badge_count) ? item.badge_count : 0,
             hasConversationState: item.has_conversation_state === true,
-          })).filter((it) => it.extensionId !== '')
+          })).filter((it) => it.extensionId !== '' && !(ctx.kind === 'group' && isOfficialCommonGroupsMiniAppExtensionId(it.extensionId)))
         : []
       return { conversationKind: raw.conversation_kind || ctx.kind, items }
     }
@@ -5342,8 +5221,8 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         throw new ArkmePluginError('miniapp-extension-id-required', '缺少小程序 ID', false, 400)
       }
       let ctx: DesktopMiniAppConversationContext
-      if (kind === 'direct') {
-        ctx = await service.resolveConversationMiniAppContext({ kind: 'direct', sourceRef: stringParam(params, 'sourceRef').trim() }, requestSignal)
+      if (kind === 'direct' || kind === 'group') {
+        ctx = await service.resolveConversationMiniAppContext({ kind, sourceRef: stringParam(params, 'sourceRef').trim() }, requestSignal)
       } else if (kind === 'team_channel') {
         const rawSide = stringParam(params, 'teamSide').trim()
         const teamSide = rawSide === 'team' || rawSide === 'external' ? rawSide : undefined
@@ -5387,6 +5266,9 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       }
       const { context: bound, accountScope } = verified
       const mode = stringParam(params, 'mode').trim()
+      if (mode === 'authorize_only') {
+        return { authorized: true as const }
+      }
       if (mode === 'date') {
         const date = stringParam(params, 'date').trim()
         const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date)

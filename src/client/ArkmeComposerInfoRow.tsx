@@ -24,9 +24,10 @@ export function ArkmeComposerInfoRow({ destination, focused, variant = 'direct',
   children?: ReactNode
 }) {
   const height = variant === 'direct' ? 30 : 20
-  return <div data-arkme-composer-info-row="true" style={{ ...styles.row, minHeight: Math.max(height, shortcuts === undefined ? 0 : 32) }}>
+  const lockedHeight = shortcuts !== undefined && !focused ? 32 : undefined
+  return <div data-arkme-composer-info-row="true" style={{ ...styles.row, minHeight: Math.max(height, shortcuts === undefined ? 0 : 32), ...(lockedHeight === undefined ? {} : { height: lockedHeight }) }}>
     {shortcuts !== undefined && <div data-arkme-composer-shortcuts="true" hidden={focused}
-      style={{ display: focused ? 'none' : 'flex', alignItems: 'center', flexShrink: 0, minWidth: 0, maxWidth: '100%', paddingBottom: 4 }}>
+      style={{ display: focused ? 'none' : 'flex', alignItems: 'center', flex: '1 1 auto', minWidth: 0, maxWidth: '100%', overflow: 'hidden', paddingBottom: 4 }}>
       {shortcuts}
     </div>}
     {destination !== undefined && <div
