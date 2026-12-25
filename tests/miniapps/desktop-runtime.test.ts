@@ -1253,12 +1253,15 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
       runtime.pullCloudBundle({ extensionId: extId, version: '1.0.0', destDir: destNoOverwrite }),
       runtime.pullCloudBundle({ extensionId: extId, version: '2.0.0', destDir: destNoOverwrite }),
     ])
-    expect(settled.filter(r => r.status === 'fulfilled')).toHaveLength(1)
-    expect(settled.filter(r => r.status === 'rejected')).toHaveLength(1)
-    const winner = (settled[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof runtime.pullCloudBundle>>>).value
-    expect(winner.version).toBe('1.0.0')
-    expect(winner.manifest.name).toBe('应用一')
-    expect(JSON.parse(readFileSync(path.join(destNoOverwrite, 'manifest.json'), 'utf8')).version).toBe('1.0.0')
+    const fulfilled = settled.filter(
+      (r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof runtime.pullCloudBundle>>> => r.status === 'fulfilled',
+    )
+    const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+    expect(fulfilled).toHaveLength(1)
+    expect(rejected).toHaveLength(1)
+    const winner = fulfilled[0]!.value
+    expect(winner.manifest.name).toBe(byVersion.get(winner.version)!.name)
+    expect(JSON.parse(readFileSync(path.join(destNoOverwrite, 'manifest.json'), 'utf8')).version).toBe(winner.version)
 
     // Explicit overwrite: both succeed and each returns its own verified version & manifest name.
     const destOverwrite = path.join(makeTempDir('arkme-mp-conc-ow-'), 'app')

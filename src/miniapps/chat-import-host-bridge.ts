@@ -393,16 +393,19 @@ export function createDesktopChatArchiveBridge(
               ...(res.nextCursor ? { next_cursor: res.nextCursor } : {}),
             }
           }
+          // Bounded multi-page scan aligned on whole upstream page boundaries so next_cursor never skips matched rows
+          // and page size never degrades to limit=1 when matched.length approaches pageSize.
           const matched: Array<Record<string, unknown>> = []
           let scanCursor = asStr(params.cursor)
           let upstreamHasMore = false
+          let truncated = false
+          const scanLimit = Math.min(100, Math.max(pageSize, 50))
           for (let pageIdx = 0; pageIdx < 10; pageIdx += 1) {
-            const remaining = Math.max(1, pageSize - matched.length)
             const res = (await ports.wechatQuery(
               {
                 op: 'messages',
                 conversationRef,
-                limit: remaining,
+                limit: scanLimit,
                 ...(scanCursor ? { cursor: scanCursor } : {}),
                 ...(msgType ? { messageType: msgType as never } : {}),
               },
@@ -419,11 +422,15 @@ export function createDesktopChatArchiveBridge(
             if (!upstreamHasMore || matched.length >= pageSize || raw.length === 0) {
               break
             }
+            if (pageIdx === 9) {
+              truncated = true
+            }
           }
           return {
             items: matched,
             has_more: upstreamHasMore,
             ...(upstreamHasMore && scanCursor ? { next_cursor: scanCursor } : {}),
+            ...(truncated ? { truncated: true } : {}),
           }
         }
         case 'detail': {
