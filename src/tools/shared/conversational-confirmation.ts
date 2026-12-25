@@ -75,6 +75,7 @@ interface PendingConfirmation {
   argumentsFingerprint: string
   preparedAfterSeq: number
   promptSearchAfterSeq?: number | undefined
+  preserveAcrossUnrelatedTurn: boolean
   preparedCallId: CallId
   preparedRootCallId: CallId
   agentGeneration: number
@@ -366,7 +367,7 @@ export class ArkmeConversationalConfirmation {
       }
       return await this.prepare(
         agentId, input.agent, input.callId, input.rootCallId,
-        startGeneration, preparedAccountScope,
+        startGeneration, preparedAccountScope, true,
         operationKey, argumentsFingerprint, question.trim(), preparedContext, allowedActions,
         verifyPresentedPromptUntyped, preparedVerifyUserReply, onDiscardUntyped,
       )
@@ -688,7 +689,7 @@ export class ArkmeConversationalConfirmation {
         }
         return await this.prepare(
           agentId, input.agent, input.callId, input.rootCallId,
-          startGeneration, preparedAccountScope,
+          startGeneration, preparedAccountScope, false,
           operationKey, argumentsFingerprint, question.trim(), preparedContext, allowedActions,
           verifyPresentedPromptUntyped, preparedVerifyUserReply, onDiscardUntyped,
         )
@@ -922,7 +923,7 @@ export class ArkmeConversationalConfirmation {
           pending.supersededAtSeq = direct.seq
           return
         }
-        if (decision === 'unrelated') {
+        if (decision === 'unrelated' && pending.preserveAcrossUnrelatedTurn) {
           if (pending.firstDirectUserSeq !== undefined && direct.seq > pending.firstDirectUserSeq) {
             this.pending.delete(agentId)
             this.discardPendingEntry(pending)
@@ -979,7 +980,7 @@ export class ArkmeConversationalConfirmation {
       pending.supersededAtSeq = current.seq
       return
     }
-    if (decision === 'unrelated') {
+    if (decision === 'unrelated' && pending.preserveAcrossUnrelatedTurn) {
       if (pending.firstDirectUserSeq !== undefined && current.seq > pending.firstDirectUserSeq) {
         this.pending.delete(agentId)
         this.discardPendingEntry(pending)
@@ -1078,6 +1079,7 @@ export class ArkmeConversationalConfirmation {
     rootCallId: CallId,
     agentGeneration: number,
     preparedAccountScope: string | undefined,
+    preserveAcrossUnrelatedTurn: boolean,
     operationKey: string,
     argumentsFingerprint: string,
     question: string,
@@ -1122,6 +1124,7 @@ export class ArkmeConversationalConfirmation {
       operationKey,
       argumentsFingerprint,
       preparedAfterSeq: lastSessionSeq(agent),
+      preserveAcrossUnrelatedTurn,
       preparedCallId: callId,
       preparedRootCallId: rootCallId,
       agentGeneration,

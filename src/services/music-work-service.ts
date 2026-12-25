@@ -124,14 +124,13 @@ function normalizeListPage(data: Record<string, unknown>): MusicWorkListPage {
 export class MusicWorkService {
   constructor(private readonly runtime: ServiceRuntime) {}
 
-  private async requireMatchingSession(expectedAccountScope?: string): Promise<ArkmeSessionCredentials> {
+  private async requireMatchingSession(expectedAccountScope?: string): Promise<ArkmeSessionCredentials | undefined> {
+    if (expectedAccountScope === undefined) return undefined
     const session = await this.runtime.requireSession()
-    if (expectedAccountScope !== undefined) {
-      const expected = expectedAccountScope.trim()
-      const currentScope = `${this.runtime.config.environment}:${String(session.userId)}`
-      if (expected === '' || currentScope !== expected) {
-        throw new ArkmePluginError('music-work-account-changed', '账号已变化，请重新确认', false, 409)
-      }
+    const expected = expectedAccountScope.trim()
+    const currentScope = `${this.runtime.config.environment}:${String(session.userId)}`
+    if (expected === '' || currentScope !== expected) {
+      throw new ArkmePluginError('music-work-account-changed', '账号已变化，请重新确认', false, 409)
     }
     return session
   }
