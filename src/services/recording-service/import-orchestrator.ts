@@ -721,28 +721,20 @@ export class RecordingImportOrchestrator {
     const session = await this.shared.runtime.requireSession()
     const target = await this.shared.openRecordingImportSessionRef(sessionRef)
     await this.assertRecordingImportOwnerMutationSafe(session.userId, target.sessionId)
-    const resolvedTimeZone = recordingTimeZone(timeZone)
-    const owner = await this.shared.recordingImportOwnerGateway.loadOwnerSession({
+    await this.shared.recordingImportOwnerGateway.loadOwnerSession({
       viewerUserId: session.userId,
       sessionId: target.sessionId,
       ...(signal === undefined ? {} : { signal }),
     })
+    signal?.throwIfAborted()
     await this.shared.recordingImportOwnerGateway.updateOwnerSessionStart({
       viewerUserId: session.userId,
       sessionId: target.sessionId,
       startAtMillis: start,
-      timeZone: resolvedTimeZone,
+      timeZone: recordingTimeZone(timeZone),
       ...(signal === undefined ? {} : { signal }),
     })
-    const duration = Math.max(0, owner.endAtMillis - owner.startAtMillis)
-    this.shared.invalidateSessionCache(
-      session.userId,
-      [
-        { startAtMillis: owner.startAtMillis, endAtMillis: owner.endAtMillis },
-        { startAtMillis: start, endAtMillis: start + duration },
-      ],
-      resolvedTimeZone,
-    )
+    this.shared.cache?.invalidateAccount(this.shared.runtime.config.environment, session.userId)
   }
 
   async updateRecordingImportSessionOwnership(
@@ -755,23 +747,14 @@ export class RecordingImportOrchestrator {
     const target = await this.shared.openRecordingImportSessionRef(sessionRef)
     const belongUserId = ownership === 'self' ? session.userId : 0
     await this.assertRecordingImportOwnerMutationSafe(session.userId, target.sessionId)
-    const owner = this.shared.cache
-      ? await this.shared.recordingImportOwnerGateway.loadOwnerSession({
-          viewerUserId: session.userId,
-          sessionId: target.sessionId,
-          ...(signal === undefined ? {} : { signal }),
-        }).catch(() => undefined)
-      : undefined
+    signal?.throwIfAborted()
     await this.shared.recordingImportOwnerGateway.updateOwnerSessionOwnership({
       viewerUserId: session.userId,
       sessionId: target.sessionId,
       belongUserId,
       ...(signal === undefined ? {} : { signal }),
     })
-    this.shared.invalidateSessionCache(
-      session.userId,
-      owner ? [{ startAtMillis: owner.startAtMillis, endAtMillis: owner.endAtMillis }] : [],
-    )
+    this.shared.cache?.invalidateAccount(this.shared.runtime.config.environment, session.userId)
   }
 
   async retryRecordingTranscription(sessionRef: string, signal?: AbortSignal): Promise<void> {
@@ -779,18 +762,12 @@ export class RecordingImportOrchestrator {
     const session = await this.shared.runtime.requireSession()
     const target = await this.shared.openRecordingImportSessionRef(sessionRef)
     await this.assertRecordingImportOwnerMutationSafe(session.userId, target.sessionId)
-    const owner = this.shared.cache
-      ? await this.shared.recordingImportOwnerGateway.loadOwnerSession({
-          viewerUserId: session.userId,
-          sessionId: target.sessionId,
-          ...(signal === undefined ? {} : { signal }),
-        }).catch(() => undefined)
-      : undefined
+    signal?.throwIfAborted()
+    if ((await this.shared.runtime.requireSession()).userId !== session.userId) {
+      throw new ArkmePluginError('recording-ref-account-mismatch', '账号已变化，请重新打开录音', false, 409)
+    }
     await this.shared.runtime.authenticatedAudioPost('/api/v1/audio/retry-transcription', { session_id: target.sessionId }, session, signal, { lane: 'write', bypassCache: true })
-    this.shared.invalidateSessionCache(
-      session.userId,
-      owner ? [{ startAtMillis: owner.startAtMillis, endAtMillis: owner.endAtMillis }] : [],
-    )
+    this.shared.cache?.invalidateAccount(this.shared.runtime.config.environment, session.userId)
   }
 
   async deleteRecordingImportSession(sessionRef: string, signal?: AbortSignal, authorize?: () => Promise<void>): Promise<void> {
@@ -800,22 +777,13 @@ export class RecordingImportOrchestrator {
     await this.assertRecordingImportOwnerMutationSafe(session.userId, target.sessionId)
     const jobs = await this.shared.runtime.stateStore.listRecordingImportJobs(session.userId)
     if (authorize) await authorize()
-    const owner = this.shared.cache
-      ? await this.shared.recordingImportOwnerGateway.loadOwnerSession({
-          viewerUserId: session.userId,
-          sessionId: target.sessionId,
-          ...(signal === undefined ? {} : { signal }),
-        }).catch(() => undefined)
-      : undefined
+    signal?.throwIfAborted()
     await this.shared.recordingImportOwnerGateway.deleteOwnerSession({
       viewerUserId: session.userId,
       sessionId: target.sessionId,
       ...(signal === undefined ? {} : { signal }),
     })
-    this.shared.invalidateSessionCache(
-      session.userId,
-      owner ? [{ startAtMillis: owner.startAtMillis, endAtMillis: owner.endAtMillis }] : [],
-    )
+    this.shared.cache?.invalidateAccount(this.shared.runtime.config.environment, session.userId)
     await Promise.all(jobs.filter(job => job.sessionId === target.sessionId)
       .map(async job => {
         const timer = this.importRetryTimers.get(job.jobId)

@@ -476,9 +476,7 @@ export function sanitizeRecordingDevicePayload(
 export const RECORDING_IMPORT_MAX_RETRY_ATTEMPTS = 512
 
 
-const MAX_INVALIDATED_SESSION_DAYS = 7
-
-/** Single owner for shared ports, sealed-ref codecs, validation helpers, and cache invalidation utilities. */
+/** Single owner for shared ports, sealed-ref codecs, and validation helpers. */
 export class RecordingSharedContext {
   readonly readOwner: RecordingReadOwner
   readonly transcriptVersions: RecordingTranscriptVersions
@@ -492,7 +490,6 @@ export class RecordingSharedContext {
   readonly cache?: RecordingCacheStore
   speakerCacheRevision = 0
   aroundAtUnsupported = { env: '', until: 0 }
-  private readonly observedCacheTimeZones = new Set<string>()
 
   constructor(
     readonly runtime: ServiceRuntime,
@@ -510,91 +507,6 @@ export class RecordingSharedContext {
     this.forwardGateway = dependencies.forwardGateway
     this.recordingImportSource = dependencies.recordingImportSource
     this.recordingImportOwnerGateway = dependencies.recordingImportOwnerGateway
-  }
-
-  recordCacheTimeZone(timeZone: string | undefined): void {
-    if (!timeZone || timeZone.length > 80) return
-    if (this.observedCacheTimeZones.size >= 32 && !this.observedCacheTimeZones.has(timeZone)) return
-    this.observedCacheTimeZones.add(timeZone)
-  }
-
-  clearObservedCacheTimeZones(): void {
-    this.observedCacheTimeZones.clear()
-  }
-
-  /**
-   * Invalidates only the day snapshots overlapping the given session timestamp ranges
-   * across host-local, UTC, explicit, persisted surface-state, and observed display time zones
-   * (plus calendar months via `invalidateDay`), falling back to `invalidateAccount` when
-   * timestamps are missing or span more than 7 days.
-   */
-  invalidateSessionCache(
-    userId: number,
-    ranges: ReadonlyArray<{ startAtMillis: number; endAtMillis: number }>,
-    extraTimeZone?: string,
-  ): void {
-    if (!this.cache) return
-    const env = this.runtime.config.environment
-    if (ranges.length === 0) {
-      this.cache.invalidateAccount(env, userId)
-      return
-    }
-    const timeZones = new Set<string | undefined>([undefined, 'UTC'])
-    if (extraTimeZone) timeZones.add(recordingTimeZone(extraTimeZone))
-    const surfaceTimeZone = this.cache.readSurfaceState(env, userId)?.timeZone
-    if (surfaceTimeZone) timeZones.add(surfaceTimeZone)
-    for (const tz of this.observedCacheTimeZones) timeZones.add(tz)
-
-    const dayStamps = new Set<number>()
-    for (const range of ranges) {
-      const start = Math.trunc(range.startAtMillis)
-      const end = Math.max(start, Math.trunc(range.endAtMillis))
-      if (!isRecordingInstantOnOrAfterUnixEpoch(start) || !Number.isSafeInteger(end)) {
-        this.cache.invalidateAccount(env, userId)
-        return
-      }
-      if (end - start > MAX_INVALIDATED_SESSION_DAYS * 24 * 60 * 60 * 1000) {
-        this.cache.invalidateAccount(env, userId)
-        return
-      }
-      for (const tz of timeZones) {
-        try {
-          if (tz === undefined) {
-            const startDate = new Date(start)
-            const endDate = new Date(end)
-            const cursor = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate())
-            const last = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate())
-            while (cursor.getTime() <= last.getTime()) {
-              dayStamps.add(cursor.getTime())
-              cursor.setDate(cursor.getDate() + 1)
-            }
-          } else {
-            const firstDate = recordingZonedDate(start, tz)
-            const lastDate = recordingZonedDate(end, tz)
-            let date = firstDate
-            let steps = 0
-            while (date <= lastDate) {
-              if (++steps > MAX_INVALIDATED_SESSION_DAYS + 3) {
-                this.cache.invalidateAccount(env, userId)
-                return
-              }
-              dayStamps.add(recordingZonedWindow(date, tz).dateStamp)
-              date = offsetRecordingDate(date, 1)
-            }
-          }
-        } catch {
-          this.cache.invalidateAccount(env, userId)
-          return
-        }
-      }
-    }
-    if (dayStamps.size === 0) {
-      this.cache.invalidateAccount(env, userId)
-      return
-    }
-    for (const stamp of dayStamps) {
-      this.cache.invalidateDay(env, userId, stamp)
-    }
   }
 
   assertWorkbenchEnabled(): void {
@@ -797,7 +709,6 @@ export class RecordingSharedContext {
       if (!window.timeZone || window.timeZone.length > 80 || window.date < '1970-01-01') throw new Error()
       const expected = recordingZonedWindow(window.date, window.timeZone)
       if (expected.dateStamp !== window.dateStamp || expected.endStamp !== window.endStamp) throw new Error()
-      this.recordCacheTimeZone(window.timeZone)
     } catch { throw new ArkmePluginError('recording-window-invalid', '录音日期范围无效', false, 400) }
   }
 

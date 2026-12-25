@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MutableRefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
 import type { RecordingAnalysisResult } from '../../recording-analysis-contract.js'
 import type {
   ArkmeRecordingDay,
@@ -53,6 +53,19 @@ export function useRecordingAnalysisActions(options: UseRecordingAnalysisActions
   const [comparison, setComparison] = useState<PreparedRecordingComparison>()
   const [comparisonLoading, setComparisonLoading] = useState(false)
   const comparisonRequest = useRef<AbortController>()
+  const comparisonTimeoutRef = useRef<ReturnType<typeof setTimeout>>()
+
+  const cancelComparison = useCallback(() => {
+    if (comparisonTimeoutRef.current !== undefined) {
+      clearTimeout(comparisonTimeoutRef.current)
+      comparisonTimeoutRef.current = undefined
+    }
+    comparisonRequest.current?.abort()
+    comparisonRequest.current = undefined
+    setComparisonLoading(false)
+  }, [])
+
+  useEffect(() => () => { cancelComparison() }, [cancelComparison])
 
   const loadModelConfig = (dialogKind?: ArkmeRecordingProjectionKind) => {
     const controller = new AbortController()
@@ -83,11 +96,6 @@ export function useRecordingAnalysisActions(options: UseRecordingAnalysisActions
         if (modelConfigAbortRef.current === controller) modelConfigAbortRef.current = undefined
       })
   }
-
-  useEffect(() => {
-    loadModelConfig()
-    return () => { modelConfigAbortRef.current?.abort() }
-  }, [])
 
   const generateRecording = async (kind: ArkmeRecordingProjectionKind, requestedRouteKey = '') => {
     if (generationAbortRef.current[kind] !== undefined) return
@@ -186,6 +194,7 @@ export function useRecordingAnalysisActions(options: UseRecordingAnalysisActions
     setComparisonLoading(true)
     setExportNotice('')
     const timeout = setTimeout(() => {
+      if (comparisonTimeoutRef.current === timeout) comparisonTimeoutRef.current = undefined
       controller.abort()
       if (comparisonRequest.current === controller) {
         comparisonRequest.current = undefined
@@ -193,6 +202,7 @@ export function useRecordingAnalysisActions(options: UseRecordingAnalysisActions
         setExportNotice('读取转写超时，请重试')
       }
     }, 30_000)
+    comparisonTimeoutRef.current = timeout
     try {
       const prepared = await prepareRecordingTranscriptComparison(selectedDate.getTime(), controller.signal)
       if (!controller.signal.aborted) { stopPlayback(); setComparison(prepared) }
@@ -200,6 +210,7 @@ export function useRecordingAnalysisActions(options: UseRecordingAnalysisActions
       if (!controller.signal.aborted) setExportNotice(errorMessage(reason))
     } finally {
       clearTimeout(timeout)
+      if (comparisonTimeoutRef.current === timeout) comparisonTimeoutRef.current = undefined
       if (comparisonRequest.current === controller) { comparisonRequest.current = undefined; setComparisonLoading(false) }
     }
   }
@@ -217,14 +228,14 @@ export function useRecordingAnalysisActions(options: UseRecordingAnalysisActions
     generationAbortRef,
     modelConfig,
     modelConfigKind,
+    modelConfigAbortRef,
     modelDialogKind,
     setModelDialogKind,
     configuredModelName,
     comparison,
     setComparison,
     comparisonLoading,
-    setComparisonLoading,
-    comparisonRequest,
+    cancelComparison,
     loadModelConfig,
     generateRecording,
     continueRecording,

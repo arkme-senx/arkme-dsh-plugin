@@ -768,9 +768,9 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   const stopPlaybackRef = useRef<() => void>(() => {})
   const {
     generatingKinds, setGeneratingKinds, projectionReads, generationErrors, setGenerationErrors,
-    generationAbortRef, modelConfig, modelConfigKind, modelDialogKind, setModelDialogKind,
-    configuredModelName, comparison, setComparison, comparisonLoading, comparisonRequest,
-    setComparisonLoading, generateRecording, continueRecording, openModelDialog, openComparison,
+    generationAbortRef, modelConfig, modelConfigKind, modelConfigAbortRef, modelDialogKind, setModelDialogKind,
+    configuredModelName, comparison, setComparison, comparisonLoading, cancelComparison,
+    loadModelConfig, generateRecording, continueRecording, openModelDialog, openComparison,
   } = useRecordingAnalysisActions({
     selectedDate, selectedDateRef, entityAccount, dayWindow, notificationWindow,
     stopPlayback: () => { stopPlaybackRef.current() }, setDay, setSummaryVersionId, setTimelineVersionId,
@@ -1331,6 +1331,11 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     setViewSelection, setSelectionMode, setEditingSpeaker, setCalendar, setCalendarLoading, setCalendarError,
     setDay, setDayLoading, setDayError, setDayRefreshError, setSummaryVersionId, setTimelineVersionId,
   })
+  // Preserve cold-start loopback priority: trigger model config AFTER surface-state, calendar, and primary day hydration effects register.
+  useEffect(() => {
+    loadModelConfig()
+    return () => { modelConfigAbortRef.current?.abort() }
+  }, [])
   const dayTranscriptHasPending = (day?.transcript.processingCount ?? 0) > 0
     || (day?.transcript.captureCoverage?.receiving ?? 0) > 0
   dayTranscriptHasPendingRef.current = dayTranscriptHasPending
@@ -1483,9 +1488,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     resetTransientPanels: () => {
       setComparison(undefined)
       setTimelineDetailEvent(undefined)
-      comparisonRequest.current?.abort()
-      comparisonRequest.current = undefined
-      setComparisonLoading(false)
+      cancelComparison()
       setForwardOpen(false)
       setSelectionMode(false)
       setForwardAttempt(createRecordingForwardAttempt([]))

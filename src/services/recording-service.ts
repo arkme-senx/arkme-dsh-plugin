@@ -175,7 +175,6 @@ export class RecordingService {
   clearAccountState(): void {
     this.imports.clearAccountState()
     this.shared.speakerCacheRevision++
-    this.shared.clearObservedCacheTimeZones()
   }
 
   hasActiveRecordingImports(): boolean {
