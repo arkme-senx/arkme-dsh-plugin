@@ -6810,7 +6810,9 @@ export class ArkmeDesktopMiniAppRuntime {
     })
     const isSessionAlive = () => !session.destroyed && this.sessions.get(input.sessionId) === session
 
-    const activeUserId = await this.options.currentUserId().catch(() => undefined)
+    const activeUserId = typeof this.options.currentUserId === 'function'
+      ? await this.options.currentUserId().catch(() => undefined)
+      : undefined
     if (!isSessionAlive()) return accountChangedReply()
     const boundUserId = session.userId !== undefined && session.userId > 0 ? session.userId : 0
     const liveUserId = activeUserId !== undefined && activeUserId > 0 ? activeUserId : 0
@@ -6818,9 +6820,10 @@ export class ArkmeDesktopMiniAppRuntime {
       this.destroySession(input.sessionId)
       return accountChangedReply()
     }
-    const mergedSignal = input.signal
-      ? AbortSignal.any([input.signal, session.lifecycleController.signal])
-      : session.lifecycleController.signal
+    const lifecycleSignal = session.lifecycleController?.signal
+    const mergedSignal = input.signal && lifecycleSignal
+      ? AbortSignal.any([input.signal, lifecycleSignal])
+      : (input.signal ?? lifecycleSignal)
     const result = await this.executeHandleBridgeCallWithSession(session, { ...input, signal: mergedSignal })
     if (!isSessionAlive()) return accountChangedReply()
     return result

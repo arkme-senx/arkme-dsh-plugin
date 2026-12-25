@@ -364,7 +364,7 @@ describe('Desktop System Contacts MiniApp host runtime', () => {
     expect(runtimeInvoke).toHaveBeenCalledWith(expect.objectContaining({
       operation_id: 'queryContacts',
       input: { action: 'directory/overview', payload: { page_size: 50 } },
-    }), undefined)
+    }), expect.any(AbortSignal))
     const replyData = (qRes.reply as { result: { ok: boolean; data: { contacts: Array<{ avatar_url: string }> } } }).result
     expect(replyData.ok).toBe(true)
     expect(replyData.data.contacts[0]!.avatar_url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/miniapp-preview\/.+\/_media\/avatar_/)
@@ -381,7 +381,7 @@ describe('Desktop System Contacts MiniApp host runtime', () => {
     })
     expect(runtimeInvoke).toHaveBeenCalledWith(expect.objectContaining({
       operation_id: 'mutateContacts',
-    }), undefined)
+    }), expect.any(AbortSignal))
     expect((mRes.reply as { result: { ok: boolean } }).result.ok).toBe(true)
 
     // 6. F3: Account switch invalidates verifyActiveSystemSession; destroySession permanently deletes session

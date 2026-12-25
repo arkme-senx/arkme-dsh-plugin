@@ -9,7 +9,13 @@ import {
   ARKME_PERSISTENT_BUNDLE_FORMAT_VERSION, quarantinePersistentExtension,
   readPersistentExtensionActivation, type ArkmePersistentInstallation,
 } from './persistent-bundle.js'
-import { parseExtensionTrustedSigningKeys } from './trusted-signing-keys.js'
+import {
+  configurePersistentArkmeTrustedSigningKeys,
+  getConfiguredPersistentArkmeTrustedSigningKeys,
+  waitForAuthoritativePersistentTrustedKeys,
+} from './trusted-signing-keys.js'
+
+export { configurePersistentArkmeTrustedSigningKeys }
 
 type PersistentHandler = (args: unknown) => unknown | Promise<unknown>
 const persistentHandlers = new Map<string, Map<string, PersistentHandler>>()
@@ -32,49 +38,10 @@ export interface PersistentArkmeExtensionOptions {
   /** Maximum time to wait for Host startup to configure authoritative signing keys before skipping mount without quarantine. */
   trustedKeysReadyTimeoutMs?: number
 }
-const DEFAULT_TRUSTED_KEYS_READY_TIMEOUT_MS = 10_000
 const persistentRegistrations = new Map<string, PersistentRuntimeRegistration>()
 const persistentClientActivations = new Map<string, object>()
-let configuredTrustedSigningKeys: ReadonlyMap<string, string> | undefined
-let resolveTrustedKeysReady: (() => void) | undefined
-let trustedKeysReady = new Promise<void>(resolve => { resolveTrustedKeysReady = resolve })
 
-/** Configures the process-wide authoritative signing key ring used when loading persistent extensions. */
-export function configurePersistentArkmeTrustedSigningKeys(keys: ReadonlyMap<string, string> | string | undefined): void {
-  if (keys === undefined) {
-    configuredTrustedSigningKeys = undefined
-    trustedKeysReady = new Promise<void>(resolve => { resolveTrustedKeysReady = resolve })
-    return
-  }
-  const parsed = typeof keys === 'string'
-    ? parseExtensionTrustedSigningKeys(keys)
-    : new Map(keys.entries())
-  configuredTrustedSigningKeys = parsed
-  const resolve = resolveTrustedKeysReady
-  resolveTrustedKeysReady = undefined
-  resolve?.()
-}
-
-async function waitForAuthoritativeTrustedKeys(
-  explicit: ReadonlyMap<string, string> | undefined,
-  timeoutMs: number = DEFAULT_TRUSTED_KEYS_READY_TIMEOUT_MS,
-): Promise<ReadonlyMap<string, string> | undefined> {
-  if (explicit !== undefined) return explicit
-  if (configuredTrustedSigningKeys !== undefined) return configuredTrustedSigningKeys
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    await Promise.race([
-      trustedKeysReady,
-      new Promise<void>(resolve => {
-        timer = setTimeout(resolve, Math.max(0, timeoutMs))
-        timer.unref?.()
-      }),
-    ])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-  return configuredTrustedSigningKeys
-}
+const waitForAuthoritativeTrustedKeys = waitForAuthoritativePersistentTrustedKeys
 
 function readInstallation(url: URL): ArkmePersistentInstallation {
   const value = JSON.parse(readFileSync(url, 'utf8')) as ArkmePersistentInstallation
@@ -163,7 +130,7 @@ async function mountPersistentArkmeHostExtension(
     throw new Error('persistent extension manifest mismatch')
   }
   const explicit = explicitTrustedKeys ?? registration.trustedKeys
-  const waitedForKeys = explicit === undefined && configuredTrustedSigningKeys === undefined
+  const waitedForKeys = explicit === undefined && getConfiguredPersistentArkmeTrustedSigningKeys() === undefined
   const trustedKeys = await waitForAuthoritativeTrustedKeys(explicit, trustedKeysReadyTimeoutMs)
   if (persistentRegistrations.get(installation.extension_id) !== registration) return false
   if (trustedKeys === undefined) {

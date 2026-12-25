@@ -170,7 +170,7 @@ describe('MiniApp Entity Platform (12 primitives, Desktop openEvidence & avatar 
         operation_id: 'queryEntityHomePage',
         input: expect.objectContaining({ section: 'entities', limit: 30 }),
       }),
-      undefined,
+      expect.any(AbortSignal),
     )
 
     // 2. openEvidence record returns openEvidenceRecordUid; non-record kind returns bridge_unsupported
@@ -215,7 +215,7 @@ describe('MiniApp Entity Platform (12 primitives, Desktop openEvidence & avatar 
         operation_id: 'deleteEntity',
         input: { entity_id: 'e1', block_future: true },
       }),
-      undefined,
+      expect.any(AbortSignal),
     )
 
     // Reusing consumed token must re-trigger requiresConfirmation
@@ -305,7 +305,7 @@ describe('MiniApp Entity Platform (12 primitives, Desktop openEvidence & avatar 
           confirm_irreversible_merge: true,
         },
       }),
-      undefined,
+      expect.any(AbortSignal),
     )
   })
 

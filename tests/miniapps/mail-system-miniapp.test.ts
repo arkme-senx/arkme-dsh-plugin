@@ -299,7 +299,7 @@ describe('official system mail MiniApp (system_slug="mail")', () => {
       },
     })
     expect((mRes.reply as { result: { ok: boolean } }).result.ok).toBe(true)
-    expect(runtimeInvoke).toHaveBeenCalledWith(expect.objectContaining({ operation_id: 'mutateMail' }), undefined)
+    expect(runtimeInvoke).toHaveBeenCalledWith(expect.objectContaining({ operation_id: 'mutateMail' }), expect.any(AbortSignal))
 
     // Mail session must NOT access system:contacts
     const deniedMail = await runtime.handleBridgeCall({

@@ -23,7 +23,7 @@ import {
   resolveOfficialTrustedSigningKeys,
   resolveSystemTrustedSigningKeys,
 } from './extensions/trusted-signing-keys.js'
-import { configurePersistentArkmeTrustedSigningKeys } from './extensions/persistent-runtime.js'
+import { configurePersistentArkmeTrustedSigningKeys } from './extensions/trusted-signing-keys.js'
 import { ArkmeDesktopMiniAppRuntime, launchSystemBrowserUrl, openTrustedTaskFormExternalUrl } from './miniapps/desktop-runtime.js'
 import { createDesktopChatArchiveBridge } from './miniapps/chat-import-host-bridge.js'
 import { createDesktopSystemAccountBridge } from './miniapps/system-account-host-bridge.js'

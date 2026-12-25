@@ -325,7 +325,7 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
         extension_id: 'mp-0123456789abcdef0123456789abcdef',
         client_schema_version: 2,
       }),
-      undefined,
+      expect.any(AbortSignal),
     )
 
     // mp.collection.clear MUST NOT be exposed to MiniApp bridge

@@ -148,3 +148,72 @@ export function resolveOfficialTrustedSigningKeys(environment: string): Readonly
   }
   return { ...ARKME_PRODUCTION_OFFICIAL_TRUSTED_SIGNING_KEYS }
 }
+
+interface PersistentTrustedSigningKeyState {
+  keys: ReadonlyMap<string, string> | undefined
+  ready: Promise<void>
+  resolveReady: (() => void) | undefined
+}
+
+const PERSISTENT_TRUSTED_SIGNING_KEYS_SYMBOL = Symbol.for('@senguoyun/dsh-arkme/persistent-trusted-signing-keys')
+const DEFAULT_TRUSTED_KEYS_READY_TIMEOUT_MS = 10_000
+
+function getPersistentTrustedSigningKeyState(): PersistentTrustedSigningKeyState {
+  const holder = globalThis as Record<symbol, PersistentTrustedSigningKeyState | undefined>
+  let state = holder[PERSISTENT_TRUSTED_SIGNING_KEYS_SYMBOL]
+  if (state === undefined) {
+    let resolveReady: (() => void) | undefined
+    const ready = new Promise<void>(resolve => { resolveReady = resolve })
+    state = { keys: undefined, ready, resolveReady }
+    holder[PERSISTENT_TRUSTED_SIGNING_KEYS_SYMBOL] = state
+  }
+  return state
+}
+
+/**
+ * Configures the process-wide authoritative signing key ring used when loading persistent extensions.
+ * Stored in a shared Symbol slot so separately bundled entrypoints (`standalone-core`, `index`,
+ * `persistent-runtime`) observe the same authoritative key ring without static cross-imports.
+ */
+export function configurePersistentArkmeTrustedSigningKeys(keys: ReadonlyMap<string, string> | string | undefined): void {
+  const state = getPersistentTrustedSigningKeyState()
+  if (keys === undefined) {
+    state.keys = undefined
+    let resolveReady: (() => void) | undefined
+    state.ready = new Promise<void>(resolve => { resolveReady = resolve })
+    state.resolveReady = resolveReady
+    return
+  }
+  state.keys = typeof keys === 'string'
+    ? parseExtensionTrustedSigningKeys(keys)
+    : new Map(keys.entries())
+  const resolve = state.resolveReady
+  state.resolveReady = undefined
+  resolve?.()
+}
+
+export function getConfiguredPersistentArkmeTrustedSigningKeys(): ReadonlyMap<string, string> | undefined {
+  return getPersistentTrustedSigningKeyState().keys
+}
+
+export async function waitForAuthoritativePersistentTrustedKeys(
+  explicit: ReadonlyMap<string, string> | undefined,
+  timeoutMs: number = DEFAULT_TRUSTED_KEYS_READY_TIMEOUT_MS,
+): Promise<ReadonlyMap<string, string> | undefined> {
+  if (explicit !== undefined) return explicit
+  const state = getPersistentTrustedSigningKeyState()
+  if (state.keys !== undefined) return state.keys
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      state.ready,
+      new Promise<void>(resolve => {
+        timer = setTimeout(resolve, Math.max(0, timeoutMs))
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+  return getPersistentTrustedSigningKeyState().keys
+}
