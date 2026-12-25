@@ -2,6 +2,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
+import { ChatReadRecovery } from '../../src/chat-read-recovery.js'
 import {
   ChatService,
   arkmeReconcileCreationBackgroundPayload,
@@ -36,17 +37,17 @@ const config: ArkmeServiceConfig = {
 }
 
 function createChatFixture(overrides: {
-  readRecovery?: { reset: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn> }
   publicProfilesByUserIds?: ReturnType<typeof vi.fn>
   sealProfileImageRef?: ReturnType<typeof vi.fn>
+  selfNoteQuotesProject?: ReturnType<typeof vi.fn>
 } = {}) {
   const session = { userId: 42, accessToken: 'access', refreshToken: 'refresh' }
+  const selfNoteQuotesProject = overrides.selfNoteQuotesProject ?? vi.fn(() => undefined)
   const runtime = {
     config,
     stateStore: {
       uniqueCode: vi.fn(async () => 'modularization-signing-key'),
-      selfNoteQuotes: { project: vi.fn(() => undefined) },
-      ...(overrides.readRecovery ? { chatReadIntents: undefined } : {}),
+      selfNoteQuotes: { project: selfNoteQuotesProject },
     },
     requireSession: vi.fn(async () => session),
     accountScopedSession: vi.fn(async () => session),
@@ -83,10 +84,7 @@ function createChatFixture(overrides: {
     callHistory as never,
     senderProfiles as never,
   )
-  if (overrides.readRecovery) {
-    Object.assign(chat, { readRecovery: overrides.readRecovery })
-  }
-  return { chat, session, runtime, source, profile }
+  return { chat, session, runtime, source, profile, selfNoteQuotesProject }
 }
 
 describe('ChatService modularization', () => {
@@ -227,25 +225,143 @@ describe('ChatService modularization', () => {
     ).rejects.toThrow('cancelled')
   })
 
-  it('clears account-scoped recovery state on clearAccountState and dispose without leaking queue tails', async () => {
-    const readRecovery = { reset: vi.fn(), dispose: vi.fn() }
-    const { chat } = createChatFixture({ readRecovery })
-    const internal = chat as unknown as { favoriteStickerMutationTail: Promise<void> }
-    const priorTail = Promise.resolve()
-    internal.favoriteStickerMutationTail = priorTail
+  it('reuses a single WeakMap-cached host adapter across 100 multi-mention messages', async () => {
+    const { chat, session } = createChatFixture()
+    const { chat: otherChat } = createChatFixture()
+    const getHost = (ChatService as unknown as { hostOf(self: ChatService): object }).hostOf
+    const initialHost = getHost(chat)
+    expect(getHost(otherChat)).not.toBe(initialHost)
 
-    chat.clearAccountState(['test:42'])
-    expect(readRecovery.reset).toHaveBeenCalledWith(['test:42'])
-    expect(internal.favoriteStickerMutationTail).not.toBe(priorTail)
+    const rawItems = Array.from({ length: 100 }, (_, index) => ({
+      relation: {
+        rel_uid: `rel-hot-${index}`,
+        record_uid: `rec-hot-${index}`,
+        sender_user_id: (index % 5) + 1,
+        display_name_snapshot: `成员${index}`,
+        seq: index + 1,
+        attach_at: 1_786_000_000_000 + index,
+      },
+      record: {
+        status: 1,
+        payload: {
+          text_content: '@甲 @乙 批量压测',
+          mention_metadata: {
+            human_mentions: [
+              { user_id: 11, start_index: 0, length: 2, display_name_snapshot: '甲' },
+              { user_id: 12, start_index: 3, length: 2, display_name_snapshot: '乙' },
+            ],
+          },
+        },
+      },
+    }))
 
-    const secondTail = internal.favoriteStickerMutationTail
-    chat.dispose()
-    expect(readRecovery.dispose).toHaveBeenCalledTimes(1)
-    expect(internal.favoriteStickerMutationTail).not.toBe(secondTail)
+    const paged = await chat.projectChatTimelineItems(rawItems, { kind: 'group_chat', ownerRef: 'chat-hot' } as never, session)
+    const background = await chat.chatTimelineItems(
+      { items: rawItems }, session, 'chat-hot', 'group_chat', undefined, undefined, { backgroundMediaProjection: true },
+    )
+    expect(paged).toHaveLength(100)
+    expect(background).toHaveLength(100)
+    expect(getHost(chat)).toBe(initialHost)
+  })
 
-    const stateless = createChatFixture().chat
-    expect(() => stateless.clearAccountState(['test:42'])).not.toThrow()
-    expect(() => stateless.dispose()).not.toThrow()
+  it('isolates incomplete team snapshots and self-note quote SQLite failures from timeline batches', async () => {
+    const selfNoteQuotesProject = vi.fn(() => { throw new Error('sqlite busy') })
+    const { chat, session } = createChatFixture({ selfNoteQuotesProject })
+    const rawItems = [
+      {
+        relation: {
+          rel_uid: 'rel-bad-rep',
+          record_uid: 'rec-bad-rep',
+          sender_user_id: 7,
+          seq: 1,
+          // Missing membership_kind / group_join_at
+          representation: { team_id: '1001', name: '残留团队', jotmo_id: 'team_1' },
+        },
+        record: { status: 1, payload: { text_content: '不完整团队快照' } },
+      },
+      {
+        relation: { rel_uid: 'rel-self-plain', record_uid: 'rec-self-plain', sender_user_id: 42, seq: 2 },
+        record: { status: 1, payload: { text_content: '普通本人消息' } },
+      },
+      {
+        relation: { rel_uid: 'rel-self-quote', record_uid: 'rec-self-quote', sender_user_id: 42, seq: 3 },
+        record: { status: 1, payload: { text_content: '引用 · 私聊\n张三 · 2026\n原文\n\n我的笔记\n批注' } },
+      },
+    ]
+
+    const realtime = await chat.chatTimelineItems(
+      { items: rawItems }, session, 'chat-resilience', 'group_chat', undefined, undefined, { backgroundMediaProjection: true },
+    )
+    expect(realtime.map(item => item.itemUid)).toEqual(['rec-bad-rep', 'rec-self-plain', 'rec-self-quote'])
+    expect(realtime[0]?.representation).toBeUndefined()
+    expect(selfNoteQuotesProject).not.toHaveBeenCalled()
+
+    const foreground = await chat.projectChatTimelineItems(
+      rawItems.slice(1), { kind: 'private_chat', ownerRef: 'chat-resilience' } as never, session,
+    )
+    expect(foreground.map(item => item.itemUid)).toEqual(['rec-self-plain', 'rec-self-quote'])
+    expect(foreground[1]?.localSelfQuote).toBeUndefined()
+    expect(selfNoteQuotesProject).toHaveBeenCalledTimes(1)
+    expect(selfNoteQuotesProject).toHaveBeenCalledWith('test:42', 'rec-self-quote', rawItems[2]!.record.payload.text_content)
+  })
+
+  it('preserves 64-bit sender_user_id precision across both foreground and realtime timeline paths', async () => {
+    const sealProfileImageRef = vi.fn(async (_viewer: number, sender: number) => `avatar:${sender}`)
+    const { chat, session } = createChatFixture({ sealProfileImageRef })
+    const exactId = '9007199254740993'
+    const rawItem = {
+      relation: { rel_uid: 'rel-64', record_uid: 'rec-64', sender_user_id: exactId, seq: 5 },
+      record: { status: 1, payload: { text_content: '大整型发送者' } },
+    }
+    const openMember = (chat as unknown as {
+      openChatMemberRef(ref: string, viewer: number, chatUid: string): Promise<{ targetUserId: number | string }>
+    }).openChatMemberRef.bind(chat)
+
+    const [realtime] = await chat.chatTimelineItems({ items: [rawItem] }, session, 'chat-64', 'group_chat')
+    const [paged] = await chat.projectChatTimelineItems(
+      [rawItem], { kind: 'group_chat', ownerRef: 'chat-64' } as never, session,
+    )
+    expect(realtime?.memberRef).toBeTruthy()
+    expect(paged?.memberRef).toBeTruthy()
+    expect((await openMember(realtime!.memberRef!, 42, 'chat-64')).targetUserId).toBe(exactId)
+    expect((await openMember(paged!.memberRef!, 42, 'chat-64')).targetUserId).toBe(exactId)
+    expect(realtime?.avatarRef).toBeUndefined()
+    expect(paged?.avatarRef).toBeUndefined()
+    expect(sealProfileImageRef).not.toHaveBeenCalled()
+  })
+
+  it('relies on readRecovery lifecycle without adding dead clearAccountState or dispose methods to ChatService', async () => {
+    expect('clearAccountState' in ChatService.prototype).toBe(false)
+    expect('dispose' in ChatService.prototype).toBe(false)
+
+    let activeScope: string | undefined = 'test:42'
+    const intents = new Map<string, { scope: string; kind: 'private_chat'; chatUid: string; readSequence: number; readAt: number; ackId: string }>()
+    const store = {
+      list: (scope?: string) => [...intents.values()].filter(item => scope === undefined || item.scope === scope),
+      put: (intent: { scope: string; kind: 'private_chat'; chatUid: string; readSequence: number; readAt: number; ackId: string }) => {
+        intents.set(`${intent.scope}:${intent.chatUid}`, intent)
+      },
+      remove: (scope: string, chatUid: string, ackId: string) => {
+        const key = `${scope}:${chatUid}`
+        if (intents.get(key)?.ackId === ackId) intents.delete(key)
+      },
+      clear: (scopes: readonly string[]) => {
+        for (const [key, item] of intents) {
+          if (scopes.includes(item.scope)) intents.delete(key)
+        }
+      },
+    }
+    const deliver = vi.fn(async () => ({ source: { sourceRef: 's', sourceKey: 'k', kind: 'private_chat' as const, displayName: 'd' }, items: [], hasMore: false }))
+    const recovery = new ChatReadRecovery(store as never, async () => activeScope, deliver)
+    const { chat } = createChatFixture()
+    Object.assign(chat, { readRecovery: recovery })
+
+    store.put({ scope: 'test:42', kind: 'private_chat', chatUid: 'c-1', readSequence: 10, readAt: 1, ackId: 'a-1' })
+    activeScope = 'test:99'
+    chat.readRecovery!.reset(['test:42'])
+    expect(store.list('test:42')).toEqual([])
+    chat.readRecovery!.dispose()
+    expect(deliver).not.toHaveBeenCalled()
   })
 
   it('remains compatible with prototype-only test mocks created via Object.create(ChatService.prototype)', async () => {

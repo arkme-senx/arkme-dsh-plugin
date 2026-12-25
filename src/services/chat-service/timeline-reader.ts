@@ -4,6 +4,7 @@ import { isBackendRouteUnavailable } from '../service-error.js'
 import { thoughtReplyFromWire } from '../../thought-reply.js'
 import { recordExcerptPresentation } from '../../record-excerpt.js'
 import { GroupRepresentationCodec } from '../group-representation.js'
+import type { TeamRepresentationSnapshot } from '../../team-group-contract.js'
 import { projectedMessageQuote } from '../../message-quote.js'
 import { chatTimelineEventId } from '../timeline-event-id.js'
 import { recordManualEditFact } from '../../record-edit-history.js'
@@ -32,10 +33,6 @@ import { arkmeChatConversationPreview, chatUnreadMentionKind, chatUnreadMentionS
 import { type ChatServiceCore, type ArkmeMessageActionRefPayload, type ArkmeSharedRecordingDetailRefPayload, type ArkmeTopicTimelineRawStream, TOPIC_SUBTREE_READ_CONCURRENCY, chatRecordOwnerUserId, chatTimelineItemSupportsQuickNoteDetails, decodeOpaqueJson, encodeOpaqueJson, integerLikeValue, listValue, numberValue, parsedObject, positiveNumberValue, selfTopicIdentityFromHomeFeed, sourceChatPost, timelineAgentSource, timelineCaptureContext, timelineSenderBotUid, timelineSenderIsBot, timelineSenderRelation } from './shared.js'
 
 export interface TimelineReaderHost extends ChatServiceCore {
-  advanceChatReadCursor(sourceRef: string, chatSessionUid: string, readSequence: number, session: ArkmeSessionCredentials, signal?: AbortSignal, identity?: { readAt: number; ackId: string }): Promise<ArkmeSourceReadResult>
-  chatForwardRecordsPreview(raw: unknown, viewerUserId: number, fallbackCreatedAtMillis: number, source?: ArkmeChatMediaSource): Promise<ArkmeTimelineItem['forwardRecords'] | undefined>
-  chatSharedRecordingPreview(raw: unknown): ArkmeTimelineItem['sharedRecording'] | undefined
-  hydrateTimelineExtensionParents(items: ArkmeTimelineItem[]): void
   messageActionRefPayload(input: {
     sourceKind: 'chat_relation' | 'record'
     userId: number
@@ -266,7 +263,7 @@ export async function readSource(host: TimelineReaderHost, sourceRef: string, op
           if (!assignable.recordTopicAssignmentRef || !sourceTopicUid) return assignable
           return { ...assignable, recordTopicAssignmentTopicKey: await host.source.topicHierarchyKey(session.userId, sourceTopicUid) }
         }))).filter(item => item.itemUid !== '')
-        host.hydrateTimelineExtensionParents(items)
+        hydrateTimelineExtensionParents(host, items)
         const projectedItems = items.map(item => host.withRecordMessageActionRef(source, item, session.userId, signingKey))
         const rawSource = await host.source.sourceItem(source)
         const sanitizedSource: ArkmeSourceItem = { ...rawSource }
@@ -574,10 +571,10 @@ export async function markSourceRead(host: TimelineReaderHost, sourceRef: string
       if (host.readRecovery && !source.groupDelegation) {
         const result = await waitForSharedRequest(host.readRecovery.submit({ scope: `${host.runtime.config.environment}:${session.userId}`,
           chatUid: source.ownerRef, kind: source.kind }, readSequence, (intent, signal) =>
-          host.advanceChatReadCursor(sourceRef, source.ownerRef, intent.readSequence, session, signal, intent)), options.signal)
+          advanceChatReadCursor(host, sourceRef, source.ownerRef, intent.readSequence, session, signal, intent)), options.signal)
         return { ...result, sourceRef }
       }
-      return await host.advanceChatReadCursor(sourceRef, source.ownerRef, readSequence, session, options.signal)
+      return await advanceChatReadCursor(host, sourceRef, source.ownerRef, readSequence, session, options.signal)
     }
 
 export async function advanceChatReadCursor(host: TimelineReaderHost, sourceRef: string, chatSessionUid: string, readSequence: number, session: ArkmeSessionCredentials, signal?: AbortSignal, identity?: { readAt: number; ackId: string }): Promise<ArkmeSourceReadResult> {
@@ -750,8 +747,12 @@ interface TimelineProjectionCoreOptions {
   prefetchHistoricalAvatars: boolean
   backgroundMediaProjection: boolean
   includeRealtimeIdentity: boolean
+  includeLocalSelfQuote: boolean
+  strictOptionalDecorations: boolean
   avatarMode: 'eager-fallback' | 'deferred' | 'batch-profiles' | 'snapshot-only'
 }
+
+const LEGACY_SELF_NOTE_QUOTE_PREFIX = '引用 · '
 
 async function projectTimelineItemsCore(
   host: TimelineReaderHost,
@@ -783,6 +784,19 @@ async function projectTimelineItemsCore(
     ? { kind: input.sourceKind ?? 'private_chat', ownerRef: input.ownerRef } as ArkmeSourceRefPayload
     : undefined)
   const backgroundMediaOption = input.backgroundMediaProjection ? { background: true } : undefined
+  let representationCodec: GroupRepresentationCodec | undefined
+  const readRepresentation = async (rawValue: unknown): Promise<TeamRepresentationSnapshot | undefined> => {
+    if (rawValue === undefined || rawValue === null) return undefined
+    representationCodec ??= new GroupRepresentationCodec(host.runtime)
+    if (input.strictOptionalDecorations) {
+      return await representationCodec.snapshot(rawValue, input.session.userId)
+    }
+    try {
+      return await representationCodec.snapshot(rawValue, input.session.userId)
+    } catch {
+      return undefined
+    }
+  }
   for (const raw of candidateItems) {
     input.signal?.throwIfAborted()
     const item = objectValue(raw)
@@ -793,7 +807,8 @@ async function projectTimelineItemsCore(
     const uid = stringValue(relation.record_uid ?? payload.record_uid).trim()
     if (uid === '') continue
     const relationUid = stringValue(relation.rel_uid ?? relation.relUid).trim()
-    const senderUserId = integerLikeValue(relation.sender_user_id)
+    const senderUserId = recordOwnerId(relation.sender_user_id)
+    const safeAvatarSenderUserId = typeof senderUserId === 'number' && senderUserId > 0 ? senderUserId : 0
     const isBot = timelineSenderIsBot(relation)
     const isMe = !isBot && senderUserId === input.session.userId
     const recordOwnerUserId = chatRecordOwnerUserId(relation, record, payload, senderUserId)
@@ -813,8 +828,8 @@ async function projectTimelineItemsCore(
       : undefined
     const forwardRecords = input.basicPresentation
       ? projectForwardRecordsPreview(host.media.recordContentPayload(item), input.session.userId, sendAtMillis, host.media, undefined, mediaSource)
-      : await host.chatForwardRecordsPreview(item, input.session.userId, sendAtMillis, mediaSource)
-    const sharedRecording = withSharedRecordingDetailRef(host, host.chatSharedRecordingPreview(item), {
+      : await chatForwardRecordsPreview(host, item, input.session.userId, sendAtMillis, mediaSource)
+    const sharedRecording = withSharedRecordingDetailRef(host, chatSharedRecordingPreview(host, item), {
       viewerUserId: input.session.userId,
       ...(audienceKey ? { audienceKey } : {}),
       chatSessionUid: input.ownerRef,
@@ -859,12 +874,24 @@ async function projectTimelineItemsCore(
     const callRecord = await host.callHistory.timelineCallRecord(item, input.session.userId)
     const dingTalkBindNotice = parseDingTalkBindNotice(payload)
     const conversationPreview = arkmeChatConversationPreview(item, input.session.userId)
-    const localSelfQuote = recordExcerptPresentation(objectValue(payload.content_payload).excerpt, stringValue(payload.text_content))
-      ?? (isMe && !input.source?.groupDelegation && recordStatus === 1
-        ? host.runtime.stateStore.selfNoteQuotes?.project(`${host.runtime.config.environment}:${input.session.userId}`, uid, stringValue(payload.text_content))
-        : undefined)
-    const representation = await new GroupRepresentationCodec(host.runtime).snapshot(relation.representation, input.session.userId)
-    const originRepresentation = await new GroupRepresentationCodec(host.runtime).snapshot(payload.origin_representation, input.session.userId)
+    const textContent = stringValue(payload.text_content)
+    let localSelfQuote = recordExcerptPresentation(objectValue(payload.content_payload).excerpt, textContent)
+    if (localSelfQuote === undefined
+      && input.includeLocalSelfQuote
+      && isMe
+      && !input.source?.groupDelegation
+      && recordStatus === 1
+      && textContent.startsWith(LEGACY_SELF_NOTE_QUOTE_PREFIX)) {
+      try {
+        localSelfQuote = host.runtime.stateStore.selfNoteQuotes?.project(
+          `${host.runtime.config.environment}:${input.session.userId}`, uid, textContent,
+        )
+      } catch {
+        localSelfQuote = undefined
+      }
+    }
+    const representation = await readRepresentation(relation.representation)
+    const originRepresentation = await readRepresentation(payload.origin_representation)
     const mentionsViewer = !isMe
       && arkmeMentionMetadataMentionsViewer(record, payload, input.session.userId, input.source?.groupDelegation?.teamId)
     const itemIndex = items.push({
@@ -907,10 +934,10 @@ async function projectTimelineItemsCore(
           relationUid,
           recordOwnerUserId,
           recordUid: uid,
-          senderUserId: recordOwnerId(relation.sender_user_id),
+          senderUserId,
           senderName,
           title: stringValue(payload.title),
-          textContent: stringValue(payload.text_content),
+          textContent,
           textFormat: isBot ? 'markdown' : arkmeRecordTextFormat(payload),
           sendAtMillis,
           sourceSequence: numberValue(relation.seq),
@@ -920,7 +947,7 @@ async function projectTimelineItemsCore(
         }), signingKey),
       }),
       ...(quickNoteDetailsSupported ? {} : { quickNoteDetailsSupported: false }),
-      ...(!isBot && senderUserId > 0 ? { memberRef: await host.sealChatMemberRef(input.session.userId, input.ownerRef, senderUserId) } : {}),
+      ...(!isBot && senderUserId !== 0 ? { memberRef: await host.sealChatMemberRef(input.session.userId, input.ownerRef, senderUserId) } : {}),
       senderName,
       ...(agentSource === undefined ? {} : { agentSource }),
       ...(isBot ? { senderKind: 'bot' as const } : {}),
@@ -938,7 +965,7 @@ async function projectTimelineItemsCore(
       ...(mentions === undefined ? {} : { mentions }),
       sendAtMillis,
       title: stringValue(payload.title),
-      textContent: stringValue(payload.text_content),
+      textContent,
       ...(localSelfQuote ? { localSelfQuote } : {}),
       textFormat: arkmeRecordTextFormat(payload),
       ...(conversationPreview === '' ? {} : { conversationPreview }),
@@ -967,17 +994,17 @@ async function projectTimelineItemsCore(
       ...(host.media.recordMediaUnavailable(item, contentBlocks) ? { mediaUnavailable: true } : {}),
       ...(host.media.recordMediaUnavailable(item, contentBlocks, true) ? { attachmentSnapshotUnavailable: true } : {}),
     }) - 1
-    if (!isBot && senderUserId > 0) {
+    if (!isBot && safeAvatarSenderUserId > 0) {
       const snapshotAvatar = await resolveTimelineHumanAvatarSnapshot(
-        host, input.session, senderUserId, relation, payload, sendAtMillis, historicalAvatarsToPrefetch,
+        host, input.session, safeAvatarSenderUserId, relation, payload, sendAtMillis, historicalAvatarsToPrefetch,
       )
       if (snapshotAvatar !== undefined) {
         items[itemIndex]!.avatarRef = snapshotAvatar.avatarRef
         items[itemIndex]!.avatarSnapshot = true
       } else if (input.avatarMode === 'eager-fallback') {
-        items[itemIndex]!.avatarRef = await host.profile.sealProfileImageRef(input.session.userId, senderUserId)
+        items[itemIndex]!.avatarRef = await host.profile.sealProfileImageRef(input.session.userId, safeAvatarSenderUserId)
       } else {
-        senderUserIdByIndex.set(itemIndex, senderUserId)
+        senderUserIdByIndex.set(itemIndex, safeAvatarSenderUserId)
       }
     }
   }
@@ -1008,7 +1035,7 @@ async function projectTimelineItemsCore(
       // Avatar decoration is optional; member references and record content remain usable.
     }
   }
-  host.hydrateTimelineExtensionParents(items)
+  hydrateTimelineExtensionParents(host, items)
   return items
 }
 
@@ -1035,6 +1062,8 @@ export async function chatTimelineItems(
     prefetchHistoricalAvatars: options.prefetchHistoricalAvatars !== false,
     backgroundMediaProjection: options.backgroundMediaProjection === true,
     includeRealtimeIdentity: true,
+    includeLocalSelfQuote: false,
+    strictOptionalDecorations: false,
     avatarMode: 'eager-fallback',
   })
 }
@@ -1300,7 +1329,7 @@ export async function calendarSharedRecordingPreview(host: TimelineReaderHost, r
       && integerLikeValue(payload.text_state) === 1 && integerLikeValue(snapshot.schema_version) === 1
       && integerLikeValue(snapshot.shared_by_user_id) > 0
       ? sharedRecordingPreviewFromPayload(host, { ...snapshot, render_kind: 'shared_recording_memory' }) : undefined
-    const recording = canonical ?? host.chatSharedRecordingPreview(raw)
+    const recording = canonical ?? chatSharedRecordingPreview(host, raw)
     if (!recording) return undefined
     const item = objectValue(raw), core = objectValue(item.record_core), chat = objectValue(item.chat_core)
     // The detail endpoint checks the live Chat relation, even for a calendar-visible Record.
@@ -1343,7 +1372,7 @@ export async function sharedRecordingDetail(host: TimelineReaderHost, detailRef:
     )
     options.signal?.throwIfAborted()
     if ((await host.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('account-changed', '账号已变化，请重新读取共享录音', false, 409)
-    const projection = host.chatSharedRecordingPreview(objectValue(data.item)) ?? host.chatSharedRecordingPreview(data)
+    const projection = chatSharedRecordingPreview(host, objectValue(data.item)) ?? chatSharedRecordingPreview(host, data)
     if (projection === undefined) {
       throw new ArkmePluginError('shared-recording-detail-unavailable', '共享录音详情暂时无法读取，请稍后重试', true, 502)
     }
@@ -1379,6 +1408,8 @@ export async function projectChatTimelineItems(
     prefetchHistoricalAvatars: options.basicPresentation !== true,
     backgroundMediaProjection: false,
     includeRealtimeIdentity: false,
+    includeLocalSelfQuote: true,
+    strictOptionalDecorations: true,
     avatarMode: options.deferHumanAvatars
       ? 'deferred'
       : options.basicPresentation

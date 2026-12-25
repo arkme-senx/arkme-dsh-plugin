@@ -54,6 +54,14 @@ export {
   type ArkmeChatRealtimePort,
 } from './chat-service/shared.js'
 
+type ChatServiceHost = timelineReader.TimelineReaderHost
+  & messageWrites.MessageWritesHost
+  & topicAndExtensions.TopicAndExtensionsHost
+  & membershipAndReads.MembershipAndReadsHost
+  & messageStateAndTokens.MessageStateAndTokensHost
+
+const CHAT_SERVICE_HOSTS = new WeakMap<object, ChatServiceHost>()
+
 export class ChatService {
   readonly readRecovery?: ChatReadRecovery<ArkmeSourceReadResult>
   readonly memberEvents: MemberEventService
@@ -65,28 +73,28 @@ export class ChatService {
     return await pending
   }
 
-  private static hostOf(self: ChatService): timelineReader.TimelineReaderHost & messageWrites.MessageWritesHost & topicAndExtensions.TopicAndExtensionsHost & membershipAndReads.MembershipAndReadsHost & messageStateAndTokens.MessageStateAndTokensHost {
-    return {
-      runtime: self.runtime,
-      source: self.source,
-      profile: self.profile,
-      media: self.media,
-      record: self.record,
-      bot: self.bot,
-      arko: self.arko,
-      aiPolish: self.aiPolish,
-      realtime: self.realtime,
-      privacy: self.privacy,
-      messageActions: self.messageActions,
-      callHistory: self.callHistory,
-      senderProfiles: self.senderProfiles,
-      forwardToTeam: self.forwardToTeam,
-      readRecovery: self.readRecovery,
-      memberEvents: self.memberEvents,
+  private static hostOf(self: ChatService): ChatServiceHost {
+    const cached = CHAT_SERVICE_HOSTS.get(self)
+    if (cached !== undefined) return cached
+    const adapter: ChatServiceHost = {
+      get runtime() { return self.runtime },
+      get source() { return self.source },
+      get profile() { return self.profile },
+      get media() { return self.media },
+      get record() { return self.record },
+      get bot() { return self.bot },
+      get arko() { return self.arko },
+      get aiPolish() { return self.aiPolish },
+      get realtime() { return self.realtime },
+      get privacy() { return self.privacy },
+      get messageActions() { return self.messageActions },
+      get callHistory() { return self.callHistory },
+      get senderProfiles() { return self.senderProfiles },
+      get forwardToTeam() { return self.forwardToTeam },
+      get readRecovery() { return self.readRecovery },
+      get memberEvents() { return self.memberEvents },
       serializeFavoriteStickerMutation: work => self.serializeFavoriteStickerMutation(work),
       advanceChatReadCursor: (...args) => self.advanceChatReadCursor(...args),
-      chatForwardRecordsPreview: (...args) => self.chatForwardRecordsPreview(...args),
-      chatSharedRecordingPreview: (...args) => self.chatSharedRecordingPreview(...args),
       confirmSourceSend: (...args) => self.confirmSourceSend(...args),
       delegatedMediaSource: (...args) => self.delegatedMediaSource(...args),
       favoriteStickers: (...args) => self.favoriteStickers(...args),
@@ -139,18 +147,8 @@ export class ChatService {
       withPersonalRecordCapabilities: (...args) => self.withPersonalRecordCapabilities(...args),
       withRecordMessageActionRef: (...args) => self.withRecordMessageActionRef(...args),
     }
-  }
-
-  /** Clear account-scoped recovery state on logout or account switch. */
-  clearAccountState(scopes: readonly string[] = []): void {
-    this.readRecovery?.reset([...scopes])
-    this.favoriteStickerMutationTail = Promise.resolve()
-  }
-
-  /** Release timers and queued work held by ChatService. */
-  dispose(): void {
-    this.readRecovery?.dispose()
-    this.favoriteStickerMutationTail = Promise.resolve()
+    CHAT_SERVICE_HOSTS.set(self, adapter)
+    return adapter
   }
 
   constructor(
