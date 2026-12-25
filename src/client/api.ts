@@ -286,6 +286,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'arko.conversations.presence'
   | 'arko.conversations.mark-read'
   | 'arko.client-action.submit'
+  | 'arko.call.start'
   | 'appearance.theme.share.create'
   | 'appearance.theme.share.resolve'
   | 'appearance.theme.market.query'
@@ -413,6 +414,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'files.assets'
   | 'world.voiceprint.invite'
   | 'calls.outgoing.diag'
+  | 'calls.presence.batch'
 
 /** Built-in UI bridge. UI-only operations intentionally stay out of the public Consumer SDK. */
 export async function callArkme<T>(

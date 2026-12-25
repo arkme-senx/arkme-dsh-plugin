@@ -1319,6 +1319,9 @@ describe('ArkmeService', () => {
       if (url.endsWith('/api/v1/trtc/credentials')) return json({ code: 200, data: {
         sdk_app_id: 1400001, user_id: 'me__c1', user_sig: 'user-sig-secret',
       } })
+      if (url.endsWith('/api/v1/trtc/create-room/precheck')) return json({ code: 200, data: {
+        items: [{ user_id: 20002, can_call: true }],
+      } })
       if (url.endsWith('/api/v1/trtc/create-room')) return json({ code: 200, data: {
         room_id: 'room-private-1', shared_topic_id: 99, callee_accounts: ['peer__c2'],
         call_push_disabled_accounts: mutedAccounts,
@@ -1333,8 +1336,9 @@ describe('ArkmeService', () => {
     })
 
     expect(requests[0]?.url).toBe('https://chat.test/api/v1/chats/detail')
+    expect(requests.at(-2)?.url).toBe('https://webrtc.test/api/v1/trtc/create-room/precheck')
     expect(requests.at(-1)?.url).toBe('https://webrtc.test/api/v1/trtc/create-room')
-    expect(requests.slice(1, -1).map(item => item.url).sort()).toEqual([
+    expect(requests.slice(1, -2).map(item => item.url).sort()).toEqual([
       'https://auth.test/api/v1/auth/get-public-users-by-ids',
       'https://auth.test/api/v1/auth/get-public-users-by-ids',
       'https://auth.test/api/v1/auth/get-user-info',
@@ -5338,7 +5342,7 @@ describe('ArkmeService', () => {
       content: '帮我总结今天的快记',
       extra: '{}',
       client_turn_uid: '11111111-1111-4111-8111-111111111111',
-      client_capabilities: ['dsh.arko.v1', 'screen_screenshot_share.v1', 'appearance_theme.v1'],
+      client_capabilities: ['dsh.arko.v1', 'screen_screenshot_share.v1', 'call_start.v1', 'appearance_theme.v1'],
     })
     expect(requests[2]?.body).not.toHaveProperty('model_route_key')
     expect(requests.every(request => request.authorization === 'Bearer access')).toBe(true)

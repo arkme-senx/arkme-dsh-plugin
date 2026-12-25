@@ -19,6 +19,7 @@ import { ARKO_INPUT_FILE_MAX_BYTES, isAllowedArkoInputFileMime } from '../arko-t
 import { ArkmeClientError, createArkmeSdk } from '../sdk/index.js'
 import type { ArkmeArkoAskResult, ArkmeArkoProfile, ArkmeArkoRunStatus } from '../types.js'
 import type { ArkmeArkoMessagePage } from '../arko-history-contract.js'
+import { ARKO_CALL_START_CLIENT_ACTION_KIND, handleArkoCallStartClientAction } from './arko-call-start-action.js'
 import { callArkme } from './api.js'
 import { ArkoThinkingModePill } from './ArkoComposerModePills.js'
 import { useArkoThinkingMode } from './arko-execution-preferences.js'
@@ -3352,7 +3353,15 @@ export function ArkmeFloatingArkoCompanion({
             }
             const st = String(runStatus.status || '').trim().toLowerCase()
             if (st === 'waiting_tool') {
-              if (attempt >= 1) {
+              const rawAction = runStatus.clientAction as Record<string, unknown> | undefined
+              if (rawAction && rawAction.kind === ARKO_CALL_START_CLIENT_ACTION_KIND) {
+                void handleArkoCallStartClientAction({
+                  sessionId: result.sessionId,
+                  assistantMsgId: runStatus.surfaceAssistantMsgId || result.assistantMsgId,
+                  runUid: result.runUid,
+                  clientAction: rawAction,
+                })
+              } else if (attempt >= 1) {
                 settled = true
                 finalError = finalError || tr('当前操作需在完整 Arko 对话中继续处理，可点击右上角「完整对话 ↗」查看。')
                 break

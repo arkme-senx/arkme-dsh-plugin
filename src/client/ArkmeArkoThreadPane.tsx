@@ -63,6 +63,10 @@ import {
   ArkmeThemeShareDialog,
   handleArkoAppearanceClientAction,
 } from './ArkmeThemePreviewCard.js'
+import {
+  ARKO_CALL_START_CLIENT_ACTION_KIND,
+  handleArkoCallStartClientAction,
+} from './arko-call-start-action.js'
 import { arkmeAppearanceThemeStore, useArkmeAppearanceTheme } from './appearance-theme-store.js'
 import type { AppearanceTheme, MessageCardLayout } from '../appearance-theme.js'
 import { arkmeUi } from './ui-controller.js'
@@ -725,6 +729,13 @@ export function ArkmeArkoThreadPane({
             setScreenshotActions(prev => prev[key]?.actionUid === screenshotAction.actionUid ? prev : { ...prev, [key]: screenshotAction })
           } else if (status.status === 'waiting_tool' && status.clientAction?.kind === 'client.appearance.theme_preview.v1') {
             void handleArkoAppearanceClientAction({
+              sessionId: activeRun.sessionId,
+              assistantMsgId: assistantId,
+              runUid: activeRun.runUid,
+              clientAction: status.clientAction,
+            })
+          } else if (status.status === 'waiting_tool' && status.clientAction?.kind === ARKO_CALL_START_CLIENT_ACTION_KIND) {
+            void handleArkoCallStartClientAction({
               sessionId: activeRun.sessionId,
               assistantMsgId: assistantId,
               runUid: activeRun.runUid,
