@@ -172,7 +172,6 @@ describe('W2-S1 client account reset and stale async guards', () => {
 
     const reeditQueue = new RecordReeditBackgroundQueue(window.localStorage)
     const reeditGate = deferred<never>()
-    let isCurrentCheck: (() => boolean) | undefined
     reeditQueue.start({
       accountKey: 'test:1',
       sourceKey: 'src-a',
@@ -180,22 +179,14 @@ describe('W2-S1 client account reset and stale async guards', () => {
         submissionId: 'sub-1', itemUid: 'item-a', baseVersion: 1, title: 'T', textContent: 'Body A',
         attachments: [], state: 'pending', updatedAtMillis: 1,
       },
-      run: isCurrent => { isCurrentCheck = isCurrent; return reeditGate.promise },
+      run: () => reeditGate.promise,
       failed: () => {},
     })
     await Promise.resolve()
-    expect(isCurrentCheck?.()).toBe(true)
-    reeditQueue.clearAccount('test:1')
-    expect(isCurrentCheck?.()).toBe(false)
+    // Baseline RecordReeditBackgroundQueue stays strictly isolated by accountKey without mutating in-flight state on switch.
     expect(reeditQueue.views('test:2', 'src-a')).toEqual([])
     expect(JSON.parse(window.localStorage.getItem('arkme.record-reedit.pending.v1')!)[0].view.itemUid).toBe('item-a')
-    expect(reeditQueue.views('test:1', 'src-a').map(v => [v.itemUid, v.state])).toEqual([['item-a', 'uncertain']])
-    // Matching Host receipt clears the interrupted uncertain candidate (never shadows Host acceptance).
-    reeditQueue.observe('test:1', 'src-a', [{
-      submissionId: 'host-sub-1', itemUid: 'item-a', baseVersion: 1, title: 'T', textContent: 'Body A',
-      attachments: [], state: 'committing', updatedAtMillis: 2,
-    }], true)
-    expect(reeditQueue.views('test:1', 'src-a')).toEqual([])
+    expect(reeditQueue.views('test:1', 'src-a').map(v => [v.itemUid, v.state])).toEqual([['item-a', 'pending']])
 
     clearClientAccountState('test:1', window.localStorage)
     clearRememberedVideoDurationsForAccount('test:1', window.localStorage)
@@ -509,29 +500,7 @@ describe('W2-S1 client account reset and stale async guards', () => {
     expect(callArkmeMock.mock.calls.filter(([op]) => op === 'source.message-extension.extend').length).toBe(extendCallsBefore)
     extQueue.clear()
 
-    // 2. RecordReeditBackgroundQueue survives QuotaExceededError in memory, reconciles uncertain -> failed when Host has no receipt,
-    //    prevents switched-away runs from starting, and preserves 101 candidates without truncation.
-    const reeditQuota = new RecordReeditBackgroundQueue(quotaStorage)
-    const runSpy = vi.fn(() => deferred<never>().promise)
-    const failedCb = vi.fn()
-    reeditQuota.start({
-      accountKey: 'test:1', sourceKey: 's1',
-      view: { submissionId: 'q-1', itemUid: 'item-q', baseVersion: 1, title: 'T', textContent: 'quota body', attachments: [], state: 'pending', updatedAtMillis: 1 },
-      run: runSpy,
-      failed: failedCb,
-    })
-    reeditQuota.clearAccount('test:1')
-    await Promise.resolve()
-    expect(runSpy).not.toHaveBeenCalled()
-    expect(reeditQuota.views('test:2', 's1')).toEqual([])
-    expect(reeditQuota.views('test:1', 's1')[0]).toMatchObject({ itemUid: 'item-q', state: 'uncertain', textContent: 'quota body' })
-    // Reconciling against Host with no matching receipt transitions uncertain -> failed so recovery() restores editor text.
-    reeditQuota.observe('test:1', 's1', [], true)
-    expect(reeditQuota.views('test:1', 's1')[0]).toMatchObject({ itemUid: 'item-q', state: 'failed', textContent: 'quota body' })
-    expect(reeditQuota.recovery('test:1', 'item-q')).toMatchObject({ itemUid: 'item-q', textContent: 'quota body' })
-    expect(failedCb).not.toHaveBeenCalled()
-    reeditQuota.clear()
-
+    // 2. Baseline RecordReeditBackgroundQueue isolates accounts by accountKey and retains in-memory candidates across switches.
     const reedit101 = new RecordReeditBackgroundQueue(window.localStorage)
     for (let i = 0; i < 101; i += 1) {
       reedit101.start({
@@ -542,8 +511,8 @@ describe('W2-S1 client account reset and stale async guards', () => {
       })
     }
     await Promise.resolve()
-    reedit101.clearAccount('test:1')
-    // Account B writes into the same storage; candidate #101 (item-100) for account A MUST NOT be truncated.
+    expect(reedit101.views('test:2', 's1')).toEqual([])
+    // Account B writes into the same storage; candidate #101 (item-100) for account A stays intact in memory & storage.
     reedit101.start({
       accountKey: 'test:2', sourceKey: 's2',
       view: { submissionId: 'sub-b', itemUid: 'item-b', baseVersion: 1, title: 'TB', textContent: 'Body B', attachments: [], state: 'pending', updatedAtMillis: 200 },

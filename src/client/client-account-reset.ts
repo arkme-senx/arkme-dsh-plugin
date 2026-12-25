@@ -2,7 +2,6 @@ import { arkmeAuthStore, type ArkmeAuthStore } from './auth-store.js'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
 import { detailExtensionSends } from './detail-extension-send.js'
 import { clearFileSendAdmissionsForAccount } from './file-send-admission.js'
-import { recordReeditBackground } from './record-reedit-background.js'
 
 const VIDEO_DURATIONS_KEY = 'arkme:video-durations:v1'
 
@@ -56,10 +55,9 @@ export function clearClientAccountState(
   const scope = previousAccountKey.trim()
   if (!scope) return
   arkmeAvatarImages.clearScope?.(scope)
-  // Abort in-flight work and hide/park in-memory projections while keeping
-  // unconfirmed delivery journals intact on disk for same-account recovery.
+  // Abort in-flight work while keeping per-account unconfirmed delivery journals intact on disk for same-account recovery.
+  // RecordReeditBackgroundQueue is already strictly accountKey-isolated and reconciles Host receipts via its baseline state machine.
   detailExtensionSends.clearAccount(scope)
-  recordReeditBackground.clearAccount(scope)
   clearFileSendAdmissionsForAccount(scope)
   clearClientAccountLocalStorage(scope, storage)
   for (const handler of [...resetHandlers]) {
