@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import * as fsp from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -1066,6 +1067,353 @@ describe('AntigravityRemoteDispatchController', () => {
       await standalone.close()
       mockDshServer.close()
       controller.dispose()
+    }
+  })
+
+  it('syncs transcripts asynchronously and incrementally, handles incomplete lines/UTF-8, and resets on truncation or inode replacement', async () => {
+    const { homeDir, stateDir } = createSandbox()
+    const convId = 'conv-inc-1'
+    const logDir = path.join(homeDir, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs')
+    mkdirSync(logDir, { recursive: true })
+    const transcriptPath = path.join(logDir, 'transcript.jsonl')
+    const line1 = JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-25T01:00:00Z', content: '<USER_REQUEST>增量首行</USER_REQUEST>' }) + '\n'
+    const line2Prefix = '{"step_index":1,"type":"PLANNER_RESPONSE","content":"你好'
+    const line2Suffix = '世界"}\n'
+    const line3 = JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: '截断后重读' }) + '\n'
+    const line4 = JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', content: '换inode后重读完整内容用于覆盖大小' }) + '\n'
+    writeFileSync(transcriptPath, line1)
+
+    const batches: Array<Array<Record<string, unknown>>> = []
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url === 'https://team.jotmo.cc/api/public/v1/team-agent/ingest/events') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { events: Array<Record<string, unknown>> }
+        batches.push(body.events)
+        return new Response(JSON.stringify({ code: 200, data: { accepted: body.events.length } }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }) as unknown as typeof fetch
+
+    writeFileSync(path.join(stateDir, 'antigravity-remote-dispatch.json'), JSON.stringify({
+      version: 1,
+      accounts: {
+        'prod:91': {
+          enabled: true,
+          workspaceTeamId: 91,
+          sourceId: 'src_91',
+          ingestToken: 'agt_91',
+          ingestOwnerUserId: 91,
+          ingestEnvironment: 'prod',
+          ingestApiOrigin: 'https://team.jotmo.cc',
+          dispatchedConversations: [
+            { conversationId: convId, title: '增量测试', createdAt: 1, lastSyncedLineCount: 0, nextSeq: 2 },
+          ],
+        },
+      },
+    }))
+
+    const controller = new AntigravityRemoteDispatchController({
+      environment: 'prod',
+      stateDirectory: stateDir,
+      teamBaseUrl: 'https://team.jotmo.cc',
+      homeDir,
+      platform: 'darwin',
+      service: {
+        currentAccountScope: async () => ({ scope: 'prod:91', userId: 91 }),
+        resolveAccessToken: async () => 'jwt_91',
+        listBots: async () => ({ items: [] }),
+        createBot: async () => { throw new Error('unused') },
+        manageBotProfile: async () => { throw new Error('unused') },
+        revealManagedBotToken: async () => { throw new Error('unused') },
+      },
+      fetchImpl,
+      isPidAlive: () => false,
+      createWebSocket: () => new FakeBotSocket(),
+    })
+
+    try {
+      // 1. Initial sync reads line1 and persists byte offset / file metadata.
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(1)
+      expect(batches[0]?.[0]).toMatchObject({ kind: 'turn_start', prompt_text: '增量首行' })
+      const stateAfter1 = JSON.parse(readFileSync(path.join(stateDir, 'antigravity-remote-dispatch.json'), 'utf8'))
+      expect(stateAfter1.accounts['prod:91'].dispatchedConversations[0].lastSyncedByteOffset).toBe(Buffer.byteLength(line1))
+
+      // 2. Unchanged file skips re-emitting and keeps byte offset unchanged.
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(1)
+
+      // 3. Append an incomplete multi-byte UTF-8 line (no trailing newline / closing brace) -> held back.
+      appendFileSync(transcriptPath, line2Prefix)
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(1)
+
+      // 4. Complete the line -> read cleanly as UTF-8.
+      appendFileSync(transcriptPath, line2Suffix)
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(2)
+      expect(batches[1]?.[0]).toMatchObject({ kind: 'turn_end', reply_text: '你好世界' })
+
+      // 5. Truncate to smaller content -> offset resets to 0 and re-reads.
+      truncateSync(transcriptPath, 0)
+      writeFileSync(transcriptPath, line3)
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(3)
+      expect(batches[2]?.[0]).toMatchObject({ kind: 'turn_end', reply_text: '截断后重读' })
+
+      // 6. Atomic replacement with a new inode (even larger than previous size) -> resets to 0 and re-reads.
+      const replacementPath = path.join(logDir, 'transcript.jsonl.new')
+      writeFileSync(replacementPath, line4)
+      await fsp.rename(replacementPath, transcriptPath)
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(4)
+      expect(batches[3]?.[0]).toMatchObject({ kind: 'turn_end', reply_text: '换inode后重读完整内容用于覆盖大小' })
+
+      // 7. Legacy cursor (only lastSyncedLineCount, no lastSyncedByteOffset) skips already-synced lines.
+      const savedState = JSON.parse(readFileSync(path.join(stateDir, 'antigravity-remote-dispatch.json'), 'utf8'))
+      savedState.accounts['prod:91'].dispatchedConversations = [
+        { conversationId: convId, title: '增量测试', createdAt: 1, lastSyncedLineCount: 1, nextSeq: 10 },
+      ]
+      writeFileSync(path.join(stateDir, 'antigravity-remote-dispatch.json'), JSON.stringify(savedState))
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(4)
+    } finally {
+      controller.dispose()
+    }
+  })
+
+  it('streams past >256KiB legacy lines and >4MiB oversized JSONL lines, merges allowlist safely during concurrent dispatch, and isolates per-file errors', async () => {
+    const { homeDir, stateDir } = createSandbox()
+    const brainDir = path.join(homeDir, '.gemini', 'antigravity', 'brain')
+    const convLegacy = 'conv-legacy-big'
+    const convOversized = 'conv-oversized'
+    const convHealthy1 = 'conv-healthy-1'
+    const convBroken = 'conv-broken'
+    const convHealthy2 = 'conv-healthy-2'
+    const convRemoved = 'conv-removed'
+    const convConcurrent = 'conv-concurrent-new'
+
+    const logFile = (cid: string) => {
+      const dir = path.join(brainDir, cid, '.system_generated', 'logs')
+      mkdirSync(dir, { recursive: true })
+      return path.join(dir, 'transcript.jsonl')
+    }
+
+    // 1) Legacy transcript > 300 KiB spanning multiple 256 KiB chunks with 20 old lines.
+    const legacyPath = logFile(convLegacy)
+    const oldLines = Array.from({ length: 20 }, (_, i) =>
+      JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', content: `old-${i}-${'x'.repeat(16 * 1024)}` }),
+    )
+    writeFileSync(legacyPath, oldLines.join('\n') + '\n')
+
+    // 2) Oversized > 4 MiB line followed by a normal reply line.
+    const oversizedPath = logFile(convOversized)
+    const hugeLine = JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: 'H'.repeat(4 * 1024 * 1024 + 1024) })
+    const afterHuge = JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: '超长行之后的正常回复' })
+    writeFileSync(oversizedPath, `${hugeLine}\n${afterHuge}\n`)
+
+    // 3) Healthy-1, Broken (transcript.jsonl is actually a directory -> EISDIR), Healthy-2.
+    writeFileSync(logFile(convHealthy1), JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: 'healthy-1-reply' }) + '\n')
+    const brokenPath = logFile(convBroken)
+    mkdirSync(brokenPath, { recursive: true })
+    writeFileSync(logFile(convHealthy2), JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: 'healthy-2-reply' }) + '\n')
+
+    const uploadedBySession = new Map<string, string[]>()
+    let releaseFirstPost!: () => void
+    let firstPostStarted!: () => void
+    const firstPostGate = new Promise<void>(resolve => { releaseFirstPost = resolve })
+    const firstPostStartedPromise = new Promise<void>(resolve => { firstPostStarted = resolve })
+    let blockedOnce = false
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input) === 'https://team.jotmo.cc/api/public/v1/team-agent/ingest/events') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { events: Array<{ external_session_id: string; reply_text?: string }> }
+        if (!blockedOnce) {
+          blockedOnce = true
+          firstPostStarted()
+          await firstPostGate
+        }
+        for (const ev of body.events) {
+          const list = uploadedBySession.get(ev.external_session_id) ?? []
+          if (ev.reply_text) list.push(ev.reply_text)
+          uploadedBySession.set(ev.external_session_id, list)
+        }
+        return new Response(JSON.stringify({ code: 200, data: { accepted: body.events.length } }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }) as unknown as typeof fetch
+
+    const statePath = path.join(stateDir, 'antigravity-remote-dispatch.json')
+    writeFileSync(statePath, JSON.stringify({
+      version: 1,
+      accounts: {
+        'prod:95': {
+          enabled: true,
+          workspaceTeamId: 95,
+          sourceId: 'src_95',
+          ingestToken: 'agt_95',
+          ingestOwnerUserId: 95,
+          ingestEnvironment: 'prod',
+          ingestApiOrigin: 'https://team.jotmo.cc',
+          dispatchedConversations: [
+            { conversationId: convLegacy, title: 'legacy', createdAt: 1, lastSyncedLineCount: 25, nextSeq: 30 },
+            { conversationId: convOversized, title: 'huge', createdAt: 2, lastSyncedLineCount: 0, nextSeq: 2 },
+            { conversationId: convHealthy1, title: 'h1', createdAt: 3, lastSyncedLineCount: 0, nextSeq: 2 },
+            { conversationId: convBroken, title: 'broken', createdAt: 4, lastSyncedLineCount: 0, nextSeq: 2 },
+            { conversationId: convHealthy2, title: 'h2', createdAt: 5, lastSyncedLineCount: 0, nextSeq: 2 },
+            { conversationId: convRemoved, title: 'removed', createdAt: 6, lastSyncedLineCount: 0, nextSeq: 2 },
+          ],
+        },
+      },
+    }))
+
+    const controller = new AntigravityRemoteDispatchController({
+      environment: 'prod',
+      stateDirectory: stateDir,
+      teamBaseUrl: 'https://team.jotmo.cc',
+      homeDir,
+      platform: 'darwin',
+      service: {
+        currentAccountScope: async () => ({ scope: 'prod:95', userId: 95 }),
+        resolveAccessToken: async () => 'jwt_95',
+        listBots: async () => ({ items: [] }),
+        createBot: async () => { throw new Error('unused') },
+        manageBotProfile: async () => { throw new Error('unused') },
+        revealManagedBotToken: async () => { throw new Error('unused') },
+      },
+      fetchImpl,
+      isPidAlive: () => false,
+    })
+
+    try {
+      const syncPromise = controller.syncAllowlistedConversations('prod:95')
+      await firstPostStartedPromise
+      // While sync is in flight: remove convRemoved and add convConcurrent!
+      const liveState = JSON.parse(readFileSync(statePath, 'utf8'))
+      liveState.accounts['prod:95'].dispatchedConversations = liveState.accounts['prod:95'].dispatchedConversations
+        .filter((item: { conversationId: string }) => item.conversationId !== convRemoved)
+        .concat([{ conversationId: convConcurrent, title: 'new', createdAt: 7, lastSyncedLineCount: 0, nextSeq: 2 }])
+      writeFileSync(statePath, JSON.stringify(liveState))
+      releaseFirstPost()
+      await syncPromise
+
+      // Legacy file had only 20 lines < lastSyncedLineCount=25 -> MUST NOT commit byte offset or replay old lines!
+      const after1 = JSON.parse(readFileSync(statePath, 'utf8'))
+      const byId = new Map<string, { lastSyncedByteOffset?: number; lastSyncedLineCount: number }>(
+        after1.accounts['prod:95'].dispatchedConversations.map((c: { conversationId: string; lastSyncedByteOffset?: number; lastSyncedLineCount: number }) => [c.conversationId, c]),
+      )
+      expect(byId.get(convLegacy)?.lastSyncedByteOffset).toBeUndefined()
+      expect(uploadedBySession.has(convLegacy)).toBe(false)
+      // Oversized line was skipped and normal reply right after it reported once!
+      expect(uploadedBySession.get(convOversized)).toEqual(['超长行之后的正常回复'])
+      // Both healthy transcripts synced despite broken EISDIR in the middle!
+      expect(uploadedBySession.get(convHealthy1)).toEqual(['healthy-1-reply'])
+      expect(uploadedBySession.get(convHealthy2)).toEqual(['healthy-2-reply'])
+      expect(byId.get(convBroken)?.lastSyncedByteOffset).toBeUndefined()
+      // Concurrent dispatch preserved & removed session NOT resurrected!
+      expect(byId.has(convConcurrent)).toBe(true)
+      expect(byId.has(convRemoved)).toBe(false)
+
+      // Fix legacy count to exact 20 and append 1 new line -> skips all 20 (>300KiB) old lines and reports ONLY the new line!
+      const afterState = JSON.parse(readFileSync(statePath, 'utf8'))
+      const legacyEntry = afterState.accounts['prod:95'].dispatchedConversations.find((c: { conversationId: string }) => c.conversationId === convLegacy)
+      legacyEntry.lastSyncedLineCount = 20
+      writeFileSync(statePath, JSON.stringify(afterState))
+      appendFileSync(legacyPath, JSON.stringify({ step_index: 20, type: 'PLANNER_RESPONSE', content: 'brand-new-after-300kib' }) + '\n')
+
+      // Recover broken file from directory to regular file -> resumes cleanly from original cursor!
+      rmSync(brokenPath, { recursive: true, force: true })
+      writeFileSync(brokenPath, JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: 'broken-recovered' }) + '\n')
+      await controller.syncAllowlistedConversations('prod:95')
+      expect(uploadedBySession.get(convLegacy)).toEqual(['brand-new-after-300kib'])
+      expect(uploadedBySession.get(convBroken)).toEqual(['broken-recovered'])
+    } finally {
+      controller.dispose()
+    }
+  })
+
+  it('streams >4MiB legal PLANNER_RESPONSE lines without losing short replies, handles 2-part append, and deduplicates across restart', async () => {
+    const { homeDir, stateDir } = createSandbox()
+    const convId = 'conv-huge-legal'
+    const logDir = path.join(homeDir, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs')
+    mkdirSync(logDir, { recursive: true })
+    const transcriptPath = path.join(logDir, 'transcript.jsonl')
+    const statePath = path.join(stateDir, 'antigravity-remote-dispatch.json')
+    writeFileSync(statePath, JSON.stringify({
+      version: 1,
+      accounts: {
+        'prod:96': {
+          enabled: true,
+          workspaceTeamId: 96,
+          sourceId: 'src_96',
+          ingestToken: 'agt_96',
+          ingestOwnerUserId: 96,
+          ingestEnvironment: 'prod',
+          ingestApiOrigin: 'https://team.jotmo.cc',
+          dispatchedConversations: [
+            { conversationId: convId, title: 'huge-legal', createdAt: 1, lastSyncedLineCount: 0, nextSeq: 2 },
+          ],
+        },
+      },
+    }))
+
+    // Build a > 4 MiB valid JSONL line where giant padding precedes model/type/content.
+    const part1 = `{"step_index":0,"giant_blob":{"nested":["${'X'.repeat(3 * 1024 * 1024)}`
+    const part2 = `${'Y'.repeat(1.5 * 1024 * 1024)}"]},"model":"gemini-4-pro","created_at":"2026-12-25T02:00:00Z","type":"PLANNER_RESPONSE","content":"大记录\\u4e2d\\u7684短回复 \\uD83D\\uDE00"}\n`
+    const postedEvents: Array<Record<string, unknown>> = []
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input) === 'https://team.jotmo.cc/api/public/v1/team-agent/ingest/events') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { events: Array<Record<string, unknown>> }
+        postedEvents.push(...body.events)
+        return new Response(JSON.stringify({ code: 200, data: { accepted: body.events.length } }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }) as unknown as typeof fetch
+
+    const makeController = () => new AntigravityRemoteDispatchController({
+      environment: 'prod',
+      stateDirectory: stateDir,
+      teamBaseUrl: 'https://team.jotmo.cc',
+      homeDir,
+      platform: 'darwin',
+      service: {
+        currentAccountScope: async () => ({ scope: 'prod:96', userId: 96 }),
+        resolveAccessToken: async () => 'jwt_96',
+        listBots: async () => ({ items: [] }),
+        createBot: async () => { throw new Error('unused') },
+        manageBotProfile: async () => { throw new Error('unused') },
+        revealManagedBotToken: async () => { throw new Error('unused') },
+      },
+      fetchImpl,
+      isPidAlive: () => false,
+    })
+
+    const c1 = makeController()
+    try {
+      // Append first 3 MiB without newline -> must NOT emit or advance byte offset yet.
+      writeFileSync(transcriptPath, part1)
+      await c1.syncAllowlistedConversations('prod:96')
+      expect(postedEvents).toHaveLength(0)
+
+      // Append remaining 1.5 MiB + newline -> extracts short reply + model + unicode escapes cleanly!
+      appendFileSync(transcriptPath, part2)
+      await c1.syncAllowlistedConversations('prod:96')
+      expect(postedEvents).toHaveLength(1)
+      expect(postedEvents[0]).toMatchObject({
+        kind: 'turn_end',
+        model_name: 'gemini-4-pro',
+        reply_text: '大记录中的短回复 😀',
+      })
+    } finally {
+      c1.dispose()
+    }
+
+    // Restart controller from persisted state -> cursor already past the >4 MiB line, must NOT resend!
+    const c2 = makeController()
+    try {
+      await c2.syncAllowlistedConversations('prod:96')
+      expect(postedEvents).toHaveLength(1)
+    } finally {
+      c2.dispose()
     }
   })
 })

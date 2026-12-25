@@ -235,6 +235,7 @@ export class DshRemoteTurnUploadOutbox {
     this.databasePath = join(options.directory, 'turn-upload.sqlite3')
     this.database = new DatabaseSync(this.databasePath)
     this.database.exec(`
+      PRAGMA busy_timeout = 3000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = FULL;
       CREATE TABLE IF NOT EXISTS dsh_turn_upload_v2 (

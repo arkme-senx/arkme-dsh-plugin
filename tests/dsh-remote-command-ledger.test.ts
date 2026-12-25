@@ -101,5 +101,6 @@ it('shares a completed canonical request across two live instance ledgers', asyn
     expect(b.begin(identity)).toMatchObject({ duplicate: true, entry: { state: 'pending' } })
     a.complete(identity, { accepted: true })
     expect(b.begin(identity)).toMatchObject({ duplicate: true, entry: { state: 'completed', payload: { result: { accepted: true } } } })
+    expect(Number((a as unknown as { database: { prepare(sql: string): { get(): { timeout?: number } | undefined } } }).database.prepare('PRAGMA busy_timeout').get()?.timeout)).toBe(3000)
   } finally { a.close(); b.close() }
 })

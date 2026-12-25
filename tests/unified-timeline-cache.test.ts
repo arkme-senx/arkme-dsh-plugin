@@ -332,7 +332,7 @@ describe('canonical events and commit fences', () => {
     // Verify user_version=3, message_sync_work reset to pending re-projection, and no orphan contents left.
     const verifyDb = new DatabaseSync(join(path, TIMELINE_CACHE_FILE))
     try {
-      expect(Number(verifyDb.prepare('PRAGMA user_version').get()!.user_version)).toBe(3)
+      expect(Number(verifyDb.prepare('PRAGMA user_version').get()!.user_version)).toBe(4)
       const workRow = verifyDb.prepare("SELECT stored_revision, stored_version, state, pending, done FROM message_sync_work WHERE event_id='msg-stale-human'").get() as Record<string, unknown>
       expect(workRow).toEqual({ stored_revision: -1, stored_version: -1, state: 'pending', pending: 1, done: 0 })
       const staleContents = verifyDb.prepare("SELECT COUNT(*) AS n FROM contents WHERE scope='scope-stale'").get() as { n: number }
@@ -403,7 +403,7 @@ it('reclaims an existing oversized coverage cache on open and keeps its recent a
   // coverage tokens were invisible to the payload-byte budget.
   const db = new DatabaseSync(join(path, TIMELINE_CACHE_FILE))
   try {
-    db.exec('PRAGMA max_page_count=32768; BEGIN')
+    db.exec('PRAGMA max_page_count=32768; CREATE TRIGGER entry_added AFTER INSERT ON entries BEGIN UPDATE contents SET refs=refs+1 WHERE scope=NEW.scope AND event_id=NEW.event_id; END; BEGIN')
     for (let i = 0; i < 140; i++) {
       db.prepare("INSERT INTO pages SELECT scope,?,metadata,?,?,1 FROM pages WHERE request='seed'").run(`legacy-${i}`, i + 2, i + 2)
       db.prepare("INSERT INTO entries SELECT scope,?,ordinal,event_id,token FROM entries WHERE request='seed'").run(`legacy-${i}`)
@@ -475,14 +475,18 @@ it('retires only the targeted window generation, rejects late writes for it, and
     expect(gen2Read?.cache?.windowGeneration).toBe('gen2')
     expect(store.write('s', 'req-gen1-after-restart', page('gen1-late-2'), { ticket: store.reserve(), generation: 'gen1' })).toBe(false)
 
-    // Direct `DELETE FROM pages` (e.g. dual-track sync) triggers automatic `page_generations` cleanup (R12-005).
+    // Opening a cache removes all legacy triggers and explicitly cleans up page_generations on delete.
     expect(store.write('s-direct', 'req-direct', page('direct'), { latest: true, generation: 'gen-direct' })).toBe(true)
     const dbDirect = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE))
     try {
+      expect(dbDirect.prepare("SELECT name FROM sqlite_master WHERE type='trigger'").all()).toEqual([])
       expect(dbDirect.prepare('SELECT COUNT(*) AS n FROM page_generations WHERE scope=?').get('s-direct')?.n).toBe(1)
-      dbDirect.prepare('DELETE FROM pages WHERE scope=?').run('s-direct')
-      expect(dbDirect.prepare('SELECT COUNT(*) AS n FROM page_generations WHERE scope=?').get('s-direct')?.n).toBe(0)
     } finally { dbDirect.close() }
+    store.retireWindows('s-direct', store.reserve(), 'gen-direct')
+    const dbAfterRetire = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE), { readOnly: true })
+    try {
+      expect(dbAfterRetire.prepare('SELECT COUNT(*) AS n FROM page_generations WHERE scope=?').get('s-direct')?.n).toBe(0)
+    } finally { dbAfterRetire.close() }
 
     // denyScope removes all pages, page_generations, and retired_generations cleanly using v3.0.123-compatible tables.
     expect(store.denyScope('s', store.reserve(), { account: 'test:1', sourceKey: 'k' })).toBe(true)
@@ -493,4 +497,127 @@ it('retires only the targeted window generation, rejects late writes for it, and
       expect(db.prepare('SELECT COUNT(*) AS n FROM retired_generations WHERE scope=?').get('s')?.n).toBe(0)
     } finally { db.close() }
   } finally { store.close() }
+})
+
+it('drops all 29 legacy SQLite triggers on reopen, heals drifted stats, and keeps refs/cache_stats exact without triggers', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'arkme drop triggers ')); directories.push(dir)
+  let store = new UnifiedTimelineCache(dir)
+  try {
+    expect(store.write('s1', 'r1', page('hello-世界'), { latest: true, generation: 'g1', confirmAccess: true })).toBe(true)
+    expect(store.write('s1', 'r2', page('second-page'), { generation: 'g2', confirmAccess: true })).toBe(true)
+    store.close()
+
+    const legacyDb = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE))
+    try {
+      legacyDb.exec(`
+        CREATE TRIGGER entry_added AFTER INSERT ON entries BEGIN UPDATE contents SET refs=refs+1 WHERE scope=NEW.scope AND event_id=NEW.event_id; END;
+        CREATE TRIGGER entry_removed AFTER DELETE ON entries BEGIN UPDATE contents SET refs=refs-1 WHERE scope=OLD.scope AND event_id=OLD.event_id; END;
+        CREATE TRIGGER content_added AFTER INSERT ON contents BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.payload AS BLOB)) WHERE id=1; END;
+        CREATE TRIGGER content_changed AFTER UPDATE OF payload ON contents WHEN NEW.payload<>OLD.payload BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.payload AS BLOB))-length(CAST(OLD.payload AS BLOB)) WHERE id=1; END;
+        CREATE TRIGGER content_removed AFTER DELETE ON contents BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.payload AS BLOB)) WHERE id=1; END;
+        CREATE TRIGGER page_added AFTER INSERT ON pages BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.metadata AS BLOB)) WHERE id=1; END;
+        CREATE TRIGGER page_removed AFTER DELETE ON pages BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.metadata AS BLOB)) WHERE id=1; END;
+        CREATE TRIGGER page_generation_removed AFTER DELETE ON pages BEGIN DELETE FROM page_generations WHERE scope=OLD.scope AND request=OLD.request; END;
+        CREATE TRIGGER sync_account_added AFTER INSERT ON message_sync_accounts BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.checkpoint AS BLOB))+128 WHERE id=1; END;
+        CREATE TRIGGER sync_account_changed AFTER UPDATE OF checkpoint ON message_sync_accounts BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.checkpoint AS BLOB))-length(CAST(OLD.checkpoint AS BLOB)) WHERE id=1; END;
+        CREATE TRIGGER sync_ack_added AFTER INSERT ON message_sync_acks BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.account||NEW.source_key AS BLOB))+64 WHERE id=1; END;
+        CREATE TRIGGER sync_work_added AFTER INSERT ON message_sync_work BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.scope||NEW.id||NEW.event_id||NEW.item_key AS BLOB))+192 WHERE id=1; END;
+        CREATE TRIGGER sync_work_removed AFTER DELETE ON message_sync_work BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.scope||OLD.id||OLD.event_id||OLD.item_key AS BLOB))-192 WHERE id=1; END;
+        CREATE TRIGGER sync_session_added AFTER INSERT ON message_sync_sessions BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.scope||NEW.source_key||NEW.position AS BLOB))+128 WHERE id=1; END;
+        CREATE TRIGGER sync_session_changed AFTER UPDATE OF position ON message_sync_sessions BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.position AS BLOB))-length(CAST(OLD.position AS BLOB)) WHERE id=1; END;
+        CREATE TRIGGER sync_session_pts_added AFTER INSERT ON message_sync_session_pts BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.account||NEW.uid||NEW.source_key AS BLOB))+96 WHERE id=1; END;
+        CREATE TRIGGER sync_session_pts_removed AFTER DELETE ON message_sync_session_pts BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.account||OLD.uid||OLD.source_key AS BLOB))-96 WHERE id=1; END;
+        CREATE TRIGGER sync_budget_account_added AFTER INSERT ON message_sync_accounts BEGIN UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.checkpoint AS BLOB))+128 WHERE id=1; END;
+        CREATE TRIGGER sync_budget_account_changed AFTER UPDATE OF checkpoint ON message_sync_accounts BEGIN UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.checkpoint AS BLOB))-length(CAST(OLD.checkpoint AS BLOB)) WHERE id=1; END;
+        CREATE TRIGGER sync_budget_ack_added AFTER INSERT ON message_sync_acks BEGIN UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.account||NEW.source_key AS BLOB))+64 WHERE id=1; END;
+        CREATE TRIGGER sync_budget_session_added AFTER INSERT ON message_sync_sessions BEGIN UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.scope||NEW.source_key||NEW.position AS BLOB))+128 WHERE id=1; END;
+        CREATE TRIGGER sync_budget_session_changed AFTER UPDATE OF position ON message_sync_sessions BEGIN UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.position AS BLOB))-length(CAST(OLD.position AS BLOB)) WHERE id=1; END;
+        CREATE TRIGGER sync_budget_session_pts_added AFTER INSERT ON message_sync_session_pts BEGIN UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.account||NEW.uid||NEW.source_key AS BLOB))+96 WHERE id=1; END;
+        CREATE TRIGGER sync_budget_session_pts_removed AFTER DELETE ON message_sync_session_pts BEGIN UPDATE message_sync_stats SET metadata=metadata-length(CAST(OLD.account||OLD.uid||OLD.source_key AS BLOB))-96 WHERE id=1; END;
+        CREATE TRIGGER sync_budget_work_added AFTER INSERT ON message_sync_work BEGIN UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.scope||NEW.id||NEW.event_id||NEW.item_key AS BLOB))+192 WHERE id=1; END;
+        CREATE TRIGGER sync_budget_work_removed AFTER DELETE ON message_sync_work BEGIN UPDATE message_sync_stats SET metadata=metadata-length(CAST(OLD.scope||OLD.id||OLD.event_id||OLD.item_key AS BLOB))-192 WHERE id=1; END;
+        CREATE TRIGGER sync_budget_body_added AFTER INSERT ON contents BEGIN UPDATE message_sync_stats SET bodies=bodies+length(CAST(NEW.payload AS BLOB)) WHERE id=1; END;
+        CREATE TRIGGER sync_budget_body_changed AFTER UPDATE OF payload ON contents BEGIN UPDATE message_sync_stats SET bodies=bodies+length(CAST(NEW.payload AS BLOB))-length(CAST(OLD.payload AS BLOB)) WHERE id=1; END;
+        CREATE TRIGGER sync_budget_body_removed AFTER DELETE ON contents BEGIN UPDATE message_sync_stats SET bodies=bodies-length(CAST(OLD.payload AS BLOB)) WHERE id=1; END;
+        UPDATE cache_stats SET bytes=99999999 WHERE id=1;
+        UPDATE message_sync_stats SET metadata=888888, bodies=777777 WHERE id=1;
+        UPDATE contents SET refs=42;
+      `)
+      expect(legacyDb.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='trigger'").get()?.n).toBe(29)
+    } finally { legacyDb.close() }
+
+    store = new UnifiedTimelineCache(dir)
+    const verifyDb = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE), { readOnly: true })
+    const assertExact = () => {
+      const actualContents = Number(verifyDb.prepare('SELECT COALESCE(SUM(length(CAST(payload AS BLOB))),0) AS n FROM contents').get()?.n)
+      const actualPages = Number(verifyDb.prepare('SELECT COALESCE(SUM(length(CAST(metadata AS BLOB))),0) AS n FROM pages').get()?.n)
+      const actualMeta = Number(verifyDb.prepare(`SELECT
+        COALESCE((SELECT SUM(length(CAST(checkpoint AS BLOB))+128) FROM message_sync_accounts),0)+
+        COALESCE((SELECT SUM(length(CAST(scope||id||event_id||item_key AS BLOB))+192) FROM message_sync_work),0)+
+        COALESCE((SELECT SUM(length(CAST(scope||source_key||position AS BLOB))+128) FROM message_sync_sessions),0)+
+        COALESCE((SELECT SUM(length(CAST(account||uid||source_key AS BLOB))+96) FROM message_sync_session_pts),0)+
+        COALESCE((SELECT SUM(length(CAST(account||source_key AS BLOB))+64) FROM message_sync_acks),0) AS n`).get()?.n)
+      const actualBodies = Number(verifyDb.prepare('SELECT COALESCE(SUM(length(CAST(payload AS BLOB))),0) AS n FROM contents c WHERE EXISTS(SELECT 1 FROM message_sync_work w WHERE w.scope=c.scope AND w.event_id=c.event_id)').get()?.n)
+      expect(Number(verifyDb.prepare('SELECT bytes FROM cache_stats WHERE id=1').get()?.bytes)).toBe(actualContents + actualPages + actualMeta)
+      expect(verifyDb.prepare('SELECT metadata,bodies FROM message_sync_stats WHERE id=1').get()).toEqual({ metadata: actualMeta, bodies: actualBodies })
+      const driftedRefs = verifyDb.prepare('SELECT COUNT(*) AS n FROM contents c WHERE c.refs <> (SELECT COUNT(*) FROM entries e WHERE e.scope=c.scope AND e.event_id=c.event_id)').get()?.n
+      expect(Number(driftedRefs)).toBe(0)
+    }
+    try {
+      expect(verifyDb.prepare("SELECT name FROM sqlite_master WHERE type='trigger'").all()).toEqual([])
+      expect(Number(verifyDb.prepare('PRAGMA user_version').get()?.user_version)).toBe(4)
+      assertExact()
+      expect(store.write('s1', 'r2', page('updated-longer-中文'), { generation: 'g2', confirmAccess: true })).toBe(true)
+      assertExact()
+      store.retireWindows('s1', store.reserve(), 'g1')
+      assertExact()
+      store.invalidateAll()
+      assertExact()
+      expect(Number(verifyDb.prepare('SELECT COUNT(*) AS n FROM page_generations').get()?.n)).toBe(0)
+    } finally { verifyDb.close() }
+  } finally { store.close() }
+})
+
+it('rolls back legacy trigger drops atomically if migration fails mid-way, and heals missing cache_stats rows on reopen', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'arkme atomic migration ')); directories.push(dir)
+  const initial = new UnifiedTimelineCache(dir)
+  expect(initial.write('keep', 'r1', page('survive-restart'), { latest: true, generation: 'g1', confirmAccess: true })).toBe(true)
+  initial.close()
+
+  // Seed legacy trigger + stale user_version=3 + drifted stats + fault trigger aborting recalibration.
+  const db = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE))
+  try {
+    db.exec(`
+      CREATE TRIGGER page_added AFTER INSERT ON pages BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.metadata AS BLOB)) WHERE id=1; END;
+      CREATE TRIGGER fail_recalibrate BEFORE UPDATE ON contents BEGIN SELECT RAISE(ABORT, 'simulated-migration-crash'); END;
+      UPDATE cache_stats SET bytes=123456 WHERE id=1;
+      PRAGMA user_version=3;
+    `)
+  } finally { db.close() }
+
+  expect(() => new UnifiedTimelineCache(dir)).toThrow('simulated-migration-crash')
+
+  // Because the entire migration ran in one transaction, page_added and user_version=3 MUST still exist!
+  const afterCrash = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE))
+  try {
+    expect(afterCrash.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='page_added'").get()).toBeDefined()
+    expect(Number(afterCrash.prepare('PRAGMA user_version').get()?.user_version)).toBe(3)
+    expect(Number(afterCrash.prepare('SELECT bytes FROM cache_stats WHERE id=1').get()?.bytes)).toBe(123456)
+    // Remove fault and also delete cache_stats row to test missing-row recovery.
+    afterCrash.exec('DROP TRIGGER fail_recalibrate; DELETE FROM cache_stats WHERE id=1;')
+  } finally { afterCrash.close() }
+
+  const recovered = new UnifiedTimelineCache(dir)
+  try {
+    expect(recovered.read('keep', 'r1')?.unified?.events).toMatchObject([{ text: 'survive-restart' }])
+    const verifyDb = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE), { readOnly: true })
+    try {
+      expect(verifyDb.prepare("SELECT name FROM sqlite_master WHERE type='trigger'").all()).toEqual([])
+      expect(Number(verifyDb.prepare('PRAGMA user_version').get()?.user_version)).toBe(4)
+      const actualContents = Number(verifyDb.prepare('SELECT COALESCE(SUM(length(CAST(payload AS BLOB))),0) AS n FROM contents').get()?.n)
+      const actualPages = Number(verifyDb.prepare('SELECT COALESCE(SUM(length(CAST(metadata AS BLOB))),0) AS n FROM pages').get()?.n)
+      expect(Number(verifyDb.prepare('SELECT bytes FROM cache_stats WHERE id=1').get()?.bytes)).toBe(actualContents + actualPages)
+      expect(Number(verifyDb.prepare('SELECT COUNT(*) AS n FROM contents c WHERE c.refs<>(SELECT COUNT(*) FROM entries e WHERE e.scope=c.scope AND e.event_id=c.event_id)').get()?.n)).toBe(0)
+    } finally { verifyDb.close() }
+  } finally { recovered.close() }
 })

@@ -76,7 +76,7 @@ export class DshRemoteCommandLedger {
     this.path = join(directory, 'remote-command-ledger.sqlite3')
     this.database = new DatabaseSync(this.path)
     this.database.exec(`
-      PRAGMA busy_timeout = 1000;
+      PRAGMA busy_timeout = 3000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = FULL;
       PRAGMA foreign_keys = ON;

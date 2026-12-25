@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { expect, it } from 'vitest'
+import type { DatabaseSync } from 'node:sqlite'
+import { expect, it, vi } from 'vitest'
 import {
  BackupDirectoryStore,
  backupDirectoryName,
@@ -121,4 +122,77 @@ it('fails closed when a legacy backup path is a symlink or when a pre-existing t
   foreignStore.close();
   await rm(parent,{recursive:true,force:true});
  }
+});
+
+it('sets busy_timeout=3000 and computes statistics without loading full record text payloads',async()=>{
+ const parent=await mkdtemp(join(tmpdir(),'backup stats ')),store=new BackupDirectoryStore(await realpath(parent),'test:11');
+ try{
+  await store.open(true);
+  expect(Number((store as unknown as {db:DatabaseSync}).db.prepare('PRAGMA busy_timeout').get()?.timeout)).toBe(3000);
+  // 2026-12-24T16:30:00Z is 2026-12-25 00:30 in Asia/Shanghai, 2026-12-24 in UTC.
+  const boundary=Date.parse('2026-12-24T16:30:00.000Z');
+  const nextDay=Date.parse('2026-12-25T18:00:00.000Z'); // 2026-12-26 02:00 in Asia/Shanghai
+  store.stagePage('job',[
+   {record_uid:'r1',send_at:boundary,title:'t1',text:'FULL_BODY_MARKER_'.repeat(200),file_refs:[{file_kind:1},{file_kind:2},{file_kind:true}]},
+   {record_uid:'r2',send_at:boundary+3600_000,title:'t2',text:'FULL_BODY_MARKER_'.repeat(200),file_refs:null},
+   {record_uid:'r3',send_at:nextDay,title:'t3',text:'out-of-range',file_refs:[{file_kind:1}]},
+  ],[]);
+  store.commit('job','all',{scope:'test:11',version:1,attachments:false,savedAtMillis:1});
+  const parseSpy=vi.spyOn(JSON,'parse');
+  try{
+   expect(store.statistics()).toEqual({recordCount:3,imageCount:2,voiceCount:1});
+   expect(store.statistics({start:'2026-12-25',end:'2026-12-25',timeZone:'Asia/Shanghai'})).toEqual({recordCount:2,imageCount:1,voiceCount:1});
+   expect(store.statistics({start:'2026-12-24',end:'2026-12-24',timeZone:'UTC'})).toEqual({recordCount:2,imageCount:1,voiceCount:1});
+   // Only $.file_refs JSON arrays are ever parsed — never full record text payloads or null file_refs.
+   for(const [arg] of parseSpy.mock.calls) expect(String(arg)).not.toContain('FULL_BODY_MARKER_');
+  }finally{parseSpy.mockRestore();}
+  // Non-object entry in file_refs fails closed only when the row is inside the selected range.
+  store.stagePage('bad',[
+   {record_uid:'r4',send_at:nextDay,title:'bad',text:'bad',file_refs:['not-an-object']},
+  ],[]);
+  store.commit('bad','incremental',{scope:'test:11',version:2,attachments:false,savedAtMillis:2});
+  expect(store.statistics({start:'2026-12-25',end:'2026-12-25',timeZone:'Asia/Shanghai'})).toEqual({recordCount:2,imageCount:1,voiceCount:1});
+  expect(()=>store.statistics()).toThrow('备份数据无效');
+  expect(()=>store.statistics({start:'2026-12-26',end:'2026-12-26',timeZone:'Asia/Shanghai'})).toThrow('备份数据无效');
+  // Non-array object/scalar file_refs must also fail closed without false counts.
+  for(const badRefs of [{a:{file_kind:1}},123,'bad']){
+   store.stagePage('bad-shape',[{record_uid:'r5',send_at:boundary,title:'bad',text:'bad',file_refs:badRefs}],[]);
+   store.commit('bad-shape','incremental',{scope:'test:11',version:3,attachments:false,savedAtMillis:3});
+   expect(()=>store.statistics({start:'2026-12-25',end:'2026-12-25',timeZone:'Asia/Shanghai'})).toThrow('备份数据无效');
+  }
+ }finally{store.close();await rm(parent,{recursive:true,force:true});}
+});
+
+it('extracts file_refs per record so SQLite row count scales with records, not 8/32/100 attachments',async()=>{
+ const parent=await mkdtemp(join(tmpdir(),'backup groupby ')),store=new BackupDirectoryStore(await realpath(parent),'test:11');
+ try{
+  await store.open(true);
+  const ts=Date.parse('2026-12-25T04:00:00.000Z');
+  const makeRefs=(count:number)=>Array.from({length:count},(_,i)=>({file_kind:i%2===0?1:2}));
+  store.stagePage('dense',[
+   {record_uid:'a8',send_at:ts,title:'8',text:'t',file_refs:makeRefs(8)},
+   {record_uid:'a32',send_at:ts+1000,title:'32',text:'t',file_refs:makeRefs(32)},
+   {record_uid:'a100',send_at:ts+2000,title:'100',text:'t',file_refs:makeRefs(100)},
+  ],[]);
+  store.commit('dense','all',{scope:'test:11',version:1,attachments:false,savedAtMillis:1});
+  const db=(store as unknown as {db:DatabaseSync}).db;
+  const origPrepare=db.prepare.bind(db);
+  let yieldedRows=0;
+  const spy=vi.spyOn(db,'prepare').mockImplementation(((sql:string)=>{
+   const stmt=origPrepare(sql);
+   if(sql.includes("$.file_refs")){
+    const origIter=stmt.iterate.bind(stmt);
+    stmt.iterate=(...args:Parameters<typeof origIter>)=>{
+     const inner=origIter(...args);
+     return (function*(){for(const row of inner){yieldedRows++;yield row;}})();
+    };
+   }
+   return stmt;
+  }) as typeof db.prepare);
+  try{
+   expect(store.statistics({start:'2026-12-25',end:'2026-12-25',timeZone:'Asia/Shanghai'})).toEqual({recordCount:3,imageCount:70,voiceCount:70});
+   expect(yieldedRows).toBe(3);
+   expect(store.statistics()).toEqual({recordCount:3,imageCount:70,voiceCount:70});
+  }finally{spy.mockRestore();}
+ }finally{store.close();await rm(parent,{recursive:true,force:true});}
 });
