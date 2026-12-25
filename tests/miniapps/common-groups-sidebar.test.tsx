@@ -69,11 +69,15 @@ vi.mock('../../src/client/ArkmeMiniAppPlayerModal.js', () => ({
 
 const openWindowOrFallbackMock = vi.hoisted(() => vi.fn(async () => ({ mode: 'window' as const, reused: false })))
 const cancelStaleWindowMock = vi.hoisted(() => vi.fn())
-vi.mock('../../src/client/miniapp-window.js', () => ({
-  openMiniAppInWindowOrFallback: openWindowOrFallbackMock,
-  openPreloadedMiniAppSessionInWindowOrFallback: openWindowOrFallbackMock,
-  cancelStaleMiniAppWindowSession: cancelStaleWindowMock,
-}))
+vi.mock('../../src/client/miniapp-window.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/client/miniapp-window.js')>()
+  return {
+    ...actual,
+    openMiniAppInWindowOrFallback: openWindowOrFallbackMock,
+    openPreloadedMiniAppSessionInWindowOrFallback: openWindowOrFallbackMock,
+    cancelStaleMiniAppWindowSession: cancelStaleWindowMock,
+  }
+})
 
 import { ArkmeConversationMiniAppStrip } from '../../src/client/ArkmeConversationMiniAppStrip.js'
 import { ArkmeMiniAppSidebarPanel } from '../../src/client/ArkmeMiniAppSidebarPanel.js'

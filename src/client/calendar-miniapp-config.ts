@@ -6,18 +6,25 @@
  *   `arkme.calendarMiniApp.overrideExtensionId.<prod|test>`
  */
 
+import {
+  BUILTIN_MINIAPP_EXTENSION_ID_RE,
+  resolveBuiltinMiniAppEnvironment,
+  resolveBuiltinMiniAppExtensionId,
+  type BuiltinMiniAppEnvironment,
+} from './builtin-miniapp-config-helper.js'
+
 // Published official 「即我日历」 MiniApp ID in TEST.
 export const CALENDAR_MINIAPP_TEST_EXTENSION_ID = 'mp-ba0e4e9480f94770b3bd221414c207fb'
 
 // Published official 「即我日历」 MiniApp ID in PROD (visibility=public, can_customize=true).
 export const CALENDAR_MINIAPP_PROD_EXTENSION_ID = 'mp-725b9b53e9084440afa721fb5081139e'
 
-export const CALENDAR_MINIAPP_EXTENSION_ID_RE = /^mp-[0-9a-f]{32}$/
+export const CALENDAR_MINIAPP_EXTENSION_ID_RE = BUILTIN_MINIAPP_EXTENSION_ID_RE
 
-export type CalendarMiniAppEnvironment = 'prod' | 'test'
+export type CalendarMiniAppEnvironment = BuiltinMiniAppEnvironment
 
 export function calendarMiniAppEnvironment(accountKey: string): CalendarMiniAppEnvironment {
-  return accountKey.trim().toLowerCase().startsWith('prod:') ? 'prod' : 'test'
+  return resolveBuiltinMiniAppEnvironment(accountKey, 'test')
 }
 
 export function calendarMiniAppOverrideStorageKey(env: CalendarMiniAppEnvironment): string {
@@ -28,18 +35,13 @@ export function resolveCalendarMiniAppExtensionId(
   accountKey: string,
   storage?: Pick<Storage, 'getItem'>,
 ): string | undefined {
-  const env = calendarMiniAppEnvironment(accountKey)
-  try {
-    const store = storage ?? (typeof window === 'undefined' ? undefined : window.localStorage)
-    const override = store?.getItem(calendarMiniAppOverrideStorageKey(env))?.trim() ?? ''
-    if (CALENDAR_MINIAPP_EXTENSION_ID_RE.test(override)) {
-      return override
-    }
-  } catch {
-    // Restricted environments may block localStorage access.
-  }
-  const configured = (
-    env === 'prod' ? CALENDAR_MINIAPP_PROD_EXTENSION_ID : CALENDAR_MINIAPP_TEST_EXTENSION_ID
-  ).trim()
-  return CALENDAR_MINIAPP_EXTENSION_ID_RE.test(configured) ? configured : undefined
+  return resolveBuiltinMiniAppExtensionId({
+    accountKey,
+    storage,
+    defaultEnv: 'test',
+    overrideStorageKey: calendarMiniAppOverrideStorageKey,
+    prodExtensionId: CALENDAR_MINIAPP_PROD_EXTENSION_ID,
+    testExtensionId: CALENDAR_MINIAPP_TEST_EXTENSION_ID,
+    pattern: CALENDAR_MINIAPP_EXTENSION_ID_RE,
+  })
 }
