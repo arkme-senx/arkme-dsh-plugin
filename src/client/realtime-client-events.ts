@@ -1,4 +1,5 @@
 import { favoriteChanges } from './recording-favorite-client.js'
+import { outgoingCallRealtimeSignals } from './outgoing-call-runtime.js'
 import { recordingRealtimeSignals } from './recordings/recording-realtime-signal.js'
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
 import { wakeArkmeFileTask } from './file-send-tasks.js'
@@ -137,6 +138,7 @@ export function useArkmeRealtimeClientEvents(
       arkmeAttentionSummary.activateAccount(undefined)
       arkmeMessageReadReceipts.activateAccount(undefined)
       recordingRealtimeSignals.reset()
+      outgoingCallRealtimeSignals.reset()
       if (ownsMessagePreparing) arkmeMessagePreparing.activateAccount(undefined)
       return
     }
@@ -159,6 +161,7 @@ export function useArkmeRealtimeClientEvents(
     if (ownsMessagePreparing) arkmeMessagePreparing.activateAccount(authenticatedAccountScope)
     let stopped = false
     const recordingSignalSource = Symbol('realtime-client-events')
+    const callSignalSource = Symbol('outgoing-call-realtime-events')
     let observedRevision: number | undefined
     let connectedOnce = false
     let initialConnection: Promise<void> | undefined
@@ -210,6 +213,7 @@ export function useArkmeRealtimeClientEvents(
     if (refreshDirectoryBaseline) void refreshUnread().catch(() => undefined)
     const handleOpen = () => {
       if (stopped) return
+      outgoingCallRealtimeSignals.setConnected(authenticatedAccountScope, true, callSignalSource)
       homeTourDiagnostic('realtime-open', { accountKey: authenticatedAccountScope, ownsMessagePreparing, refreshDirectoryBaseline })
       const generation = ++connectionGeneration
       localReconnectGap = observedRevision !== undefined
@@ -272,10 +276,19 @@ export function useArkmeRealtimeClientEvents(
     const handleMessage = (event: MessageEvent<string>) => {
       if (stopped) return
       try {
-        const update = JSON.parse(event.data) as ArkmeChatClientEvent
+        const raw = JSON.parse(event.data) as { type?: unknown; providerInstanceId?: unknown }
+        if (raw.providerInstanceId !== undefined && (typeof raw.providerInstanceId !== 'string'
+          || raw.providerInstanceId.length === 0 || raw.providerInstanceId.length > 160)) return
+        if (raw.type === 'outgoing-call-intent') {
+          if (raw.providerInstanceId !== undefined) {
+            if (arkmeSelfPrivacyAuthority.isRetiredProviderInstance(raw.providerInstanceId)) return
+            if (providerInstanceId !== undefined && raw.providerInstanceId !== providerInstanceId) return
+          }
+          outgoingCallRealtimeSignals.wake(authenticatedAccountScope)
+          return
+        }
+        const update = raw as ArkmeChatClientEvent
         if (!Number.isSafeInteger(update.revision) || update.revision < 0) return
-        if (update.providerInstanceId !== undefined && (typeof update.providerInstanceId !== 'string'
-          || update.providerInstanceId.length === 0 || update.providerInstanceId.length > 160)) return
         if (update.providerInstanceId !== undefined) {
           if (arkmeSelfPrivacyAuthority.isRetiredProviderInstance(update.providerInstanceId)) {
             diagnoseAttention('old-instance', update)
@@ -668,6 +681,7 @@ export function useArkmeRealtimeClientEvents(
         onMessage: handleMessage,
         onDisconnect: () => {
           if (stopped) return
+          outgoingCallRealtimeSignals.setConnected(authenticatedAccountScope, false, callSignalSource)
           recordingRealtimeSignals.setConnected(authenticatedAccountScope, false, recordingSignalSource)
           publishLoginDeviceChange(authenticatedAccountScope, false)
           if (ownsMessagePreparing) arkmeMessagePreparing.reset()
@@ -740,6 +754,7 @@ export function useArkmeRealtimeClientEvents(
       if (presencePruneTimer !== undefined) clearInterval(presencePruneTimer)
       recoveryController?.abort()
       if (ownsMessagePreparing) arkmeMessagePreparing.reset()
+      outgoingCallRealtimeSignals.setConnected(authenticatedAccountScope, false, callSignalSource)
       recordingRealtimeSignals.setConnected(authenticatedAccountScope, false, recordingSignalSource)
       disconnectEvents()
       browserDocument?.removeEventListener('visibilitychange', handleVisibilityChange)

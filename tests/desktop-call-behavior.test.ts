@@ -3,12 +3,31 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createIMBridge, imBridgePayload } from '../tools/desktop-call/src/im-bridge.js'
+import {
+  LOCAL_VIDEO_ID,
+  REMOTE_VIDEO_ID,
+  CALL_MEDIA,
+  CALL_PHASE,
+  IOS_OFFLINE_PUSH_TYPE_VOIP,
+  state,
+  initCallState,
+  safeString,
+  safeNumber,
+  createBridgeProtocol,
+} from '../tools/desktop-call/src/bridge-protocol.js'
+import { createDomView } from '../tools/desktop-call/src/dom-view.js'
+import { createMediaControls } from '../tools/desktop-call/src/media-controls.js'
+import { createTrtcSession } from '../tools/desktop-call/src/trtc-session.js'
 
 const DESKTOP_CALL_SOURCE_PATH = path.resolve(process.cwd(), 'tools/desktop-call/src/index.js')
 const DESKTOP_CALL_BODY = readFileSync(DESKTOP_CALL_SOURCE_PATH, 'utf8')
   .replace(/^import\s+TencentChat\s+from\s+["']@tencentcloud\/lite-chat\/basic["'];?\s*$/m, '')
   .replace(/^import\s+\{\s*createIMBridge\s*,\s*imBridgePayload\s*\}\s+from\s+["']\.\/im-bridge\.js["'];?\s*$/m, '')
   .replace(/^import\s+\*\s+as\s+import_call_engine_lite_js\s+from\s+["']@trtc\/call-engine-lite-js["'];?\s*$/m, '')
+  .replace(/^import\s+\{[\s\S]*?createBridgeProtocol\s*\}\s+from\s+["']\.\/bridge-protocol\.js["'];?\s*$/m, '')
+  .replace(/^import\s+\{\s*createDomView\s*\}\s+from\s+["']\.\/dom-view\.js["'];?\s*$/m, '')
+  .replace(/^import\s+\{\s*createMediaControls\s*\}\s+from\s+["']\.\/media-controls\.js["'];?\s*$/m, '')
+  .replace(/^import\s+\{\s*createTrtcSession\s*\}\s+from\s+["']\.\/trtc-session\.js["'];?\s*$/m, '')
 
 type MockEngine = {
   on: ReturnType<typeof vi.fn>
@@ -236,14 +255,58 @@ async function mountDesktopCallHarness(options: {
     'createIMBridge',
     'imBridgePayload',
     'import_call_engine_lite_js',
+    'LOCAL_VIDEO_ID',
+    'REMOTE_VIDEO_ID',
+    'CALL_MEDIA',
+    'CALL_PHASE',
+    'IOS_OFFLINE_PUSH_TYPE_VOIP',
+    'state',
+    'initCallState',
+    'safeString',
+    'safeNumber',
+    'createBridgeProtocol',
+    'createDomView',
+    'createMediaControls',
+    'createTrtcSession',
     DESKTOP_CALL_BODY,
   ) as (
     chat: typeof mockTencentChat,
     createBridge: typeof createIMBridge,
     payloadHelper: typeof imBridgePayload,
     callEngine: typeof mockCallEngineModule,
+    localVideoId: typeof LOCAL_VIDEO_ID,
+    remoteVideoId: typeof REMOTE_VIDEO_ID,
+    callMedia: typeof CALL_MEDIA,
+    callPhase: typeof CALL_PHASE,
+    iosPushType: typeof IOS_OFFLINE_PUSH_TYPE_VOIP,
+    callState: typeof state,
+    initState: typeof initCallState,
+    safeStr: typeof safeString,
+    safeNum: typeof safeNumber,
+    bridgeFactory: typeof createBridgeProtocol,
+    domViewFactory: typeof createDomView,
+    mediaFactory: typeof createMediaControls,
+    sessionFactory: typeof createTrtcSession,
   ) => void
-  executeBundle(mockTencentChat, createIMBridge, imBridgePayload, mockCallEngineModule)
+  executeBundle(
+    mockTencentChat,
+    createIMBridge,
+    imBridgePayload,
+    mockCallEngineModule,
+    LOCAL_VIDEO_ID,
+    REMOTE_VIDEO_ID,
+    CALL_MEDIA,
+    CALL_PHASE,
+    IOS_OFFLINE_PUSH_TYPE_VOIP,
+    state,
+    initCallState,
+    safeString,
+    safeNumber,
+    createBridgeProtocol,
+    createDomView,
+    createMediaControls,
+    createTrtcSession,
+  )
   await flushMicrotasks()
 
   sendHost({
@@ -858,8 +921,43 @@ describe('desktop-call runtime resilience behaviors (F2-F8)', () => {
         },
       },
     })
-    new Function('TencentChat', 'createIMBridge', 'imBridgePayload', 'import_call_engine_lite_js', DESKTOP_CALL_BODY)(
-      mockTencentChat, createIMBridge, imBridgePayload, mockCallEngineModule,
+    new Function(
+      'TencentChat',
+      'createIMBridge',
+      'imBridgePayload',
+      'import_call_engine_lite_js',
+      'LOCAL_VIDEO_ID',
+      'REMOTE_VIDEO_ID',
+      'CALL_MEDIA',
+      'CALL_PHASE',
+      'IOS_OFFLINE_PUSH_TYPE_VOIP',
+      'state',
+      'initCallState',
+      'safeString',
+      'safeNumber',
+      'createBridgeProtocol',
+      'createDomView',
+      'createMediaControls',
+      'createTrtcSession',
+      DESKTOP_CALL_BODY,
+    )(
+      mockTencentChat,
+      createIMBridge,
+      imBridgePayload,
+      mockCallEngineModule,
+      LOCAL_VIDEO_ID,
+      REMOTE_VIDEO_ID,
+      CALL_MEDIA,
+      CALL_PHASE,
+      IOS_OFFLINE_PUSH_TYPE_VOIP,
+      state,
+      initCallState,
+      safeString,
+      safeNumber,
+      createBridgeProtocol,
+      createDomView,
+      createMediaControls,
+      createTrtcSession,
     )
     await flushMicrotasks()
 
@@ -940,8 +1038,43 @@ describe('desktop-call runtime resilience behaviors (F2-F8)', () => {
       configurable: true, writable: true,
       value: { postMessage: vi.fn() },
     })
-    new Function('TencentChat', 'createIMBridge', 'imBridgePayload', 'import_call_engine_lite_js', DESKTOP_CALL_BODY)(
-      mockTencentChat, createIMBridge, imBridgePayload, mockCallEngineModule,
+    new Function(
+      'TencentChat',
+      'createIMBridge',
+      'imBridgePayload',
+      'import_call_engine_lite_js',
+      'LOCAL_VIDEO_ID',
+      'REMOTE_VIDEO_ID',
+      'CALL_MEDIA',
+      'CALL_PHASE',
+      'IOS_OFFLINE_PUSH_TYPE_VOIP',
+      'state',
+      'initCallState',
+      'safeString',
+      'safeNumber',
+      'createBridgeProtocol',
+      'createDomView',
+      'createMediaControls',
+      'createTrtcSession',
+      DESKTOP_CALL_BODY,
+    )(
+      mockTencentChat,
+      createIMBridge,
+      imBridgePayload,
+      mockCallEngineModule,
+      LOCAL_VIDEO_ID,
+      REMOTE_VIDEO_ID,
+      CALL_MEDIA,
+      CALL_PHASE,
+      IOS_OFFLINE_PUSH_TYPE_VOIP,
+      state,
+      initCallState,
+      safeString,
+      safeNumber,
+      createBridgeProtocol,
+      createDomView,
+      createMediaControls,
+      createTrtcSession,
     )
     await flushMicrotasks()
     hostQueue.push(JSON.stringify({

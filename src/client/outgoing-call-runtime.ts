@@ -76,7 +76,90 @@ const INITIAL_SNAPSHOT: OutgoingCallRuntimeSnapshot = {
 
 const TERMINATE_GRACE_MS = 1_800
 const CALL_START_FALLBACK_MS = 35_000
+const FALLBACK_POLL_INITIAL_MS = 2_000
+const FALLBACK_POLL_MAX_MS = 15_000
+const FOCUS_CLAIM_COOLDOWN_MS = 1_000
 const DIAG_PREFIX = 'ArkmeCallDiag'
+
+export type OutgoingCallRealtimeSignalEvent =
+  | { kind: 'wake' }
+  | { kind: 'connection'; connected: boolean }
+
+type OutgoingCallRealtimeListener = (event: OutgoingCallRealtimeSignalEvent) => void
+
+class OutgoingCallRealtimeSignalBus {
+  private readonly connectedSourcesByAccount = new Map<string, Set<symbol>>()
+  private readonly listeners = new Map<string, Set<OutgoingCallRealtimeListener>>()
+  private readonly defaultSource = Symbol('default-outgoing-call-realtime-source')
+
+  isConnected(accountScope: string | undefined): boolean {
+    if (!accountScope) return false
+    const sources = this.connectedSourcesByAccount.get(accountScope)
+    return sources !== undefined && sources.size > 0
+  }
+
+  setConnected(accountScope: string, connected: boolean, source: symbol = this.defaultSource): void {
+    if (!accountScope) return
+    const wasConnected = this.isConnected(accountScope)
+    let sources = this.connectedSourcesByAccount.get(accountScope)
+    if (connected) {
+      if (!sources) {
+        sources = new Set()
+        this.connectedSourcesByAccount.set(accountScope, sources)
+      }
+      sources.add(source)
+    } else if (sources) {
+      sources.delete(source)
+      if (sources.size === 0) this.connectedSourcesByAccount.delete(accountScope)
+    }
+    const nowConnected = this.isConnected(accountScope)
+    if (wasConnected !== nowConnected) {
+      this.emit(accountScope, { kind: 'connection', connected: nowConnected })
+    }
+  }
+
+  wake(accountScope: string): void {
+    if (!accountScope) return
+    this.emit(accountScope, { kind: 'wake' })
+  }
+
+  subscribe(accountScope: string, listener: OutgoingCallRealtimeListener): () => void {
+    let set = this.listeners.get(accountScope)
+    if (!set) {
+      set = new Set()
+      this.listeners.set(accountScope, set)
+    }
+    set.add(listener)
+    return () => {
+      const current = this.listeners.get(accountScope)
+      if (!current) return
+      current.delete(listener)
+      if (current.size === 0) this.listeners.delete(accountScope)
+    }
+  }
+
+  reset(accountScope?: string): void {
+    if (accountScope === undefined) {
+      const previousAccounts = [...this.connectedSourcesByAccount.keys()]
+      this.connectedSourcesByAccount.clear()
+      for (const account of previousAccounts) {
+        this.emit(account, { kind: 'connection', connected: false })
+      }
+      return
+    }
+    const wasConnected = this.isConnected(accountScope)
+    this.connectedSourcesByAccount.delete(accountScope)
+    if (wasConnected) this.emit(accountScope, { kind: 'connection', connected: false })
+  }
+
+  private emit(accountScope: string, event: OutgoingCallRealtimeSignalEvent): void {
+    const set = this.listeners.get(accountScope)
+    if (!set || set.size === 0) return
+    for (const listener of [...set]) listener(event)
+  }
+}
+
+export const outgoingCallRealtimeSignals = new OutgoingCallRealtimeSignalBus()
 const HOST_DIAG_LABEL_PATTERNS = [
   'api_', 'bridge_', 'iframe_engine_', 'iframe_handle_message', 'iframe_post_to_flutter', 'iframe_local_terminal',
   'iframe_start_outgoing_call', 'iframe_finalize', 'iframe_reset_runtime_state', 'iframe_destroy_engine',
@@ -118,10 +201,14 @@ export class OutgoingCallRuntime {
   private bootstrapSent = false
   private callSent = false
   private generation = 0
-  private pollTimer: ReturnType<typeof globalThis.setInterval> | undefined
+  private fallbackPollTimer: ReturnType<typeof globalThis.setTimeout> | undefined
+  private fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
+  private pendingIntentWake = false
+  private lastFocusClaimAt = 0
   private heartbeatTimer: ReturnType<typeof globalThis.setInterval> | undefined
   private callStartFallbackTimer: ReturnType<typeof globalThis.setTimeout> | undefined
   private unsubscribeController: (() => void) | undefined
+  private unsubscribeRealtime: (() => void) | undefined
   private claiming = false
   private claimEpoch = 0
   private receiverUserId: number | undefined
@@ -279,8 +366,10 @@ export class OutgoingCallRuntime {
     if (this.unsubscribeController !== undefined) return
     this.diag('mount', {})
     globalThis.addEventListener?.('focus', this.reportActivity)
+    globalThis.addEventListener?.('focus', this.handleWindowFocus)
     globalThis.addEventListener?.('pointerdown', this.reportActivity)
     globalThis.addEventListener?.('keydown', this.reportActivity)
+    globalThis.document?.addEventListener?.('visibilitychange', this.handleVisibilityChange)
     const consume = () => {
       const request = this.controller.consume()
       if (request !== undefined) {
@@ -290,10 +379,91 @@ export class OutgoingCallRuntime {
     }
     this.unsubscribeController = this.controller.subscribe(consume)
     this.unregisterReceiver = this.controller.registerReceiver(() => this.ensureReceiver())
+    this.subscribeRealtimeIntents()
     consume()
     void this.startReceiver()
-    this.pollTimer = this.startInterval(() => { void this.pollToolIntent().catch(() => undefined) }, 750)
+    this.syncFallbackPolling()
     void this.pollToolIntent().catch(() => undefined)
+  }
+
+  private subscribeRealtimeIntents(): void {
+    this.unsubscribeRealtime?.()
+    this.unsubscribeRealtime = undefined
+    const scope = this.receiverScope
+    if (scope === undefined || this.unsubscribeController === undefined) return
+    this.unsubscribeRealtime = outgoingCallRealtimeSignals.subscribe(scope, event => {
+      if (event.kind === 'wake') {
+        this.triggerIntentClaim()
+        return
+      }
+      if (event.connected) {
+        this.stopFallbackPolling()
+        this.fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
+        this.triggerIntentClaim()
+        return
+      }
+      this.syncFallbackPolling()
+    })
+  }
+
+  private isPageHidden(): boolean {
+    return typeof globalThis.document !== 'undefined' && globalThis.document.visibilityState === 'hidden'
+  }
+
+  private triggerIntentClaim(): void {
+    if (this.unsubscribeController === undefined) return
+    if (this.claiming) {
+      this.pendingIntentWake = true
+      return
+    }
+    void this.pollToolIntent().catch(() => undefined)
+  }
+
+  private stopFallbackPolling(): void {
+    if (this.fallbackPollTimer !== undefined) {
+      this.stopTimeout(this.fallbackPollTimer)
+      this.fallbackPollTimer = undefined
+    }
+  }
+
+  private syncFallbackPolling(): void {
+    this.stopFallbackPolling()
+    if (this.unsubscribeController === undefined) return
+    if (this.receiverUserId === undefined) return
+    if (this.receiverScope !== undefined && outgoingCallRealtimeSignals.isConnected(this.receiverScope)) {
+      this.fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
+      return
+    }
+    if (this.isPageHidden()) return
+    const delayMs = this.fallbackDelayMs
+    this.fallbackPollTimer = this.startTimeout(() => {
+      this.fallbackPollTimer = undefined
+      if (this.unsubscribeController === undefined || this.receiverUserId === undefined) return
+      if (this.receiverScope !== undefined && outgoingCallRealtimeSignals.isConnected(this.receiverScope)) {
+        this.fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
+        return
+      }
+      if (this.isPageHidden()) return
+      this.fallbackDelayMs = Math.min(this.fallbackDelayMs * 2, FALLBACK_POLL_MAX_MS)
+      void this.pollToolIntent().catch(() => undefined).finally(() => {
+        this.syncFallbackPolling()
+      })
+    }, delayMs)
+  }
+
+  private readonly handleVisibilityChange = (): void => {
+    this.syncFallbackPolling()
+    if (!this.isPageHidden() && this.receiverUserId !== undefined) {
+      this.triggerIntentClaim()
+    }
+  }
+
+  private readonly handleWindowFocus = (): void => {
+    if (this.isPageHidden() || this.receiverUserId === undefined) return
+    const now = Date.now()
+    if (now - this.lastFocusClaimAt < FOCUS_CLAIM_COOLDOWN_MS) return
+    this.lastFocusClaimAt = now
+    this.triggerIntentClaim()
   }
 
   private activityAt = 0
@@ -468,7 +638,15 @@ export class OutgoingCallRuntime {
         return
       }
       await this.start({ sourceRef: claim.sourceRef, displayName: claim.displayName, mediaType: claim.mediaType }, claim)
-    } finally { if (claimEpoch === this.claimEpoch) this.claiming = false }
+    } finally {
+      if (claimEpoch === this.claimEpoch) {
+        this.claiming = false
+        if (this.pendingIntentWake && this.unsubscribeController !== undefined) {
+          this.pendingIntentWake = false
+          void this.pollToolIntent().catch(() => undefined)
+        }
+      }
+    }
   }
 
   cancel(): void {
@@ -496,12 +674,16 @@ export class OutgoingCallRuntime {
 
   dispose(): void {
     globalThis.removeEventListener?.('focus', this.reportActivity)
+    globalThis.removeEventListener?.('focus', this.handleWindowFocus)
     globalThis.removeEventListener?.('pointerdown', this.reportActivity)
     globalThis.removeEventListener?.('keydown', this.reportActivity)
+    globalThis.document?.removeEventListener?.('visibilitychange', this.handleVisibilityChange)
     this.generation += 1
     this.clearReceiverTimers()
     this.unregisterReceiver?.()
     this.unregisterReceiver = undefined
+    this.unsubscribeRealtime?.()
+    this.unsubscribeRealtime = undefined
     this.receiverReady = false
     this.engineTainted = false
     this.receiverBootstrap = undefined
@@ -510,10 +692,12 @@ export class OutgoingCallRuntime {
     this.imUserId = undefined
     this.unsubscribeController?.()
     this.unsubscribeController = undefined
-    if (this.pollTimer !== undefined) this.stopInterval(this.pollTimer)
+    this.stopFallbackPolling()
+    this.fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
+    this.pendingIntentWake = false
+    this.lastFocusClaimAt = 0
     if (this.heartbeatTimer !== undefined) this.stopInterval(this.heartbeatTimer)
     this.clearCallStartFallback()
-    this.pollTimer = undefined
     this.heartbeatTimer = undefined
     this.claiming = false
     this.claimEpoch += 1

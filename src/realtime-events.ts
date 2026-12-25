@@ -1,6 +1,7 @@
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
+import { subscribeOutgoingCallIntentCreated } from './outgoing-call-broker.js'
 import { ARKME_RUNTIME_INSTANCE_ID } from './runtime-instance.js'
 import type { ArkmeService } from './arkme-service.js'
 import type { ArkmeChatClientEvent } from './types.js'
@@ -21,6 +22,7 @@ export class ArkmeRealtimeEvents {
   private readonly server = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false })
   private readonly awaitingPong = new Set<WebSocket>()
   private readonly unsubscribe: () => void
+  private readonly unsubscribeCallIntents: () => void
   private readonly heartbeat: ReturnType<typeof setInterval>
   private closed = false
 
@@ -39,6 +41,17 @@ export class ArkmeRealtimeEvents {
       for (const client of this.server.clients) {
         if (client.readyState === WebSocket.OPEN) client.send(frame)
       }
+    })
+    this.unsubscribeCallIntents = subscribeOutgoingCallIntentCreated(({ userId }) => {
+      if (this.closed || this.server.clients.size === 0) return
+      if (typeof this.service.authStatus !== 'function') return
+      void Promise.resolve(this.service.authStatus()).then(auth => {
+        if (this.closed || auth.status !== 'authenticated' || auth.userId !== userId) return
+        const frame = JSON.stringify({ type: 'outgoing-call-intent', providerInstanceId: ARKME_RUNTIME_INSTANCE_ID })
+        for (const client of this.server.clients) {
+          if (client.readyState === WebSocket.OPEN) client.send(frame)
+        }
+      }).catch(() => undefined)
     })
     this.heartbeat = setInterval(() => {
       for (const client of this.server.clients) {
@@ -107,6 +120,7 @@ export class ArkmeRealtimeEvents {
     if (this.closed) return
     this.closed = true
     this.unsubscribe()
+    this.unsubscribeCallIntents()
     clearInterval(this.heartbeat)
     for (const client of this.server.clients) client.terminate()
     this.awaitingPong.clear()

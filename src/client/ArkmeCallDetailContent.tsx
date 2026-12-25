@@ -83,6 +83,13 @@ export interface ArkmeCallDetailContentProps {
   tourSample?: boolean
 }
 
+function releaseVideoElement(video: HTMLVideoElement | null | undefined): void {
+  if (!video) return
+  try { video.pause() } catch {}
+  try { video.removeAttribute?.('src') } catch {}
+  try { video.load?.() } catch {}
+}
+
 /** The selected-call pane, shared by the call browser and conversation drawer. */
 export function ArkmeCallDetailContent({ active = true, selectedItem, detail, detailState, detailError, avatarRefForName = () => undefined, compact = false, initialVideoUrl, tourSample = false }: ArkmeCallDetailContentProps) {
   useArkmeLocale()
@@ -96,6 +103,9 @@ export function ArkmeCallDetailContent({ active = true, selectedItem, detail, de
   const [videoDuration, setVideoDuration] = useState(0)
   const [failedVideoPreviewKeys, setFailedVideoPreviewKeys] = useState<readonly string[]>([])
   const videoRefs = useRef(new Map<string, HTMLVideoElement>())
+  const previewVideoRefs = useRef(new Map<string, HTMLVideoElement>())
+  const videoRefCallbacks = useRef(new Map<string, (element: HTMLVideoElement | null) => void>())
+  const previewVideoRefCallbacks = useRef(new Map<string, (element: HTMLVideoElement | null) => void>())
   const standaloneVideo = useRef<HTMLVideoElement>(null)
   const transcriptPlayback = useCallTranscriptPlayback(selectedItem.callRef, () => {
     setVideoPlaying(false)
@@ -118,30 +128,83 @@ export function ArkmeCallDetailContent({ active = true, selectedItem, detail, de
     standaloneVideo.current?.pause()
   }, [active, stopTranscript])
   const setVideoRef = useCallback((key: string, element: HTMLVideoElement | null) => {
+    const previous = videoRefs.current.get(key)
     if (element === null) {
-      videoRefs.current.delete(key)
+      if (previous !== undefined) {
+        releaseVideoElement(previous)
+        videoRefs.current.delete(key)
+      }
       return
+    }
+    if (previous !== undefined && previous !== element) {
+      releaseVideoElement(previous)
     }
     videoRefs.current.set(key, element)
   }, [])
-  const syncVideoElements = useCallback((time?: number) => {
-    const videos = [...videoRefs.current.values()]
-    if (videos.length === 0) return
-    const targetTime = time ?? videos[0]?.currentTime ?? 0
-    for (const video of videos) {
-      if (Number.isFinite(targetTime) && Math.abs(video.currentTime - targetTime) > 0.35) {
-        try { video.currentTime = targetTime } catch {}
+  const setPreviewVideoRef = useCallback((key: string, element: HTMLVideoElement | null) => {
+    const previous = previewVideoRefs.current.get(key)
+    if (element === null) {
+      if (previous !== undefined) {
+        releaseVideoElement(previous)
+        previewVideoRefs.current.delete(key)
       }
+      return
+    }
+    if (previous !== undefined && previous !== element) {
+      releaseVideoElement(previous)
+    }
+    previewVideoRefs.current.set(key, element)
+  }, [])
+  const getVideoRefCallback = useCallback((key: string) => {
+    const existing = videoRefCallbacks.current.get(key)
+    if (existing !== undefined) return existing
+    const callback = (element: HTMLVideoElement | null) => {
+      setVideoRef(key, element)
+      if (element === null) videoRefCallbacks.current.delete(key)
+    }
+    videoRefCallbacks.current.set(key, callback)
+    return callback
+  }, [setVideoRef])
+  const getPreviewVideoRefCallback = useCallback((key: string) => {
+    const existing = previewVideoRefCallbacks.current.get(key)
+    if (existing !== undefined) return existing
+    const callback = (element: HTMLVideoElement | null) => {
+      setPreviewVideoRef(key, element)
+      if (element === null) previewVideoRefCallbacks.current.delete(key)
+    }
+    previewVideoRefCallbacks.current.set(key, callback)
+    return callback
+  }, [setPreviewVideoRef])
+  const syncVideoPlayback = useCallback(() => {
+    for (const video of videoRefs.current.values()) {
       if (videoPlaying) {
-        void video.play().catch(() => undefined)
-      } else {
+        if (video.paused !== false && video.ended !== true) {
+          void video.play().catch(() => undefined)
+        }
+      } else if (video.paused !== true) {
         video.pause()
       }
     }
   }, [videoPlaying])
+  const alignVideoTime = useCallback((source: HTMLVideoElement, targetTime: number) => {
+    if (!Number.isFinite(targetTime)) return
+    for (const video of videoRefs.current.values()) {
+      if (video === source) continue
+      if (Math.abs(video.currentTime - targetTime) > 0.35) {
+        try { video.currentTime = targetTime } catch {}
+      }
+    }
+  }, [])
   useEffect(() => {
-    syncVideoElements(videoCurrentTime)
-  }, [playingVideoKey, samplePerspective, syncVideoElements, videoCurrentTime])
+    syncVideoPlayback()
+  }, [playingVideoKey, samplePerspective, syncVideoPlayback])
+  useEffect(() => () => {
+    for (const video of videoRefs.current.values()) releaseVideoElement(video)
+    videoRefs.current.clear()
+    for (const video of previewVideoRefs.current.values()) releaseVideoElement(video)
+    previewVideoRefs.current.clear()
+    releaseVideoElement(standaloneVideo.current)
+  }, [])
   const videoPerspectiveLabel = (perspective: ArkmeCallVideoPerspective | undefined, fallback: string): string => {
     return callVideoPerspectiveLabel(perspective, detail?.participants ?? [], selectedItem.peerDisplayName, fallback)
   }
@@ -186,18 +249,22 @@ export function ArkmeCallDetailContent({ active = true, selectedItem, detail, de
       onError={() => { markVideoPreviewFailed(key) }}
       style={options.inset === true ? styles.videoInsetImage : styles.sampleImage}
     />
-    if (!shouldRenderVideo && perspective.videoUrl !== undefined) return <video
-      key={`${perspective.videoUrl}:${options.inset === true ? 'preview-inset' : 'preview-main'}`}
-      src={perspective.videoUrl}
-      muted
-      preload="metadata"
-      playsInline
-      aria-label={options.alt}
-      style={style}
-    />
+    if (!shouldRenderVideo && perspective.videoUrl !== undefined) {
+      const previewKey = `${perspective.videoUrl}:${options.inset === true ? 'preview-inset' : 'preview-main'}`
+      return <video
+        key={previewKey}
+        ref={getPreviewVideoRefCallback(previewKey)}
+        src={perspective.videoUrl}
+        muted
+        preload="metadata"
+        playsInline
+        aria-label={options.alt}
+        style={style}
+      />
+    }
     if (perspective.videoUrl !== undefined) return <video
       key={`${perspective.videoUrl}:${options.inset === true ? 'inset' : 'main'}`}
-      ref={element => { setVideoRef(key, element) }}
+      ref={getVideoRefCallback(key)}
       src={perspective.videoUrl}
       {...(perspective.posterUrl === undefined ? {} : { poster: perspective.posterUrl })}
       controls={false}
@@ -217,7 +284,7 @@ export function ArkmeCallDetailContent({ active = true, selectedItem, detail, de
         const duration = event.currentTarget.duration
         setVideoCurrentTime(Number.isFinite(current) ? current : 0)
         if (Number.isFinite(duration) && duration > 0) setVideoDuration(duration)
-        syncVideoElements(current)
+        alignVideoTime(event.currentTarget, current)
       }}
       onEnded={() => { setVideoPlaying(false) }}
       style={style}

@@ -10,11 +10,25 @@ import {
 const INTENT_TTL_MS = 30_000
 const ACTIVE_LEASE_TTL_MS = 120_000
 
+export interface OutgoingCallIntentCreatedEvent {
+  userId: number
+}
+
+const intentCreatedListeners = new Set<(event: OutgoingCallIntentCreatedEvent) => void>()
+
+export function subscribeOutgoingCallIntentCreated(
+  listener: (event: OutgoingCallIntentCreatedEvent) => void,
+): () => void {
+  intentCreatedListeners.add(listener)
+  return () => { intentCreatedListeners.delete(listener) }
+}
+
 interface BrokerOptions {
   now?: () => number
   randomId?: () => string
   setTimer?: (callback: () => void, delay: number) => unknown
   clearTimer?: (handle: unknown) => void
+  onIntentCreated?: (event: OutgoingCallIntentCreatedEvent) => void
 }
 
 interface PendingIntent {
@@ -62,6 +76,7 @@ export class ArkmeOutgoingCallBroker {
   private readonly randomId: () => string
   private readonly setTimer: (callback: () => void, delay: number) => unknown
   private readonly clearTimer: (handle: unknown) => void
+  private readonly onIntentCreated: ((event: OutgoingCallIntentCreatedEvent) => void) | undefined
   private readonly intents = new Map<string, PendingIntent>()
   private readonly leases = new Map<number, ActiveLease>()
   private disposed = false
@@ -71,6 +86,7 @@ export class ArkmeOutgoingCallBroker {
     this.randomId = options.randomId ?? randomUUID
     this.setTimer = options.setTimer ?? ((callback, delay) => setTimeout(callback, delay))
     this.clearTimer = options.clearTimer ?? (handle => clearTimeout(handle as ReturnType<typeof setTimeout>))
+    this.onIntentCreated = options.onIntentCreated
   }
 
   request(input: {
@@ -134,6 +150,11 @@ export class ArkmeOutgoingCallBroker {
         input.signal.addEventListener('abort', abort, { once: true })
       }
       this.intents.set(intentId, intent)
+      const createdEvent: OutgoingCallIntentCreatedEvent = { userId }
+      try { this.onIntentCreated?.(createdEvent) } catch { /* Observer failure must not disrupt call creation. */ }
+      for (const listener of [...intentCreatedListeners]) {
+        try { listener(createdEvent) } catch { /* Observer failure must not disrupt call creation. */ }
+      }
     })
   }
 
