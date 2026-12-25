@@ -6,18 +6,25 @@
  *   `arkme.teamAiMiniApp.overrideExtensionId.<prod|test>`
  */
 
+import {
+  BUILTIN_MINIAPP_EXTENSION_ID_RE,
+  resolveBuiltinMiniAppEnvironment,
+  resolveBuiltinMiniAppExtensionId,
+  type BuiltinMiniAppEnvironment,
+} from './builtin-miniapp-config-helper.js'
+
 // Published official Team AI Ops MiniApp ID in TEST (uid=2, audit_status=approved).
 export const TEAM_AI_MINIAPP_TEST_EXTENSION_ID = 'mp-9b1a68c49db545678eabb51774b086a3'
 
 // Published official Team AI Ops MiniApp ID in PROD (team_id=2, visibility=public, audit_status=approved).
 export const TEAM_AI_MINIAPP_PROD_EXTENSION_ID = 'mp-f1e222aeeeed4138ad0c95f732c518c7'
 
-export const TEAM_AI_MINIAPP_EXTENSION_ID_RE = /^mp-[0-9a-f]{32}$/
+export const TEAM_AI_MINIAPP_EXTENSION_ID_RE = BUILTIN_MINIAPP_EXTENSION_ID_RE
 
-export type TeamAiMiniAppEnvironment = 'prod' | 'test'
+export type TeamAiMiniAppEnvironment = BuiltinMiniAppEnvironment
 
 export function teamAiMiniAppEnvironment(accountKey: string): TeamAiMiniAppEnvironment {
-  return accountKey.trim().toLowerCase().startsWith('prod:') ? 'prod' : 'test'
+  return resolveBuiltinMiniAppEnvironment(accountKey, 'test')
 }
 
 export function teamAiMiniAppOverrideStorageKey(env: TeamAiMiniAppEnvironment): string {
@@ -28,20 +35,15 @@ export function resolveTeamAiMiniAppExtensionId(
   accountKey: string,
   storage?: Pick<Storage, 'getItem'>,
 ): string | undefined {
-  const env = teamAiMiniAppEnvironment(accountKey)
-  try {
-    const store = storage ?? (typeof window === 'undefined' ? undefined : window.localStorage)
-    const override = store?.getItem(teamAiMiniAppOverrideStorageKey(env))?.trim() ?? ''
-    if (TEAM_AI_MINIAPP_EXTENSION_ID_RE.test(override)) {
-      return override
-    }
-  } catch {
-    // Restricted environments may block localStorage access.
-  }
-  const configured = (
-    env === 'prod' ? TEAM_AI_MINIAPP_PROD_EXTENSION_ID : TEAM_AI_MINIAPP_TEST_EXTENSION_ID
-  ).trim()
-  return TEAM_AI_MINIAPP_EXTENSION_ID_RE.test(configured) ? configured : undefined
+  return resolveBuiltinMiniAppExtensionId({
+    accountKey,
+    storage,
+    defaultEnv: 'test',
+    overrideStorageKey: teamAiMiniAppOverrideStorageKey,
+    prodExtensionId: TEAM_AI_MINIAPP_PROD_EXTENSION_ID,
+    testExtensionId: TEAM_AI_MINIAPP_TEST_EXTENSION_ID,
+    pattern: TEAM_AI_MINIAPP_EXTENSION_ID_RE,
+  })
 }
 
 export function buildTeamAiActivityWebUrl(accountKey: string, teamJotmoId: string): string {
