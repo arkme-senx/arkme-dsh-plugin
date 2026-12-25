@@ -511,7 +511,12 @@ describe('Arkme service architecture', () => {
         .filter(name => name.endsWith('.ts'))
         .map(name => readFileSync(join(root, 'src/sdk/domains', name), 'utf8')),
     ].join('\n')
-    const host = readFileSync(join(root, 'src/host-api.ts'), 'utf8')
+    const host = [
+      readFileSync(join(root, 'src/host-api.ts'), 'utf8'),
+      ...readdirSync(join(root, 'src/host-routes'))
+        .filter(name => name.endsWith('.ts'))
+        .map(name => readFileSync(join(root, 'src/host-routes', name), 'utf8')),
+    ].join('\n')
     const contractsShared = readFileSync(join(root, 'src/contracts/shared.ts'), 'utf8')
     const contractsAll = [
       readFileSync(join(root, 'src/types.ts'), 'utf8'),
@@ -546,7 +551,12 @@ describe('Arkme service architecture', () => {
 
   it('uses the verified item-unassign contract without widening cancellation to session tracks', () => {
     const recordingService = readFileSync(join(root, 'src/services/recording-service.ts'), 'utf8')
-    const hostApi = readFileSync(join(root, 'src/host-api.ts'), 'utf8')
+    const hostApi = [
+      readFileSync(join(root, 'src/host-api.ts'), 'utf8'),
+      ...readdirSync(join(root, 'src/host-routes'))
+        .filter(name => name.endsWith('.ts'))
+        .map(name => readFileSync(join(root, 'src/host-routes', name), 'utf8')),
+    ].join('\n')
     const clientApi = readFileSync(join(root, 'src/client/api.ts'), 'utf8')
 
     // Audio now exposes conditional item cancellation with explicit indices.
