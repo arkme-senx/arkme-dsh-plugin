@@ -182,6 +182,7 @@ const expectedPublicMethods = [
   'retryPending', 'extensionPost', 'extensionRuntimeInvoke', 'memoryContext', 'recordingSnapshot',
   'resolveMiniAppDeepLinkTeamHint', 'resolveContactsMiniAppTarget', 'resolveMiniAppConversationContext',
   'resolveConversationMiniAppContext', 'resolveCommonGroupMiniAppTarget',
+  'resolveManagedAccessSessionCredential', 'refreshManagedAccessSessionCredential', 'refreshRealtimeAccessSession',
   'deviceEnvironment', 'requestDeviceUsbFirmwarePlan', 'downloadDeviceFirmwareBinary',
 ].sort()
 
