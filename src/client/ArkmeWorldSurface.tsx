@@ -64,6 +64,7 @@ import { callArkme, ArkmeClientError } from './api.js'
 import { withArkmeReadDeadline } from './read-deadline.js'
 import { requirePhoneForSocialAction, isSocialBindingRequired } from './social-action-guard.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { registerClientAccountReset } from './client-account-reset.js'
 import {WorldSoundCard} from './WorldSoundCard.js'
 import {WorldSoundPublicationAction} from './WorldSoundPublicationAction.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
@@ -341,7 +342,7 @@ function worldVoiceprintContent(item: Pick<ArkmeWorldFeedItem, 'headline' | 'tex
 }
 
 const WORLD_VOICEPRINT_AVAILABILITY_CACHE_TTL_MILLIS = 5 * 60 * 1000
-const MAX_WORLD_VOICEPRINT_AVAILABILITY_CACHE_ENTRIES = 2048
+const MAX_WORLD_VOICEPRINT_AVAILABILITY_CACHE_ENTRIES = 500
 
 interface WorldVoiceprintAvailabilityCacheEntry {
   playable: boolean
@@ -350,9 +351,13 @@ interface WorldVoiceprintAvailabilityCacheEntry {
 
 const worldVoiceprintAvailabilityCache = new Map<string, WorldVoiceprintAvailabilityCacheEntry>()
 
+function worldVoiceprintCacheKey(accountKey: string, recordRef: string): string {
+  return `${accountKey}\0${recordRef}`
+}
+
 function pruneWorldVoiceprintAvailabilityCache(now = Date.now()): void {
-  for (const [recordRef, entry] of worldVoiceprintAvailabilityCache) {
-    if (entry.expiresAtMillis <= now) worldVoiceprintAvailabilityCache.delete(recordRef)
+  for (const [cacheKey, entry] of worldVoiceprintAvailabilityCache) {
+    if (entry.expiresAtMillis <= now) worldVoiceprintAvailabilityCache.delete(cacheKey)
   }
   while (worldVoiceprintAvailabilityCache.size > MAX_WORLD_VOICEPRINT_AVAILABILITY_CACHE_ENTRIES) {
     const oldest = worldVoiceprintAvailabilityCache.keys().next().value as string | undefined
@@ -361,32 +366,59 @@ function pruneWorldVoiceprintAvailabilityCache(now = Date.now()): void {
   }
 }
 
-export function rememberWorldVoiceprintAvailability(availability: ArkmeWorldVoiceprintAvailability): void {
+export function rememberWorldVoiceprintAvailability(
+  availability: ArkmeWorldVoiceprintAvailability,
+  accountKey = '',
+): void {
   const expiresAtMillis = Date.now() + WORLD_VOICEPRINT_AVAILABILITY_CACHE_TTL_MILLIS
   for (const item of availability.items) {
     const recordRef = item.recordRef.trim()
     if (recordRef === '') continue
-    worldVoiceprintAvailabilityCache.delete(recordRef)
-    worldVoiceprintAvailabilityCache.set(recordRef, { playable: item.playable, expiresAtMillis })
+    const key = worldVoiceprintCacheKey(accountKey, recordRef)
+    worldVoiceprintAvailabilityCache.delete(key)
+    worldVoiceprintAvailabilityCache.set(key, { playable: item.playable, expiresAtMillis })
   }
   pruneWorldVoiceprintAvailabilityCache()
 }
 
-export function cachedWorldVoiceprintResolvedRefs(): Set<string> {
+export function cachedWorldVoiceprintResolvedRefs(accountKey = ''): Set<string> {
   pruneWorldVoiceprintAvailabilityCache()
-  return new Set(worldVoiceprintAvailabilityCache.keys())
+  const prefix = `${accountKey}\0`
+  const refs = new Set<string>()
+  for (const key of worldVoiceprintAvailabilityCache.keys()) {
+    if (key.startsWith(prefix)) refs.add(key.slice(prefix.length))
+  }
+  return refs
 }
 
-export function cachedWorldVoiceprintPlayableRefs(): Set<string> {
+export function cachedWorldVoiceprintPlayableRefs(accountKey = ''): Set<string> {
   pruneWorldVoiceprintAvailabilityCache()
-  return new Set([...worldVoiceprintAvailabilityCache]
-    .filter(([, entry]) => entry.playable)
-    .map(([recordRef]) => recordRef))
+  const prefix = `${accountKey}\0`
+  const refs = new Set<string>()
+  for (const [key, entry] of worldVoiceprintAvailabilityCache) {
+    if (entry.playable && key.startsWith(prefix)) refs.add(key.slice(prefix.length))
+  }
+  return refs
 }
 
-function invalidateWorldVoiceprintAvailability(recordRefs: readonly string[]): void {
-  for (const recordRef of recordRefs) worldVoiceprintAvailabilityCache.delete(recordRef)
+function invalidateWorldVoiceprintAvailability(recordRefs: readonly string[], accountKey = ''): void {
+  for (const recordRef of recordRefs) {
+    worldVoiceprintAvailabilityCache.delete(worldVoiceprintCacheKey(accountKey, recordRef))
+  }
 }
+
+export function clearWorldVoiceprintAvailabilityCache(accountKey?: string): void {
+  if (accountKey === undefined) {
+    worldVoiceprintAvailabilityCache.clear()
+    return
+  }
+  const prefix = `${accountKey}\0`
+  for (const key of [...worldVoiceprintAvailabilityCache.keys()]) {
+    if (key.startsWith(prefix)) worldVoiceprintAvailabilityCache.delete(key)
+  }
+}
+
+registerClientAccountReset(scope => { clearWorldVoiceprintAvailabilityCache(scope) })
 
 export function pendingWorldVoiceprintRecordRefs(
   items: readonly Pick<ArkmeWorldFeedItem, 'recordRef' | 'teamAuthor'>[],
@@ -2285,8 +2317,17 @@ export function ArkmeWorldSurface({ notificationRef, navigationRevision, target,
   const [inviteSocialContext, setInviteSocialContext] = useState<ArkmeWorldVoiceprintSocialContext>()
   const invitePresentationIndexesRef = useRef(new Map<string, number>())
   const inviteLoadTokenRef = useRef(0)
-  const [playableRefs, setPlayableRefs] = useState<Set<string>>(() => cachedWorldVoiceprintPlayableRefs())
-  const resolvedVoiceprintRefsRef = useRef(cachedWorldVoiceprintResolvedRefs())
+  const [playableRefs, setPlayableRefs] = useState<Set<string>>(() => cachedWorldVoiceprintPlayableRefs(worldAccountKey))
+  const resolvedVoiceprintRefsRef = useRef(cachedWorldVoiceprintResolvedRefs(worldAccountKey))
+  const prevWorldVoiceprintAccountRef = useRef(worldAccountKey)
+  useEffect(() => {
+    if (prevWorldVoiceprintAccountRef.current === worldAccountKey) return
+    const prev = prevWorldVoiceprintAccountRef.current
+    prevWorldVoiceprintAccountRef.current = worldAccountKey
+    if (prev) clearWorldVoiceprintAvailabilityCache(prev)
+    resolvedVoiceprintRefsRef.current = cachedWorldVoiceprintResolvedRefs(worldAccountKey)
+    setPlayableRefs(cachedWorldVoiceprintPlayableRefs(worldAccountKey))
+  }, [worldAccountKey])
   const [voiceprintAvailabilityRevision, setVoiceprintAvailabilityRevision] = useState(0)
   const [voiceprintRecordRef, setVoiceprintRecordRef] = useState<string>()
   const [voiceprintLoadingRecordRef, setVoiceprintLoadingRecordRef] = useState<string>()
@@ -2633,6 +2674,7 @@ export function ArkmeWorldSurface({ notificationRef, navigationRevision, target,
     if (!feedVisible || state.status !== 'success' || state.items.length === 0) return
     const pendingRefs = pendingWorldVoiceprintRecordRefs(state.items, resolvedVoiceprintRefsRef.current)
     if (pendingRefs.length === 0) return
+    const requestAccountKey = worldAccountKey
     const controller = new AbortController()
     void (async () => {
       for (let offset = 0; offset < pendingRefs.length; offset += 20) {
@@ -2642,18 +2684,18 @@ export function ArkmeWorldSurface({ notificationRef, navigationRevision, target,
           controller.signal,
         )
         if (controller.signal.aborted) return
-        rememberWorldVoiceprintAvailability(result)
+        rememberWorldVoiceprintAvailability(result, requestAccountKey)
         for (const item of result.items) resolvedVoiceprintRefsRef.current.add(item.recordRef)
         setPlayableRefs(current => mergeWorldVoiceprintPlayableRefs(current, result))
       }
     })().catch(() => {})
     return () => { controller.abort() }
-  }, [state.items, state.status, voiceprintAvailabilityRevision, feedVisible])
+  }, [state.items, state.status, voiceprintAvailabilityRevision, feedVisible, worldAccountKey])
 
   const refresh = () => {
     if (publicTab && target === undefined) { setDirectoryRevisions(current => ({ ...current, [publicTab]: current[publicTab] + 1 })); return }
     setActionMessage(undefined)
-    invalidateWorldVoiceprintAvailability(state.items.map(item => item.recordRef))
+    invalidateWorldVoiceprintAvailability(state.items.map(item => item.recordRef), worldAccountKey)
     for (const item of state.items) resolvedVoiceprintRefsRef.current.delete(item.recordRef)
     setVoiceprintAvailabilityRevision(current => current + 1)
     if (notificationTarget) loadNotification()

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
+import './client-account-reset.js'
 import './composer-draft-auth-binding.js'
 import './private-chat-actions-auth-binding.js'
 import { ArkmeWorkBuddyFeedback } from './ArkmeWorkBuddyFeedback.js'

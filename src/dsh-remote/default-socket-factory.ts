@@ -33,6 +33,18 @@ export function createDefaultDshRemoteSocket(input: {
   // ws may emit a final error while an aborted CONNECTING socket is closing.
   // The Transport observes active errors; teardown must not crash the Host.
   socket.on('error', () => undefined)
+  let handshakeFailureStatus: number | undefined
+  const handshakeFailureListeners = new Set<(status: number) => void>()
+  socket.on('unexpected-response', (request, response) => {
+    const status = response.statusCode ?? 0
+    handshakeFailureStatus = status
+    response.on('error', () => undefined)
+    response.resume()
+    response.destroy()
+    request.destroy()
+    for (const listener of [...handshakeFailureListeners]) listener(status)
+    socket.terminate()
+  })
   const closeOnAbort = () => { socket.close(1000, 'aborted') }
   input.signal.addEventListener('abort', closeOnAbort, { once: true })
   socket.addEventListener('close', () => {
@@ -44,6 +56,16 @@ export function createDefaultDshRemoteSocket(input: {
       socket.on('ping', listener)
       socket.on('pong', listener)
       return () => { socket.off('ping', listener); socket.off('pong', listener) }
+    },
+    subscribeHandshakeFailure(listener: (status: number) => void): () => void {
+      if (handshakeFailureStatus !== undefined) {
+        let active = true
+        const status = handshakeFailureStatus
+        queueMicrotask(() => { if (active) listener(status) })
+        return () => { active = false }
+      }
+      handshakeFailureListeners.add(listener)
+      return () => { handshakeFailureListeners.delete(listener) }
     },
   }) as unknown as DshRemoteSocketLike
 }

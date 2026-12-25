@@ -106,9 +106,8 @@ export class DshRemoteRuntimeSecretBroker {
     const loading = this.loadOrCreate(accountId)
     this.inFlight.set(accountId, loading)
     try { return await loading }
-    catch (error) {
+    finally {
       if (this.inFlight.get(accountId) === loading) this.inFlight.delete(accountId)
-      throw error
     }
   }
 

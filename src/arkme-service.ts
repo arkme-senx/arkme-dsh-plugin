@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/arko-activity-ledger.md (跨端对齐必读：个人行为账本持久化、账号隔离与退出恢复)
 import { createHash } from 'node:crypto'
+import { AccountResetRegistry } from './account-reset-registry.js'
 import { withNotWrittenOutcome } from './services/service-error.js'
 import { ARKME_PROTECTED_MESSAGE_PREVIEW, arkmeTimelineConversationPreview } from './message-preview.js'
 import { findConversationRecord } from './timeline-record-target.js'
@@ -174,7 +175,13 @@ import type {
 import type { ArkmeSessionStore } from './keychain-store.js'
 import type { ArkmeRecordReeditCommitResult, ArkmeRecordReeditDiscardPreparedContext, ArkmeRecordReeditDiscardResult, ArkmeRecordReeditEditorSnapshot, ArkmeRecordReeditPrepareInput, ArkmeRecordReeditPreparedContext } from './record-reedit-contract.js'
 import { createArkmeAccountSessionOwner } from './account-session-owner.js'
-import { managedAccessTokenExpiresWithin, resolveManagedAccessCredential } from './managed-access-credential.js'
+import {
+  managedAccessSessionKey,
+  managedAccessTokenExpiresWithin,
+  resolveManagedAccessCredential,
+  resolveManagedAccessSessionCredential,
+  type ManagedAccessSessionCredential,
+} from './managed-access-credential.js'
 import { ExternalAiService } from './services/external-ai-service.js'
 import type { ExternalAiLocalClientTarget } from './external-ai-local-config.js'
 import type { createOpenClawProvisioner, OpenClawProvisionResult } from './openclaw/index.js'
@@ -944,6 +951,11 @@ export class ArkmeService {
   private readonly desktopScreenshot: ArkmeDesktopScreenshot
   private readonly recordingPresenceWriter: RecordingPresenceWriter
   private localFileOpener?: (path: string, signal: AbortSignal) => Promise<void>
+  private readonly accountResetRegistry = new AccountResetRegistry()
+  private stopAccountResetScope: (() => void) | undefined
+  private activeResetUserId: number | undefined
+  private readonly resetOnLastTransition = new Set<number>()
+  private readonly conversationListPreference: ConversationListPreferenceService
   private readonly nativeAnnotationService: NativeAnnotationsService
   private worldVoiceprintInviteVariantIndex = 0
   private dayRecapService: { generate(value: unknown, callerSignal?: AbortSignal): Promise<DayRecapResult> } | undefined
@@ -1244,7 +1256,8 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     })
     this.realtime.teamPublication=notice=>this.teamNotifications.accept(notice)
     this.realtime.teamChange=(hint,actor)=>this.teamApp.changeHint(hint,actor)
-    this.conversationDirectoryVisibility = new ConversationDirectoryVisibilityService(new ConversationListPreferenceService(this.runtime), this.source, this.bot, this.realtime)
+    this.conversationListPreference = new ConversationListPreferenceService(this.runtime)
+    this.conversationDirectoryVisibility = new ConversationDirectoryVisibilityService(this.conversationListPreference, this.source, this.bot, this.realtime)
     this.directory = new ConversationDirectoryService(this.runtime, this.source, this.conversationDirectoryVisibility,
       async signal => await this.botConversation.directory({ signal }),
       async (ref, signal) => await this.media.warmAvatarImage(ref, signal),
@@ -1364,6 +1377,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       recordingImportSource: new LocalRecordingImportSource(),
       profile: this.profile, media: this.media, userCandidates: this.contactDirectory,
       forwardGateway: new OwnerRecordingForwardGateway(this.runtime, this.source, this.realtime, this.chat),
+      managedAccountReset: true,
     })
     this.recordingDeletionConfirmations = new RecordingDeletionConfirmations(this.recording, config.routePath)
     this.recordingEntitiesOwner = new RecordingEntityService(this.runtime, this.recording)
@@ -1452,7 +1466,83 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
         this.chat.readRecovery!.schedule()
       })
     }
+    this.registerAccountResetHandlers()
+    this.stopAccountResetScope = this.runtime.subscribeAccountScope(() => {
+      const nextUserId = this.accountScope.readyAccountUserId()
+      const prevUserId = this.activeResetUserId
+      this.activeResetUserId = nextUserId
+      if (nextUserId !== undefined) this.resetOnLastTransition.delete(nextUserId)
+      if (prevUserId !== undefined && prevUserId !== nextUserId) {
+        this.resetOnLastTransition.add(prevUserId)
+        this.accountResetRegistry.resetAll([prevUserId])
+      }
+    })
     void this.fileTransfers?.resume().catch(() => undefined)
+  }
+
+  private registerAccountResetHandlers(): void {
+    this.accountResetRegistry.register('chat-read-recovery', userIds => {
+      this.chat.readRecovery?.reset(userIds.map(id => `${this.runtime.config.environment}:${id}`))
+    })
+    this.accountResetRegistry.register('recording-deletion-confirmations', () => {
+      this.recordingDeletionConfirmations.invalidate()
+    })
+    this.accountResetRegistry.register('exports', () => {
+      this.recordExport.dispose()
+      this.directoryExport.dispose()
+    })
+    this.accountResetRegistry.register('dictation', () => {
+      this.realtimeDictation?.dispose()
+      this.dictationOwner?.dispose()
+    })
+    this.accountResetRegistry.register('message-sync', () => { this.messageSync.reset() })
+    this.accountResetRegistry.register('unified-timeline', () => { this.unifiedTimeline.reset() })
+    this.accountResetRegistry.register('recording-presence', () => { this.recordingPresenceWriter.revoke() })
+    this.accountResetRegistry.register('common-groups', () => { this.commonGroups.dispose() })
+    this.accountResetRegistry.register('desktop-screenshot', () => { this.desktopScreenshot.cancel() })
+    this.accountResetRegistry.register('calendar', () => { this.calendar.dispose() })
+    this.accountResetRegistry.register('directory', () => { this.directory.reset() })
+    this.accountResetRegistry.register('realtime-attention', () => {
+      this.realtime.resetAttentionSummary()
+      this.lastAuthenticatedUserId = undefined
+    })
+    this.accountResetRegistry.register('user-scoped-caches', userIds => {
+      for (const userId of userIds) {
+        this.privacy.clear(userId, { resetBaseline: true })
+        this.selfFeedReads?.invalidate(key => key.startsWith(`${this.config.environment}:${String(userId)}:`))
+        this.bumpSelfSidebarHydrationGeneration(userId)
+        this.lastSelfPrivacyHardInvalidationEpoch?.delete(userId)
+        this.handleSelfPrivacyChange(userId)
+        this.selfPrivacyUnverified?.delete(userId)
+        this.lastHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
+        this.pendingHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
+        this.stateStore.selfFeed?.invalidate(this.config.environment, userId)
+        void this.fileTransfers?.clearToolStagingSnapshotsForUser(userId)
+        this.recordManifestImport?.clearUser(userId)
+      }
+    })
+    this.accountResetRegistry.register('team-delivery', () => { this.teamDelivery.pause() })
+    this.accountResetRegistry.register('file-transfers', () => { this.fileTransfers?.cancelActive() })
+    this.accountResetRegistry.register('outgoing-calls', userIds => {
+      for (const userId of userIds) this.outgoingCall.clearUser(userId, '账号已退出，呼叫已取消')
+    })
+    this.accountResetRegistry.register('source', () => { this.source.dispose() })
+    this.accountResetRegistry.register('media', () => { this.media.dispose() })
+    this.accountResetRegistry.register('ai-polish', () => { this.aiPolish.dispose() })
+    this.accountResetRegistry.register('interwoven', () => { this.interwoven.dispose() })
+    this.accountResetRegistry.register('related-quick-note', () => { this.relatedQuickNote.dispose() })
+    this.accountResetRegistry.register('world', () => { this.world.dispose() })
+    this.accountResetRegistry.register('arrangement', () => { this.arrangement.dispose() })
+    this.accountResetRegistry.register('contact', () => { this.contact.dispose() })
+    this.accountResetRegistry.register('contact-directory', () => { this.contactDirectory.dispose() })
+    this.accountResetRegistry.register('unmarked-speaker', () => { this.unmarkedSpeaker.dispose() })
+    this.accountResetRegistry.register('bot', () => { this.bot.clearAccountRefs() })
+    this.accountResetRegistry.register('activity-ledger', () => { this.activityLedger.clear() })
+    this.accountResetRegistry.register('wechat', () => { this.wechat.clearAccountState() })
+    this.accountResetRegistry.register('conversation-list-preference', () => { this.conversationListPreference.clearAccountState() })
+    this.accountResetRegistry.register('native-annotations', () => { this.nativeAnnotationService.clearAccountState() })
+    this.accountResetRegistry.register('search', () => { this.search.clearAccountState() })
+    this.accountResetRegistry.register('recording', () => { this.recording.clearAccountState() })
   }
   private filesOwner(): FileTransfers {
     if (!this.fileTransfers) throw new ArkmePluginError('file-flow-unavailable', '当前宿主不支持本地文件流程，请升级插件', false, 501)
@@ -1617,48 +1707,15 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   }
 
   private clearAccountState(userIds: readonly number[]): void {
-    this.chat.readRecovery?.reset(userIds.map(id => `${this.runtime.config.environment}:${id}`))
-    this.recordingDeletionConfirmations.invalidate()
-    this.recordExport.dispose(); this.directoryExport.dispose()
-    this.realtimeDictation?.dispose()
-    this.dictationOwner?.dispose()
-    this.messageSync.reset()
-    this.unifiedTimeline.reset()
-    this.recordingPresenceWriter.revoke()
-    this.commonGroups.dispose()
-    this.desktopScreenshot.cancel()
-    this.calendar.dispose()
-    this.directory.reset()
-    this.realtime.resetAttentionSummary()
-    this.lastAuthenticatedUserId = undefined
-    for (const userId of userIds) {
-      this.privacy.clear(userId, { resetBaseline: true })
-      this.selfFeedReads?.invalidate(key => key.startsWith(`${this.config.environment}:${String(userId)}:`))
-      this.bumpSelfSidebarHydrationGeneration(userId)
-      this.lastSelfPrivacyHardInvalidationEpoch?.delete(userId)
-      this.handleSelfPrivacyChange(userId)
-      this.selfPrivacyUnverified?.delete(userId)
-      this.lastHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
-      this.pendingHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
-      this.stateStore.selfFeed?.invalidate(this.config.environment, userId)
-      void this.fileTransfers?.clearToolStagingSnapshotsForUser(userId)
-      this.recordManifestImport?.clearUser(userId)
-    }
-    this.teamDelivery.pause()
-    this.fileTransfers?.cancelActive()
-    for (const userId of userIds) this.outgoingCall.clearUser(userId, '账号已退出，呼叫已取消')
-    this.source.dispose()
-    this.media.dispose()
-    this.aiPolish.dispose()
-    this.interwoven.dispose()
-    this.relatedQuickNote.dispose()
-    this.world.dispose()
-    this.arrangement.dispose()
-    this.contact.dispose()
-    this.contactDirectory.dispose()
-    this.unmarkedSpeaker.dispose()
-    this.bot.clearAccountRefs()
-    this.activityLedger.clear()
+    const remaining = userIds.filter(userId => {
+      if (this.resetOnLastTransition.has(userId)) {
+        this.resetOnLastTransition.delete(userId)
+        return false
+      }
+      return true
+    })
+    if (remaining.length === 0) return
+    this.accountResetRegistry.resetAll(remaining)
   }
 
   startChatRealtime(): () => void {
@@ -1703,6 +1760,26 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   }
 
   async resolveManagedAccessCredential(): Promise<SecretValue> { return await resolveManagedAccessCredential(this.runtime) }
+  async resolveManagedAccessSessionCredential(): Promise<ManagedAccessSessionCredential> {
+    return await resolveManagedAccessSessionCredential(this.runtime, this.config.environment)
+  }
+  async refreshManagedAccessSessionCredential(
+    sessionKey: string,
+    staleBearer: string,
+    signal?: AbortSignal,
+  ): Promise<SecretValue | undefined> {
+    const current = await this.runtime.requireSession()
+    if (managedAccessSessionKey(this.config.environment, current) !== sessionKey) return undefined
+    if (current.accessToken !== staleBearer) return new SecretValue(current.accessToken)
+    const refreshed = await this.runtime.refreshAccessToken(current, signal)
+    const after = await this.runtime.requireSession()
+    if (managedAccessSessionKey(this.config.environment, after) !== sessionKey) return undefined
+    if (refreshed.accessToken === staleBearer) return undefined
+    return new SecretValue(refreshed.accessToken)
+  }
+  async refreshRealtimeAccessSession(session: import('./keychain-store.js').ArkmeSessionCredentials, signal?: AbortSignal) {
+    return await this.runtime.refreshAccessToken(session, signal)
+  }
   async generateDayRecap(input: unknown, signal?: AbortSignal) {
     const assertAccount = async (scope: string) => {
       const session = await this.runtime.requireSession()
@@ -2230,6 +2307,10 @@ recordingAnalysisV1: true,
   async dingTalkArchiveRollbackExecute(batchId: string, token: string, signal?: AbortSignal): Promise<Record<string, unknown>> { return await this.dingTalkArchive.rollbackExecute(batchId, token, signal) }
   async chatImportDataPost<T>(pathName: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> { return await this.dingTalkArchive.postImportEndpoint<T>(pathName, body, signal) }
   dispose(): void {
+    this.stopAccountResetScope?.()
+    this.stopAccountResetScope = undefined
+    this.resetOnLastTransition.clear()
+    this.accountResetRegistry.clear()
     this.selfFeedReads?.clear()
     this.selfFeedReadSeqs?.clear()
     this.selfFirstPageCommittedSeqs?.clear()

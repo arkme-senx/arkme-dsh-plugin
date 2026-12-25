@@ -72,43 +72,70 @@ export function dshAgentInputTextFromEvent(event: unknown): string | undefined {
   return text === '' ? undefined : text
 }
 
+const DEFAULT_MAX_SYNCED_KEYS = 2_000
+
 export function registerDSHAgentInputRecordSync(
   ctx: Context,
   service: Pick<ArkmeService, 'createDSHAgentInputText'>,
-  options: { logger?: LoggerLike; maxAttempts?: number; retryDelayMillis?: number } = {},
-): void {
+  options: {
+    logger?: LoggerLike
+    maxAttempts?: number
+    retryDelayMillis?: number
+    maxSyncedKeys?: number
+    onAccountChange?: (listener: () => void) => () => void
+  } = {},
+): { clearAccountState(): void } {
   const logger = options.logger ?? ctx.logger
   const maxAttempts = Math.max(1, Math.trunc(options.maxAttempts ?? 3))
   const retryDelayMillis = Math.max(0, Math.trunc(options.retryDelayMillis ?? 5_000))
+  const maxSyncedKeys = Math.max(1, Math.trunc(options.maxSyncedKeys ?? DEFAULT_MAX_SYNCED_KEYS))
   const inFlight = new Set<string>()
   const synced = new Set<string>()
   const timers = new Set<ReturnType<typeof setTimeout>>()
   let disposed = false
+  let epoch = 0
+  const rememberSynced = (key: string): void => {
+    synced.delete(key)
+    synced.add(key)
+    while (synced.size > maxSyncedKeys) {
+      const oldest = synced.values().next().value as string | undefined
+      if (oldest === undefined) break
+      synced.delete(oldest)
+    }
+  }
+  const clearAccountState = (): void => {
+    epoch += 1
+    inFlight.clear()
+    synced.clear()
+    for (const timer of timers) clearTimeout(timer)
+    timers.clear()
+  }
   const sync = (
     key: string,
     recordUid: string,
     text: string,
     sendAtMillis: number,
     attempt: number,
+    runEpoch: number,
   ) => {
     inFlight.add(key)
     let retrying = false
     void service.createDSHAgentInputText(recordUid, text, sendAtMillis)
       .then(() => {
-        if (disposed) return
-        synced.add(key)
+        if (disposed || runEpoch !== epoch) return
+        rememberSynced(key)
       })
       .catch(error => {
-        if (disposed) return
+        if (disposed || runEpoch !== epoch) return
         if (attempt < maxAttempts) {
           retrying = true
           const timer = setTimeout(() => {
             timers.delete(timer)
-            if (disposed) {
+            if (disposed || runEpoch !== epoch) {
               inFlight.delete(key)
               return
             }
-            sync(key, recordUid, text, sendAtMillis, attempt + 1)
+            sync(key, recordUid, text, sendAtMillis, attempt + 1, runEpoch)
           }, retryDelayMillis)
           timer.unref?.()
           timers.add(timer)
@@ -118,7 +145,7 @@ export function registerDSHAgentInputRecordSync(
         logger.warn(`dsh-arkme: failed to sync DSH Agent input record: ${message}`)
       })
       .finally(() => {
-        if (!retrying || disposed) inFlight.delete(key)
+        if ((!retrying || disposed) && runEpoch === epoch) inFlight.delete(key)
       })
   }
   const listener: SessionEventListener = (rawSession, rawEvent) => {
@@ -132,7 +159,7 @@ export function registerDSHAgentInputRecordSync(
     if (text === undefined) return
     const key = `${sessionId}\0${String(eventSeq)}`
     if (inFlight.has(key) || synced.has(key)) return
-    sync(key, dshAgentInputRecordUid(sessionId, eventSeq), text, numberValue(event.time), 1)
+    sync(key, dshAgentInputRecordUid(sessionId, eventSeq), text, numberValue(event.time), 1, epoch)
   }
   ctx.effect(() => {
     const source = sessionEventSource(ctx)
@@ -141,11 +168,14 @@ export function registerDSHAgentInputRecordSync(
       return () => {}
     }
     const dispose = source.on('session/event', listener, { global: true })
+    const unsubscribeAccount = options.onAccountChange?.(() => { clearAccountState() })
     return () => {
       disposed = true
+      unsubscribeAccount?.()
       void dispose()
       for (const timer of timers) clearTimeout(timer)
       timers.clear()
     }
   }, 'dsh-arkme: DSH Agent input record sync')
+  return { clearAccountState }
 }

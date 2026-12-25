@@ -150,12 +150,20 @@ const GROUP_MEMBER_CACHE_MAX_ENTRIES = 16
 
 export class WechatService {
   private readonly uiGroupMembersCache = new Map<string, { expiresAtMillis: number; members: readonly ArkmeWechatUiGroupMember[] }>()
+  private epoch = 0
 
   constructor(
     private readonly runtime: ServiceRuntime,
     private readonly mediaPort?: () => WechatImportMediaRefPort | undefined,
     private readonly boundChatResolver?: () => WechatImportBoundChatResolver | undefined,
   ) {}
+
+  clearAccountState(): void {
+    this.epoch += 1
+    this.uiGroupMembersCache.clear()
+    this.commonGroupLookupCache = undefined
+    this.commonGroupLookupInFlight = undefined
+  }
 
   async queryUi(input: ArkmeWechatQueryInput, signal?: AbortSignal): Promise<ArkmeWechatQueryResult> {
     switch (input.op) {
@@ -434,6 +442,7 @@ export class WechatService {
     conversationRef: string,
     options: { limit?: number; cursor?: string; signal?: AbortSignal } = {},
   ): Promise<ArkmeWechatUiGroupMemberPage> {
+    const epoch = this.epoch
     const session = await this.runtime.requireSession()
     const conversation = await this.openWechatConversationRef(conversationRef, session.userId)
     const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 50)))
@@ -471,15 +480,17 @@ export class WechatService {
         ...listValue(data.members).map(raw => mapMember(raw, true)),
         ...listValue(data.inactive_speakers).map(raw => mapMember(raw, false)),
       ]
-      this.uiGroupMembersCache.delete(cacheKey)
-      this.uiGroupMembersCache.set(cacheKey, {
-        expiresAtMillis: Date.now() + GROUP_MEMBER_CACHE_TTL_MS,
-        members: combined,
-      })
-      while (this.uiGroupMembersCache.size > GROUP_MEMBER_CACHE_MAX_ENTRIES) {
-        const oldest = this.uiGroupMembersCache.keys().next().value as string | undefined
-        if (oldest === undefined) break
-        this.uiGroupMembersCache.delete(oldest)
+      if (epoch === this.epoch) {
+        this.uiGroupMembersCache.delete(cacheKey)
+        this.uiGroupMembersCache.set(cacheKey, {
+          expiresAtMillis: Date.now() + GROUP_MEMBER_CACHE_TTL_MS,
+          members: combined,
+        })
+        while (this.uiGroupMembersCache.size > GROUP_MEMBER_CACHE_MAX_ENTRIES) {
+          const oldest = this.uiGroupMembersCache.keys().next().value as string | undefined
+          if (oldest === undefined) break
+          this.uiGroupMembersCache.delete(oldest)
+        }
       }
     }
     const page = combined.slice(offset, offset + limit)
@@ -724,6 +735,7 @@ export class WechatService {
     if (this.commonGroupLookupInFlight !== undefined && this.commonGroupLookupInFlight.userId === session.userId) {
       return await this.commonGroupLookupInFlight.promise
     }
+    const epoch = this.epoch
     const buildPromise = (async () => {
       const friendsByWxid = new Map<string, Record<string, unknown>>()
       let friendOffset = 0
@@ -800,7 +812,9 @@ export class WechatService {
         importedGroupByKey,
         groupsTruncated: convHasMore,
       }
-      this.commonGroupLookupCache = nextLookup
+      if (epoch === this.epoch) {
+        this.commonGroupLookupCache = nextLookup
+      }
       return nextLookup
     })()
     const inFlightEntry = { userId: session.userId, promise: buildPromise }

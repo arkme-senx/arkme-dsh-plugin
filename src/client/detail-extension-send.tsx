@@ -57,7 +57,7 @@ export class DetailExtensionSendQueue {
   private listeners = new Set<() => void>()
   private revision = 0
   private readonly storageKey = 'arkme.detail-extension-sends.v1'
-  constructor(private readonly storage?: Pick<Storage, 'getItem' | 'setItem'>) {
+  constructor(private readonly storage?: Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>) {
     try {
       const saved: unknown = JSON.parse(storage?.getItem(this.storageKey) ?? '[]')
       if (Array.isArray(saved)) for (const task of saved) {
@@ -85,7 +85,13 @@ export class DetailExtensionSendQueue {
   private publish() {
     this.revision++
     for (const listener of this.listeners) listener()
-    try { this.storage?.setItem(this.storageKey, JSON.stringify([...this.tasks.values()])) } catch { /* Retain the in-memory recovery task. */ }
+    try {
+      if (this.tasks.size === 0 && typeof this.storage?.removeItem === 'function') {
+        this.storage.removeItem(this.storageKey)
+      } else {
+        this.storage?.setItem(this.storageKey, JSON.stringify([...this.tasks.values()]))
+      }
+    } catch { /* Retain the in-memory recovery task. */ }
   }
   views(accountKey: string | undefined, sourceKey: string) {
     return [...this.tasks.values()].filter(task => task.accountKey === accountKey && task.sourceKey === sourceKey)
@@ -193,8 +199,16 @@ export class DetailExtensionSendQueue {
     if (task.state !== 'sent') return
     this.tasks.delete(this.key(task)); this.publish()
   }
+  /** Abort in-flight work for the departing account without evicting entries or overriding pre-write vs post-write state. */
+  clearAccount(accountKey: string) {
+    for (const [key, task] of this.tasks) {
+      if (task.accountKey !== accountKey) continue
+      this.controllers.get(key)?.abort()
+    }
+  }
   clear() {
     for (const controller of this.controllers.values()) controller.abort()
+    this.controllers.clear()
     this.tasks.clear(); this.publish()
   }
 }

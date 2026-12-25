@@ -1566,6 +1566,7 @@ export class ServiceRuntime {
           const abort = () => controller.abort(coordinatedSignal.reason)
           if (coordinatedSignal.aborted) abort(); else coordinatedSignal.addEventListener('abort', abort, { once: true })
           const timer = setTimeout(() => controller.abort(), this.config.requestTimeoutMs)
+          timer.unref?.()
           let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
           try {
             let session = first.session

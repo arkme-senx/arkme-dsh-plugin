@@ -416,7 +416,8 @@ describe('ArkmeService Bot owner adapter', () => {
       code: 'bot-ref-invalid',
     })
     sessions.session = { userId: 20002, accessToken: 'other-access', refreshToken: 'other-refresh' }
-    await expect(service.revealBotSecret(botRef)).rejects.toMatchObject({ code: 'bot-ref-account-mismatch' })
+    // Account switch triggers AccountResetRegistry and evicts prior-account opaque Bot handles immediately.
+    await expect(service.revealBotSecret(botRef)).rejects.toMatchObject({ code: 'bot-ref-expired' })
     expect(requests).toHaveLength(1)
   })
 

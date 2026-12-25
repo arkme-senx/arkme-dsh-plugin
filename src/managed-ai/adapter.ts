@@ -48,6 +48,7 @@ export interface ManagedAiLlmAdapterOptions {
   resolveAttachmentReader?: () => ManagedImageAttachmentReader | undefined
   resolveAnonymousUserId?: () => AnonymousUserId
   prepareOperation?: (request: GenerateOptions, bearer: string) => string | undefined
+  updateOperationBearer?: (operationUid: string, staleBearer: string, nextBearer: string) => void
   /** Test/runtime seam shared by catalog, direct OSS upload, and managed model transport. */
   fetchImpl?: typeof fetch
 }
@@ -926,8 +927,32 @@ function managedAiAdapter(options: ManagedAiLlmAdapterOptions): { adapter: LlmAd
     resolveAttachmentReader: options.resolveAttachmentReader ?? (() => undefined),
     fetchImpl,
     resolveBearer: async () => await resolveBearer(options.credentialOwner),
+    ...(options.credentialOwner.resolveManagedAccessSessionCredential === undefined
+      ? {}
+      : {
+          resolveBearerSession: async () => {
+            const resolved = await options.credentialOwner.resolveManagedAccessSessionCredential!()
+            const bearer = resolved.credential.reveal()
+            if (bearer === '') throw new LlmError(ARKME_LOGIN_MESSAGE, 'AUTH')
+            return { bearer, sessionKey: resolved.sessionKey }
+          },
+        }),
+    ...(options.credentialOwner.refreshManagedAccessSessionCredential === undefined
+      ? {}
+      : {
+          refreshBearer: async input => {
+            if (input.sessionKey === undefined) return undefined
+            const refreshed = await options.credentialOwner.refreshManagedAccessSessionCredential!(
+              input.sessionKey,
+              input.staleBearer,
+              input.signal,
+            )
+            return refreshed?.reveal()
+          },
+        }),
     resolveAnonymousUserId,
     ...(options.prepareOperation === undefined ? {} : { prepareOperation: options.prepareOperation }),
+    ...(options.updateOperationBearer === undefined ? {} : { updateOperationBearer: options.updateOperationBearer }),
   })
   return { adapter: new ManagedAiLlmAdapter(delegate, catalog, transport), catalog }
 }

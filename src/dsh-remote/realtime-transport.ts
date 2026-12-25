@@ -18,6 +18,7 @@ export interface DshRemoteSocketLike {
   close(code?: number, reason?: string): void
   terminate(): void
   subscribeHeartbeat(listener: () => void): () => void
+  subscribeHandshakeFailure?(listener: (status: number) => void): () => void
   addEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (event: SocketEventLike) => void): void
   removeEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (event: SocketEventLike) => void): void
 }
@@ -170,6 +171,27 @@ function wireTarget(target: DshRemoteRuntimeTarget): Record<string, unknown> {
   }
 }
 
+const DEFINITIVE_AUTH_REFRESH_ERROR_CODES = new Set([
+  'login-expired',
+  'login-required',
+  'account-unavailable',
+  'login-context-changed',
+  'auth-http-401',
+  'auth-http-403',
+])
+
+function isDefinitiveAuthRefreshError(error: unknown): boolean {
+  if (error instanceof DshRemoteError) {
+    return error.code === 'REMOTE_LOGIN_REQUIRED' && !error.retryable
+  }
+  if (typeof error !== 'object' || error === null) return false
+  const source = error as { code?: unknown; retryable?: unknown; httpStatus?: unknown }
+  if (typeof source.code === 'string' && DEFINITIVE_AUTH_REFRESH_ERROR_CODES.has(source.code)) {
+    return true
+  }
+  return source.retryable === false && (source.httpStatus === 401 || source.httpStatus === 403)
+}
+
 /** Exact adapter for jotmo-realtime's login-only DSH Remote contract. */
 export class ArkmeRemoteRealtimeTransport implements DshRemoteRealtimeTransport {
   private socket: DshRemoteSocketLike | undefined
@@ -206,6 +228,7 @@ export class ArkmeRemoteRealtimeTransport implements DshRemoteRealtimeTransport 
       publishQuotaPerWindow?: number
       publishQuotaWindowMillis?: number
       fragmentBackpressureRetryBaseMillis?: number
+      refreshAccessToken?: (context: { status: number; signal: AbortSignal }) => Promise<boolean>
     } = {},
   ) {
     if (options.livenessTimeoutMillis !== undefined && (!Number.isSafeInteger(options.livenessTimeoutMillis) || options.livenessTimeoutMillis < 1_000)) throw new TypeError('Invalid liveness timeout')
@@ -218,79 +241,158 @@ export class ArkmeRemoteRealtimeTransport implements DshRemoteRealtimeTransport 
   }
 
   async connect(input: { profileRef: string; clientRef: string; signal: AbortSignal }): Promise<void> {
-    await this.disconnect()
-    if (input.signal.aborted) throw input.signal.reason
-    const generation = this.lifecycleGeneration
-    const socket = await this.createSocket(input)
-    if (typeof socket.terminate !== 'function' || typeof socket.subscribeHeartbeat !== 'function') {
-      socket.close()
-      throw new DshRemoteError('CAPABILITY_UNSUPPORTED', '远控 Socket 缺少心跳检测或终止能力')
-    }
-    if (generation !== this.lifecycleGeneration || input.signal.aborted) {
-      socket.terminate()
-      throw input.signal.reason ?? new DshRemoteError('REMOTE_TRANSPORT_FAILED', '连接已被取消', true)
-    }
-    this.socket = socket
-    this.diagnostic('transport_started', { request_id: socket.diagnosticRequestId })
-    this.onMessage = event => { if (this.socket === socket) this.receive(event.data) }
-    this.onClose = event => {
-      if (this.socket !== socket) return
-      this.failConnection(new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'Realtime 连接意外关闭', true, { reason: 'socket_closed', closeCode: event.code }), false)
-    }
-    this.onError = () => {
-      if (this.socket === socket) this.failConnection(new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'Realtime 连接失败', true, { reason: 'socket_error' }), false)
-    }
-    socket.addEventListener('error', this.onError)
-    socket.addEventListener('message', this.onMessage)
-    socket.addEventListener('close', this.onClose)
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const onOpen = () => { cleanup(); resolve() }
-        const onError = () => { cleanup(); reject(new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'Realtime 连接失败', true)) }
-        const onEarlyClose = () => { cleanup(); reject(new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'Realtime 在握手前关闭', true)) }
-        const onAbort = () => { cleanup(); socket.close(1000, 'aborted'); reject(input.signal.reason) }
-        const cleanup = () => {
-          clearTimeout(timer)
-          socket.removeEventListener('open', onOpen)
-          socket.removeEventListener('error', onError)
-          socket.removeEventListener('close', onEarlyClose)
-          input.signal.removeEventListener('abort', onAbort)
-        }
-        const timer = setTimeout(() => {
-          cleanup()
-          socket.close(1000, 'handshake timeout')
-          reject(new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'Realtime 连接握手超时', true))
-        }, this.requestTimeoutMillis)
-        timer.unref()
-        socket.addEventListener('open', onOpen)
-        socket.addEventListener('error', onError)
-        socket.addEventListener('close', onEarlyClose)
-        input.signal.addEventListener('abort', onAbort, { once: true })
+    let authRetried = false
+    for (;;) {
+      await this.disconnect()
+      if (input.signal.aborted) throw input.signal.reason
+      const generation = this.lifecycleGeneration
+      const socket = await this.createSocket(input)
+      if (typeof socket.terminate !== 'function' || typeof socket.subscribeHeartbeat !== 'function') {
+        socket.close()
+        throw new DshRemoteError('CAPABILITY_UNSUPPORTED', '远控 Socket 缺少心跳检测或终止能力')
+      }
+      if (generation !== this.lifecycleGeneration || input.signal.aborted) {
+        socket.terminate()
+        throw input.signal.reason ?? new DshRemoteError('REMOTE_TRANSPORT_FAILED', '连接已被取消', true)
+      }
+      this.socket = socket
+      this.diagnostic('transport_started', { request_id: socket.diagnosticRequestId })
+      let handshakeFailureStatus: number | undefined
+      let externalDisconnect = false
+      const rejectHandshake = (status: number): DshRemoteError => (
+        status === 401 || status === 403
+          ? new DshRemoteError('REMOTE_LOGIN_REQUIRED', 'Realtime 鉴权失败，请重新登录', false, { status })
+          : new DshRemoteError('REMOTE_TRANSPORT_FAILED', `Realtime 握手返回 HTTP ${status}`, true, { status })
+      )
+      const captureHandshakeFailure = socket.subscribeHandshakeFailure?.(status => {
+        handshakeFailureStatus = status
       })
-      input.signal.throwIfAborted()
-      if (this.socket !== socket) throw new DshRemoteError('REMOTE_TRANSPORT_FAILED', '连接已失效', true)
-      const ready = this.waitForType('connection.ready', input.signal)
-      this.send({ type: 'connection.open', profile_ref: input.profileRef, client_ref: input.clientRef })
-      this.connectionGeneration = positive(await ready, 'connection_generation')
-      if (this.socket !== socket) throw new DshRemoteError('REMOTE_TRANSPORT_FAILED', '连接已被替换', true)
-      this.stopHeartbeat = socket.subscribeHeartbeat(() => {
+      this.onMessage = event => { if (this.socket === socket) this.receive(event.data) }
+      this.onClose = event => {
         if (this.socket !== socket) return
-        this.touchLiveness()
-        const now = (this.options.now ?? (() => performance.now()))()
-        if (now - this.lastHeartbeatDiagnosticAt < 30_000) return
-        this.lastHeartbeatDiagnosticAt = now
-        this.diagnostic('wire_heartbeat', {
-          connection_generation: this.connectionGeneration, lease_generation: this.serviceLeaseGeneration,
-          channel_count: this.channelListeners.size, last_transport_seq: this.lastChannelSequence,
-          ...(this.lastChannelEventAt === undefined ? {} : { last_channel_event_age_ms: Math.round(now - this.lastChannelEventAt) }),
+        if (handshakeFailureStatus !== undefined) {
+          this.failConnection(rejectHandshake(handshakeFailureStatus), true)
+          return
+        }
+        this.failConnection(new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'Realtime 连接意外关闭', true, { reason: 'socket_closed', closeCode: event.code }), false)
+      }
+      this.onError = () => {
+        if (this.socket !== socket) return
+        if (handshakeFailureStatus !== undefined) {
+          this.failConnection(rejectHandshake(handshakeFailureStatus), true)
+          return
+        }
+        this.failConnection(new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'Realtime 连接失败', true, { reason: 'socket_error' }), false)
+      }
+      socket.addEventListener('error', this.onError)
+      socket.addEventListener('message', this.onMessage)
+      socket.addEventListener('close', this.onClose)
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const onOpen = () => { cleanup(); resolve() }
+          const onError = () => {
+            cleanup()
+            reject(handshakeFailureStatus !== undefined
+              ? rejectHandshake(handshakeFailureStatus)
+              : new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'Realtime 连接失败', true))
+          }
+          const onEarlyClose = () => {
+            cleanup()
+            reject(handshakeFailureStatus !== undefined
+              ? rejectHandshake(handshakeFailureStatus)
+              : new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'Realtime 在握手前关闭', true))
+          }
+          const onHandshakeFailure = (status: number) => {
+            handshakeFailureStatus = status
+            cleanup()
+            reject(rejectHandshake(status))
+          }
+          const onAbort = () => {
+            externalDisconnect = true
+            cleanup()
+            socket.close(1000, 'aborted')
+            reject(input.signal.reason)
+          }
+          const stopFailure = socket.subscribeHandshakeFailure?.(onHandshakeFailure)
+          const cleanup = () => {
+            clearTimeout(timer)
+            stopFailure?.()
+            socket.removeEventListener('open', onOpen)
+            socket.removeEventListener('error', onError)
+            socket.removeEventListener('close', onEarlyClose)
+            input.signal.removeEventListener('abort', onAbort)
+          }
+          const timer = setTimeout(() => {
+            cleanup()
+            socket.close(1000, 'handshake timeout')
+            reject(new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'Realtime 连接握手超时', true))
+          }, this.requestTimeoutMillis)
+          timer.unref()
+          socket.addEventListener('open', onOpen)
+          socket.addEventListener('error', onError)
+          socket.addEventListener('close', onEarlyClose)
+          input.signal.addEventListener('abort', onAbort, { once: true })
         })
-      })
-      this.touchLiveness()
-      for (const listener of this.connectedListeners) listener()
-      this.diagnostic('transport_ready', { connection_generation: this.connectionGeneration, request_id: socket.diagnosticRequestId })
-    } catch (error) {
-      if (this.socket === socket) this.failConnection(error instanceof DshRemoteError ? error : new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'Realtime 握手失败', true), true)
-      throw error
+        captureHandshakeFailure?.()
+        input.signal.throwIfAborted()
+        if (this.socket !== socket) throw new DshRemoteError('REMOTE_TRANSPORT_FAILED', '连接已失效', true)
+        const ready = this.waitForType('connection.ready', input.signal)
+        this.send({ type: 'connection.open', profile_ref: input.profileRef, client_ref: input.clientRef })
+        this.connectionGeneration = positive(await ready, 'connection_generation')
+        if (this.socket !== socket) throw new DshRemoteError('REMOTE_TRANSPORT_FAILED', '连接已被替换', true)
+        this.stopHeartbeat = socket.subscribeHeartbeat(() => {
+          if (this.socket !== socket) return
+          this.touchLiveness()
+          const now = (this.options.now ?? (() => performance.now()))()
+          if (now - this.lastHeartbeatDiagnosticAt < 30_000) return
+          this.lastHeartbeatDiagnosticAt = now
+          this.diagnostic('wire_heartbeat', {
+            connection_generation: this.connectionGeneration, lease_generation: this.serviceLeaseGeneration,
+            channel_count: this.channelListeners.size, last_transport_seq: this.lastChannelSequence,
+            ...(this.lastChannelEventAt === undefined ? {} : { last_channel_event_age_ms: Math.round(now - this.lastChannelEventAt) }),
+          })
+        })
+        this.touchLiveness()
+        for (const listener of this.connectedListeners) listener()
+        this.diagnostic('transport_ready', { connection_generation: this.connectionGeneration, request_id: socket.diagnosticRequestId })
+        return
+      } catch (error) {
+        captureHandshakeFailure?.()
+        if (this.socket === socket) {
+          this.failConnection(error instanceof DshRemoteError ? error : new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'Realtime 握手失败', true), true)
+        }
+        const status = error instanceof DshRemoteError && typeof error.details.status === 'number'
+          ? error.details.status
+          : handshakeFailureStatus
+        if (!authRetried
+          && !externalDisconnect
+          && (status === 401 || status === 403)
+          && this.options.refreshAccessToken !== undefined
+          && !input.signal.aborted
+          && this.lifecycleGeneration === generation + 1) {
+          authRetried = true
+          const retryGeneration = this.lifecycleGeneration
+          let refreshed = false
+          try {
+            refreshed = await this.options.refreshAccessToken({ status, signal: input.signal })
+          } catch (refreshError) {
+            if (isDefinitiveAuthRefreshError(refreshError)) throw error
+            throw new DshRemoteError(
+              'REMOTE_TRANSPORT_FAILED',
+              refreshError instanceof Error && refreshError.message.trim() !== ''
+                ? refreshError.message
+                : 'Realtime 凭据续期暂时失败',
+              true,
+              { status, reason: 'auth_refresh_transient' },
+              { cause: refreshError },
+            )
+          }
+          if (refreshed && !input.signal.aborted && this.lifecycleGeneration === retryGeneration) {
+            continue
+          }
+        }
+        throw error
+      }
     }
   }
 

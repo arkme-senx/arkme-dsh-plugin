@@ -16,6 +16,7 @@ export const ARKME_AVATAR_LOAD_BACKOFF_CODE = 'image-load-backoff'
 
 export interface ArkmeAvatarImagePort {
   activateScope(scopeKey: string | undefined): void
+  clearScope?(scopeKey: string): void
   current(imageRef: string): string | undefined
   /** Return the active failure cooldown deadline when this store owns backoff for imageRef. */
   failureBackoffUntil?(imageRef: string): number | undefined
@@ -175,6 +176,20 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
       for (const listener of listeners) listener(undefined)
     }
     if (normalizedScopeKey !== undefined) void this.revalidateActive()
+  }
+
+  clearScope(scopeKey: string): void {
+    const normalizedScopeKey = scopeKey.trim()
+    if (!normalizedScopeKey) return
+    void this.options.persistentCache?.clearScope?.(normalizedScopeKey).catch(() => undefined)
+    if (normalizedScopeKey !== this.scopeKey) return
+    this.scopeKey = undefined
+    this.generation += 1
+    this.entries.clear()
+    this.clearAllFailureBackoffs()
+    for (const listeners of this.listeners.values()) {
+      for (const listener of listeners) listener(undefined)
+    }
   }
 
   current(imageRef: string): string | undefined {

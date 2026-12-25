@@ -328,6 +328,24 @@ export function ArkmeAppearanceSettings({
   const [renamingDesktop, setRenamingDesktop] = useState(false)
 
   const lastAppliedRef = useRef({ theme: storeSnap.theme, cardLayout: storeSnap.cardLayout })
+  const prevAccountKeyRef = useRef(accountKey)
+  const accountKeyRef = useRef(accountKey)
+  accountKeyRef.current = accountKey
+  const desktopRenameTokenRef = useRef(0)
+
+  useEffect(() => {
+    if (prevAccountKeyRef.current === accountKey) return
+    prevAccountKeyRef.current = accountKey
+    desktopRenameTokenRef.current += 1
+    setSelectedOverrideChatUid('')
+    setDesktopNameDraft('')
+    setStatusNote('')
+    setShareOpen(false)
+    setRenamingDesktop(false)
+    lastAppliedRef.current = { theme: storeSnap.theme, cardLayout: storeSnap.cardLayout }
+    setDraftTheme(storeSnap.pendingCustomizeTheme ?? storeSnap.theme)
+    setDraftLayout(storeSnap.cardLayout)
+  }, [accountKey, storeSnap.cardLayout, storeSnap.pendingCustomizeTheme, storeSnap.theme])
 
   useEffect(() => {
     const staged = arkmeAppearanceThemeStore.consumeCustomizeTheme()
@@ -381,15 +399,21 @@ export function ArkmeAppearanceSettings({
   const saveDesktopName = async () => {
     const trimmed = desktopNameDraft.trim()
     if (!trimmed || renamingDesktop) return
+    const token = ++desktopRenameTokenRef.current
+    const opAccount = accountKey
     setRenamingDesktop(true)
     setStatusNote('')
     try {
       const saved = await arkoWorkroomsStore.renameLocalDesktop(trimmed)
+      if (desktopRenameTokenRef.current !== token || accountKeyRef.current !== opAccount) return
       if (saved) setStatusNote(tr('已将本机电脑名称更新为「{v0}」', { v0: saved }))
     } catch (caught) {
+      if (desktopRenameTokenRef.current !== token || accountKeyRef.current !== opAccount) return
       setStatusNote(caught instanceof Error ? caught.message : tr('修改本机电脑名称失败（请确认本机 DSH 引擎已就绪）'))
     } finally {
-      setRenamingDesktop(false)
+      if (desktopRenameTokenRef.current === token && accountKeyRef.current === opAccount) {
+        setRenamingDesktop(false)
+      }
     }
   }
 

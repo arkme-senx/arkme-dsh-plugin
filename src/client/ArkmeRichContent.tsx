@@ -61,6 +61,7 @@ import { retainPartialTimelineMedia } from './timeline-media.js'
 import { galleryImageDimensions, rememberGalleryImageDimensions, isLongGalleryImage, singleGalleryImageSize, type GalleryImageDimensions } from './media-gallery-layout.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { recordingForwardItem, recordingShareTitle } from '../recording-forward-presentation.js'
+import { registerClientAccountReset } from './client-account-reset.js'
 import { forgetVideoPreviewFrame, rememberVideoPreviewFrame, videoPreviewAccountKey, videoPreviewFrame } from './video-preview-frame.js'
 import { canPlayHevc, createVideoFallbackErrorHandler, getCachedHevcCapability, selectVideoVariantSource } from './video-codec-guard.js'
 
@@ -399,6 +400,44 @@ function rememberVideoDuration(scope: string | undefined, block: ArkmeContentBlo
   videoDurationVersion += 1
   for (const listener of videoDurationListeners) listener()
 }
+
+export function clearRememberedVideoDurationsForAccount(
+  scope: string,
+  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>,
+): void {
+  const prefix = `${scope}\0`
+  let changed = false
+  for (const key of [...rememberedVideoDurations.keys()]) {
+    if (key.startsWith(prefix)) {
+      rememberedVideoDurations.delete(key)
+      changed = true
+    }
+  }
+  try {
+    const target = storage ?? (typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : undefined)
+    if (target) {
+      const raw = target.getItem(VIDEO_DURATIONS_STORAGE_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown
+        if (Array.isArray(parsed)) {
+          const retained = parsed.filter(entry =>
+            Array.isArray(entry) && typeof entry[0] === 'string' && !entry[0].startsWith(prefix),
+          )
+          if (retained.length === 0) target.removeItem(VIDEO_DURATIONS_STORAGE_KEY)
+          else if (retained.length !== parsed.length) target.setItem(VIDEO_DURATIONS_STORAGE_KEY, JSON.stringify(retained))
+        }
+      }
+    }
+  } catch {
+    // Ignore unavailable or corrupted localStorage.
+  }
+  if (changed) {
+    videoDurationVersion += 1
+    for (const listener of videoDurationListeners) listener()
+  }
+}
+
+registerClientAccountReset(scope => { clearRememberedVideoDurationsForAccount(scope) })
 
 function normalizedTextLength(value: string): number {
   return Array.from(value.replace(/\[(?:jm_emoji|im_emoji):[^\]\r\n]+\]/gu, '●').trim()).length

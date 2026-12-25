@@ -49,22 +49,31 @@ export function resolveOriginDisplayMode(
 
 export const RECORDING_ORIGIN_INDICATORS_STORAGE_KEY = 'arkme:recording-origin-indicators'
 
-export function readOriginIndicatorsPreference(): boolean {
+function originIndicatorsStorageKey(accountKey?: string): string {
+  const normalized = accountKey?.trim()
+  return normalized ? `${RECORDING_ORIGIN_INDICATORS_STORAGE_KEY}:${normalized}` : RECORDING_ORIGIN_INDICATORS_STORAGE_KEY
+}
+
+export function readOriginIndicatorsPreference(accountKey?: string): boolean {
   try {
-    return typeof window !== 'undefined'
-      && window.localStorage.getItem(RECORDING_ORIGIN_INDICATORS_STORAGE_KEY) === '0'
-      ? false
-      : true
+    if (typeof window === 'undefined') return true
+    const normalized = accountKey?.trim()
+    const scoped = normalized ? window.localStorage.getItem(originIndicatorsStorageKey(normalized)) : null
+    const value = scoped ?? window.localStorage.getItem(RECORDING_ORIGIN_INDICATORS_STORAGE_KEY)
+    return value === '0' ? false : true
   } catch {
     return true
   }
 }
 
-export function writeOriginIndicatorsPreference(visible: boolean): void {
+export function writeOriginIndicatorsPreference(visible: boolean, accountKey?: string): void {
   try {
     if (typeof window === 'undefined') return
-    if (visible) window.localStorage.removeItem(RECORDING_ORIGIN_INDICATORS_STORAGE_KEY)
-    else window.localStorage.setItem(RECORDING_ORIGIN_INDICATORS_STORAGE_KEY, '0')
+    const normalized = accountKey?.trim()
+    const key = originIndicatorsStorageKey(normalized)
+    if (visible) window.localStorage.removeItem(key)
+    else window.localStorage.setItem(key, '0')
+    if (normalized) window.localStorage.removeItem(RECORDING_ORIGIN_INDICATORS_STORAGE_KEY)
   } catch {
     // Ignore storage access failures in restricted browsing contexts.
   }
