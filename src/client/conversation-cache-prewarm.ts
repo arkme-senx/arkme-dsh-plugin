@@ -95,13 +95,18 @@ export class ConversationCachePrewarmer {
             }
           }
           if (!ctx.isCurrent()) return true
-          ctx.markAttempted()
           if (needsRemote) {
             if (ctx.isForegroundBusy() || !ctx.isOnline() || !ctx.isVisible()) {
-              ctx.unmarkAttempted()
               return true
             }
-            await warmRemote(candidate.sourceRef, ctx.signal)
+            ctx.markAttempted(true)
+            try {
+              await warmRemote(candidate.sourceRef, ctx.signal)
+            } finally {
+              ctx.clearActiveAttempt()
+            }
+          } else {
+            ctx.markAttempted(false)
           }
           return true
         } catch (error) {

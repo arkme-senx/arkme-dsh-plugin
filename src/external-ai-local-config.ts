@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import fs from 'node:fs/promises'
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { ArkmePluginError } from './services/service-error.js'
@@ -326,9 +326,9 @@ export function serializeTodayOwnedKeyRegistry(records: readonly ExternalAiToday
   return `${JSON.stringify({ schemaVersion: 1, records }, null, 2)}\n`
 }
 
-export async function readLocalTextFile(filePath: string): Promise<string | null> {
+export function readLocalTextFile(filePath: string): string | null {
   try {
-    return await fs.readFile(filePath, 'utf8')
+    return fs.readFileSync(filePath, 'utf8')
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'ENOENT') {
       return null
@@ -348,320 +348,93 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-function throwIfLockAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权已取消，请重试', true, 499)
-  }
-}
-
-async function waitForLockRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
-  throwIfLockAborted(signal)
-  await new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer)
-      reject(new ArkmePluginError('external-ai-unavailable', '外部 AI 授权已取消，请重试', true, 499))
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort)
-      resolve()
-    }, delayMs)
-    ;(timer as unknown as { unref?: () => void }).unref?.()
-    signal?.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
-const inProcessLockQueues = new Map<string, Promise<void>>()
-
-function isHardlinkUnsupportedError(error: unknown): boolean {
-  const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: unknown }).code : undefined
-  return code === 'EPERM' || code === 'ENOSYS' || code === 'EXDEV' || code === 'ENOTSUP' || code === 'EOPNOTSUPP'
-}
-
-async function waitForInProcessLockTurn(
-  lockPath: string,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<{ releaseTurn: () => void; deadline: number }> {
-  const deadline = Date.now() + timeoutMs
-  if (signal?.aborted) {
-    throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权已取消，请重试', true, 499)
-  }
-  const previous = inProcessLockQueues.get(lockPath)
-  let releaseGate!: () => void
-  const gate = new Promise<void>(resolve => { releaseGate = resolve })
-  const chained = (previous ?? Promise.resolve()).then(() => gate)
-  inProcessLockQueues.set(lockPath, chained)
-  let released = false
-  const releaseTurn = () => {
-    if (released) return
-    released = true
-    releaseGate()
-    if (inProcessLockQueues.get(lockPath) === chained) {
-      inProcessLockQueues.delete(lockPath)
-    }
-  }
-  if (previous !== undefined) {
-    let onAbort: (() => void) | undefined
-    let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const remaining = Math.max(0, deadline - Date.now())
-        timer = setTimeout(() => {
-          reject(new ArkmePluginError('external-ai-busy', '另一个外部 AI 连接或对账任务正在进行中，请稍后重试', true, 409))
-        }, remaining)
-        ;(timer as unknown as { unref?: () => void }).unref?.()
-        if (signal) {
-          onAbort = () => {
-            reject(new ArkmePluginError('external-ai-unavailable', '外部 AI 授权已取消，请重试', true, 499))
-          }
-          signal.addEventListener('abort', onAbort, { once: true })
-        }
-        void previous.then(resolve, resolve)
-      })
-    } catch (error) {
-      releaseTurn()
-      throw error
-    } finally {
-      if (timer !== undefined) clearTimeout(timer)
-      if (onAbort && signal) signal.removeEventListener('abort', onAbort)
-    }
-  }
-  return { releaseTurn, deadline }
-}
-
-async function tryWriteLockFileAtomically(lockPath: string, payload: string, token: string): Promise<'acquired' | 'exists'> {
-  const tempPath = `${lockPath}.${token}.tmp`
-  try {
-    await fs.writeFile(tempPath, payload, { encoding: 'utf8', mode: 0o600 })
-    if (process.platform !== 'win32') {
-      await fs.chmod(tempPath, 0o600).catch(() => undefined)
-    }
-    try {
-      await fs.link(tempPath, lockPath)
-      return 'acquired'
-    } catch (linkError) {
-      const code = linkError && typeof linkError === 'object' && 'code' in linkError ? (linkError as { code?: unknown }).code : undefined
-      if (code === 'EEXIST') return 'exists'
-      if (!isHardlinkUnsupportedError(linkError)) throw linkError
-      // Fallback only on platforms/filesystems without hardlink support.
-      try {
-        const handle = await fs.open(lockPath, 'wx', 0o600)
-        try {
-          await handle.writeFile(payload, 'utf8')
-        } finally {
-          await handle.close()
-        }
-        return 'acquired'
-      } catch (openError) {
-        const openCode = openError && typeof openError === 'object' && 'code' in openError ? (openError as { code?: unknown }).code : undefined
-        if (openCode === 'EEXIST') return 'exists'
-        throw openError
-      }
-    }
-  } finally {
-    await fs.unlink(tempPath).catch(() => undefined)
-  }
-}
-
-async function tryReclaimLockUnderGuard(
-  lockPath: string,
-  observed: { kind: 'dead'; pid: number; token?: unknown } | { kind: 'corrupt'; mtimeMs?: number },
-  staleMs: number,
-  myPid: number,
-  checkAlive: (pid: number) => boolean,
-): Promise<boolean> {
-  const recoverPath = `${lockPath}.recover`
-  const recoverToken = randomUUID()
-  const recoverPayload = JSON.stringify({ pid: myPid, token: recoverToken, at: Date.now() })
-  try {
-    const acquired = await tryWriteLockFileAtomically(recoverPath, recoverPayload, recoverToken)
-    if (acquired !== 'acquired') {
-      // Reclaim an abandoned recovery guard only if its owner exited or it is strictly older than staleMs.
-      try {
-        const rawGuard = await fs.readFile(recoverPath, 'utf8')
-        const parsedGuard = JSON.parse(rawGuard) as { pid?: unknown; at?: unknown }
-        const guardPid = typeof parsedGuard.pid === 'number' && Number.isSafeInteger(parsedGuard.pid) && parsedGuard.pid > 0
-          ? parsedGuard.pid : undefined
-        const guardAt = typeof parsedGuard.at === 'number' && Number.isFinite(parsedGuard.at) ? parsedGuard.at : undefined
-        const guardDead = guardPid !== undefined && !checkAlive(guardPid)
-        const guardExpired = guardAt !== undefined ? Date.now() - guardAt > staleMs : (await fs.stat(recoverPath)).mtimeMs < Date.now() - staleMs
-        if (guardDead || guardExpired) {
-          await fs.unlink(recoverPath).catch(() => undefined)
-        }
-      } catch {
-        try {
-          const stat = await fs.stat(recoverPath)
-          if (Date.now() - stat.mtimeMs > staleMs) {
-            await fs.unlink(recoverPath).catch(() => undefined)
-          }
-        } catch {
-          // Already removed.
-        }
-      }
-      return false
-    }
-  } catch {
-    return false
-  }
-
-  try {
-    // Re-read and verify lock identity under the recovery guard so we NEVER unlink a newly acquired holder's lock.
-    let shouldUnlink = false
-    try {
-      const raw = await fs.readFile(lockPath, 'utf8')
-      if (observed.kind === 'dead') {
-        const parsed = JSON.parse(raw) as { pid?: unknown; token?: unknown }
-        if (
-          parsed.pid === observed.pid
-          && parsed.token === observed.token
-          && !checkAlive(observed.pid)
-        ) {
-          shouldUnlink = true
-        }
-      } else {
-        // Previously unparseable; if now valid JSON with live PID, do not touch it.
-        const parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown }
-        const ownerPid = typeof parsed.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid > 0
-          ? parsed.pid : undefined
-        const lockedAt = typeof parsed.at === 'number' && Number.isFinite(parsed.at) ? parsed.at : undefined
-        if (ownerPid === undefined && (lockedAt === undefined || Date.now() - lockedAt > staleMs)) {
-          shouldUnlink = true
-        }
-      }
-    } catch (error) {
-      const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: unknown }).code : undefined
-      if (code === 'ENOENT') return true
-      if (observed.kind === 'corrupt') {
-        try {
-          const stat = await fs.stat(lockPath)
-          if (Date.now() - stat.mtimeMs > staleMs && (observed.mtimeMs === undefined || stat.mtimeMs === observed.mtimeMs)) {
-            shouldUnlink = true
-          }
-        } catch {
-          return true
-        }
-      }
-    }
-    if (shouldUnlink) {
-      await fs.unlink(lockPath).catch(() => undefined)
-      return true
-    }
-    return false
-  } finally {
-    try {
-      const current = JSON.parse(await fs.readFile(recoverPath, 'utf8')) as { token?: unknown }
-      if (current.token === recoverToken) {
-        await fs.unlink(recoverPath).catch(() => undefined)
-      }
-    } catch {
-      // Recovery guard already gone.
-    }
-  }
-}
-
 export async function acquireOwnedKeyRegistryLock(
   registryPath: string,
-  options: { timeoutMs?: number; staleMs?: number; ownerPid?: number; isPidAlive?: (pid: number) => boolean; signal?: AbortSignal; bypassInProcessQueue?: boolean } = {},
-): Promise<() => Promise<void>> {
+  options: { timeoutMs?: number; staleMs?: number; ownerPid?: number; isPidAlive?: (pid: number) => boolean } = {},
+): Promise<() => void> {
   const lockPath = `${registryPath}.lock`
   const timeoutMs = options.timeoutMs ?? 10_000
   const staleMs = options.staleMs ?? 60_000
   const myPid = options.ownerPid ?? process.pid
   const checkAlive = options.isPidAlive ?? isProcessAlive
-  const signal = options.signal
+  const deadline = Date.now() + timeoutMs
   const dir = path.dirname(lockPath)
-  throwIfLockAborted(signal)
-  const queueSlot = options.bypassInProcessQueue
-    ? { releaseTurn: () => undefined, deadline: Date.now() + timeoutMs }
-    : await waitForInProcessLockTurn(lockPath, timeoutMs, signal)
-  const { releaseTurn, deadline } = queueSlot
-  try {
-    await fs.mkdir(dir, { recursive: true })
-    while (true) {
-      throwIfLockAborted(signal)
-      const token = randomUUID()
-      const payload = JSON.stringify({ pid: myPid, token, at: Date.now() })
-      let result: 'acquired' | 'exists'
+  fs.mkdirSync(dir, { recursive: true })
+
+  while (true) {
+    const token = randomUUID()
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600)
       try {
-        result = await tryWriteLockFileAtomically(lockPath, payload, token)
-      } catch {
-        throw new ArkmePluginError('external-ai-config-io', '无法获取本机外部 AI 登记文件锁，请稍后重试', true, 503)
+        fs.writeFileSync(fd, JSON.stringify({ pid: myPid, token, at: Date.now() }), 'utf8')
+      } finally {
+        fs.closeSync(fd)
       }
-      if (result === 'acquired') {
-        let releasePromise: Promise<void> | undefined
-        return () => {
-          if (releasePromise !== undefined) return releasePromise
-          releasePromise = (async () => {
-            try {
-              // Verify lock token ownership before unlinking so a delayed release can never delete another holder's lock.
-              const current = JSON.parse(await fs.readFile(lockPath, 'utf8')) as { token?: unknown }
-              if (current.token === token) {
-                await fs.unlink(lockPath)
-              }
-            } catch {
-              // Lock already gone or unreadable.
-            } finally {
-              releaseTurn()
-            }
-          })()
-          return releasePromise
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        try {
+          // Verify lock token ownership before unlinking so a delayed release can never delete another holder's lock.
+          const current = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { token?: unknown }
+          if (current.token === token) {
+            fs.unlinkSync(lockPath)
+          }
+        } catch {
+          // Lock already gone or unreadable.
         }
       }
-
-      let reclaimed = false
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: unknown }).code : undefined
+      if (code !== 'EEXIST') {
+        throw new ArkmePluginError('external-ai-config-io', '无法获取本机外部 AI 登记文件锁，请稍后重试', true, 503)
+      }
       try {
-        const raw = await fs.readFile(lockPath, 'utf8')
-        const parsed = JSON.parse(raw) as { pid?: unknown; token?: unknown; at?: unknown }
+        const raw = fs.readFileSync(lockPath, 'utf8')
+        const parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown }
         const ownerPid = typeof parsed.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid > 0
           ? parsed.pid : undefined
         const lockedAt = typeof parsed.at === 'number' && Number.isFinite(parsed.at) ? parsed.at : undefined
-        // NEVER evict a lock whose owner PID is still alive — only reclaim under `.recover` guard when owner exited
-        // or the lock file is malformed without a valid PID and older than staleMs.
-        if (ownerPid !== undefined && !checkAlive(ownerPid)) {
-          reclaimed = await tryReclaimLockUnderGuard(lockPath, { kind: 'dead', pid: ownerPid, token: parsed.token }, staleMs, myPid, checkAlive)
-        } else if (ownerPid === undefined && (lockedAt === undefined || Date.now() - lockedAt > staleMs)) {
-          reclaimed = await tryReclaimLockUnderGuard(lockPath, { kind: 'corrupt' }, staleMs, myPid, checkAlive)
+        // NEVER evict a lock whose owner PID is still alive — only reclaim when the owner process exited,
+        // or if the lock file is malformed without a valid PID and older than staleMs.
+        const deadOwner = ownerPid !== undefined && !checkAlive(ownerPid)
+        const corruptExpired = ownerPid === undefined && (lockedAt === undefined || Date.now() - lockedAt > staleMs)
+        if (deadOwner || corruptExpired) {
+          try { fs.unlinkSync(lockPath) } catch { /* lost race to another waiter */ }
+          continue
         }
       } catch {
+        // Lock file may be mid-write or corrupted; only reclaim unparseable lock files older than staleMs.
         try {
-          const stat = await fs.stat(lockPath)
+          const stat = fs.statSync(lockPath)
           if (Date.now() - stat.mtimeMs > staleMs) {
-            reclaimed = await tryReclaimLockUnderGuard(lockPath, { kind: 'corrupt', mtimeMs: stat.mtimeMs }, staleMs, myPid, checkAlive)
+            try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
+            continue
           }
         } catch {
           continue
         }
       }
-      if (reclaimed) continue
       if (Date.now() >= deadline) {
         throw new ArkmePluginError('external-ai-busy', '另一个外部 AI 连接或对账任务正在进行中，请稍后重试', true, 409)
       }
-      await waitForLockRetry(Math.min(25, Math.max(1, deadline - Date.now())), signal)
+      await new Promise(resolve => setTimeout(resolve, 25))
     }
-  } catch (error) {
-    releaseTurn()
-    throw error
   }
 }
 
-export async function writeLocalTextFileAtomic(
-  filePath: string,
-  content: string,
-  options?: { beforeCommit?: () => void | Promise<void> },
-): Promise<void> {
+export function writeLocalTextFileAtomic(filePath: string, content: string): void {
   const dir = path.dirname(filePath)
-  const tempPath = path.join(dir, `.${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}.${randomUUID()}`)
+  const tempPath = path.join(dir, `.${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}`)
   try {
-    await fs.mkdir(dir, { recursive: true })
-    await fs.writeFile(tempPath, content, { encoding: 'utf8', mode: 0o600 })
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(tempPath, content, { encoding: 'utf8', mode: 0o600 })
     if (process.platform !== 'win32') {
-      await fs.chmod(tempPath, 0o600)
+      fs.chmodSync(tempPath, 0o600)
     }
-    await options?.beforeCommit?.()
-    await fs.rename(tempPath, filePath)
-  } catch (error) {
-    await fs.unlink(tempPath).catch(() => undefined)
-    if (error instanceof ArkmePluginError) throw error
+    fs.renameSync(tempPath, filePath)
+  } catch {
+    try { fs.unlinkSync(tempPath) } catch { /* ignore cleanup failure */ }
     throw new ArkmePluginError('external-ai-config-io', '无法写入本地 MCP 配置文件，请检查文件权限后重试', false, 500)
   }
 }

@@ -137,4 +137,51 @@ describe('SerialIdlePrewarmScheduler stale epoch fencing (R1-009)', () => {
     expect(remoteCalls).toEqual(['dm-ref-1'])
     prewarmer.dispose()
   })
+
+  it('releases the attempt slot when a personal remote prewarm is cancelled so it retries on next idle (R2-005/R2-006)', async () => {
+    let visible = true
+    let remoteCalls = 0
+    let rejectFirstRemote!: (err: Error) => void
+    const prewarmer = new ConversationCachePrewarmer({
+      idleMs: 100,
+      stepMs: 50,
+      maxConversations: 1,
+      isVisible: () => visible,
+      readLocalCache: async () => {
+        throw new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false })
+      },
+      warmRemote: async (_ref, signal) => {
+        remoteCalls += 1
+        if (remoteCalls === 1) {
+          return await new Promise<void>((_, reject) => {
+            rejectFirstRemote = reject
+            signal.addEventListener('abort', () => { reject(new Error('aborted')) }, { once: true })
+          })
+        }
+      },
+    })
+
+    prewarmer.setAccount('prod:1')
+    prewarmer.setSources([makeSource('1')])
+    await vi.advanceTimersByTimeAsync(100)
+    expect(remoteCalls).toBe(1)
+
+    // Hide window while remote warm is in flight -> cancels epoch 1 and releases attempt slot.
+    visible = false
+    prewarmer.noteEnvironmentChange()
+    await Promise.resolve()
+
+    // Return to foreground -> retries once and completes.
+    visible = true
+    prewarmer.noteEnvironmentChange()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(remoteCalls).toBe(2)
+
+    // Late rejection from epoch 1 must not clear epoch 2's completed mark.
+    rejectFirstRemote(new Error('late'))
+    await Promise.resolve()
+    await vi.advanceTimersByTimeAsync(500)
+    expect(remoteCalls).toBe(2)
+    prewarmer.dispose()
+  })
 })

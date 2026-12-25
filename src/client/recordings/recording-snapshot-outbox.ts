@@ -156,7 +156,10 @@ export class RecordingSnapshotOutbox {
     return entry ? { ...(entry.device ? { recording_device: { ...entry.device } } : {}), ...(entry.location ? { upload_location: { ...entry.location } } : {}) } : undefined
   }
   async flush(): Promise<void> {
-    await Promise.all(this.entries().filter(entry => entry.accountKey === this.deps.account()).map(async entry => {
+    const activeAccount = this.deps.account()
+    const candidates = this.entries().filter(entry => entry.accountKey === activeAccount && this.isFlushable(entry))
+    if (candidates.length === 0) return
+    await Promise.all(candidates.map(async entry => {
       await this.locked(entry, true, async () => {
         const current = this.current(entry.key, entry.accountKey)
         if (!current || current.accountKey !== this.deps.account()) return

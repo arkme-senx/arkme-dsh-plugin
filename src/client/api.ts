@@ -567,6 +567,7 @@ let snapshotOutboxInterval: ReturnType<typeof setInterval> | undefined
 let snapshotOutboxBootTimer: ReturnType<typeof setTimeout> | undefined
 let snapshotOutboxAuthUnsubscribe: (() => void) | undefined
 let snapshotOutboxStorageListening = false
+let snapshotOutboxStorageFlushScheduled = false
 
 function currentSnapshotAccountKey(): string | undefined {
   const auth = arkmeAuthStore.getSnapshot().auth
@@ -575,6 +576,16 @@ function currentSnapshotAccountKey(): string | undefined {
 
 function isSnapshotOutboxStorageKey(key: string | null): boolean {
   return key === null || SNAPSHOT_OUTBOX_PREFIXES.some(prefix => key.startsWith(prefix))
+}
+
+function isSettledSnapshotStorageValue(newValue: string | null): boolean {
+  if (typeof newValue !== 'string' || newValue === '') return false
+  try {
+    const parsed = JSON.parse(newValue) as { sent?: unknown }
+    return parsed?.sent === true
+  } catch {
+    return false
+  }
 }
 
 function hasStoredSnapshotOutboxEntries(storage: Storage): boolean {
@@ -631,23 +642,39 @@ function handleSnapshotOutboxStorageEvent(event: StorageEvent): void {
   if (currentSnapshotAccountKey() === undefined) {
     stopSnapshotOutboxInterval()
     try {
-      if (hasStoredSnapshotOutboxEntries(localStorage)) {
+      if (!isSettledSnapshotStorageValue(event.newValue) && hasStoredSnapshotOutboxEntries(localStorage)) {
         ensureSnapshotOutboxAuthListener()
       }
     } catch { /* Storage may be disabled. */ }
     return
   }
-  try {
-    if (!snapshotOutbox) {
-      if (hasStoredSnapshotOutboxEntries(localStorage)) {
-        recordingSnapshotOutbox()
-      }
+  const settledOnly = isSettledSnapshotStorageValue(event.newValue)
+  if (settledOnly) {
+    if (snapshotOutbox && snapshotOutboxInterval !== undefined) {
+      syncSnapshotOutboxInterval()
+    }
+    return
+  }
+  if (snapshotOutboxStorageFlushScheduled) return
+  snapshotOutboxStorageFlushScheduled = true
+  queueMicrotask(() => {
+    snapshotOutboxStorageFlushScheduled = false
+    if (currentSnapshotAccountKey() === undefined) {
+      stopSnapshotOutboxInterval()
       return
     }
-    if (syncSnapshotOutboxInterval()) {
-      void flushAndSyncSnapshotOutbox()
-    }
-  } catch { /* Storage may be disabled. */ }
+    try {
+      if (!snapshotOutbox) {
+        if (hasStoredSnapshotOutboxEntries(localStorage)) {
+          recordingSnapshotOutbox()
+        }
+        return
+      }
+      if (syncSnapshotOutboxInterval()) {
+        void flushAndSyncSnapshotOutbox()
+      }
+    } catch { /* Storage may be disabled. */ }
+  })
 }
 
 function ensureSnapshotOutboxStorageListener(): void {
@@ -710,6 +737,7 @@ export function stopRecordingSnapshotOutbox(): void {
     window.removeEventListener('storage', handleSnapshotOutboxStorageEvent)
   }
   snapshotOutboxStorageListening = false
+  snapshotOutboxStorageFlushScheduled = false
   stopSnapshotOutboxInterval()
   snapshotOutboxAuthUnsubscribe?.()
   snapshotOutboxAuthUnsubscribe = undefined
