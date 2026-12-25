@@ -1,6 +1,6 @@
 import { PaperPlaneRight } from '@phosphor-icons/react/dist/icons/PaperPlaneRight'
 import { StopCircle } from '@phosphor-icons/react/dist/icons/StopCircle'
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import type { ArkmeArkoMessagePage } from '../arko-history-contract.js'
 import {
   extractStickerPackLaunchRefs,
@@ -53,7 +53,8 @@ import {
   DesktopScreenshotConfirmCard,
   parseDesktopScreenshotActionFromRaw,
   type DesktopPendingScreenshotAction,
-} from './ArkmeFloatingArkoCompanion.js'
+} from './arko/DesktopScreenshotConfirmCard.js'
+import { isArkoThreadRunActive, pollArkoRunStatus } from './arko/arko-polling.js'
 import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
 import { createStickerPackLinkRenderer } from './ArkmeStickerPackLaunchCard.js'
 import { ArkmeMessageStickerCards } from './ArkmeStickerWorkshopJobCard.js'
@@ -83,9 +84,7 @@ export function consumeInitialArkoThreadPrompt(sessionId: number): string | unde
   return value
 }
 
-function isRunActive(status: string | undefined): boolean {
-  return status === 'queued' || status === 'running' || status === 'waiting_tool' || status === 'stream_timeout'
-}
+const isRunActive = isArkoThreadRunActive
 
 interface ThreadMessageItem {
   id: string
@@ -365,7 +364,9 @@ export function ArkmeArkoThreadPane({
   const bodyRef = useRef<HTMLDivElement>(null)
   const sendingRef = useRef(false)
   const accountKeyRef = useRef(accountKey)
-  accountKeyRef.current = accountKey
+  useLayoutEffect(() => {
+    accountKeyRef.current = accountKey
+  }, [accountKey])
   const prevAccountKeyRef = useRef(accountKey)
   const [highlightedMsgId, setHighlightedMsgId] = useState<number>()
   const [screenshotActions, setScreenshotActions] = useState<Record<string, DesktopPendingScreenshotAction>>({})
@@ -556,7 +557,7 @@ export function ArkmeArkoThreadPane({
 
     // Support pivoting directly to any connected computer right from the thread composer.
     if (textOverride === undefined && isRemoteArkoDestination(destination)) {
-      if (!accountKey) return
+      if (!requestAccountKey) return
       sendingRef.current = true
       setSending(true)
       setError('')
@@ -567,24 +568,29 @@ export function ArkmeArkoThreadPane({
           ...(destination.workspaceRef ? { workspaceRef: destination.workspaceRef } : {}),
           text,
         })
+        if (accountKeyRef.current !== requestAccountKey) return
         setDraft('')
         setDestination('cloud')
         openAccountHarnessSessionFromArko(
           { runtimeRef: created.runtimeRef, sessionRef: created.sessionRef, local: false },
           userId,
-          accountKey,
+          requestAccountKey,
           () => { arkmeUi.showHarness() },
         )
       } catch (caught) {
-        setError(caught instanceof Error ? caught.message : tr('向远程电脑派发失败'))
+        if (accountKeyRef.current === requestAccountKey) {
+          setError(caught instanceof Error ? caught.message : tr('向远程电脑派发失败'))
+        }
       } finally {
-        sendingRef.current = false
-        setSending(false)
+        if (accountKeyRef.current === requestAccountKey) {
+          sendingRef.current = false
+          setSending(false)
+        }
       }
       return
     }
     if (textOverride === undefined && destination === 'local') {
-      if (!accountKey) return
+      if (!requestAccountKey) return
       const engine = getDesktopDshEngineState()
       if (engine.upright && engine.status !== 'ready') {
         if (engine.status === 'idle') void startDesktopDshEngine()
@@ -597,17 +603,22 @@ export function ArkmeArkoThreadPane({
       try {
         await handoffPromptToLocalHarness({
           accountId: userId,
-          accountScope: accountKey,
+          accountScope: requestAccountKey,
           text,
           onActivateHarness: () => { arkmeUi.showHarness() },
         })
+        if (accountKeyRef.current !== requestAccountKey) return
         setDraft('')
         setDestination('cloud')
       } catch (caught) {
-        setError(caught instanceof Error ? caught.message : tr('切入本机 DSH 失败'))
+        if (accountKeyRef.current === requestAccountKey) {
+          setError(caught instanceof Error ? caught.message : tr('切入本机 DSH 失败'))
+        }
       } finally {
-        sendingRef.current = false
-        setSending(false)
+        if (accountKeyRef.current === requestAccountKey) {
+          sendingRef.current = false
+          setSending(false)
+        }
       }
       return
     }
@@ -698,75 +709,73 @@ export function ArkmeArkoThreadPane({
     if (!activeRun || !accountKey) return
     const requestAccountKey = accountKey
     const controller = new AbortController()
-    const poll = async () => {
-      while (!controller.signal.aborted) {
-        await new Promise<void>(resolve => {
-          const timer = setTimeout(resolve, 1_400)
-          controller.signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
-        })
-        if (controller.signal.aborted || accountKeyRef.current !== requestAccountKey) return
-        try {
-          const status = await callArkme<ArkmeArkoRunStatus>('arko.run.status', {
+    void pollArkoRunStatus({
+      sessionId: activeRun.sessionId,
+      runUid: activeRun.runUid,
+      signal: controller.signal,
+      intervalMillis: 1_400,
+      isCurrent: () => accountKeyRef.current === requestAccountKey,
+      onStatus: async status => {
+        const assistantId = status.surfaceAssistantMsgId || activeRun.assistantMsgId
+        const screenshotAction = parseDesktopScreenshotActionFromRaw(
+          status.clientAction as Record<string, unknown> | undefined,
+          {
             sessionId: activeRun.sessionId,
+            assistantMsgId: assistantId,
             runUid: activeRun.runUid,
-          }, controller.signal)
-          if (controller.signal.aborted || accountKeyRef.current !== requestAccountKey) return
-          const assistantId = status.surfaceAssistantMsgId || activeRun.assistantMsgId
-          const screenshotAction = parseDesktopScreenshotActionFromRaw(
-            status.clientAction as Record<string, unknown> | undefined,
-            {
-              sessionId: activeRun.sessionId,
-              assistantMsgId: assistantId,
-              runUid: activeRun.runUid,
-            },
-          )
-          if (screenshotAction) {
-            const key = `${String(activeRun.sessionId)}:${String(assistantId)}`
-            setScreenshotActions(prev => prev[key]?.actionUid === screenshotAction.actionUid ? prev : { ...prev, [key]: screenshotAction })
-          } else if (status.status === 'waiting_tool' && status.clientAction?.kind === 'client.appearance.theme_preview.v1') {
-            void handleArkoAppearanceClientAction({
-              sessionId: activeRun.sessionId,
-              assistantMsgId: assistantId,
-              runUid: activeRun.runUid,
-              clientAction: status.clientAction,
-            })
-          }
-          if (!isRunActive(status.status)) {
-            setScreenshotActions(prev => {
-              const entries = Object.entries(prev).filter(([, act]) => act.runUid !== activeRun.runUid)
-              return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries)
-            })
-            setActiveRun(undefined)
-            setSending(false)
-            await loadThreadMessages(controller.signal)
-            if (accountKey) void arkoWorkroomsStore.refresh(accountKey, { silent: true })
-            return
-          }
-        } catch {
-          // Retry on next poll tick.
+          },
+        )
+        if (screenshotAction) {
+          const key = `${String(activeRun.sessionId)}:${String(assistantId)}`
+          setScreenshotActions(prev => prev[key]?.actionUid === screenshotAction.actionUid ? prev : { ...prev, [key]: screenshotAction })
+        } else if (status.status === 'waiting_tool' && status.clientAction?.kind === 'client.appearance.theme_preview.v1') {
+          void handleArkoAppearanceClientAction({
+            sessionId: activeRun.sessionId,
+            assistantMsgId: assistantId,
+            runUid: activeRun.runUid,
+            clientAction: status.clientAction,
+          })
         }
-      }
-    }
-    void poll()
+        if (!isRunActive(status.status)) {
+          setScreenshotActions(prev => {
+            const entries = Object.entries(prev).filter(([, act]) => act.runUid !== activeRun.runUid)
+            return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries)
+          })
+          setActiveRun(undefined)
+          setSending(false)
+          await loadThreadMessages(controller.signal)
+          if (!controller.signal.aborted && accountKeyRef.current === requestAccountKey) {
+            void arkoWorkroomsStore.refresh(requestAccountKey, { silent: true })
+          }
+          return 'stop'
+        }
+        return 'continue'
+      },
+      onError: () => 'continue',
+    })
     return () => { controller.abort() }
   }, [accountKey, activeRun, loadThreadMessages])
 
   const cancelRun = useCallback(async () => {
     if (!activeRun) return
+    const requestAccountKey = accountKey
     try {
       await callArkme<ArkmeArkoCancelResult>('arko.cancel', {
         sessionId: activeRun.sessionId,
         assistantMsgId: activeRun.assistantMsgId,
         runUid: activeRun.runUid,
       })
+      if (accountKeyRef.current !== requestAccountKey) return
       setScreenshotActions(prev => {
         const entries = Object.entries(prev).filter(([, act]) => act.runUid !== activeRun.runUid)
         return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries)
       })
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : tr('停止失败'))
+      if (accountKeyRef.current === requestAccountKey) {
+        setError(caught instanceof Error ? caught.message : tr('停止失败'))
+      }
     }
-  }, [activeRun])
+  }, [accountKey, activeRun])
 
   const switchToLocalDsh = useCallback(() => {
     const engine = getDesktopDshEngineState()
@@ -791,11 +800,15 @@ export function ArkmeArkoThreadPane({
 
   const createCloudThread = useCallback(async () => {
     if (!accountKey) return
+    const requestAccountKey = accountKey
     try {
-      const nextId = await arkoWorkroomsStore.createThread(accountKey)
+      const nextId = await arkoWorkroomsStore.createThread(requestAccountKey)
+      if (accountKeyRef.current !== requestAccountKey) return
       arkmeUi.showArkoThread(nextId)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : tr('新建分支失败'))
+      if (accountKeyRef.current === requestAccountKey) {
+        setError(caught instanceof Error ? caught.message : tr('新建分支失败'))
+      }
     }
   }, [accountKey])
 
