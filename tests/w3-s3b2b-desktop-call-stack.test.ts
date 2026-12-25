@@ -113,7 +113,7 @@ describe('W3-S3b2b desktop call stack governance', () => {
     await vi.advanceTimersByTimeAsync(5_000)
     expect(claimCount).toBe(1)
 
-    // Disconnect while visible -> conservative backoff polling (2s, then 4s).
+    // Disconnect while visible -> conservative backoff polling (2s, then 4s, capped at 5s).
     outgoingCallRealtimeSignals.setConnected(scope, false)
     await vi.advanceTimersByTimeAsync(1_999)
     expect(claimCount).toBe(1)
@@ -126,19 +126,74 @@ describe('W3-S3b2b desktop call stack governance', () => {
     await flushMicrotasks()
     expect(claimCount).toBe(3)
 
-    // Hidden tab pauses fallback polling completely.
+    // Hidden tab on legacy/disconnected host MUST still poll with 5s cap so intents do not miss 30s TTL (R2-002).
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
     document.dispatchEvent(new Event('visibilitychange'))
-    await vi.advanceTimersByTimeAsync(30_000)
+    await vi.advanceTimersByTimeAsync(4_999)
     expect(claimCount).toBe(3)
-
-    // Reconnecting WS immediately wakes once and disables fallback timers.
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
-    outgoingCallRealtimeSignals.setConnected(scope, true)
+    await vi.advanceTimersByTimeAsync(1)
     await flushMicrotasks()
     expect(claimCount).toBe(4)
+
+    // Reconnecting WS with push capability immediately wakes once and stops polling in BOTH hidden and foreground states.
+    outgoingCallRealtimeSignals.setConnected(scope, true)
+    await flushMicrotasks()
+    expect(claimCount).toBe(5)
     await vi.advanceTimersByTimeAsync(30_000)
-    expect(claimCount).toBe(4)
+    expect(claimCount).toBe(5)
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushMicrotasks()
+    expect(claimCount).toBe(6)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(claimCount).toBe(6)
+  })
+
+  it('keeps polling hidden tab for legacy Host (no capability handshake) through a transient failure within 30s TTL (R2-002)', async () => {
+    const scope = 'test:42'
+    const intent = {
+      intentId: 'intent-hidden-legacy',
+      claimToken: 'token-hidden-legacy',
+      callRequestId: 'req-hidden-legacy',
+      sourceRef: 'private-ref',
+      displayName: '后台来电',
+      mediaType: 'audio' as const,
+      expiresAtMillis: Date.now() + 30_000,
+    }
+    let claimCount = 0
+    let prepareCount = 0
+    const api = vi.fn(async (operation: string) => {
+      if (operation === 'calls.outgoing.intent.claim') {
+        claimCount += 1
+        if (claimCount === 1) return null // initial claim on mount
+        if (claimCount === 2) throw new Error('transient network blip')
+        return intent
+      }
+      if (operation === 'calls.outgoing.prepare') {
+        prepareCount += 1
+        return deferred<never>().promise
+      }
+      return undefined
+    })
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    const runtime = new OutgoingCallRuntime({ api, controller: new OutgoingCallUiController() })
+    cleanups.push(() => runtime.dispose())
+    // Legacy host: push capability never announced (isConnected stays false).
+    runtime.configureReceiver(42, scope)
+    runtime.mount()
+    await flushMicrotasks()
+    expect(claimCount).toBe(1)
+
+    // 2s fallback hits transient error; 4s later (total 6s << 30s TTL) succeeds and prepares once.
+    await vi.advanceTimersByTimeAsync(2_000)
+    await flushMicrotasks()
+    expect(claimCount).toBe(2)
+    expect(prepareCount).toBe(0)
+
+    await vi.advanceTimersByTimeAsync(4_000)
+    await flushMicrotasks()
+    expect(claimCount).toBe(3)
+    expect(prepareCount).toBe(1)
   })
 
   it('pushes a scoped, metadata-free outgoing-call-intent wakeup strictly to the owning session without invoking authStatus on other sessions', async () => {
@@ -540,26 +595,34 @@ describe('W3-S3b2b desktop call stack governance', () => {
     await act(async () => { view.unmount() })
   })
 
-  it.each([true, false])('reconciles a wake received during busy/ending once returning to ready state (keepIM=%s, R1-003)', async keepIM => {
+  it.each([true, false])('drains both queued intents B and C from real broker after call A ends with no further WS pushes (keepIM=%s, R2-001)', async keepIM => {
     const scope = 'test:7'
+    const broker = new ArkmeOutgoingCallBroker()
+    cleanups.push(() => broker.dispose())
     const receiverPrep = { accountUserId: 7, bootstrap: { sdkAppId: 123, userId: 'me', userSig: 'sig', nickName: '我', avatar: '', outgoingOnly: false } }
-    const makePrepare = (id: string) => ({
-      callRequestId: id, displayName: '小林', bootstrap: { ...receiverPrep.bootstrap, outgoingOnly: true },
-      call: { roomId: `room-${id}`, mediaType: 'audio', calleeAccounts: ['peer'], calleeName: '小林', calleeAvatar: '', callerName: '我', callerAvatar: '', timeoutSec: 30, userData: '{}',
+    const makePrepare = (callRequestId: string, displayName: string) => ({
+      callRequestId, displayName, bootstrap: { ...receiverPrep.bootstrap, outgoingOnly: true },
+      call: { roomId: `room-${callRequestId}`, mediaType: 'audio', calleeAccounts: ['peer'], calleeName: displayName, calleeAvatar: '', callerName: '我', callerAvatar: '', timeoutSec: 30, userData: '{}',
         offlinePushInfo: { title: '我', description: '语音邀请', extension: '{}', ignoreIOSBadge: true, iOSPushType: 1 } },
     })
-    const secondIntent = {
-      intentId: 'intent-2', claimToken: 'token-2', callRequestId: 'req-2',
-      sourceRef: 'private-ref-2', displayName: '二号', mediaType: 'audio' as const, expiresAtMillis: Date.now() + 30_000,
-    }
-    let claims = 0
-    let prepares = 0
-    const api = vi.fn(async (operation: string) => {
+    const claimedIds: string[] = []
+    let claimCount = 0
+    const api = vi.fn(async (operation: string, params?: Record<string, unknown>) => {
       if (operation === 'calls.receiver.prepare') return structuredClone(receiverPrep)
-      if (operation === 'calls.outgoing.prepare') return makePrepare(`p-${++prepares}`)
+      if (operation === 'calls.outgoing.prepare') return makePrepare(String(params?.callRequestId), String(params?.sourceRef))
       if (operation === 'calls.outgoing.intent.claim') {
-        claims += 1
-        return claims === 2 ? secondIntent : null
+        claimCount += 1
+        const claimed = broker.claim(7)
+        if (claimed) claimedIds.push(claimed.sourceRef)
+        return claimed
+      }
+      if (operation === 'calls.outgoing.intent.resolve' && params?.status === 'calling') {
+        broker.resolveIntent({
+          userId: 7,
+          intentId: String(params.intentId),
+          claimToken: String(params.claimToken),
+          outcome: { status: 'calling' },
+        })
       }
       return undefined
     })
@@ -573,22 +636,51 @@ describe('W3-S3b2b desktop call stack governance', () => {
     runtime.attachFrame({ contentWindow: { __JOTMO_DESKTOP_CALL_HOST__: { onHostMessage: vi.fn() } } } as unknown as HTMLIFrameElement)
     runtime.handleBridgeMessage({ type: 'ready' })
     await flushMicrotasks()
+    expect(claimCount).toBe(1)
 
-    controller.request({ sourceRef: 'private-ref-1', displayName: '一号', mediaType: 'audio' })
+    // Call A is active/ending. Enqueue B and C on real broker while only ONE coalesced wake is delivered.
+    controller.request({ sourceRef: 'call-A', displayName: 'A', mediaType: 'audio' })
     await flushMicrotasks()
     if (!keepIM) runtime.handleBridgeMessage({ type: 'media_tainted', reason: 'test_taint' })
     runtime.handleBridgeMessage({ type: 'end' })
     expect(runtime.getSnapshot().phase).toBe('ending')
 
-    // Wake arrives while call #1 is ending.
+    const callB = broker.request({ userId: 7, sourceRef: 'call-B', displayName: 'B', mediaType: 'audio' })
+    const callC = broker.request({ userId: 7, sourceRef: 'call-C', displayName: 'C', mediaType: 'audio' })
+    callB.catch(() => undefined)
+    callC.catch(() => undefined)
     outgoingCallRealtimeSignals.wake(scope)
-    expect(claims).toBe(1)
+    expect(claimCount).toBe(1)
 
-    // Finish call #1 -> runtime must immediately reconcile and claim intent #2!
+    // A ends -> automatically claims B (keeps needsIntentReconcile=true).
     await vi.advanceTimersByTimeAsync(700)
     await flushMicrotasks()
-    expect(claims).toBe(2)
-    expect(api).toHaveBeenCalledWith('calls.outgoing.prepare', expect.objectContaining({ callRequestId: 'req-2' }))
+    expect(claimedIds).toEqual(['call-B'])
+    expect(claimCount).toBe(2)
+
+    // B connects and ends -> automatically claims C with ZERO additional WS pushes!
+    runtime.handleBridgeMessage({ type: 'calling' })
+    await flushMicrotasks()
+    await expect(callB).resolves.toMatchObject({ status: 'calling', displayName: 'B' })
+    if (!keepIM) runtime.handleBridgeMessage({ type: 'media_tainted', reason: 'test_taint' })
+    runtime.handleBridgeMessage({ type: 'end' })
+    await vi.advanceTimersByTimeAsync(700)
+    await flushMicrotasks()
+    expect(claimedIds).toEqual(['call-B', 'call-C'])
+    expect(claimCount).toBe(3)
+
+    // C connects and ends -> confirms null once and stops completely (0 idle polling afterward).
+    runtime.handleBridgeMessage({ type: 'calling' })
+    await flushMicrotasks()
+    await expect(callC).resolves.toMatchObject({ status: 'calling', displayName: 'C' })
+    if (!keepIM) runtime.handleBridgeMessage({ type: 'media_tainted', reason: 'test_taint' })
+    runtime.handleBridgeMessage({ type: 'end' })
+    await vi.advanceTimersByTimeAsync(700)
+    await flushMicrotasks()
+    expect(claimCount).toBe(4)
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(claimCount).toBe(4)
   })
 
   it('retries transiently failed claim wakes with bounded backoff and dials exactly once (R1-004)', async () => {

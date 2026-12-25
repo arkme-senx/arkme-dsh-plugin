@@ -77,7 +77,7 @@ const INITIAL_SNAPSHOT: OutgoingCallRuntimeSnapshot = {
 const TERMINATE_GRACE_MS = 1_800
 const CALL_START_FALLBACK_MS = 35_000
 const FALLBACK_POLL_INITIAL_MS = 2_000
-const FALLBACK_POLL_MAX_MS = 15_000
+const FALLBACK_POLL_MAX_MS = 5_000
 const FOCUS_CLAIM_COOLDOWN_MS = 1_000
 const INTENT_RECONCILE_RETRY_INITIAL_MS = 1_000
 const INTENT_RECONCILE_RETRY_MAX_MS = 4_000
@@ -482,7 +482,6 @@ export class OutgoingCallRuntime {
       this.fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
       return
     }
-    if (this.isPageHidden()) return
     const delayMs = this.fallbackDelayMs
     this.fallbackPollTimer = this.startTimeout(() => {
       this.fallbackPollTimer = undefined
@@ -491,7 +490,6 @@ export class OutgoingCallRuntime {
         this.fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
         return
       }
-      if (this.isPageHidden()) return
       this.fallbackDelayMs = Math.min(this.fallbackDelayMs * 2, FALLBACK_POLL_MAX_MS)
       void this.pollToolIntent().catch(() => undefined).finally(() => {
         this.syncFallbackPolling()
@@ -685,8 +683,10 @@ export class OutgoingCallRuntime {
         return
       }
       claimedIntent = true
-      if (this.intentWakeVersion === wakeVersionAtStart) {
-        this.resetIntentReconcileState()
+      this.clearIntentRetryTimer()
+      this.intentRetryDelayMs = INTENT_RECONCILE_RETRY_INITIAL_MS
+      if (this.needsIntentReconcile) {
+        this.intentRetryDeadlineAt = Date.now() + INTENT_RECONCILE_WINDOW_MS
       }
       this.diag('tool_intent_claimed', {
         intentId: claim.intentId,
