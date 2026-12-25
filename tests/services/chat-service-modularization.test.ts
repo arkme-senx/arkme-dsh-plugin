@@ -1,0 +1,259 @@
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  ChatService,
+  arkmeReconcileCreationBackgroundPayload,
+  arkmeRichContentPayload,
+  arkmeSnapshotBackgroundSoundState,
+  favoriteStickerPersistenceItem,
+  projectArkmeConversationMemberJoinEvents,
+} from '../../src/services/chat-service.js'
+import { MediaService } from '../../src/services/media-service.js'
+import type { ArkmeServiceConfig } from '../../src/services/service.js'
+
+const root = fileURLToPath(new URL('../..', import.meta.url))
+
+const config: ArkmeServiceConfig = {
+  environment: 'test',
+  authBaseUrl: 'https://auth.test',
+  subjectBaseUrl: 'https://subject.test',
+  recordBaseUrl: 'https://record.test',
+  chatBaseUrl: 'https://chat.test',
+  botBaseUrl: 'https://bot.test',
+  imBaseUrl: 'https://im.test',
+  webrtcBaseUrl: 'https://webrtc.test',
+  worldBaseUrl: 'https://world.test',
+  relationBaseUrl: 'https://relation.test',
+  intelligentBaseUrl: 'https://intelligent.test',
+  routePath: '/arkme-self/api',
+  audioBaseUrl: 'https://audio.test',
+  requestTimeoutMs: 5_000,
+  maxTextLength: 20_000,
+  geetestCaptchaId: 'captcha-test-id-1234567890',
+  interwovenMomentsEnabled: true,
+}
+
+function createChatFixture(overrides: {
+  readRecovery?: { reset: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn> }
+  publicProfilesByUserIds?: ReturnType<typeof vi.fn>
+  sealProfileImageRef?: ReturnType<typeof vi.fn>
+} = {}) {
+  const session = { userId: 42, accessToken: 'access', refreshToken: 'refresh' }
+  const runtime = {
+    config,
+    stateStore: {
+      uniqueCode: vi.fn(async () => 'modularization-signing-key'),
+      selfNoteQuotes: { project: vi.fn(() => undefined) },
+      ...(overrides.readRecovery ? { chatReadIntents: undefined } : {}),
+    },
+    requireSession: vi.fn(async () => session),
+    accountScopedSession: vi.fn(async () => session),
+    authenticatedChatPost: vi.fn(async () => ({ items: [] })),
+  }
+  const source = {
+    chatTimelineItemKey: vi.fn(async (userId: number, chatSessionUid: string, relationUid: string) =>
+      `item:${userId}:${chatSessionUid}:${relationUid}`),
+    sourceScopeKey: vi.fn(async () => 'scope-key'),
+  }
+  const profile = {
+    sealProfileImageRef: overrides.sealProfileImageRef ?? vi.fn(async (_viewer: number, sender: number, url?: string) =>
+      `avatar:${sender}:${url ?? 'fallback'}`),
+    publicProfilesByUserIds: overrides.publicProfilesByUserIds ?? vi.fn(async () => new Map()),
+    prefetchTimelineAvatars: vi.fn(),
+  }
+  const media = new MediaService(runtime as never, {} as never, {} as never, { recordUid: () => 'r-1' })
+  const arko = { currentUserAgentSourceFallback: vi.fn((_u: number, agentSource: unknown) => agentSource) }
+  const aiPolish = { timelineAiPolish: vi.fn(() => undefined) }
+  const callHistory = { timelineCallRecord: vi.fn(async () => undefined) }
+  const senderProfiles = { read: vi.fn(async () => new Map()) }
+  const chat = new ChatService(
+    runtime as never,
+    source as never,
+    profile as never,
+    media,
+    {} as never,
+    {} as never,
+    arko as never,
+    aiPolish as never,
+    {} as never,
+    undefined,
+    undefined,
+    callHistory as never,
+    senderProfiles as never,
+  )
+  if (overrides.readRecovery) {
+    Object.assign(chat, { readRecovery: overrides.readRecovery })
+  }
+  return { chat, session, runtime, source, profile }
+}
+
+describe('ChatService modularization', () => {
+  it('keeps the facade compact, submodules cohesive, and the internal dependency graph strictly acyclic', () => {
+    const facadePath = join(root, 'src/services/chat-service.ts')
+    const subDir = join(root, 'src/services/chat-service')
+    expect(existsSync(subDir)).toBe(true)
+
+    const facadeLines = readFileSync(facadePath, 'utf8').split('\n').length
+    expect(facadeLines).toBeLessThanOrEqual(1_500)
+
+    const subFiles = readdirSync(subDir).filter(name => name.endsWith('.ts')).sort()
+    expect(subFiles.length).toBeGreaterThanOrEqual(5)
+    expect(subFiles.length).toBeLessThanOrEqual(6)
+
+    const allFiles = [facadePath, ...subFiles.map(name => join(subDir, name))]
+    const graph = new Map<string, string[]>()
+    for (const file of allFiles) {
+      const content = readFileSync(file, 'utf8')
+      const lineCount = content.split('\n').length
+      if (file !== facadePath) {
+        expect(lineCount, file).toBeGreaterThan(50)
+        expect(lineCount, file).toBeLessThanOrEqual(1_800)
+      }
+      const edges: string[] = []
+      for (const match of content.matchAll(/from ['"](\.[^'"]+)['"]/g)) {
+        const spec = match[1]!.endsWith('.js') ? `${match[1]!.slice(0, -3)}.ts` : match[1]!
+        const target = resolve(file, '..', spec)
+        if (allFiles.includes(target)) edges.push(target)
+      }
+      graph.set(file, [...new Set(edges)])
+      if (file !== facadePath) {
+        const siblingEdges = edges.filter(edge => edge !== join(subDir, 'shared.ts'))
+        expect(siblingEdges, `unexpected cross-sibling or back edge in ${file}`).toEqual([])
+      }
+    }
+
+    const visiting = new Set<string>()
+    const visited = new Set<string>()
+    const check = (node: string) => {
+      if (visiting.has(node)) throw new Error(`Circular dependency detected involving ${node}`)
+      if (visited.has(node)) return
+      visiting.add(node)
+      for (const next of graph.get(node) ?? []) check(next)
+      visiting.delete(node)
+      visited.add(node)
+    }
+    for (const file of allFiles) check(file)
+  })
+
+  it('preserves all public module exports from chat-service.ts', () => {
+    expect(typeof ChatService).toBe('function')
+    expect(typeof arkmeRichContentPayload).toBe('function')
+    expect(typeof arkmeReconcileCreationBackgroundPayload).toBe('function')
+    expect(typeof arkmeSnapshotBackgroundSoundState).toBe('function')
+    expect(typeof favoriteStickerPersistenceItem).toBe('function')
+    expect(typeof projectArkmeConversationMemberJoinEvents).toBe('function')
+  })
+
+  it('produces identical core fields through chatTimelineItems and projectChatTimelineItems', async () => {
+    const { chat, session } = createChatFixture()
+    const rawItem = {
+      relation: {
+        rel_uid: 'rel-unified-1',
+        record_uid: 'record-unified-1',
+        record_owner_user_id: 42,
+        sender_user_id: 7,
+        display_name_snapshot: '群成员',
+        seq: 21,
+        attach_at: 1_786_000_005_000,
+        audit_status: 2,
+      },
+      record: {
+        status: 1,
+        version: 3,
+        update_at: 1_786_000_006_000,
+        payload: {
+          record_uid: 'record-unified-1',
+          owner_user_id: 42,
+          version: 3,
+          update_at: 1_786_000_006_000,
+          title: '标题',
+          text_content: '@你 你好世界',
+          template_kind: 1,
+          display_kind: 0,
+          record_duration_millis: 1_234,
+          edit_duration_millis: 456,
+          capture_context: { source: 'desktop' },
+          mention_metadata: {
+            human_mentions: [{ user_id: 42, start_index: 0, length: 2, display_name_snapshot: '你' }],
+          },
+        },
+      },
+    }
+
+    const [realtime] = await chat.chatTimelineItems(
+      { items: [rawItem] }, session, 'chat-unified', 'group_chat',
+    )
+    const [projected] = await chat.projectChatTimelineItems(
+      [rawItem], { kind: 'group_chat', ownerRef: 'chat-unified' } as never, session,
+    )
+    expect(realtime).toBeDefined()
+    expect(projected).toBeDefined()
+
+    // Explicit mode-only fields differ by design; every core projection field must match 100%.
+    const {
+      timelineEventId,
+      timelineOrderTie,
+      recordOwnerUserId: realtimeOwnerId,
+      avatarRef: realtimeAvatarRef,
+      ...realtimeCore
+    } = realtime!
+    const {
+      avatarRef: projectedAvatarRef,
+      ...projectedCore
+    } = projected!
+
+    expect(timelineEventId).toBeTruthy()
+    expect(timelineOrderTie).toBe('rel-unified-1')
+    expect(realtimeOwnerId).toBe(42)
+    expect(realtimeAvatarRef).toBe('avatar:7:fallback')
+    expect(projectedAvatarRef).toBeUndefined()
+    expect(realtimeCore).toEqual(projectedCore)
+  })
+
+  it('honors AbortSignal and status filtering consistently in the unified timeline projector', async () => {
+    const { chat, session } = createChatFixture()
+    const hidden = { relation: { rel_uid: 'rel-h', record_uid: 'rec-h', sender_user_id: 7 }, record: { status: 0, payload: {} } }
+    const active = { relation: { rel_uid: 'rel-a', record_uid: 'rec-a', sender_user_id: 7 }, record: { status: 1, payload: { text_content: 'ok' } } }
+
+    expect((await chat.projectChatTimelineItems([hidden, active], { kind: 'private_chat', ownerRef: 'c' } as never, session)).map(i => i.itemUid)).toEqual(['rec-a'])
+    expect((await chat.chatTimelineItems({ items: [hidden, active] }, session, 'c', 'private_chat')).map(i => i.itemUid)).toEqual(['rec-h', 'rec-a'])
+
+    const controller = new AbortController()
+    controller.abort(new Error('cancelled'))
+    await expect(
+      chat.projectChatTimelineItems([active], { kind: 'private_chat', ownerRef: 'c' } as never, session, controller.signal),
+    ).rejects.toThrow('cancelled')
+  })
+
+  it('clears account-scoped recovery state on clearAccountState and dispose without leaking queue tails', async () => {
+    const readRecovery = { reset: vi.fn(), dispose: vi.fn() }
+    const { chat } = createChatFixture({ readRecovery })
+    const internal = chat as unknown as { favoriteStickerMutationTail: Promise<void> }
+    const priorTail = Promise.resolve()
+    internal.favoriteStickerMutationTail = priorTail
+
+    chat.clearAccountState(['test:42'])
+    expect(readRecovery.reset).toHaveBeenCalledWith(['test:42'])
+    expect(internal.favoriteStickerMutationTail).not.toBe(priorTail)
+
+    const secondTail = internal.favoriteStickerMutationTail
+    chat.dispose()
+    expect(readRecovery.dispose).toHaveBeenCalledTimes(1)
+    expect(internal.favoriteStickerMutationTail).not.toBe(secondTail)
+
+    const stateless = createChatFixture().chat
+    expect(() => stateless.clearAccountState(['test:42'])).not.toThrow()
+    expect(() => stateless.dispose()).not.toThrow()
+  })
+
+  it('remains compatible with prototype-only test mocks created via Object.create(ChatService.prototype)', async () => {
+    const mock = Object.create(ChatService.prototype) as ChatService
+    Object.assign(mock, {
+      runtime: { stateStore: { uniqueCode: async () => 'proto-key' } },
+    })
+    const ref = await mock.timelineMemberRef(42, 'chat-1', 7)
+    expect(ref).toMatch(/^arkme-chat-member-v1\./)
+  })
+})
