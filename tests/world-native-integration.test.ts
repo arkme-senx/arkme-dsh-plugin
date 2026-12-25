@@ -38,7 +38,7 @@ describe('native World integration', () => {
 
   it('routes My World through the canonical Provider and Host contract', async () => {
     const api = await source('src/client/api.ts')
-    const types = await source('src/types.ts')
+    const types = await source('src/contracts/host-operations.ts')
     const host = await source('src/host-api.ts')
     const world = await source('src/client/ArkmeWorldSurface.tsx')
 
@@ -61,7 +61,7 @@ describe('native World integration', () => {
   it('wires publishing only through supported Host operations and the existing upload SDK', async () => {
     const api = await source('src/client/api.ts')
     const entry = await source('src/index.ts')
-    const types = await source('src/types.ts')
+    const types = `${await source('src/contracts/host-operations.ts')}\n${await source('src/contracts/auth-account.ts')}`
     const host = await source('src/host-api.ts')
     const world = await source('src/client/ArkmeWorldSurface.tsx')
 

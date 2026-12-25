@@ -102,14 +102,14 @@ describe('Host operation contract', () => {
   })
 
   it('dispatches every public Provider operation instead of failing at runtime', () => {
-    const types = readFileSync(`${root}/src/types.ts`, 'utf8')
+    const types = readFileSync(`${root}/src/contracts/host-operations.ts`, 'utf8')
     const host = readFileSync(`${root}/src/host-api.ts`, 'utf8')
     const recorderRoutes = readFileSync(`${root}/src/local-recorder/routes.ts`, 'utf8')
     const recorderContract = readFileSync(`${root}/src/local-recorder/contract.ts`, 'utf8')
 
     expect(callsImportedDispatcher(host, './local-recorder/routes.js', 'callLocalRecorder')).toBe(true)
     expect(missingHostOperations(types, `${host}\n${recorderRoutes}`, {
-      './local-recorder/contract.js': recorderContract,
+      '../local-recorder/contract.js': recorderContract,
     })).toEqual([])
   })
 })
