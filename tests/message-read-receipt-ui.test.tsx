@@ -61,21 +61,113 @@ afterEach(() => {
 })
 
 describe('Arkme message read receipt UI', () => {
-  it.each([false, true])('does not query or display personal member receipts in a delegated view (optimistic=%s)', defaultUnread => {
-    receiptMock.entry = { status: 'ready', summary: summary({ readCount: 1, unreadCount: 0, status: 'read' }) }
-    act(() => { renderer = create(<ArkmeMessageReadReceipt source={{ ...source('group_chat'), accessKind: 'team_delegation' }} item={message()} defaultUnread={defaultUnread} />) })
-    expect(renderer.toJSON()).toBeNull()
-    expect(receiptMock.store.register).not.toHaveBeenCalled()
+  it('registers and renders member receipts for delegated group views with canonicalSourceKey', () => {
+    receiptMock.entry = {
+      status: 'ready',
+      summary: summary({ readCount: 2, unreadCount: 3, totalMemberCount: 5, status: 'partially_read' }),
+    }
+    const delegatedSource: ArkmeSourceItem = {
+      ...source('group_chat'),
+      sourceKey: 'team-scope-key',
+      canonicalChatSourceKey: 'canonical-group-key',
+      accessKind: 'team_delegation',
+    }
+    act(() => { renderer = create(<ArkmeMessageReadReceipt source={delegatedSource} item={message()} />) })
+    expect(receiptMock.store.register).toHaveBeenCalledWith(expect.objectContaining({
+      sourceRef: delegatedSource.sourceRef,
+      sourceKey: 'team-scope-key',
+      canonicalSourceKey: 'canonical-group-key',
+      accessKind: 'team_delegation',
+      conversationKind: 'group_chat',
+      itemUid: 'item-8',
+      sequence: 8,
+    }))
+    const button = renderer.root.findByProps({ 'aria-label': '已读 2 / 未读 3，查看成员已读详情' })
+    expect(button.type).toBe('button')
+    expect(renderer.root.findByProps({ 'data-arkme-read-receipt-indicator': 'partial-read' })).toBeDefined()
   })
 
-  it('releases personal receipt observation when the same group changes to a delegated view', () => {
-    const group=source('group_chat')
-    act(() => { renderer=create(<ArkmeMessageReadReceipt source={group} item={message()} />) })
-    const release=receiptMock.store.register.mock.results[0]!.value.dispose
-    act(() => { renderer!.update(<ArkmeMessageReadReceipt source={{...group,accessKind:'team_delegation'}} item={message()} defaultUnread />) })
+  it('hides indicator cleanly without placeholder or button when delegated group has zero personal members', () => {
+    receiptMock.entry = {
+      status: 'ready',
+      summary: summary({ readCount: 0, unreadCount: 0, totalMemberCount: 0, status: 'unread' }),
+    }
+    act(() => {
+      renderer = create(<ArkmeMessageReadReceipt
+        source={{ ...source('group_chat'), sourceKey: 'team-scope-key', canonicalChatSourceKey: 'canonical-group-key', accessKind: 'team_delegation' }}
+        item={message()}
+        defaultUnread
+      />)
+    })
+    expect(renderer.toJSON()).toMatchObject({ type: 'span', props: { 'data-arkme-read-receipt': 'empty' } })
+    expect(renderer.root.findAllByType('button')).toHaveLength(0)
+  })
+
+  it('re-attaches IntersectionObserver when DOM transitions between control and empty delegated anchor', () => {
+    const observed: Element[] = []
+    const disconnected = vi.fn()
+    let notify: ((entries: Array<{ target: Element; isIntersecting: boolean }>) => void) | undefined
+    class FakeObserver {
+      constructor(cb: (entries: Array<{ target: Element; isIntersecting: boolean }>) => void) { notify = cb }
+      observe(el: Element) { observed.push(el) }
+      disconnect() { disconnected() }
+    }
+    const previousObserver = globalThis.IntersectionObserver
+    globalThis.IntersectionObserver = FakeObserver as unknown as typeof IntersectionObserver
+    try {
+      const delegatedSource: ArkmeSourceItem = {
+        ...source('group_chat'),
+        sourceKey: 'team-scope-key',
+        canonicalChatSourceKey: 'canonical-group-key',
+        accessKind: 'team_delegation',
+      }
+      const createNodeMock = () => ({ nodeName: 'SPAN' })
+      receiptMock.entry = { status: 'loading' }
+      act(() => {
+        renderer = create(<ArkmeMessageReadReceipt source={delegatedSource} item={message()} />, { createNodeMock })
+      })
+      const setVisible = receiptMock.store.register.mock.results[0]!.value.setVisible as ReturnType<typeof vi.fn>
+      expect(observed).toHaveLength(1)
+      const controlNode = observed[0]!
+      notify?.([{ target: controlNode, isIntersecting: true }])
+      expect(setVisible).toHaveBeenLastCalledWith(true)
+
+      // Transition to zero-member empty anchor swaps the host span; observer must re-bind to the new node.
+      receiptMock.entry = { status: 'ready', summary: summary({ readCount: 0, unreadCount: 0, totalMemberCount: 0, status: 'unread' }) }
+      act(() => {
+        renderer!.update(<ArkmeMessageReadReceipt source={delegatedSource} item={message()} />)
+      })
+      expect(disconnected).toHaveBeenCalled()
+      expect(observed).toHaveLength(2)
+      const emptyNode = observed[1]!
+      expect(emptyNode).not.toBe(controlNode)
+      notify?.([{ target: emptyNode, isIntersecting: false }])
+      expect(setVisible).toHaveBeenLastCalledWith(false)
+      notify?.([{ target: emptyNode, isIntersecting: true }])
+      expect(setVisible).toHaveBeenLastCalledWith(true)
+    } finally {
+      globalThis.IntersectionObserver = previousObserver
+    }
+  })
+
+  it('re-registers with scoped target when the same group switches to a delegated view', () => {
+    const group = source('group_chat')
+    act(() => { renderer = create(<ArkmeMessageReadReceipt source={group} item={message()} />) })
+    const release = receiptMock.store.register.mock.results[0]!.value.dispose
+    act(() => {
+      renderer!.update(<ArkmeMessageReadReceipt
+        source={{ ...group, sourceKey: 'team-scope-key', canonicalChatSourceKey: group.sourceKey, accessKind: 'team_delegation' }}
+        item={message()}
+        defaultUnread
+      />)
+    })
     expect(release).toHaveBeenCalledOnce()
-    expect(renderer!.toJSON()).toBeNull()
-    expect(receiptMock.store.register).toHaveBeenCalledOnce()
+    expect(receiptMock.store.register).toHaveBeenCalledTimes(2)
+    expect(receiptMock.store.register).toHaveBeenLastCalledWith(expect.objectContaining({
+      sourceKey: 'team-scope-key',
+      canonicalSourceKey: group.sourceKey,
+      accessKind: 'team_delegation',
+    }))
   })
 
   it('flips the detail panel above a lower-edge trigger using its measured height', () => {
@@ -189,5 +281,32 @@ describe('Arkme message read receipt UI', () => {
     expect(line.children[0]?.type).toBe(ArkmeMessageReadReceipt)
     expect(line.children[1]?.props['data-test-message-bubble']).toBe('true')
     expect(line.findByProps({ 'data-arkme-read-receipt': 'ready' })).toBeDefined()
+  })
+
+  it('closes an open detail panel when a delegated group drops to zero members and does not auto-reopen when members return', () => {
+    const delegatedSource = { ...source('group_chat'), accessKind: 'team_delegation' as const }
+    receiptMock.entry = {
+      status: 'ready',
+      summary: summary({ readCount: 1, unreadCount: 1, totalMemberCount: 2, status: 'partially_read' }),
+    }
+    act(() => { renderer = create(<ArkmeMessageReadReceipt source={delegatedSource} item={message()} />) })
+    const button = renderer.root.findByType('button')
+    act(() => { button.props.onClick() })
+    expect(renderer.root.findAll(node => typeof node.props?.onClose === 'function')).toHaveLength(1)
+
+    receiptMock.entry = {
+      status: 'ready',
+      summary: summary({ readCount: 0, unreadCount: 0, totalMemberCount: 0, status: 'unread' }),
+    }
+    act(() => { renderer.update(<ArkmeMessageReadReceipt source={delegatedSource} item={message()} />) })
+    expect(renderer.root.findAllByProps({ 'data-arkme-read-receipt': 'empty' })).toHaveLength(1)
+    expect(renderer.root.findAll(node => typeof node.props?.onClose === 'function')).toHaveLength(0)
+
+    receiptMock.entry = {
+      status: 'ready',
+      summary: summary({ readCount: 1, unreadCount: 1, totalMemberCount: 2, status: 'partially_read' }),
+    }
+    act(() => { renderer.update(<ArkmeMessageReadReceipt source={delegatedSource} item={message()} />) })
+    expect(renderer.root.findAll(node => typeof node.props?.onClose === 'function')).toHaveLength(0)
   })
 })

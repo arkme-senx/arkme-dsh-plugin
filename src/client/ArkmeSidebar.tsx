@@ -8174,9 +8174,15 @@ export function ArkmeSurface({
             latestSequence: Math.max(cachedTimeline.latestSequence ?? 0, result.sequence),
           })
         }
+      }
+      if (result.localState !== 'failed'
+        && (targetSource.kind === 'private_chat' || targetSource.kind === 'group_chat')
+        && result.sequence !== undefined) {
         arkmeMessageReadReceipts.provision({
           sourceRef: targetSource.sourceRef,
           sourceKey: targetSource.sourceKey ?? targetSource.sourceRef,
+          ...(targetSource.canonicalChatSourceKey === undefined ? {} : { canonicalSourceKey: targetSource.canonicalChatSourceKey }),
+          ...(targetSource.accessKind === undefined ? {} : { accessKind: targetSource.accessKind }),
           conversationKind: targetSource.kind === 'private_chat' ? 'private_chat' : 'group_chat',
           itemUid: result.itemUid,
           sequence: result.sequence,
@@ -12191,7 +12197,7 @@ export function ArkmeSurface({
                           </ArkmeConversationMessageBubble>
                           const messageFileTasks = timelineFileTasksByItem.get(item.itemUid)?.filter(task => matchesFileSendTask(item, task)) ?? []
                           const statusOnlyPlaceholder = sendPlaceholder === 'admission' || sendPlaceholder === 'attachment-recovery'
-                          const chatSendAccessory = sourceIsChat && source.accessKind !== 'team_delegation'
+                          const chatSendAccessory = sourceIsChat
                             && presentationIsMe && !statusOnlyPlaceholder
                           const pendingTask = chatSendAccessory ? messageFileTasks.find(task => task.result?.localState !== 'synced'
                             && (task.state === 'queued' || task.state === 'uploading' || task.state === 'sending'
