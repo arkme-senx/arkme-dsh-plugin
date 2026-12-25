@@ -1,5 +1,9 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { isMusicWorkTeamPublished, type MusicWorkPublicSort } from '../../../music-work-contract.js'
+import {
+  isMusicWorkTeamPublished,
+  type MusicWorkDetailView,
+  type MusicWorkPublicSort,
+} from '../../../music-work-contract.js'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
 import { withArkmeConfirmationContext } from '../../shared/conversational-confirmation.js'
 import { taggedJSON, TEXT_OUTPUT } from '../../shared/output.js'
@@ -73,6 +77,7 @@ interface PreparedMusicWorkPublishChange {
   action: 'publish' | 'unpublish'
   workId: string
   workTitle: string
+  accountScope?: string
   title?: string
   description?: string
   coverUrl?: string
@@ -87,6 +92,69 @@ function cleanMusicPromptText(value: unknown, maxLength: number): string {
   return typeof value === 'string'
     ? value.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, maxLength)
     : ''
+}
+
+function resolvePositiveTeamId(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
+}
+
+/**
+ * Strictly validate explicit publisher_type / team_id arguments against jotmo-world's contract.
+ * Only when BOTH are omitted do we derive the default publisher identity from the authoritative detail.
+ */
+function resolveMusicWorkPublishIdentity(
+  args: { publisher_type?: 'person' | 'team'; team_id?: number },
+  detail?: Pick<MusicWorkDetailView, 'visibility' | 'publisher_type' | 'publisher_team_id' | 'publisher_team_name' | 'author'>,
+): { publisherType: 'person' | 'team'; teamId?: number; teamName?: string } {
+  const hasExplicitType = args.publisher_type !== undefined
+  const hasExplicitTeamId = args.team_id !== undefined
+  const explicitTeamId = resolvePositiveTeamId(args.team_id)
+  if (hasExplicitTeamId && explicitTeamId === undefined) {
+    throw new Error('team_id 必须是有效的正整数')
+  }
+  if (hasExplicitType && args.publisher_type !== 'person' && args.publisher_type !== 'team') {
+    throw new Error('publisher_type 仅支持 "person" 或 "team"')
+  }
+  if (!hasExplicitType && hasExplicitTeamId) {
+    throw new Error('指定 team_id 时必须同时显式传入 publisher_type="team"')
+  }
+  if (args.publisher_type === 'person' && hasExplicitTeamId) {
+    throw new Error('publisher_type="person" 时不能指定 team_id')
+  }
+  if (args.publisher_type === 'team' && explicitTeamId === undefined) {
+    throw new Error('publisher_type="team" 时必须指定有效的正整数 team_id')
+  }
+
+  const existingIsTeam = detail !== undefined && isMusicWorkTeamPublished(detail)
+  const existingTeamId = detail === undefined
+    ? undefined
+    : resolvePositiveTeamId(detail.publisher_team_id) ?? resolvePositiveTeamId(detail.author?.team_id)
+
+  if (args.publisher_type === 'team') {
+    const teamName = detail !== undefined && explicitTeamId === existingTeamId && detail.publisher_team_name
+      ? cleanMusicPromptText(detail.publisher_team_name, 60) || undefined
+      : undefined
+    return {
+      publisherType: 'team',
+      teamId: explicitTeamId!,
+      ...(teamName === undefined ? {} : { teamName }),
+    }
+  }
+  if (args.publisher_type === 'person') {
+    return { publisherType: 'person' }
+  }
+  if (detail?.visibility === 'public' && existingIsTeam) {
+    if (existingTeamId === undefined) {
+      throw new Error('已公开团队作品缺少有效的原团队 team_id，请显式指定 publisher_type 和 team_id')
+    }
+    const teamName = cleanMusicPromptText(detail.publisher_team_name ?? detail.author?.nick_name, 60) || undefined
+    return {
+      publisherType: 'team',
+      teamId: existingTeamId,
+      ...(teamName === undefined ? {} : { teamName }),
+    }
+  }
+  return { publisherType: 'person' }
 }
 
 const musicWorkPublishChangeToolModule = defineArkmeCoreToolModule({
@@ -121,6 +189,10 @@ const musicWorkPublishChangeToolModule = defineArkmeCoreToolModule({
         if (args.action === 'unpublish') {
           return taggedJSON('音乐作品下架结果', (await ports.unpublishMusicWork(workId, exec.signal)) ?? { ok: true, work_id: workId })
         }
+        const identity = resolveMusicWorkPublishIdentity({
+          ...(args.publisher_type === undefined ? {} : { publisher_type: args.publisher_type }),
+          ...(args.team_id === undefined ? {} : { team_id: args.team_id }),
+        })
         const result = await ports.publishMusicWork({
           work_id: workId,
           ...(args.title === undefined ? {} : { title: args.title }),
@@ -128,8 +200,8 @@ const musicWorkPublishChangeToolModule = defineArkmeCoreToolModule({
           ...(args.cover_url === undefined ? {} : { cover_url: args.cover_url }),
           ...(args.cover_style === undefined ? {} : { cover_style: args.cover_style }),
           ...(args.style_tags === undefined ? {} : { style_tags: args.style_tags }),
-          ...(args.publisher_type === undefined ? {} : { publisher_type: args.publisher_type }),
-          ...(args.team_id === undefined ? {} : { team_id: args.team_id }),
+          ...(args.publisher_type === undefined ? {} : { publisher_type: identity.publisherType }),
+          ...(identity.publisherType === 'team' && identity.teamId !== undefined ? { team_id: identity.teamId } : {}),
         }, exec.signal)
         return taggedJSON('音乐作品发布结果', result)
       },
@@ -149,49 +221,48 @@ const musicWorkPublishChangeToolModule = defineArkmeCoreToolModule({
         }
         const workId = args.work_id.trim()
         if (workId === '') throw new Error('work_id 不能为空')
+        if (args.action === 'publish') {
+          // Validate explicit publisher_type / team_id before reading detail so invalid calls fail fast.
+          resolveMusicWorkPublishIdentity({
+            ...(args.publisher_type === undefined ? {} : { publisher_type: args.publisher_type }),
+            ...(args.team_id === undefined ? {} : { team_id: args.team_id }),
+          })
+        }
+        let accountScope: string | undefined
+        if (typeof ports.providerState === 'function') {
+          const state = await ports.providerState()
+          if (state.userId !== undefined) accountScope = `${state.environment}:${String(state.userId)}`
+        }
         const detail = await ports.getMusicWorkDetail(workId, exec.signal)
         const workTitle = cleanMusicPromptText(detail.title, 80)
         if (args.action === 'unpublish') {
-          return { action: 'unpublish', workId, workTitle }
-        }
-        // Mirror jotmo-world publish semantics: omitting publisher_type preserves an already-public
-        // work's existing publisher identity (team or person) and defaults private works to person.
-        let publisherType: 'person' | 'team'
-        let teamId: number | undefined
-        let teamName: string | undefined
-        const existingIsTeam = isMusicWorkTeamPublished(detail)
-        const existingTeamId = (detail.publisher_team_id ?? 0) > 0
-          ? detail.publisher_team_id
-          : (detail.author?.team_id ?? 0) > 0
-            ? detail.author.team_id
-            : undefined
-        if (args.publisher_type === 'team') {
-          publisherType = 'team'
-          teamId = args.team_id ?? existingTeamId
-          if (teamId !== undefined && teamId === existingTeamId && detail.publisher_team_name) {
-            teamName = cleanMusicPromptText(detail.publisher_team_name, 60)
+          return {
+            action: 'unpublish',
+            workId,
+            workTitle,
+            ...(accountScope === undefined ? {} : { accountScope }),
           }
-        } else if (args.publisher_type === 'person') {
-          publisherType = 'person'
-        } else if (detail.visibility === 'public' && existingIsTeam) {
-          publisherType = 'team'
-          teamId = existingTeamId
-          teamName = cleanMusicPromptText(detail.publisher_team_name ?? detail.author?.nick_name, 60) || undefined
-        } else {
-          publisherType = 'person'
         }
+        const identity = resolveMusicWorkPublishIdentity(
+          {
+            ...(args.publisher_type === undefined ? {} : { publisher_type: args.publisher_type }),
+            ...(args.team_id === undefined ? {} : { team_id: args.team_id }),
+          },
+          detail,
+        )
         return {
           action: 'publish',
           workId,
           workTitle,
+          ...(accountScope === undefined ? {} : { accountScope }),
           ...(args.title === undefined ? {} : { title: args.title }),
           ...(args.description === undefined ? {} : { description: args.description }),
           ...(args.cover_url === undefined ? {} : { coverUrl: args.cover_url }),
           ...(args.cover_style === undefined ? {} : { coverStyle: args.cover_style }),
           ...(args.style_tags === undefined ? {} : { styleTags: [...args.style_tags] }),
-          publisherType,
-          ...(teamId === undefined ? {} : { teamId }),
-          ...(teamName === undefined ? {} : { teamName }),
+          publisherType: identity.publisherType,
+          ...(identity.teamId === undefined ? {} : { teamId: identity.teamId }),
+          ...(identity.teamName === undefined ? {} : { teamName: identity.teamName }),
         }
       },
       question: (_rawArgs, prepared) => {
@@ -215,9 +286,16 @@ const musicWorkPublishChangeToolModule = defineArkmeCoreToolModule({
         const summary = changes.length === 0 ? '' : `（变更字段：${changes.join('；')}）`
         return `是否确认${publisher}将音乐作品${workDisplay}提交审核并公开发布${summary}？`
       },
-      execute: async (_rawArgs, exec, prepared) => {
+      execute: async (_rawArgs, exec, prepared, confirmedAccountScope) => {
+        const expectedAccountScope = confirmedAccountScope ?? prepared.accountScope
+        if (expectedAccountScope === undefined && typeof ports.providerState === 'function') {
+          throw new Error('缺少当前 Arkme 账号作用域，无法安全变更音乐作品发布状态，请重新登录后再试')
+        }
         if (prepared.action === 'unpublish') {
-          return taggedJSON('音乐作品下架结果', (await ports.unpublishMusicWork(prepared.workId, exec.signal)) ?? { ok: true, work_id: prepared.workId })
+          return taggedJSON(
+            '音乐作品下架结果',
+            (await ports.unpublishMusicWork(prepared.workId, exec.signal, expectedAccountScope)) ?? { ok: true, work_id: prepared.workId },
+          )
         }
         const result = await ports.publishMusicWork({
           work_id: prepared.workId,
@@ -228,7 +306,7 @@ const musicWorkPublishChangeToolModule = defineArkmeCoreToolModule({
           ...(prepared.styleTags === undefined ? {} : { style_tags: prepared.styleTags }),
           ...(prepared.publisherType === undefined ? {} : { publisher_type: prepared.publisherType }),
           ...(prepared.publisherType === 'team' && prepared.teamId !== undefined ? { team_id: prepared.teamId } : {}),
-        }, exec.signal)
+        }, exec.signal, expectedAccountScope)
         return taggedJSON('音乐作品发布结果', result)
       },
     })

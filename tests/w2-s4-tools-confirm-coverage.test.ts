@@ -19,6 +19,7 @@ import {
   type ArkmeToolPorts,
 } from '../src/tools/index.js'
 import { ArkmeConversationalConfirmation } from '../src/tools/shared/conversational-confirmation.js'
+import { MusicWorkService } from '../src/services/music-work-service.js'
 import { registerArkmeMiniAppTools } from '../src/tools/miniapps/index.js'
 import { registerArkmeExtensionTools } from '../src/tools/extensions/index.js'
 import { appendAssistantQuestion, recordToolResults, sessionEvents } from './helpers/tool-session.js'
@@ -401,6 +402,7 @@ describe('W2-S4: unified confirmation lifecycle, account fence, and safe 6-domai
       expect(mockPorts.publishMusicWork).toHaveBeenCalledWith(
         expect.objectContaining({ work_id: 'mw-team-pub', description: '新版简介', publisher_type: 'team', team_id: 77 }),
         expect.any(AbortSignal),
+        'test:1001',
       )
 
       mockPorts.getMusicWorkDetail.mockResolvedValueOnce({
@@ -431,7 +433,74 @@ describe('W2-S4: unified confirmation lifecycle, account fence, and safe 6-domai
       expect(mockPorts.publishMusicWork).toHaveBeenCalledWith(
         expect.objectContaining({ work_id: 'mw-private', description: '个人首发布', publisher_type: 'person' }),
         expect.any(AbortSignal),
+        'test:1001',
       )
+
+      // 7b. R3-003: strict music work publish identity validation rejects invalid combinations in prepare with zero writes
+      mockPorts.publishMusicWork.mockClear()
+      const invalidCases: Array<{ label: string; detail: Record<string, unknown>; args: Record<string, unknown> }> = [
+        {
+          label: 'private-only-team-id',
+          detail: { work_id: 'mw-priv-teamid', title: '私有曲', visibility: 'private', status: 'active', duration_ms: 60_000, author: { author_type: 'person', user_id: 1001 } },
+          args: { action: 'publish', work_id: 'mw-priv-teamid', team_id: 42 },
+        },
+        {
+          label: 'public-team-only-other-team-id',
+          detail: { work_id: 'mw-pub-other', title: '团队曲', visibility: 'public', status: 'active', publisher_type: 'team', publisher_team_id: 77, publisher_team_name: '原团队', duration_ms: 60_000, author: { author_type: 'team', team_id: 77 } },
+          args: { action: 'publish', work_id: 'mw-pub-other', team_id: 99 },
+        },
+        {
+          label: 'explicit-team-missing-team-id',
+          detail: { work_id: 'mw-team-missing', title: '团队曲', visibility: 'public', status: 'active', publisher_type: 'team', publisher_team_id: 77, publisher_team_name: '原团队', duration_ms: 60_000, author: { author_type: 'team', team_id: 77 } },
+          args: { action: 'publish', work_id: 'mw-team-missing', publisher_type: 'team' },
+        },
+        {
+          label: 'explicit-person-with-team-id',
+          detail: { work_id: 'mw-person-teamid', title: '个人曲', visibility: 'private', status: 'active', duration_ms: 60_000, author: { author_type: 'person', user_id: 1001 } },
+          args: { action: 'publish', work_id: 'mw-person-teamid', publisher_type: 'person', team_id: 42 },
+        },
+        {
+          label: 'explicit-team-invalid-team-id',
+          detail: { work_id: 'mw-team-zero', title: '团队曲', visibility: 'private', status: 'active', duration_ms: 60_000, author: { author_type: 'person', user_id: 1001 } },
+          args: { action: 'publish', work_id: 'mw-team-zero', publisher_type: 'team', team_id: 0 },
+        },
+      ]
+      for (const item of invalidCases) {
+        mockPorts.getMusicWorkDetail.mockResolvedValueOnce(item.detail)
+        const invAgent = { id: SessionId(`music-inv-${item.label}`), session: { events: sessionEvents() } } as unknown as Agent
+        const invRes = await ctx.tools.execute({
+          callId: CallId(`music-inv-${item.label}`),
+          name: 'arkme_music_work_publish_change',
+          arguments: item.args,
+          agent: invAgent,
+          signal,
+        })
+        expect(invRes.isError, item.label).toBe(true)
+      }
+      expect(mockPorts.publishMusicWork).not.toHaveBeenCalled()
+
+      // 7c. R3-001: unpublish & publish wire confirmedAccountScope into music ports and block account switch
+      mockPorts.unpublishMusicWork.mockClear()
+      mockPorts.getMusicWorkDetail.mockResolvedValueOnce({
+        work_id: 'mw-team-unpub', title: '共享团队曲', visibility: 'public', status: 'active',
+        publisher_type: 'team', publisher_team_id: 77, publisher_team_name: '星火乐队',
+        duration_ms: 100_000, author: { author_type: 'team', team_id: 77, nick_name: '星火乐队' },
+        listener_count: 1, play_count: 1, comment_count: 0, derivatives_count: 0, created_at: 1, updated_at: 1,
+      })
+      const unpubEvents = sessionEvents()
+      const unpubAgent = { id: SessionId('music-unpub-scope'), session: { events: unpubEvents } } as unknown as Agent
+      const unpubPrep = await ctx.tools.execute({
+        callId: CallId('music-unpub-prep'), name: 'arkme_music_work_publish_change',
+        arguments: { action: 'unpublish', work_id: 'mw-team-unpub' }, agent: unpubAgent, signal,
+      })
+      appendAssistantQuestion(unpubEvents, unpubPrep)
+      unpubEvents.push({ seq: unpubEvents.length + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认下架' }] } })
+      const unpubOk = await ctx.tools.execute({
+        callId: CallId('music-unpub-conf'), name: 'arkme_music_work_publish_change',
+        arguments: { action: 'unpublish', work_id: 'mw-team-unpub' }, agent: unpubAgent, signal,
+      })
+      expect(unpubOk.isError).toBe(false)
+      expect(mockPorts.unpublishMusicWork).toHaveBeenCalledWith('mw-team-unpub', expect.any(AbortSignal), 'test:1001')
 
       // 8. R2-005: root topic create & mark-all arrangement reminders pass confirmed expectedAccountScope to services
       mockPorts.createTopic.mockClear()
@@ -574,5 +643,177 @@ describe('W2-S4: unified confirmation lifecycle, account fence, and safe 6-domai
     releaseScope()
     await expect(secondCommit).rejects.toThrow(/会话已失效/)
     expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('blocks music work publish and unpublish in MusicWorkService when session switches between confirm and write (R3-001)', async () => {
+    const ownerSession = { userId: 1001, accessToken: 'tok-owner', refreshToken: 'ref-owner', updatedAt: 1 }
+    const teamAdminSession = { userId: 2002, accessToken: 'tok-admin', refreshToken: 'ref-admin', updatedAt: 1 }
+    let activeSession = ownerSession
+    const authenticatedWorldPost = vi.fn(async () => ({
+      published: true,
+      audit_status: 'approved',
+      work: { work_id: 'mw-team-1', title: '团队歌', visibility: 'private', status: 'active', duration_ms: 1000, author: {}, listener_count: 0, play_count: 0, comment_count: 0, derivatives_count: 0, created_at: 1, updated_at: 1 },
+    }))
+    const service = new MusicWorkService({
+      config: { environment: 'test' },
+      requireSession: vi.fn(async () => activeSession),
+      authenticatedWorldPost,
+    } as never)
+
+    // Switch from owner A (1001) to fellow team admin B (2002) between confirm returning A and service capturing session
+    activeSession = teamAdminSession
+    await expect(service.unpublish('mw-team-1', undefined, 'test:1001'))
+      .rejects.toMatchObject({ code: 'music-work-account-changed', httpStatus: 409 })
+    await expect(service.publish({ work_id: 'mw-team-1', publisher_type: 'team', team_id: 77 }, undefined, 'test:1001'))
+      .rejects.toMatchObject({ code: 'music-work-account-changed', httpStatus: 409 })
+    await expect(service.unpublish('mw-team-1', undefined, '   '))
+      .rejects.toMatchObject({ code: 'music-work-account-changed', httpStatus: 409 })
+    expect(authenticatedWorldPost).not.toHaveBeenCalled()
+
+    // Same account succeeds and forwards the exact captured session object (never undefined)
+    activeSession = ownerSession
+    await service.unpublish('mw-team-1', undefined, 'test:1001')
+    await service.publish({ work_id: 'mw-team-1', publisher_type: 'team', team_id: 77 }, undefined, 'test:1001')
+    expect(authenticatedWorldPost).toHaveBeenNthCalledWith(
+      1, '/api/v1/music-works/unpublish', { work_id: 'mw-team-1' }, ownerSession, undefined,
+    )
+    expect(authenticatedWorldPost).toHaveBeenNthCalledWith(
+      2, '/api/v1/music-works/publish', { work_id: 'mw-team-1', publisher_type: 'team', team_id: 77 }, ownerSession, undefined,
+    )
+  })
+
+  it('invokes confirmPending execute synchronously with zero microtask gap after final event check (R3-005)', async () => {
+    // 1. Without currentAccountScope: no await between snapshotEvents() and execute()
+    const noScopeConv = new ArkmeConversationalConfirmation()
+    const noScopeEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '发布' }] } },
+    ]
+    let scheduleCancelOnRead = false
+    let cancelMicrotaskRan = false
+    const noScopeAgent = {
+      id: SessionId('sync-confirm-no-scope'),
+      session: {
+        snapshotEvents: () => {
+          if (scheduleCancelOnRead) {
+            scheduleCancelOnRead = false
+            queueMicrotask(() => {
+              cancelMicrotaskRan = true
+              noScopeEvents.push({
+                seq: 99,
+                type: 'agent/inbox/spliced',
+                data: { target: 'next-step', start: 0, outcome: 'spliced', inserted: [{ id: 'late-cancel', source: { kind: 'user' }, content: [{ type: 'text', text: '取消' }] }] },
+              })
+            })
+          }
+          return [...noScopeEvents]
+        },
+      },
+    } as unknown as Agent
+    const prep1 = await noScopeConv.preparePending({
+      agent: noScopeAgent, callId: CallId('sync-p1'), rootCallId: CallId('sync-p1'),
+      operationKey: 'op_sync', arguments: { id: 1 }, question: '确认发布？',
+    })
+    noScopeEvents.push(
+      { seq: 1, type: 'tool/result', surfaceOp: 'append', data: { message: { role: 'tool', toolCallId: CallId('sync-p1'), source: { kind: 'tool', callId: CallId('sync-p1') }, content: [{ type: 'text', text: JSON.stringify(prep1) }], isError: false } } },
+      { seq: 2, type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: prep1.question }] } } },
+      { seq: 3, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } },
+    )
+    scheduleCancelOnRead = true
+    let ranBeforeMicrotaskNoScope = false
+    await noScopeConv.confirmPending({
+      agent: noScopeAgent, callId: CallId('sync-c1'), rootCallId: CallId('sync-c1'),
+      operationKey: 'op_sync',
+      execute: async () => {
+        ranBeforeMicrotaskNoScope = !cancelMicrotaskRan
+        return 'ok'
+      },
+    })
+    expect(ranBeforeMicrotaskNoScope).toBe(true)
+
+    // 2. With currentAccountScope:
+    //    (a) cancel queued during readAccountScope() aborts with zero write;
+    //    (b) cancel queued via microtask during final snapshotEvents() cannot slip in before execute().
+    let releaseScope!: () => void
+    let scopeGate: Promise<void> | undefined
+    let onScopeResolved: (() => void) | undefined
+    const scopedConv = new ArkmeConversationalConfirmation({
+      currentAccountScope: async () => {
+        if (scopeGate !== undefined) await scopeGate
+        onScopeResolved?.()
+        return 'test:1001'
+      },
+    })
+    const scopedEventsA: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '发布' }] } },
+    ]
+    const scopedAgentA = { id: SessionId('sync-confirm-scoped-cancel'), session: { snapshotEvents: () => [...scopedEventsA] } } as unknown as Agent
+    const prepA = await scopedConv.preparePending({
+      agent: scopedAgentA, callId: CallId('sync-pa'), rootCallId: CallId('sync-pa'),
+      operationKey: 'op_sync', arguments: { id: 2 }, question: '确认发布？',
+    })
+    scopedEventsA.push(
+      { seq: 1, type: 'tool/result', surfaceOp: 'append', data: { message: { role: 'tool', toolCallId: CallId('sync-pa'), source: { kind: 'tool', callId: CallId('sync-pa') }, content: [{ type: 'text', text: JSON.stringify(prepA) }], isError: false } } },
+      { seq: 2, type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: prepA.question }] } } },
+      { seq: 3, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } },
+    )
+    scopeGate = new Promise<void>(resolve => { releaseScope = resolve })
+    const executeA = vi.fn(async () => 'should-not-run')
+    const commitA = scopedConv.confirmPending({
+      agent: scopedAgentA, callId: CallId('sync-ca'), rootCallId: CallId('sync-ca'),
+      operationKey: 'op_sync', execute: executeA,
+    })
+    scopedEventsA.push({
+      seq: 4, type: 'agent/inbox/spliced',
+      data: { target: 'next-step', start: 0, outcome: 'spliced', inserted: [{ id: 'cancel-a', source: { kind: 'user' }, content: [{ type: 'text', text: '取消' }] }] },
+    })
+    releaseScope()
+    await expect(commitA).rejects.toMatchObject({ code: 'confirmation-rejected' })
+    expect(executeA).not.toHaveBeenCalled()
+
+    scopeGate = undefined
+    const scopedEventsB: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '发布' }] } },
+    ]
+    let armCancelOnNextReadB = false
+    let cancelMicrotaskRanB = false
+    const scopedAgentB = {
+      id: SessionId('sync-confirm-scoped-final'),
+      session: {
+        snapshotEvents: () => {
+          if (armCancelOnNextReadB) {
+            armCancelOnNextReadB = false
+            queueMicrotask(() => {
+              cancelMicrotaskRanB = true
+              scopedEventsB.push({
+                seq: 99, type: 'agent/inbox/spliced',
+                data: { target: 'next-step', start: 0, outcome: 'spliced', inserted: [{ id: 'late-cancel-b', source: { kind: 'user' }, content: [{ type: 'text', text: '取消' }] }] },
+              })
+            })
+          }
+          return [...scopedEventsB]
+        },
+      },
+    } as unknown as Agent
+    const prepB = await scopedConv.preparePending({
+      agent: scopedAgentB, callId: CallId('sync-pb'), rootCallId: CallId('sync-pb'),
+      operationKey: 'op_sync', arguments: { id: 3 }, question: '确认发布？',
+    })
+    scopedEventsB.push(
+      { seq: 1, type: 'tool/result', surfaceOp: 'append', data: { message: { role: 'tool', toolCallId: CallId('sync-pb'), source: { kind: 'tool', callId: CallId('sync-pb') }, content: [{ type: 'text', text: JSON.stringify(prepB) }], isError: false } } },
+      { seq: 2, type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: prepB.question }] } } },
+      { seq: 3, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } },
+    )
+    onScopeResolved = () => { armCancelOnNextReadB = true }
+    let ranBeforeMicrotaskScoped = false
+    await scopedConv.confirmPending({
+      agent: scopedAgentB, callId: CallId('sync-cb'), rootCallId: CallId('sync-cb'),
+      operationKey: 'op_sync',
+      execute: async () => {
+        ranBeforeMicrotaskScoped = !cancelMicrotaskRanB
+        return 'ok'
+      },
+    })
+    onScopeResolved = undefined
+    expect(ranBeforeMicrotaskScoped).toBe(true)
   })
 })

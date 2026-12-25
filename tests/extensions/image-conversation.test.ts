@@ -343,4 +343,103 @@ describe('extension image conversational confirmation', () => {
       .resolves.toBe('preview-applied')
     expect(previewApply).toHaveBeenCalledTimes(1)
   })
+
+  it('handles now/换吧/questions via real observeSessionEvent and enforces preview batch count binding (R3-002/R3-004)', async () => {
+    const iconApply = vi.fn(async () => 'icon-ok')
+    const iconConv = new ArkmeImageMutationConversation({
+      allowedActions: ['替换', '设置', '更新'],
+      question: () => '是否确认替换头像？',
+      preflight: async () => ({ fingerprint: 'fp-icon', prepared: {}, itemCount: 1 }),
+      apply: iconApply,
+    })
+
+    const runLive = async <P, R>(
+      conv: ArkmeImageMutationConversation<unknown, P, R>,
+      id: string,
+    ) => {
+      const events: Array<Record<string, unknown>> = [
+        { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '操作图片' }] } },
+      ]
+      const session = { id, get events() { return events } }
+      const agent = { id, session }
+      const emit = (ev: Record<string, unknown>) => {
+        events.push(ev)
+        conv.observeSessionEvent(session as never, ev as never)
+      }
+      const nextSeq = () => Number(events.at(-1)?.seq ?? -1) + 1
+      const prepCall = CallId(`${id}-prep`)
+      const prepared = await conv.prepare(agent as never, {}, undefined, { callId: prepCall, rootCallId: prepCall })
+      emit({ seq: nextSeq(), type: 'tool/result', surfaceOp: 'append', data: { turn: 0, step: 1, message: { role: 'tool', toolCallId: prepCall, source: { kind: 'tool', callId: prepCall }, content: [{ type: 'text', text: JSON.stringify(prepared) }], isError: false } } })
+      emit({ seq: nextSeq(), type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: prepared.question }] } } })
+      emit({ seq: nextSeq(), type: 'turn/end', data: { turn: 0, reason: 'completed' } })
+      return { agent, prepared, emit, nextSeq }
+    }
+
+    // 1. "Replace the icon now" succeeds through live listener
+    const replaceNow = await runLive(iconConv, 'r3-icon-now')
+    replaceNow.emit({ seq: replaceNow.nextSeq(), type: 'user/message', data: { id: 'u-rep-now', source: { kind: 'user' }, content: [{ type: 'text', text: 'Replace the icon now' }] } })
+    await expect(iconConv.confirm(replaceNow.agent as never, undefined, { callId: CallId('r3-icon-now-c'), rootCallId: CallId('r3-icon-now-c') }))
+      .resolves.toBe('icon-ok')
+
+    // 2. Questions containing `别` and `cancellation` preserve pending; then "换吧" succeeds
+    const askIcon = await runLive(iconConv, 'r3-icon-ask')
+    askIcon.emit({ seq: askIcon.nextSeq(), type: 'user/message', data: { id: 'u-diff', source: { kind: 'user' }, content: [{ type: 'text', text: '两个版本有什么区别？' }] } })
+    askIcon.emit({ seq: askIcon.nextSeq(), type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: `说明。${askIcon.prepared.question}` }] } } })
+    askIcon.emit({ seq: askIcon.nextSeq(), type: 'turn/end', data: { turn: 1, reason: 'completed' } })
+    askIcon.emit({ seq: askIcon.nextSeq(), type: 'user/message', data: { id: 'u-cancel-q', source: { kind: 'user' }, content: [{ type: 'text', text: '什么是 cancellation？' }] } })
+    askIcon.emit({ seq: askIcon.nextSeq(), type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: `说明。${askIcon.prepared.question}` }] } } })
+    askIcon.emit({ seq: askIcon.nextSeq(), type: 'turn/end', data: { turn: 2, reason: 'completed' } })
+    askIcon.emit({ seq: askIcon.nextSeq(), type: 'user/message', data: { id: 'u-huan', source: { kind: 'user' }, content: [{ type: 'text', text: '换吧' }] } })
+    await expect(iconConv.confirm(askIcon.agent as never, undefined, { callId: CallId('r3-icon-huan-c'), rootCallId: CallId('r3-icon-huan-c') }))
+      .resolves.toBe('icon-ok')
+    expect(iconApply).toHaveBeenCalledTimes(2)
+
+    // 3. Explicit "No, cancel" rejects and destroys pending
+    const rejIcon = await runLive(iconConv, 'r3-icon-rej')
+    rejIcon.emit({ seq: rejIcon.nextSeq(), type: 'user/message', data: { id: 'u-no-cancel', source: { kind: 'user' }, content: [{ type: 'text', text: 'No, cancel' }] } })
+    await expect(iconConv.confirm(rejIcon.agent as never, undefined, { callId: CallId('r3-icon-rej-c'), rootCallId: CallId('r3-icon-rej-c') }))
+      .rejects.toMatchObject({ code: 'confirmation-rejected' })
+    expect(iconApply).toHaveBeenCalledTimes(2)
+
+    // 4. Preview: "Add the preview image now" succeeds for 1 image
+    const singlePreviewApply = vi.fn(async () => 'prev-1')
+    const singlePreviewConv = new ArkmeImageMutationConversation({
+      allowedActions: ['添加', '追加', '上传'],
+      question: () => '是否确认追加 1 张预览图？',
+      preflight: async () => ({ fingerprint: 'fp-prev-1', prepared: ['img1'], itemCount: 1 }),
+      apply: singlePreviewApply,
+    })
+    const prevNow = await runLive(singlePreviewConv, 'r3-prev-now')
+    prevNow.emit({ seq: prevNow.nextSeq(), type: 'user/message', data: { id: 'u-prev-now', source: { kind: 'user' }, content: [{ type: 'text', text: 'Add the preview image now' }] } })
+    await expect(singlePreviewConv.confirm(prevNow.agent as never, undefined, { callId: CallId('r3-prev-now-c'), rootCallId: CallId('r3-prev-now-c') }))
+      .resolves.toBe('prev-1')
+    expect(singlePreviewApply).toHaveBeenCalledTimes(1)
+
+    // 5. R3-004: 3 preview images reject partial/mismatched counts and approve exact 3 or 全部添加
+    const batchPreviewApply = vi.fn(async (_draft: unknown, images: string[]) => images.length)
+    const batchPreviewConv = new ArkmeImageMutationConversation({
+      allowedActions: ['添加', '追加', '上传'],
+      question: () => '是否确认追加 3 张预览图？',
+      preflight: async () => ({ fingerprint: 'fp-prev-3', prepared: ['img1', 'img2', 'img3'], itemCount: 3 }),
+      apply: batchPreviewApply,
+    })
+    const prev3 = await runLive(batchPreviewConv, 'r3-prev-3')
+    for (const partial of ['把这两张都添加进去', '前两张', 'Add both images']) {
+      prev3.emit({ seq: prev3.nextSeq(), type: 'user/message', data: { id: `u-${partial}`, source: { kind: 'user' }, content: [{ type: 'text', text: partial }] } })
+      await expect(batchPreviewConv.confirm(prev3.agent as never, undefined, { callId: CallId(`c-${partial}`), rootCallId: CallId(`c-${partial}`) }))
+        .rejects.toThrow('需要用户在准备操作后的新消息中明确确认')
+      expect(batchPreviewApply).not.toHaveBeenCalled()
+      prev3.emit({ seq: prev3.nextSeq(), type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: prev3.prepared.question }] } } })
+    }
+    prev3.emit({ seq: prev3.nextSeq(), type: 'user/message', data: { id: 'u-prev-all-3', source: { kind: 'user' }, content: [{ type: 'text', text: '把这三张都添加进去' }] } })
+    await expect(batchPreviewConv.confirm(prev3.agent as never, undefined, { callId: CallId('r3-prev-3-ok'), rootCallId: CallId('r3-prev-3-ok') }))
+      .resolves.toBe(3)
+    expect(batchPreviewApply).toHaveBeenCalledTimes(1)
+
+    const prevAll = await runLive(batchPreviewConv, 'r3-prev-all')
+    prevAll.emit({ seq: prevAll.nextSeq(), type: 'user/message', data: { id: 'u-all-add', source: { kind: 'user' }, content: [{ type: 'text', text: '全部添加' }] } })
+    await expect(batchPreviewConv.confirm(prevAll.agent as never, undefined, { callId: CallId('r3-prev-all-ok'), rootCallId: CallId('r3-prev-all-ok') }))
+      .resolves.toBe(3)
+    expect(batchPreviewApply).toHaveBeenCalledTimes(2)
+  })
 })

@@ -500,7 +500,7 @@ describe('extension publish conversation confirmation', () => {
       { seq: baseSeq + 1, type: 'tool/result', surfaceOp: 'append', data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: CallId('followup-conf-1'), source: { kind: 'tool', callId: CallId('followup-conf-1') }, content: [{ type: 'text', text: '需要确认' }], isError: true } } },
       { seq: baseSeq + 2, type: 'turn/end', data: { turn: 1, reason: 'completed' } },
       { seq: baseSeq + 3, type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: `仅自己可见。${prepared.question}` }] } } },
-      { seq: baseSeq + 4, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这两个都可以发出去' }] } },
+      { seq: baseSeq + 4, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这个可以直接发出去' }] } },
     )
     const ok = await conversation.confirm(agent as never, undefined, { callId: CallId('followup-conf-2'), rootCallId: CallId('followup-conf-2') })
     expect(ok.status).toBe('published')
@@ -556,5 +556,90 @@ describe('extension publish conversation confirmation', () => {
     await expect(conversation.confirm(condAgent as never, undefined, { callId: CallId('cond-conf'), rootCallId: CallId('cond-conf') }))
       .rejects.toThrow('需要用户在准备发布后的新消息中明确确认')
     expect(publish).toHaveBeenCalledTimes(2)
+  })
+
+  it('classifies whole sentences cleanly across now/difference/cancellation replies and enforces batch count binding (R3-002/R3-004)', async () => {
+    const publish = vi.fn(async (input: ArkmeMyExtensionPublishInput) => ({
+      extension_id: `ext-${input.ownedRef}`, version: input.version, status: 'published' as const,
+    }))
+    const conversation = new ArkmeExtensionPublishConversation({
+      preflight: async input => preparedV2(input, `fp:${input.ownedRef}`),
+      publish,
+      now: () => 1_000,
+    })
+
+    const runLiveSession = async (id: string, drafts: ReturnType<typeof draft>[]) => {
+      const events: Array<Record<string, unknown>> = [
+        { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '发布扩展' }] } },
+      ]
+      const session = { id, get events() { return events } }
+      const agent = { id, session }
+      const emit = (ev: Record<string, unknown>) => {
+        events.push(ev)
+        conversation.observeSessionEvent(session as never, ev as never)
+      }
+      const nextSeq = () => Number(events.at(-1)?.seq ?? -1) + 1
+      const prepCall = CallId(`${id}-prep`)
+      const prepared = await conversation.prepare(agent as never, drafts, undefined, { callId: prepCall, rootCallId: prepCall })
+      emit({ seq: nextSeq(), type: 'tool/result', surfaceOp: 'append', data: { turn: 0, step: 1, message: { role: 'tool', toolCallId: prepCall, source: { kind: 'tool', callId: prepCall }, content: [{ type: 'text', text: JSON.stringify(prepared) }], isError: false } } })
+      emit({ seq: nextSeq(), type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: prepared.question }] } } })
+      emit({ seq: nextSeq(), type: 'turn/end', data: { turn: 0, reason: 'completed' } })
+      return { agent, events, prepared, emit, nextSeq }
+    }
+
+    // 1. "Please publish it now" approves without tripping on `no` inside `now`
+    const nowCtx = await runLiveSession('r3-now', [draft('owned-now', '即时发布')])
+    nowCtx.emit({ seq: nowCtx.nextSeq(), type: 'user/message', data: { id: 'u-now', source: { kind: 'user' }, content: [{ type: 'text', text: 'Please publish it now' }] } })
+    const nowRes = await conversation.confirm(nowCtx.agent as never, undefined, { callId: CallId('r3-now-c'), rootCallId: CallId('r3-now-c') })
+    expect(nowRes.published).toBe(1)
+
+    // 2. Clarifying questions containing `别` (`区别`) and `cancel` (`cancellation`) preserve pending
+    const askCtx = await runLiveSession('r3-ask', [draft('owned-ask-1', '版本一'), draft('owned-ask-2', '版本二')])
+    askCtx.emit({ seq: askCtx.nextSeq(), type: 'user/message', data: { id: 'u-diff', source: { kind: 'user' }, content: [{ type: 'text', text: '两个版本有什么区别？' }] } })
+    askCtx.emit({ seq: askCtx.nextSeq(), type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: `说明一。${askCtx.prepared.question}` }] } } })
+    askCtx.emit({ seq: askCtx.nextSeq(), type: 'turn/end', data: { turn: 1, reason: 'completed' } })
+    askCtx.emit({ seq: askCtx.nextSeq(), type: 'user/message', data: { id: 'u-cancel-word', source: { kind: 'user' }, content: [{ type: 'text', text: '什么是 cancellation？' }] } })
+    askCtx.emit({ seq: askCtx.nextSeq(), type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: `说明二。${askCtx.prepared.question}` }] } } })
+    askCtx.emit({ seq: askCtx.nextSeq(), type: 'turn/end', data: { turn: 2, reason: 'completed' } })
+    askCtx.emit({ seq: askCtx.nextSeq(), type: 'user/message', data: { id: 'u-ok-2', source: { kind: 'user' }, content: [{ type: 'text', text: '这两个都可以发出去' }] } })
+    const askRes = await conversation.confirm(askCtx.agent as never, undefined, { callId: CallId('r3-ask-c'), rootCallId: CallId('r3-ask-c') })
+    expect(askRes.published).toBe(2)
+
+    // 3. Explicit "No, cancel" rejects and destroys pending
+    const rejCtx = await runLiveSession('r3-rej', [draft('owned-rej-en', '拒绝测试')])
+    rejCtx.emit({ seq: rejCtx.nextSeq(), type: 'user/message', data: { id: 'u-no-cancel', source: { kind: 'user' }, content: [{ type: 'text', text: 'No, cancel' }] } })
+    await expect(conversation.confirm(rejCtx.agent as never, undefined, { callId: CallId('r3-rej-c'), rootCallId: CallId('r3-rej-c') }))
+      .rejects.toMatchObject({ code: 'confirmation-rejected' })
+
+    // 4. R3-004: 3 extensions reject partial/mismatched counts and approve exact 3 or 全部发布
+    const countBefore = publish.mock.calls.length
+    const threeCtx = await runLiveSession('r3-three', [draft('t1', '一'), draft('t2', '二'), draft('t3', '三')])
+    for (const partialReply of ['这两个都可以发出去', 'Publish both', 'Publish these two', '只发第1个']) {
+      threeCtx.emit({ seq: threeCtx.nextSeq(), type: 'user/message', data: { id: `u-${partialReply}`, source: { kind: 'user' }, content: [{ type: 'text', text: partialReply }] } })
+      await expect(conversation.confirm(threeCtx.agent as never, undefined, { callId: CallId(`c-${partialReply}`), rootCallId: CallId(`c-${partialReply}`) }))
+        .rejects.toThrow('需要用户在准备发布后的新消息中明确确认')
+      expect(publish).toHaveBeenCalledTimes(countBefore)
+      threeCtx.emit({ seq: threeCtx.nextSeq(), type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: threeCtx.prepared.question }] } } })
+    }
+    threeCtx.emit({ seq: threeCtx.nextSeq(), type: 'user/message', data: { id: 'u-all-3', source: { kind: 'user' }, content: [{ type: 'text', text: '这三个都可以发出去' }] } })
+    const threeRes = await conversation.confirm(threeCtx.agent as never, undefined, { callId: CallId('r3-three-ok'), rootCallId: CallId('r3-three-ok') })
+    expect(threeRes.published).toBe(3)
+
+    const allCtx = await runLiveSession('r3-all', [draft('a1', '甲'), draft('a2', '乙'), draft('a3', '丙')])
+    allCtx.emit({ seq: allCtx.nextSeq(), type: 'user/message', data: { id: 'u-pub-all', source: { kind: 'user' }, content: [{ type: 'text', text: '全部发布' }] } })
+    const allRes = await conversation.confirm(allCtx.agent as never, undefined, { callId: CallId('r3-all-ok'), rootCallId: CallId('r3-all-ok') })
+    expect(allRes.published).toBe(3)
+    expect(publish).toHaveBeenCalledTimes(countBefore + 6)
+
+    // 5. 1 extension rejects "这两个都可以发出去" and accepts "发吧" / "不要紧，发吧"
+    const oneCtx = await runLiveSession('r3-one-mismatch', [draft('o1', '单个')])
+    oneCtx.emit({ seq: oneCtx.nextSeq(), type: 'user/message', data: { id: 'u-two-for-one', source: { kind: 'user' }, content: [{ type: 'text', text: '这两个都可以发出去' }] } })
+    await expect(conversation.confirm(oneCtx.agent as never, undefined, { callId: CallId('r3-one-bad'), rootCallId: CallId('r3-one-bad') }))
+      .rejects.toThrow('需要用户在准备发布后的新消息中明确确认')
+    expect(publish).toHaveBeenCalledTimes(countBefore + 6)
+    oneCtx.emit({ seq: oneCtx.nextSeq(), type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: oneCtx.prepared.question }] } } })
+    oneCtx.emit({ seq: oneCtx.nextSeq(), type: 'user/message', data: { id: 'u-send-it', source: { kind: 'user' }, content: [{ type: 'text', text: '不要紧，发吧' }] } })
+    const oneRes = await conversation.confirm(oneCtx.agent as never, undefined, { callId: CallId('r3-one-ok'), rootCallId: CallId('r3-one-ok') })
+    expect(oneRes.published).toBe(1)
   })
 })

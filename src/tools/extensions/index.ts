@@ -159,6 +159,7 @@ export function registerArkmeExtensionTools(
           .update(`arkme-extension-icon-confirmation\0${draft.extensionId}\0${sourceIdentity}\0${digest}`)
           .digest('hex'),
         prepared: image,
+        itemCount: 1,
       }
     },
     async apply(draft, image, signal) {
@@ -231,6 +232,7 @@ export function registerArkmeExtensionTools(
           .update(`${previewImageFingerprint(draft.extensionId, images)}\0${sourceIdentity}`)
           .digest('hex'),
         prepared: images,
+        itemCount: images.length,
       }
     },
     async apply(draft, images, signal) {

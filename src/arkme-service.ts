@@ -2970,15 +2970,17 @@ recordingAnalysisV1: true,
   async publishMusicWork(
     input: import('./music-work-contract.js').MusicWorkPublishInput,
     signal?: AbortSignal,
+    expectedAccountScope?: string,
   ): Promise<import('./music-work-contract.js').MusicWorkPublishResult> {
-    return await new MusicWorkService(this.runtime).publish(input, signal)
+    return await new MusicWorkService(this.runtime).publish(input, signal, expectedAccountScope)
   }
 
   async unpublishMusicWork(
     workId: string,
     signal?: AbortSignal,
+    expectedAccountScope?: string,
   ): Promise<import('./music-work-contract.js').MusicWorkDetailView | undefined> {
-    return await new MusicWorkService(this.runtime).unpublish(workId, signal)
+    return await new MusicWorkService(this.runtime).unpublish(workId, signal, expectedAccountScope)
   }
 
   async arkoModelCatalog(signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {

@@ -14,10 +14,10 @@ import {
 const DEFAULT_CONFIRMATION_TTL_MILLIS = 10 * 60_000
 const MAX_PENDING_CONFIRMATIONS = 1024
 const IMAGE_MUTATION_OPERATION_KEY = 'arkme_image_mutation'
-const ICON_NATURAL_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请|那就|就)[，,、\s]*)?(?:(?:确认|同意|批准|允许|直接|继续)?(?:替换|更换|更新|设置)(?:一下)?(?:头像|图标|它)?|(?:就)?(?:拿|用)(?:这张|它)(?:当|做|作为|来当|来替换|替换)?(?:头像|图标)|就用(?:这张|它))(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
-const ICON_NATURAL_EN_RE = /^(?:(?:yes|yep|yeah|ok|okay|sure|please|alright|all\s+right)[,\s]+)?(?:(?:go\s+ahead(?:\s+and)?|please|confirm(?:ed)?\s+to)\s+)?(?:(?:replace|update|set)(?:\s+(?:the\s+)?(?:icon|avatar|it))?|use\s+(?:this|that|it)(?:\s+image)?\s+as\s+(?:the\s+)?(?:icon|avatar))(?:[,\s]+(?:please|now|thanks|thank\s+you))*$/iu
-const PREVIEW_NATURAL_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请|那就|就)[，,、\s]*)?(?:(?:确认|同意|批准|允许|直接|继续|全部|都)?(?:添加|追加|加上|加进去|上传)(?:这[几一二两三四五六七八九十\d]*张|这些|它们|预览图|截图)?|(?:把)?(?:这[几一二两三四五六七八九十\d]*张|这些|它们)(?:都|全部)?(?:添加|追加|加上|加进去|上传)(?:进去|为预览图)?)(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
-const PREVIEW_NATURAL_EN_RE = /^(?:(?:yes|yep|yeah|ok|okay|sure|please|alright|all\s+right)[,\s]+)?(?:(?:go\s+ahead(?:\s+and)?|please|confirm(?:ed)?\s+to)\s+)?(?:add|append|upload)(?:\s+(?:it|them|these|those|all(?:\s+of\s+them)?|(?:the|these|those)?\s*(?:preview\s+)?(?:image|images|screenshot|screenshots|pics?)))(?:[,\s]+(?:please|now|thanks|thank\s+you))*$/iu
+const ICON_NATURAL_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|不要紧|是(?:的)?|对(?:的)?|请|那就|就)[，,、\s]*)?(?:(?:确认|同意|批准|允许|直接|继续)?(?:替换|更换|更新|设置|换)(?:一下)?(?:头像|图标|它)?|(?:就)?(?:拿|用)(?:这张|它)(?:当|做|作为|来当|来替换|替换)?(?:头像|图标)?|就用(?:这张|它))(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
+const ICON_NATURAL_EN_RE = /^(?:(?:yes|yep|yeah|ok|okay|sure|please|alright|all\s+right|no\s+problem)[,\s]+)?(?:(?:go\s+ahead(?:\s+and)?|please|confirm(?:ed)?\s+to)\s+)?(?:(?:replace|update|set)(?:\s+(?:the\s+)?(?:icon|avatar|it))?|use\s+(?:this|that|it)(?:\s+image)?\s+as\s+(?:the\s+)?(?:icon|avatar))(?:[,\s]+(?:please|now|thanks|thank\s+you))*$/iu
+const PREVIEW_NATURAL_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|不要紧|是(?:的)?|对(?:的)?|请|那就|就)[，,、\s]*)?(?:(?:确认|同意|批准|允许|直接|继续|全部|都)?(?:添加|追加|加上|加进去|上传)(?:这(?:[几些]|[一二两三四五六七八九十\d]+)?张|那(?:[几些]|[一二两三四五六七八九十\d]+)?张|这俩|它们|预览图|截图)?|(?:把)?(?:这(?:[几些]|[一二两三四五六七八九十\d]+)?张|那(?:[几些]|[一二两三四五六七八九十\d]+)?张|这俩|它们)(?:都|全部)?(?:添加|追加|加上|加进去|上传)(?:进去|为预览图)?)(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
+const PREVIEW_NATURAL_EN_RE = /^(?:(?:yes|yep|yeah|ok|okay|sure|please|alright|all\s+right|no\s+problem)[,\s]+)?(?:(?:go\s+ahead(?:\s+and)?|please|confirm(?:ed)?\s+to)\s+)?(?:add|append|upload)(?:\s+(?:it|them|these|those|both|all(?:\s+of\s+them)?|(?:the|these|those|all)\s+(?:(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+)?(?:preview\s+)?(?:image|images|screenshot|screenshots|pics?)))(?:[,\s]+(?:please|now|thanks|thank\s+you))*$/iu
 
 function imageNaturalApprovalPatterns(allowedActions: readonly string[]): readonly RegExp[] {
   const patterns: RegExp[] = []
@@ -31,6 +31,7 @@ function imageNaturalApprovalPatterns(allowedActions: readonly string[]): readon
 interface PreparedImageMeta<Draft> {
   draft: Draft
   fingerprint: string
+  itemCount: number
 }
 
 export interface ImageMutationConfirmation {
@@ -43,7 +44,7 @@ export interface ArkmeImageMutationConversationOptions<Draft, Prepared, Result> 
   operationKey?: string
   allowedActions?: readonly string[]
   question(draft: Draft): string
-  preflight(agent: Agent, draft: Draft, signal?: AbortSignal): Promise<{ fingerprint: string; prepared: Prepared }>
+  preflight(agent: Agent, draft: Draft, signal?: AbortSignal): Promise<{ fingerprint: string; prepared: Prepared; itemCount?: number }>
   apply(draft: Draft, prepared: Prepared, signal?: AbortSignal): Promise<Result>
   now?: () => number
   confirmationTtlMillis?: number
@@ -107,8 +108,11 @@ implements ConversationalConfirmationLifecycleTarget {
       arguments: { kind: 'pending-image-draft' },
       forcePrepare: true,
       allowedActions: this.allowedActions,
-      verifyUserReply: messages => verifyExtensionNaturalConfirmationReply(
-        messages, this.allowedActions, imageNaturalApprovalPatterns(this.allowedActions),
+      verifyUserReply: (messages, preparedMeta) => verifyExtensionNaturalConfirmationReply(
+        messages,
+        this.allowedActions,
+        imageNaturalApprovalPatterns(this.allowedActions),
+        preparedMeta?.itemCount ?? 1,
       ),
       busyMessage: '图片操作正在处理，请勿重复提交',
       existingPendingMessage: '当前已有等待确认的图片操作，请先在对话中处理该操作',
@@ -121,7 +125,9 @@ implements ConversationalConfirmationLifecycleTarget {
       prepare: async () => {
         const checked = await this.options.preflight(agent, draft, signal)
         if (checked.fingerprint.trim() === '') throw new Error('图片操作预检没有生成有效内容指纹')
-        return { draft, fingerprint: checked.fingerprint }
+        const rawCount = checked.itemCount ?? (Array.isArray(checked.prepared) ? checked.prepared.length : 1)
+        const itemCount = Math.max(1, Math.trunc(rawCount))
+        return { draft, fingerprint: checked.fingerprint, itemCount }
       },
       question: meta => this.options.question(meta?.draft ?? draft),
     })

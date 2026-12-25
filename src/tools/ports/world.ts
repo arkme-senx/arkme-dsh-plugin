@@ -47,9 +47,11 @@ export interface ArkmeWorldToolPort {
   publishMusicWork(
     input: import('../../music-work-contract.js').MusicWorkPublishInput,
     signal?: AbortSignal,
+    expectedAccountScope?: string,
   ): Promise<import('../../music-work-contract.js').MusicWorkPublishResult>
   unpublishMusicWork(
     workId: string,
     signal?: AbortSignal,
+    expectedAccountScope?: string,
   ): Promise<import('../../music-work-contract.js').MusicWorkDetailView | undefined>
 }
