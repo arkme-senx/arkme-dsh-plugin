@@ -378,6 +378,253 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
   throw new Error(`Unhandled confirmation question for tool "${name}"`)
 }
 
+function parseJsonRequestArg(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'string') return {}
+  try {
+    const parsed = JSON.parse(value) as unknown
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * Declares exact, branch-specific Chinese action verbs allowed for "确认<verb>" replies.
+ * Opposing branches (enable vs disable, delete vs restore, archive vs unarchive, pin vs unpin,
+ * share vs unshare, ban vs unban) never share verbs; unlisted tools accept only unconditional approvals.
+ */
+function coreConfirmationAllowedActions(name: string, args: Record<string, unknown>): readonly string[] {
+  switch (name) {
+    case 'arkme_arko_change_lifecycle':
+      return args.action === 'restore' ? ['恢复'] : ['删除']
+    case 'arkme_account_model_disable':
+      return args.disabled === true ? ['停用', '关闭'] : ['启用', '开启']
+    case 'arkme_social_write':
+      switch (args.operation) {
+        case 'join': return ['加入']
+        case 'chat': return ['打开']
+        case 'listing': return args.enabled === true ? ['展示', '公开', '开启'] : ['下架', '关闭', '取消公开']
+        case 'group': return args.enabled === true ? ['公开', '开启'] : ['关闭', '取消公开']
+        case 'showcase': return args.enabled === true ? ['展示', '开启'] : ['移除', '取消展示', '关闭']
+        case 'resolve': return args.enabled === true ? ['同意', '批准'] : ['拒绝']
+        default: return []
+      }
+    case 'arkme_bot_conversation_pin':
+      return args.pinned === true ? ['置顶'] : ['取消置顶']
+    case 'arkme_archive_set':
+      return args.self_archived === true ? ['归档'] : ['取消归档']
+    case 'arkme_team_external_chat_share':
+      return args.operation === 'unshare' ? ['取消共享'] : ['共享']
+    case 'arkme_direct_message_refusal_set':
+      return args.refused === true ? ['拒收'] : ['解除拒收', '取消拒收']
+    case 'arkme_topic_home_visibility':
+      return args.show_in_home === true ? ['展示'] : ['隐藏']
+    case 'arkme_team_notification_policy_set':
+      return args.muted === true ? ['开启'] : ['关闭']
+    case 'arkme_group_join_restriction_set':
+      return args.restricted === true ? ['禁止', '限制'] : ['解除']
+    case 'arkme_world_sound_write': {
+      const req = parseJsonRequestArg(args.request_json)
+      return req.action === 'management' ? ['取消发布'] : ['提交', '发布']
+    }
+    case 'arkme_world_suggestions_change': {
+      const req = parseJsonRequestArg(args.request_json)
+      if (req.action === 'create') return ['生成', '分析']
+      if (req.action === 'cancel') return ['停止']
+      return []
+    }
+    case 'arkme_team_world_write': {
+      const req = parseJsonRequestArg(args.request_json)
+      if (req.action === 'feedback-read') return ['已读']
+      if (req.action === 'image-upload') return ['上传']
+      switch (req.change) {
+        case 'publish': return ['发布']
+        case 'edit': return ['编辑']
+        case 'unpublish': return ['撤回公开', '撤回']
+        case 'delete': return ['删除']
+        case 'restore': return ['恢复']
+        default: return []
+      }
+    }
+    case 'arkme_reactions_write':
+    case 'arkme_world_reactions_write': {
+      const req = parseJsonRequestArg(args.request_json)
+      if (req.action === 'history-policy-set') return req.locked === true ? ['锁定'] : ['解锁']
+      if (req.action === 'notifications-read') return ['已查看']
+      if (req.action === 'library-set') return ['保存']
+      return req.active === true ? ['添加'] : ['取消表态']
+    }
+    case 'arkme_chat_message_action':
+      return args.action === 'delete' ? ['删除'] : ['撤回']
+    case 'arkme_team_message_recall':
+    case 'arkme_message_withdraw':
+      return ['撤回']
+    case 'arkme_team_message_delete':
+      return ['删除']
+    case 'arkme_team_message_send':
+    case 'arkme_files_send':
+    case 'arkme_direct_text_send':
+    case 'arkme_selected_text_forward':
+      return ['发送']
+    case 'arkme_thought_reply':
+    case 'arkme_world_reply':
+      return ['发送', '回复']
+    case 'arkme_team_message_forward':
+      return ['转发']
+    case 'arkme_file_stage':
+    case 'arkme_file_prepare':
+      return ['暂存']
+    case 'arkme_file_task':
+      return cleanArgument(args.action, 30) === 'open-local' ? ['打开'] : []
+    case 'arkme_recording_import_folder':
+      return ['上传', '导入']
+    case 'arkme_recording_import':
+      return args.action === 'retry' ? ['重试'] : ['上传', '导入']
+    case 'arkme_records_import_manifest':
+      return ['导入']
+    case 'arkme_records_export':
+      return ['导出']
+    case 'arkme_disable_automatic_ai':
+    case 'arkme_background_sound_disable':
+      return ['关闭', '停用']
+    case 'arkme_login_device_change':
+      return args.kind === 'logout' ? ['退出', '登出'] : []
+    case 'arkme_team_entry_preference_change':
+      switch (args.action) {
+        case 'pin': return ['置顶']
+        case 'unpin': return ['取消置顶']
+        case 'dismiss': return ['移除']
+        case 'restore': return ['恢复']
+        default: return []
+      }
+    case 'arkme_team_groups_change': {
+      const command = args.command as Record<string, unknown> | undefined
+      switch (command?.action) {
+        case 'join': return ['申请加入', '加入']
+        case 'leave': return ['退出']
+        case 'remove': return ['移除']
+        case 'approve': return ['批准', '同意']
+        case 'reject':
+        case 'decline_invite': return ['拒绝']
+        case 'invite': return ['邀请']
+        case 'accept_invite': return ['同意', '加入']
+        default: return []
+      }
+    }
+    case 'arkme_team_member_set_role':
+      return args.role === 'admin' ? ['设为管理员'] : ['取消管理员']
+    case 'arkme_group_owner_transfer':
+      return ['转让']
+    case 'arkme_recording_favorites_change':
+      if (args.action === 'revoke') return ['撤销']
+      if (args.action === 'remove') return ['取消收藏']
+      if (args.action === 'read') return ['已读']
+      return ['收藏']
+    case 'arkme_recall_policy_change': {
+      const command = parseJsonRequestArg(args.command_json)
+      if (command.action === 'accept') return ['同意']
+      if (command.action === 'reject') return ['拒绝']
+      if (command.action === 'propose') return ['提议']
+      return ['修改', '设置']
+    }
+    case 'arkme_team_send_task':
+      return cleanArgument(args.action, 30) === 'cancel' ? ['停止'] : ['继续']
+    case 'arkme_official_notifications_read':
+      return ['已读']
+    case 'arkme_message_sync_retry':
+      return ['重试', '检查']
+    case 'arkme_device_lock':
+      return ['锁定']
+    case 'arkme_device_unlock_request':
+      return ['解锁']
+    case 'arkme_team_join':
+      return ['加入']
+    case 'arkme_team_outbound_open':
+    case 'arkme_contact_private_chat_open':
+    case 'arkme_world_private_chat_open':
+      return ['打开']
+    case 'arkme_team_message_edit':
+      return ['修改', '编辑', '保存']
+    case 'arkme_team_message_copy_link':
+    case 'arkme_voiceprint_invite':
+      return ['生成']
+    case 'arkme_world_voiceprint_invite':
+      return ['邀请', '发送']
+    case 'arkme_voiceprint_revoke':
+      return ['撤销']
+    case 'arkme_voiceprint_restore_playback':
+      return ['恢复']
+    case 'arkme_bot_openclaw_connect':
+      return ['连接']
+    case 'arkme_team_message_report':
+    case 'arkme_message_report':
+      return ['举报']
+    case 'arkme_recording_speaker_evidence_build':
+      return ['计算']
+    case 'arkme_day_review_generate':
+      return args.action === 'reconcile' ? ['核对'] : args.action === 'resume' ? ['继续'] : ['生成']
+    case 'arkme_conversation_words_generate':
+    case 'arkme_voiceprint_recognized_person_invite':
+    case 'arkme_ai_video':
+    case 'arkme_text_ai_video':
+      return ['生成']
+    case 'arkme_team_profile_update':
+    case 'arkme_transcript_view_change':
+      return ['保存', '更新']
+    case 'arkme_group_create':
+    case 'arkme_bot_create':
+      return ['创建']
+    case 'arkme_group_bot_add':
+    case 'arkme_group_member_add':
+    case 'arkme_team_members_add':
+    case 'arkme_contact_add':
+      return ['添加']
+    case 'arkme_group_bot_remove':
+    case 'arkme_group_member_remove':
+      return ['移除']
+    case 'arkme_world_publish_text':
+      return ['发布']
+    case 'arkme_beans_buy_ai_points':
+      return ['购买', '兑换']
+    case 'arkme_user_ban':
+      return ['封禁']
+    case 'arkme_user_unban':
+      return ['解封']
+    case 'arkme_call_start':
+      return ['呼叫', '拨打']
+    case 'arkme_group_rename':
+    case 'arkme_group_self_nickname_set':
+    case 'arkme_team_mark_change':
+      return ['修改', '保存']
+    case 'arkme_recording_analysis':
+      if (args.action === 'select') return ['保存']
+      if (args.action === 'continue') return ['继续']
+      return ['生成']
+    case 'arkme_recording_speaker_correct':
+      return args.action === 'undo' ? ['撤销'] : ['保存']
+    case 'arkme_recording_strategy_preference':
+      return ['设置', '保存']
+    case 'arkme_recording_strategy_start':
+      return ['处理', '开始']
+    case 'arkme_realtime_dictation':
+      return ['听写', '开始']
+    case 'arkme_id_set':
+      return ['设置']
+    case 'arkme_account_model_preference':
+      return ['切换', '设置', '保存']
+    case 'arkme_extension_review_create':
+      return cleanArgument(args.parent_review_ref, 128) === '' ? ['发表', '发布', '提交'] : ['回复', '提交']
+    case 'arkme_copy_link_extend':
+      return ['延展', '发布', '发送']
+    case 'arkme_recall_snapshot':
+      return ['读取']
+    default:
+      return []
+  }
+}
+
 function withCoreConversationalConfirmation(
   definition: ToolDefinition,
   conversation: ArkmeConversationalConfirmation,
@@ -418,15 +665,17 @@ function withCoreConversationalConfirmation(
       if (exec.agent === undefined) throw new Error('该 Arkme 操作必须在一个真实 DSH Agent 会话中执行')
       const hooks = arkmeConfirmationContextHooks(definition)
       const request = hooks?.confirmationRequest?.(args)
+      const argsRecord = typeof args === 'object' && args !== null ? args as Record<string, unknown> : {}
       const result = await conversation.prepareOrExecute<unknown, unknown>({
         agent: exec.agent as Agent,
         callId: exec.callId, rootCallId: exec.rootCallId,
         operationKey: definition.name,
         arguments: request === undefined ? args : request.arguments,
         ...(request === undefined ? {} : { forcePrepare: request.forcePrepare }),
+        allowedActions: coreConfirmationAllowedActions(definition.name, argsRecord),
         question: hooks?.question === undefined ? coreConfirmationQuestion(
           definition.name,
-          typeof args === 'object' && args !== null ? args as Record<string, unknown> : {},
+          argsRecord,
         ) : prepared => hooks.question!(args, prepared),
         ...(hooks === undefined ? {} : { prepare: async () => await hooks.prepare(args, exec) }),
         ...(hooks?.verifyPresentedPrompt === undefined ? {} : { verifyPresentedPrompt: (assistantTexts, preparedContext) => hooks.verifyPresentedPrompt!(assistantTexts, preparedContext) }),

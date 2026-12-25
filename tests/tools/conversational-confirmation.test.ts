@@ -219,6 +219,7 @@ describe('Arkme conversational confirmation', () => {
       agent: current,
       operationKey: 'arkme_extension_apply',
       arguments: { extension_id: 'ext-1' },
+      allowedActions: ['安装', '应用'],
       question: '安装？',
       execute,
     })
@@ -231,6 +232,7 @@ describe('Arkme conversational confirmation', () => {
       agent: current,
       operationKey: 'arkme_extension_apply',
       arguments: { extension_id: 'ext-1', version: undefined },
+      allowedActions: ['安装', '应用'],
       question: '安装？',
       execute,
     })).resolves.toBe('done')
@@ -333,18 +335,20 @@ describe('Arkme conversational confirmation', () => {
     expect(execute).toHaveBeenCalledOnce()
   })
 
-  it('rejects mismatched or explanatory-text action approvals and allows only structured operation actions (R4-001)', async () => {
+  it('rejects mismatched or explanatory-text action approvals and allows only explicitly declared branch actions (R4-001/R5-001)', async () => {
     const cases: Array<{
       operationKey: string
       args: Record<string, unknown>
+      allowedActions: readonly string[]
       question: string
       blockedReply: string
       matchingReply: string
     }> = [
       // Explanatory prose ("删除后 30 天内可恢复", "不会删除 Bot 本体", "不支持退款") must NEVER authorize another action.
       {
-        operationKey: 'arkme_arko_message_lifecycle',
+        operationKey: 'arkme_arko_change_lifecycle',
         args: { action: 'delete', message_uid: 'm-1' },
+        allowedActions: ['删除'],
         question: '是否确认删除这条 Arko 消息？（删除后 30 天内可恢复）',
         blockedReply: '确认恢复',
         matchingReply: '确认删除',
@@ -352,6 +356,7 @@ describe('Arkme conversational confirmation', () => {
       {
         operationKey: 'arkme_group_bot_remove',
         args: { group_id: 'g-1', bot_id: 'b-1' },
+        allowedActions: ['移除'],
         question: '是否确认从群聊中移除该 Bot？（不会删除 Bot 本体）',
         blockedReply: '确认删除',
         matchingReply: '确认移除',
@@ -359,6 +364,7 @@ describe('Arkme conversational confirmation', () => {
       {
         operationKey: 'arkme_beans_buy',
         args: { sku: 'pack-1' },
+        allowedActions: ['购买', '兑换'],
         question: '是否确认购买即豆套餐？（虚拟商品不支持退款）',
         blockedReply: '确认退款',
         matchingReply: '确认购买',
@@ -366,6 +372,7 @@ describe('Arkme conversational confirmation', () => {
       {
         operationKey: 'arkme_direct_text_send',
         args: { recipient: '张三', text: '确认删除' },
+        allowedActions: ['发送'],
         question: '是否确认向张三发送私信“确认删除”？',
         blockedReply: '确认删除',
         matchingReply: '确认发送',
@@ -373,9 +380,26 @@ describe('Arkme conversational confirmation', () => {
       {
         operationKey: 'arkme_world_publish_text',
         args: { text: 'hello' },
+        allowedActions: ['发布'],
         question: '是否确认将以下内容公开发布到即我世界：“hello”？',
         blockedReply: '确认发送',
         matchingReply: '确认发布',
+      },
+      {
+        operationKey: 'arkme_team_message_recall',
+        args: { conversation_ref: 'c-1', message_ref: 'm-1' },
+        allowedActions: ['撤回'],
+        question: '是否确认撤回你在这个团队会话中发布的这条消息？',
+        blockedReply: '确认通话',
+        matchingReply: '确认撤回',
+      },
+      {
+        operationKey: 'arkme_archive_set',
+        args: { source_ref: 's-1', self_archived: false },
+        allowedActions: ['取消归档'],
+        question: '是否确认取消此主题的单独归档？',
+        blockedReply: '确认归档',
+        matchingReply: '确认取消归档',
       },
     ]
     for (const item of cases) {
@@ -385,7 +409,14 @@ describe('Arkme conversational confirmation', () => {
       const current = agent(events)
       const execute = vi.fn(async () => 'done')
       const conversation = conversationFixture()
-      const input = { agent: current, operationKey: item.operationKey, arguments: item.args, question: item.question, execute }
+      const input = {
+        agent: current,
+        operationKey: item.operationKey,
+        arguments: item.args,
+        allowedActions: item.allowedActions,
+        question: item.question,
+        execute,
+      }
       await conversation.prepareOrExecute(input)
       appendPrompt(events, item.question)
       events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: item.blockedReply }] } })
@@ -393,12 +424,36 @@ describe('Arkme conversational confirmation', () => {
       expect(blocked, `${item.operationKey} / ${item.blockedReply}`).toMatchObject({ status: 'confirmation_required' })
       expect(execute).not.toHaveBeenCalled()
 
-      // Matching structured operation action executes exactly once.
+      // Matching explicitly declared operation action executes exactly once.
       appendPrompt(events, item.question)
       events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: item.matchingReply }] } })
       await expect(conversation.prepareOrExecute(input)).resolves.toBe('done')
       expect(execute).toHaveBeenCalledOnce()
     }
+
+    // Operations that do not declare allowedActions accept ONLY unconditional approvals.
+    const undeclaredEvents = sessionEvents([
+      { type: 'user/message', data: { source: { kind: 'user' }, content: [] } },
+    ])
+    const undeclaredAgent = agent(undeclaredEvents)
+    const undeclaredExecute = vi.fn(async () => 'ok')
+    const undeclaredConv = conversationFixture()
+    const undeclaredInput = {
+      agent: undeclaredAgent,
+      operationKey: 'arkme_custom_recall_like_op',
+      arguments: { id: '1' },
+      question: '是否确认执行自定义操作？',
+      execute: undeclaredExecute,
+    }
+    await undeclaredConv.prepareOrExecute(undeclaredInput)
+    appendPrompt(undeclaredEvents, undeclaredInput.question)
+    undeclaredEvents.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认通话' }] } })
+    await expect(undeclaredConv.prepareOrExecute(undeclaredInput)).resolves.toMatchObject({ status: 'confirmation_required' })
+    expect(undeclaredExecute).not.toHaveBeenCalled()
+    appendPrompt(undeclaredEvents, undeclaredInput.question)
+    undeclaredEvents.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } })
+    await expect(undeclaredConv.prepareOrExecute(undeclaredInput)).resolves.toBe('ok')
+    expect(undeclaredExecute).toHaveBeenCalledOnce()
   })
 
   it.each([
@@ -451,6 +506,7 @@ describe('Arkme conversational confirmation', () => {
       agent: agent2,
       operationKey: 'arkme_direct_text_send',
       arguments: { recipient: '甲', text: 'hi' },
+      allowedActions: ['发送'],
       question: '是否确认向甲发送私信“hi”？',
       execute: execute2,
     }
@@ -471,6 +527,7 @@ describe('Arkme conversational confirmation', () => {
       agent: agent3,
       operationKey: 'arkme_direct_text_send',
       arguments: { recipient: '甲', text: 'hi' },
+      allowedActions: ['发送'],
       question: '是否确认向甲发送私信“hi”？',
       execute: execute3,
     }
@@ -512,6 +569,7 @@ describe('Arkme conversational confirmation', () => {
       agent: agent2,
       operationKey: 'arkme_direct_text_send',
       arguments: { recipient: '甲', text: 'hi' },
+      allowedActions: ['发送'],
       question: '是否确认向甲发送私信“hi”？',
       execute: execute2,
     }

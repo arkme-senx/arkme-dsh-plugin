@@ -96,7 +96,7 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
           '-a', this.account,
           '-s', this.service,
           '-w',
-        ], { encoding: 'utf8', maxBuffer: 1024 * 1024 })
+        ], { encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 5000 })
         const legacy = validSession(JSON.parse(stdout.trim()))
         if (legacy !== undefined) {
           // Migrate valid legacy credentials into the dedicated JXA ACL domain before removing the legacy item.

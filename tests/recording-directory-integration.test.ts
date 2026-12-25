@@ -125,6 +125,7 @@ describe('directory import through the existing recording coordinator', () => {
       agent: { id: 'real-folder-confirmation', session: { events } } as never,
       callId: CallId('prepare'), rootCallId: CallId('prepare'),
       operationKey: 'arkme_recording_import_folder', arguments: f.input,
+      allowedActions: ['上传', '导入'],
       prepare: async () => await prepareRecordingDirectory(f.service, f.source, f.input),
       question: '确认上传？', execute,
     }

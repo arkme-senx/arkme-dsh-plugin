@@ -1605,3 +1605,84 @@ it('keeps read-only actions on arkme_ai_video and arkme_text_ai_video unblocked 
   expect(aiVideoStatus).toHaveBeenCalledOnce()
   await mounted.dispose()
 })
+
+it('enforces exact branch-specific allowedActions across opposing branches and avoids substring collisions (R5-001)', async () => {
+  const ctx = await setup()
+  const recallTeamMessage = vi.fn(async () => ({ recalled: true }))
+  const accountModels = vi.fn(async () => ({
+    accountScope: 'test:42', revision: 3, enabled: true,
+    models: [{ uid: 'm-1' }], connectors: [], scenes: [],
+    preferences: { default_route: '', scenes: {}, points_fallback: false },
+  }))
+  const disableAccountModel = vi.fn(async () => ({
+    accountScope: 'test:42', revision: 4, enabled: true,
+    models: [{ uid: 'm-1', disabled: false }], connectors: [], scenes: [],
+    preferences: { default_route: '', scenes: {}, points_fallback: false },
+  }))
+  const publicSocialWrite = vi.fn(async () => ({ operation: 'group', enabled: true }))
+  const setArchiveState = vi.fn(async () => ({ selfArchived: false, revision: 2 }))
+  const mounted = await mountArkmeTools(ctx, 'business', {
+    ...ports,
+    recallTeamMessage,
+    accountModels,
+    disableAccountModel,
+    publicSocialWrite,
+    setArchiveState,
+  } as unknown as ArkmeToolPorts)
+
+  const cases = [
+    {
+      name: 'arkme_team_message_recall',
+      args: { conversation_ref: 'conv-1', message_ref: 'msg-1' },
+      blockedReply: '确认通话',
+      matchingReply: '确认撤回',
+      spy: recallTeamMessage,
+    },
+    {
+      name: 'arkme_account_model_disable',
+      args: { uid: 'm-1', disabled: false },
+      blockedReply: '确认停用',
+      matchingReply: '确认启用',
+      spy: disableAccountModel,
+    },
+    {
+      name: 'arkme_social_write',
+      args: { operation: 'group', account_scope: 'test:42', reference: 'grp-1', enabled: true },
+      blockedReply: '确认关闭',
+      matchingReply: '确认公开',
+      spy: publicSocialWrite,
+    },
+    {
+      name: 'arkme_archive_set',
+      args: { source_ref: 'topic-1', self_archived: false, expected_revision: 1 },
+      blockedReply: '确认归档',
+      matchingReply: '确认取消归档',
+      spy: setArchiveState,
+    },
+  ] as const
+
+  for (const [index, item] of cases.entries()) {
+    const events = sessionEvents()
+    const agent = { id: SessionId(`r5-001-${index}`), session: { events } } as unknown as Agent
+    const run = (id: string) => ctx.tools.execute({
+      callId: CallId(id),
+      name: item.name,
+      arguments: item.args as Record<string, unknown>,
+      agent,
+      signal: new AbortController().signal,
+    })
+    expect(JSON.stringify(await run(`prep-${index}`))).toContain('confirmation_required')
+    expect(item.spy).not.toHaveBeenCalled()
+
+    // Mismatched / opposing-branch / substring-colliding action verb must NOT execute.
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: item.blockedReply }] } })
+    expect(JSON.stringify(await run(`blocked-${index}`)), `${item.name} / ${item.blockedReply}`).toContain('confirmation_required')
+    expect(item.spy).not.toHaveBeenCalled()
+
+    // Exact declared verb for the active branch executes once.
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: item.matchingReply }] } })
+    expect((await run(`ok-${index}`)).isError, `${item.name} / ${item.matchingReply}`).toBe(false)
+    expect(item.spy).toHaveBeenCalledOnce()
+  }
+  await mounted.dispose()
+})

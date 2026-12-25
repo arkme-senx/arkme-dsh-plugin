@@ -314,6 +314,7 @@ export function registerArkmeExtensionTools(
       const result = await actionConversation.prepareOrExecute({
         agent: requireAgent(exec) as Agent, callId: exec.callId, rootCallId: exec.rootCallId,
         operationKey: 'arkme_extension_publish_resume', arguments: { publish_session_id: id },
+        allowedActions: ['恢复'],
         prepare: async () => {
           const status = await manager.publishStatus(id, exec.signal)
           if (status.can_resume !== true) throw new Error(status.error_message || '该发布会话当前不可恢复，请刷新状态')
@@ -340,6 +341,7 @@ export function registerArkmeExtensionTools(
         agent, callId: exec.callId, rootCallId: exec.rootCallId,
         operationKey: 'arkme_extension_delete',
         arguments: args,
+        allowedActions: ['删除'],
         question: `是否确认删除扩展 ${extensionId}？删除后它会从市集、当前 DSH 运行态、Profile 和本地引用中消失；服务端仅保留用于恢复的数据。`,
         execute: async () => await ownedInventory.delete({
           agent, extensionId: args.extension_id, signal: exec.signal,
@@ -444,6 +446,7 @@ export function registerArkmeExtensionTools(
         agent, callId: exec.callId, rootCallId: exec.rootCallId,
         operationKey: 'arkme_extension_apply',
         arguments: args,
+        allowedActions: ['安装', '应用'],
         question: `是否确认下载、验签并在当前 DSH 会话应用扩展 ${extensionId}@${version || '最新兼容版本'}？${authority}`,
         execute: async () => await manager.apply({
           agent,
@@ -496,6 +499,7 @@ export function registerArkmeExtensionTools(
         agent, callId: exec.callId, rootCallId: exec.rootCallId,
         operationKey: 'arkme_extension_set_enabled',
         arguments: args,
+        allowedActions: args.enabled ? ['启用', '开启'] : ['关闭', '停用'],
         question: args.enabled
           ? `是否确认启用已安装扩展 ${extensionId}？如果当前运行时无法热加载，会明确提示重启 DSH。`
           : `是否确认关闭已安装扩展 ${extensionId}？扩展和版本会保留，稍后可重新启用。`,
@@ -561,6 +565,7 @@ export function registerArkmeExtensionTools(
         agent, callId: exec.callId, rootCallId: exec.rootCallId,
         operationKey: 'arkme_extension_edit',
         arguments: args,
+        allowedActions: ['修改', '更新', '保存'],
         question: `是否确认把扩展 ${extensionId} 的资料更新为“${name}”，可见范围：${visibility}？`,
         execute: async () => {
           const updated = await manager.updateMetadata({
@@ -599,6 +604,7 @@ export function registerArkmeExtensionTools(
         agent, callId: exec.callId, rootCallId: exec.rootCallId,
         operationKey: 'arkme_extension_share',
         arguments: args,
+        allowedActions: ['轮换', '重置'],
         question: `是否确认轮换扩展 ${extensionId} 的分享链接？旧链接会立即失效，新链接仍然只允许查看网页。`,
         execute: async () => await manager.rotateShareLink({
           extensionId: args.extension_id,
@@ -702,6 +708,7 @@ export function registerArkmeExtensionTools(
         agent, callId: exec.callId, rootCallId: exec.rootCallId,
         operationKey: 'arkme_extension_preview_delete',
         arguments: args,
+        allowedActions: ['删除'],
         question: `是否确认从扩展 ${extensionId} 删除预览图 ${previewRef}？`,
         execute: async () => await manager.deletePreview({
           extensionId: args.extension_id,
@@ -733,6 +740,7 @@ export function registerArkmeExtensionTools(
         agent, callId: exec.callId, rootCallId: exec.rootCallId,
         operationKey: 'arkme_extension_preview_reorder',
         arguments: args,
+        allowedActions: ['保存'],
         question: `是否确认把扩展 ${extensionId} 的 ${String(args.ordered_preview_refs.length)} 张预览图按新顺序保存？第一张会作为封面。`,
         execute: async () => await manager.reorderPreviews({
           extensionId: args.extension_id,

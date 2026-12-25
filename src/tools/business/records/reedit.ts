@@ -9,7 +9,6 @@ import { defineArkmeCoreToolModule } from '../../contract/module.js'
 import {
   defaultVerifyConfirmationPresentedPrompt,
   defaultVerifyConfirmationUserReply,
-  resolveAllowedConfirmationActions,
   withArkmeConfirmationContext,
   type ArkmeDirectUserMessage,
 } from '../../shared/conversational-confirmation.js'
@@ -147,7 +146,7 @@ export const reeditRecordToolModule = defineArkmeCoreToolModule({
       defaultVerifyConfirmationPresentedPrompt(assistantTexts, confirmationQuestion(prepared)),
     verifyUserReply: (messages: readonly ArkmeDirectUserMessage[], prepared) => {
       if (prepared.action !== 'discard') {
-        return defaultVerifyConfirmationUserReply(messages, resolveAllowedConfirmationActions('arkme_record_reedit'))
+        return defaultVerifyConfirmationUserReply(messages, ['提交', '保存', '更新'])
       }
       for (const message of messages) {
         const trimmed = message.text.trim()
