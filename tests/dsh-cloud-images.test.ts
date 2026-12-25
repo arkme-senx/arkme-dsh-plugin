@@ -431,4 +431,76 @@ describe('persistent DSH cloud images', () => {
     }
   })
 
+  it('refreshes complete=0 pending rows with authoritative legacy history_view and source_seq while skipping complete=1 and already-uploaded pruned items', async () => {
+    const parent = root(), home = join(parent, 'dsh'), state = join(parent, 'queue')
+    localImage(home)
+    const ownership = new DshRemoteSessionOwnershipStore(state, 'current')
+    await ownership.claimUnownedAndListOwned({
+      accountId: '42', sessionRefs: ['session_new'], origin: 'observed-while-active',
+    })
+    const alreadyDoneId = `sha256:${'c'.repeat(64)}`
+    const prunedCloudId = `sha256:${'d'.repeat(64)}`
+    const commitBodies: Array<Record<string, unknown>> = []
+    const missingChecked: string[][] = []
+    const request = {
+      post: vi.fn(async (path: string, body: Record<string, unknown>) => {
+        if (path.endsWith('/capabilities')) return { available: true }
+        if (path.endsWith('/references')) {
+          return {
+            items: [
+              { attachment_id: ref.attachmentId, source_seq: 200, history_view: 'legacy', media_type: ref.mediaType, bytes: ref.bytes, width: 1, height: 1 },
+              { attachment_id: alreadyDoneId, source_seq: 10, media_type: ref.mediaType, bytes: ref.bytes, width: 1, height: 1 },
+              { attachment_id: prunedCloudId, source_seq: 11, media_type: ref.mediaType, bytes: ref.bytes, width: 1, height: 1 },
+            ],
+            complete: true,
+            revision: 'rev-legacy',
+          }
+        }
+        if (path.endsWith('/missing')) {
+          const ids = body.attachment_ids as string[]
+          missingChecked.push(ids)
+          return { attachment_ids: ids.filter(id => id === ref.attachmentId) }
+        }
+        if (path.endsWith('/prepare')) return { upload_url: 'https://objects.test.invalid/legacy', upload_headers: { 'Content-Type': 'image/png' } }
+        if (path.endsWith('/commit')) {
+          commitBodies.push(body)
+          return { ready: true, attachment_id: body.attachment_id }
+        }
+        throw new Error(`unexpected ${path}`)
+      }),
+    }
+    const fetcher = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }))
+    const queue = new DshCloudImageSync(state, {
+      request, home, environment: 'test', ownership, fetcher,
+      directory: { list: async () => ({ contractVersion: 1 as const, items: [{ runtimeRef: 'runtime_current', sessionRef: 'session_new', sameDesktop: true }] as never[] }) },
+    })
+    const db = new DatabaseSync(join(state, 'images.sqlite3'))
+    try {
+      // Simulate a realtime-captured complete=0 row (seq=0, no history_view) AND an already-completed row.
+      queue.capture('42', 'runtime_current', 'session_new', [historyImage])
+      db.prepare('INSERT INTO image_jobs(account, runtime_ref, session_ref, home, attachment_id, image, complete, completed_at) VALUES (?,?,?,?,?,?,1,?)')
+        .run('42', 'runtime_current', 'session_new', home, alreadyDoneId, JSON.stringify({ ...ref, attachmentId: alreadyDoneId, sourceSeq: 10 }), Date.now())
+
+      // First tick runs drain AFTER scan? Drain runs before scan, so force pending retry_at future for tick 1 so scan runs first!
+      db.prepare('UPDATE image_jobs SET retry_at=? WHERE attachment_id=?').run(Date.now() + 60_000, ref.attachmentId)
+      await queue.tick(status, signal())
+
+      // Only the untracked prunedCloudId should hit /missing during scan; alreadyDoneId stays skipped; ref is refreshed in place!
+      expect(missingChecked).toEqual([[prunedCloudId]])
+      const refreshed = db.prepare('SELECT image, complete FROM image_jobs WHERE attachment_id=?').get(ref.attachmentId) as { image: string; complete: number }
+      expect(refreshed.complete).toBe(0)
+      expect(JSON.parse(refreshed.image)).toMatchObject({ historyView: 'legacy', sourceSeq: 200 })
+      expect(db.prepare('SELECT 1 FROM image_jobs WHERE attachment_id=?').get(prunedCloudId)).toBeUndefined()
+
+      // Allow drain to upload the refreshed job and verify it commits using history_view='legacy' and source_seq=200.
+      db.prepare('UPDATE image_jobs SET retry_at=0 WHERE attachment_id=?').run(ref.attachmentId)
+      await queue.tick(status, signal())
+      expect(commitBodies).toHaveLength(1)
+      expect(commitBodies[0]).toMatchObject({ attachment_id: ref.attachmentId, history_view: 'legacy', source_seq: 200 })
+    } finally {
+      db.close()
+      queue.close()
+    }
+  })
+
 })

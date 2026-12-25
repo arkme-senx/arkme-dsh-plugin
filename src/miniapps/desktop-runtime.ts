@@ -4604,8 +4604,26 @@ export class ArkmeDesktopMiniAppRuntime {
   private readonly pullLocksByDestDir = new Map<string, Promise<unknown>>()
   private accountEpoch = 0
 
+  private async resolveCanonicalLockKey(targetPath: string): Promise<string> {
+    let current = path.resolve(targetPath)
+    const trailing: string[] = []
+    while (true) {
+      try {
+        const real = await fsp.realpath(current)
+        return trailing.length === 0 ? real : path.join(real, ...trailing.reverse())
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+        const parent = path.dirname(current)
+        if (parent === current) return trailing.length === 0 ? current : path.join(current, ...trailing.reverse())
+        trailing.push(path.basename(current))
+        current = parent
+      }
+    }
+  }
+
   private async withPullDestinationLock<T>(destDir: string, work: () => Promise<T>): Promise<T> {
-    const key = path.resolve(destDir)
+    const key = await this.resolveCanonicalLockKey(destDir)
     const previous = this.pullLocksByDestDir.get(key) ?? Promise.resolve()
     let release!: () => void
     const current = new Promise<void>(resolve => { release = resolve })
@@ -5595,18 +5613,34 @@ export class ArkmeDesktopMiniAppRuntime {
         }
         manifest = JSON.parse(stagedManifestBytes.toString('utf8')) as Partial<MiniAppManifestV0>
         let backupDir: string | undefined
-        let destExists = true
-        try {
-          await fsp.access(destDir)
-        } catch {
-          destExists = false
-        }
-        if (destExists) {
-          if (input.overwrite === true || (await fsp.readdir(destDir)).length === 0) {
+        let removedEmptyDir = false
+        if (input.overwrite === true) {
+          let destExists = true
+          try {
+            await fsp.access(destDir)
+          } catch {
+            destExists = false
+          }
+          if (destExists) {
             backupDir = path.join(parentDir, `.arkme-miniapp-prev-${randomBytes(6).toString('hex')}`)
             await fsp.rename(destDir, backupDir)
-          } else {
-            throw new Error(`目标目录非空（${destDir}）。请改用其它 dest_dir 或显式传 overwrite=true 后再拉取`)
+          }
+        } else {
+          // Non-overwrite path uses kernel-atomic rmdir so concurrent files are never recursively deleted.
+          try {
+            await fsp.rmdir(destDir)
+            removedEmptyDir = true
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException)?.code
+            if (code === 'ENOENT') {
+              // Target does not exist; clean rename follows.
+            } else if (code === 'ENOTEMPTY' || code === 'EEXIST') {
+              throw new Error(`目标目录非空（${destDir}）。请改用其它 dest_dir 或显式传 overwrite=true 后再拉取`)
+            } else if (code === 'ENOTDIR') {
+              throw new Error(`目标路径已存在且不是目录：${destDir}`)
+            } else {
+              throw error
+            }
           }
         }
         try {
@@ -5614,6 +5648,11 @@ export class ArkmeDesktopMiniAppRuntime {
         } catch (swapErr) {
           if (backupDir) {
             try { await fsp.rename(backupDir, destDir) } catch { /* ignore */ }
+          } else if (removedEmptyDir) {
+            const code = (swapErr as NodeJS.ErrnoException)?.code
+            if (code !== 'ENOTEMPTY' && code !== 'EEXIST') {
+              try { await fsp.mkdir(destDir, { mode: 0o755 }) } catch { /* ignore */ }
+            }
           }
           throw swapErr
         }

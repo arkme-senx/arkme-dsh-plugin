@@ -13,6 +13,7 @@ import {
 import { open as fsOpen, stat as fsStat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import WebSocket from 'ws'
 import { ArkmePluginError } from './services/service-error.js'
 import type {
@@ -205,6 +206,195 @@ const HEARTBEAT_INTERVAL_MS = 20_000
 const ALLOWLIST_SYNC_INTERVAL_MS = 6_000
 const TRANSCRIPT_STREAM_CHUNK_BYTES = 256 * 1024
 const MAX_TRANSCRIPT_LINE_BYTES = 4 * 1024 * 1024
+const STREAMING_FIELD_LIMITS = {
+  type: 64,
+  created_at: 64,
+  model: 128,
+  content: 8_192,
+} as const
+type StreamingFieldName = keyof typeof STREAMING_FIELD_LIMITS
+
+/** O(1)-memory streaming extractor for top-level transcript fields on >4 MiB JSONL lines. */
+class StreamingStepFieldExtractor {
+  private readonly decoder = new StringDecoder('utf8')
+  private depth = 0
+  private inString = false
+  private escaped = false
+  private unicodeDigits: string | null = null
+  private pendingHighSurrogate: number | null = null
+  private phase: 'expect_key' | 'key' | 'expect_colon' | 'expect_value' | 'string_value' | 'skip_string' | 'skip_primitive' | 'expect_comma_or_end' = 'expect_key'
+  private keyBuf = ''
+  private keyTooLong = false
+  private currentKey: StreamingFieldName | null = null
+  private valueBuf = ''
+  readonly fields: Partial<Record<StreamingFieldName, string>> = {}
+  sawRootClose = false
+  invalid = false
+
+  feed(chunk: Buffer): void {
+    if (this.invalid || chunk.length === 0) return
+    this.consumeText(this.decoder.write(chunk))
+  }
+
+  finish(): string | undefined {
+    if (!this.invalid) this.consumeText(this.decoder.end())
+    this.flushHighSurrogate()
+    if (this.invalid || !this.sawRootClose || typeof this.fields.type !== 'string') return undefined
+    return JSON.stringify(this.fields)
+  }
+
+  private flushHighSurrogate(): void {
+    if (this.pendingHighSurrogate === null) return
+    this.appendDecodedChar(String.fromCharCode(this.pendingHighSurrogate))
+    this.pendingHighSurrogate = null
+  }
+
+  private appendDecodedChar(ch: string): void {
+    if (this.depth !== 1) return
+    if (this.phase === 'key') {
+      if (this.keyTooLong) return
+      if (this.keyBuf.length + ch.length > 32) {
+        this.keyTooLong = true
+        this.keyBuf = ''
+      } else {
+        this.keyBuf += ch
+      }
+      return
+    }
+    if (this.phase !== 'string_value' || this.currentKey === null) return
+    const limit = STREAMING_FIELD_LIMITS[this.currentKey]
+    if (this.valueBuf.length >= limit) return
+    if (this.currentKey === 'content' && this.valueBuf.length === 0 && /^\s+$/.test(ch)) return
+    const remaining = limit - this.valueBuf.length
+    this.valueBuf += ch.length > remaining ? ch.slice(0, remaining) : ch
+  }
+
+  private consumeText(text: string): void {
+    for (let i = 0; i < text.length; i += 1) {
+      if (this.invalid) return
+      const ch = text[i]!
+      if (this.inString) {
+        if (this.unicodeDigits !== null) {
+          this.unicodeDigits += ch
+          if (this.unicodeDigits.length === 4) {
+            const codeUnit = Number.parseInt(this.unicodeDigits, 16)
+            if (Number.isNaN(codeUnit)) { this.invalid = true; return }
+            this.unicodeDigits = null
+            if (this.pendingHighSurrogate !== null) {
+              if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+                const combined = 0x10000 + ((this.pendingHighSurrogate - 0xd800) << 10) + (codeUnit - 0xdc00)
+                this.pendingHighSurrogate = null
+                this.appendDecodedChar(String.fromCodePoint(combined))
+              } else {
+                this.flushHighSurrogate()
+                if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) this.pendingHighSurrogate = codeUnit
+                else this.appendDecodedChar(String.fromCharCode(codeUnit))
+              }
+            } else if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+              this.pendingHighSurrogate = codeUnit
+            } else {
+              this.appendDecodedChar(String.fromCharCode(codeUnit))
+            }
+          }
+          continue
+        }
+        if (this.escaped) {
+          this.escaped = false
+          this.flushHighSurrogate()
+          switch (ch) {
+            case '"': this.appendDecodedChar('"'); break
+            case '\\': this.appendDecodedChar('\\'); break
+            case '/': this.appendDecodedChar('/'); break
+            case 'b': this.appendDecodedChar('\b'); break
+            case 'f': this.appendDecodedChar('\f'); break
+            case 'n': this.appendDecodedChar('\n'); break
+            case 'r': this.appendDecodedChar('\r'); break
+            case 't': this.appendDecodedChar('\t'); break
+            case 'u': this.unicodeDigits = ''; break
+            default: this.invalid = true; return
+          }
+          continue
+        }
+        if (ch === '\\') {
+          this.escaped = true
+          continue
+        }
+        this.flushHighSurrogate()
+        if (ch === '"') {
+          this.inString = false
+          if (this.depth === 1 && this.phase === 'key') {
+            this.currentKey = !this.keyTooLong && Object.prototype.hasOwnProperty.call(STREAMING_FIELD_LIMITS, this.keyBuf)
+              ? (this.keyBuf as StreamingFieldName)
+              : null
+            this.keyBuf = ''
+            this.keyTooLong = false
+            this.phase = 'expect_colon'
+          } else if (this.depth === 1 && this.phase === 'string_value') {
+            if (this.currentKey !== null) this.fields[this.currentKey] = this.valueBuf
+            this.currentKey = null
+            this.valueBuf = ''
+            this.phase = 'expect_comma_or_end'
+          } else if (this.depth === 1 && this.phase === 'skip_string') {
+            this.currentKey = null
+            this.phase = 'expect_comma_or_end'
+          }
+          continue
+        }
+        this.appendDecodedChar(ch)
+        continue
+      }
+
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') continue
+      if (this.depth === 0) {
+        if (this.sawRootClose || ch !== '{') { this.invalid = true; return }
+        this.depth = 1
+        this.phase = 'expect_key'
+        continue
+      }
+      if (this.depth >= 2) {
+        if (ch === '"') this.inString = true
+        else if (ch === '{' || ch === '[') this.depth += 1
+        else if (ch === '}' || ch === ']') this.depth -= 1
+        continue
+      }
+      // depth === 1
+      switch (this.phase) {
+        case 'expect_key':
+          if (ch === '"') { this.inString = true; this.phase = 'key'; this.keyBuf = ''; this.keyTooLong = false }
+          else if (ch === '}') { this.depth = 0; this.sawRootClose = true }
+          else { this.invalid = true }
+          break
+        case 'expect_colon':
+          if (ch === ':') this.phase = 'expect_value'
+          else this.invalid = true
+          break
+        case 'expect_value':
+          if (ch === '"') {
+            this.inString = true
+            if (this.currentKey !== null) { this.phase = 'string_value'; this.valueBuf = '' }
+            else { this.phase = 'skip_string' }
+          } else if (ch === '{' || ch === '[') {
+            this.currentKey = null
+            this.depth = 2
+            this.phase = 'expect_comma_or_end'
+          } else {
+            this.currentKey = null
+            this.phase = 'skip_primitive'
+          }
+          break
+        case 'skip_primitive':
+          if (ch === ',') this.phase = 'expect_key'
+          else if (ch === '}') { this.depth = 0; this.sawRootClose = true }
+          break
+        case 'expect_comma_or_end':
+          if (ch === ',') this.phase = 'expect_key'
+          else if (ch === '}') { this.depth = 0; this.sawRootClose = true }
+          else { this.invalid = true }
+          break
+      }
+    }
+  }
+}
 const RECONNECT_BASE_MS = 2_000
 const RECONNECT_MAX_MS = 30_000
 const MAX_IDEMPOTENCY_ENTRIES = 128
@@ -793,29 +983,52 @@ export class AntigravityRemoteDispatchController {
       let lineStartOffset = startOffset
       let pendingChunks: Buffer[] = []
       let pendingBytes = 0
-      let discardingOversizedLine = false
+      let oversizedExtractor: StreamingStepFieldExtractor | undefined
       let skippedLegacyLines = 0
       let lineCount = !hasByteCursor ? 0 : (fileReplaced ? 0 : cursor.lastSyncedLineCount)
       const lines: string[] = []
 
+      const beginOversized = (tail?: Buffer): void => {
+        this.options.logger?.warn?.(`[antigravity-remote] 流式提取超长 transcript 行 (> ${MAX_TRANSCRIPT_LINE_BYTES} bytes): ${transcriptPath}`)
+        const extractor = new StreamingStepFieldExtractor()
+        for (const prev of pendingChunks) extractor.feed(prev)
+        pendingChunks = []
+        pendingBytes = 0
+        if (tail && tail.length > 0) extractor.feed(tail)
+        oversizedExtractor = extractor
+      }
+
       const consumeCompleteLine = (segment: Buffer): void => {
-        if (discardingOversizedLine) {
-          discardingOversizedLine = false
-          if (skippedLegacyLines < legacySkip) skippedLegacyLines += 1
-          else lineCount += 1
-          return
+        let trimmed = ''
+        if (oversizedExtractor) {
+          oversizedExtractor.feed(segment)
+          const extracted = oversizedExtractor.finish()
+          oversizedExtractor = undefined
+          if (extracted) trimmed = extracted
+          else {
+            if (skippedLegacyLines < legacySkip) skippedLegacyLines += 1
+            else lineCount += 1
+            return
+          }
+        } else {
+          const totalBytes = pendingBytes + segment.length
+          if (totalBytes > MAX_TRANSCRIPT_LINE_BYTES) {
+            beginOversized(segment)
+            const extracted = oversizedExtractor!.finish()
+            oversizedExtractor = undefined
+            if (extracted) trimmed = extracted
+            else {
+              if (skippedLegacyLines < legacySkip) skippedLegacyLines += 1
+              else lineCount += 1
+              return
+            }
+          } else {
+            const combined = pendingBytes > 0
+              ? (segment.length > 0 ? Buffer.concat([...pendingChunks, segment], totalBytes) : Buffer.concat(pendingChunks, pendingBytes))
+              : segment
+            trimmed = combined.toString('utf8').trim()
+          }
         }
-        const totalBytes = pendingBytes + segment.length
-        if (totalBytes > MAX_TRANSCRIPT_LINE_BYTES) {
-          this.options.logger?.warn?.(`[antigravity-remote] 跳过超长 transcript 行 (${totalBytes} bytes): ${transcriptPath}`)
-          if (skippedLegacyLines < legacySkip) skippedLegacyLines += 1
-          else lineCount += 1
-          return
-        }
-        const combined = pendingBytes > 0
-          ? (segment.length > 0 ? Buffer.concat([...pendingChunks, segment], totalBytes) : Buffer.concat(pendingChunks, pendingBytes))
-          : segment
-        const trimmed = combined.toString('utf8').trim()
         if (!trimmed) return
         if (skippedLegacyLines < legacySkip) {
           skippedLegacyLines += 1
@@ -838,16 +1051,13 @@ export class AntigravityRemoteDispatchController {
           const nl = view.indexOf(0x0a, scanPos)
           if (nl === -1) {
             const tail = view.subarray(scanPos)
-            if (!discardingOversizedLine) {
-              if (pendingBytes + tail.length > MAX_TRANSCRIPT_LINE_BYTES) {
-                this.options.logger?.warn?.(`[antigravity-remote] 丢弃超长 transcript 行 (> ${MAX_TRANSCRIPT_LINE_BYTES} bytes): ${transcriptPath}`)
-                pendingChunks = []
-                pendingBytes = 0
-                discardingOversizedLine = true
-              } else if (tail.length > 0) {
-                pendingChunks.push(Buffer.from(tail))
-                pendingBytes += tail.length
-              }
+            if (oversizedExtractor) {
+              oversizedExtractor.feed(tail)
+            } else if (pendingBytes + tail.length > MAX_TRANSCRIPT_LINE_BYTES) {
+              beginOversized(tail)
+            } else if (tail.length > 0) {
+              pendingChunks.push(Buffer.from(tail))
+              pendingBytes += tail.length
             }
             break
           }
@@ -859,8 +1069,17 @@ export class AntigravityRemoteDispatchController {
         }
       }
 
-      let nextByteOffset = discardingOversizedLine ? readPos : lineStartOffset
-      if (!discardingOversizedLine && pendingBytes > 0 && skippedLegacyLines >= legacySkip) {
+      // Hold offset at lineStartOffset while an oversized or partial line still awaits '\n'.
+      let nextByteOffset = lineStartOffset
+      if (oversizedExtractor) {
+        const extracted = oversizedExtractor.finish()
+        oversizedExtractor = undefined
+        if (extracted && skippedLegacyLines >= legacySkip) {
+          lines.push(extracted)
+          lineCount += 1
+          nextByteOffset = readPos
+        }
+      } else if (pendingBytes > 0 && skippedLegacyLines >= legacySkip) {
         const trailingText = Buffer.concat(pendingChunks, pendingBytes).toString('utf8').trim()
         if (trailingText.endsWith('}') && !trailingText.includes('\uFFFD')) {
           try {

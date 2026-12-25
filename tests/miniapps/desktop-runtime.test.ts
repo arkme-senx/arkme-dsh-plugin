@@ -1344,6 +1344,7 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 1004,
       webPort: 34574,
+      cacheDirectory: makeTempDir('arkme-mp-switch-cache-'),
       trustedSigningKeys: { [signer.keyId]: signer.pubPem },
       systemTrustedSigningKeys: { [signer.keyId]: signer.pubPem },
       fetchImpl: (async (url: string | URL | Request) => {
@@ -1405,5 +1406,65 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
     }
     runtime.destroySession(localSession.sessionId)
     expect((await fetch(`${baseUrl}app.js`)).status).toBe(404)
+  })
+
+  it('uses atomic rmdir for default non-overwrite pullCloudBundle so concurrent files survive and symlink aliases share the lock', async () => {
+    const { symlinkSync } = await import('node:fs')
+    const extId = 'mp-abcdef0123456789abcdef0123456789'
+    const publishedAt = 1795435200000
+    const signer = makeSignedKeyPair()
+    const srcDir = makeTempDir('arkme-mp-atomic-src-')
+    writeSampleMiniApp(srcDir, 1)
+    const packed = packMiniAppDirectoryToZip(srcDir)
+    const sig = signer.signEnvelope({
+      format_version: 4, artifact_kind: 'arkme-miniapp', extension_id: extId, version: '1.0.0',
+      execution_model: 'arkme-miniapp-webview', artifact_sha256: packed.artifactSha256,
+      manifest_sha256: packed.manifestSha256, published_at: publishedAt, signing_key_id: signer.keyId,
+    })
+
+    const realParent = makeTempDir('arkme-mp-atomic-real-')
+    const aliasParent = path.join(makeTempDir('arkme-mp-atomic-alias-'), 'link')
+    symlinkSync(realParent, aliasParent)
+    const targetEmpty = path.join(realParent, 'app')
+    const targetAlias = path.join(aliasParent, 'app')
+    mkdirSync(targetEmpty, { recursive: true })
+
+    let fetchCount = 0
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({
+        extension_id: extId, version: '1.0.0', artifact_kind: 'arkme-miniapp',
+        artifact_url: 'https://cdn.example.com/pkg.zip',
+        artifact_sha256: packed.artifactSha256, manifest_sha256: packed.manifestSha256,
+        published_at: publishedAt, signing_key_id: signer.keyId, signature: sig,
+      }) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1005,
+      webPort: 34575,
+      trustedSigningKeys: { [signer.keyId]: signer.pubPem },
+      fetchImpl: (async () => {
+        fetchCount += 1
+        // Simulate another writer dropping a file into the originally empty dir BEFORE swap!
+        if (fetchCount === 1) {
+          writeFileSync(path.join(targetEmpty, 'user-concurrent.txt'), 'keep-my-work')
+        }
+        return new Response(new Uint8Array(packed.zipBytes), { status: 200 })
+      }) as typeof fetch,
+    })
+    activeRuntimes.push(runtime)
+
+    // Default overwrite=false MUST fail atomically via rmdir and preserve user-concurrent.txt!
+    await expect(runtime.pullCloudBundle({ extensionId: extId, destDir: targetEmpty })).rejects.toThrow(/非空/)
+    expect(readFileSync(path.join(targetEmpty, 'user-concurrent.txt'), 'utf8')).toBe('keep-my-work')
+
+    // Accessing the same physical dir through a symlink alias shares the canonical lock and rejects non-empty dir too.
+    const freshReal = makeTempDir('arkme-mp-alias-fresh-')
+    const freshAlias = path.join(makeTempDir('arkme-mp-alias-link-'), 'link')
+    symlinkSync(freshReal, freshAlias)
+    const results = await Promise.allSettled([
+      runtime.pullCloudBundle({ extensionId: extId, destDir: path.join(freshReal, 'same') }),
+      runtime.pullCloudBundle({ extensionId: extId, destDir: path.join(freshAlias, 'same') }),
+    ])
+    expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1)
+    expect(results.filter(r => r.status === 'rejected')).toHaveLength(1)
   })
 })

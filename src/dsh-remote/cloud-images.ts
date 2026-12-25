@@ -278,20 +278,28 @@ export class DshCloudImageSync {
     return false
   }
 
-  private async filterMissingCloudImages(
+  private async resolveImagesToEnqueue(
     account: string,
     source: Source,
     images: ImageCandidate[],
     signal: AbortSignal,
   ): Promise<ImageCandidate[]> {
     if (images.length === 0) return []
-    const existingRows = this.db.prepare(`SELECT attachment_id FROM image_jobs
+    const existingRows = this.db.prepare(`SELECT attachment_id, complete FROM image_jobs
       WHERE account=? AND runtime_ref=? AND session_ref=? AND home=?
         AND attachment_id IN (SELECT value FROM json_each(?))`)
-      .all(account, source.runtime, source.session, source.home, JSON.stringify(images.map(image => image.attachmentId))) as Array<{ attachment_id: string }>
-    const knownLocal = new Set(existingRows.map(row => String(row.attachment_id)))
-    const untracked = images.filter(image => !knownLocal.has(image.attachmentId))
-    if (untracked.length === 0) return []
+      .all(account, source.runtime, source.session, source.home, JSON.stringify(images.map(image => image.attachmentId))) as Array<{ attachment_id: string; complete: number }>
+    const existingState = new Map(existingRows.map(row => [String(row.attachment_id), Number(row.complete)]))
+    const pendingRefresh: ImageCandidate[] = []
+    const untracked: ImageCandidate[] = []
+    for (const image of images) {
+      const state = existingState.get(image.attachmentId)
+      if (state === 1) continue
+      // Keep locally tracked complete=0 rows so authoritative history_view/source_seq are refreshed via upsert.
+      if (state === 0) pendingRefresh.push(image)
+      else untracked.push(image)
+    }
+    if (untracked.length === 0) return pendingRefresh
     const grouped = new Map<string, ImageCandidate[]>()
     for (const image of untracked) {
       const viewKey = image.historyView ?? ''
@@ -299,7 +307,7 @@ export class DshCloudImageSync {
       if (list) list.push(image)
       else grouped.set(viewKey, [image])
     }
-    const missingCandidates: ImageCandidate[] = []
+    const missingCandidates: ImageCandidate[] = [...pendingRefresh]
     for (const [viewKey, candidates] of grouped.entries()) {
       for (let offset = 0; offset < candidates.length; offset += MISSING_CHECK_BATCH_SIZE) {
         signal.throwIfAborted()
@@ -343,10 +351,10 @@ export class DshCloudImageSync {
         return imageReferences([raw]).map<ImageCandidate>(image =>
           historyView === 'active' || historyView === 'legacy' ? { ...image, historyView } : image)
       })
-      // Avoid re-queueing pruned already-uploaded cloud images as complete=0 work items.
-      const missingImages = await this.filterMissingCloudImages(owner.account, source, images, signal)
+      // Refresh local complete=0 metadata, skip complete=1, and batch-check only untracked images against /missing.
+      const toEnqueue = await this.resolveImagesToEnqueue(owner.account, source, images, signal)
       if (this.closed || signal.aborted) { signal.throwIfAborted(); return false }
-      this.enqueue(owner.account, source, missingImages)
+      this.enqueue(owner.account, source, toEnqueue)
       if (page.next_cursor !== undefined) {
         const next = record(page.next_cursor)
         if (typeof next.view !== 'string' || JSON.stringify(next) === previous?.cursor) throw new Error('DSH 图片历史未推进')

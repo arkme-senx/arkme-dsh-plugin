@@ -161,3 +161,37 @@ it('sets busy_timeout=3000 and computes statistics in SQL without parsing full r
   }
  }finally{store.close();await rm(parent,{recursive:true,force:true});}
 });
+
+it('aggregates attachments per record (GROUP BY rowid) so row count scales with records, not 8/32/100 attachments',async()=>{
+ const parent=await mkdtemp(join(tmpdir(),'backup groupby ')),store=new BackupDirectoryStore(await realpath(parent),'test:11');
+ try{
+  await store.open(true);
+  const ts=Date.parse('2026-12-25T04:00:00.000Z');
+  const makeRefs=(count:number)=>Array.from({length:count},(_,i)=>({file_kind:i%2===0?1:2}));
+  store.stagePage('dense',[
+   {record_uid:'a8',send_at:ts,title:'8',text:'t',file_refs:makeRefs(8)},
+   {record_uid:'a32',send_at:ts+1000,title:'32',text:'t',file_refs:makeRefs(32)},
+   {record_uid:'a100',send_at:ts+2000,title:'100',text:'t',file_refs:makeRefs(100)},
+  ],[]);
+  store.commit('dense','all',{scope:'test:11',version:1,attachments:false,savedAtMillis:1});
+  const db=(store as unknown as {db:DatabaseSync}).db;
+  const origPrepare=db.prepare.bind(db);
+  let yieldedRows=0;
+  const spy=vi.spyOn(db,'prepare').mockImplementation(((sql:string)=>{
+   const stmt=origPrepare(sql);
+   if(sql.includes('GROUP BY rid')){
+    const origIter=stmt.iterate.bind(stmt);
+    stmt.iterate=(...args:Parameters<typeof origIter>)=>{
+     const inner=origIter(...args);
+     return (function*(){for(const row of inner){yieldedRows++;yield row;}})();
+    };
+   }
+   return stmt;
+  }) as typeof db.prepare);
+  try{
+   expect(store.statistics({start:'2026-12-25',end:'2026-12-25',timeZone:'Asia/Shanghai'})).toEqual({recordCount:3,imageCount:70,voiceCount:70});
+   expect(yieldedRows).toBe(3);
+   expect(store.statistics()).toEqual({recordCount:3,imageCount:70,voiceCount:70});
+  }finally{spy.mockRestore();}
+ }finally{store.close();await rm(parent,{recursive:true,force:true});}
+});

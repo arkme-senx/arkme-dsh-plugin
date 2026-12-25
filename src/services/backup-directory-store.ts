@@ -301,7 +301,8 @@ export class BackupDirectoryStore {
         const padMs = 26 * 60 * 60 * 1000;
         const hasRange = Number.isFinite(startAnchor) && Number.isFinite(endAnchor);
         const whereSql = hasRange ? ' WHERE r.send_at>=? AND r.send_at<=?' : '';
-        const stmt = this.db!.prepare(`WITH e AS (SELECT r.send_at AS send_at, ${isFirstExpr} AS is_first, ${kindExpr} AS k, ${kindTypeExpr} AS kt, ${invalidRefExpr} AS is_invalid ${joinSql}${whereSql}) SELECT send_at, is_first, (kt IN ('integer','real') AND k=1) AS is_image, (kt IN ('integer','real') AND k=2) AS is_voice, is_invalid FROM e`);
+        // Aggregate per record in SQLite so at most 1 row per record crosses the SQLite->JS boundary.
+        const stmt = this.db!.prepare(`WITH e AS (SELECT r.rowid AS rid, r.send_at AS send_at, ${kindExpr} AS k, ${kindTypeExpr} AS kt, ${invalidRefExpr} AS is_invalid ${joinSql}${whereSql}) SELECT send_at, COALESCE(SUM(kt IN ('integer','real') AND k=1),0) AS image_count, COALESCE(SUM(kt IN ('integer','real') AND k=2),0) AS voice_count, COALESCE(MAX(is_invalid),0) AS invalid_flag FROM e GROUP BY rid`);
         const rows = hasRange ? stmt.iterate(startAnchor - padMs, endAnchor + padMs) : stmt.iterate();
         let recordCount = 0, imageCount = 0, voiceCount = 0;
         let lastSendAt: number | undefined;
@@ -320,11 +321,11 @@ export class BackupDirectoryStore {
             }
             if (!inRange)
                 continue;
-            if (Number(row.is_invalid) > 0)
+            if (Number(row.invalid_flag) > 0)
                 throw backupFailure('备份数据无效');
-            recordCount += Number(row.is_first);
-            imageCount += Number(row.is_image);
-            voiceCount += Number(row.is_voice);
+            recordCount++;
+            imageCount += Number(row.image_count);
+            voiceCount += Number(row.voice_count);
         }
         return { recordCount, imageCount, voiceCount };
     }

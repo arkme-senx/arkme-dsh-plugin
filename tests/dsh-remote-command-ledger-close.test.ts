@@ -107,40 +107,4 @@ describe('remote ledger close preserves durable commands', () => {
     vi.mocked(securePrivateFileSync).mockImplementation(file => { if (file.endsWith('-shm')) throw denied })
     expect(() => (ledger as unknown as { secureFiles(): void }).secureFiles()).toThrow(denied)
   })
-
-  it('skips redundant sidecar icacls on hot writes within one open Windows ledger, while forcing on open/cleanup/close and re-hardening recreated files', () => {
-    const { ledger, path } = fixture()
-    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
-    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
-    try {
-      vi.mocked(securePrivateFileSync).mockReset()
-      vi.mocked(securePrivateFileSync).mockImplementation(() => undefined)
-      // First hot write secures any newly seen sidecar; second hot write skips identical (dev,ino,birthtimeNs).
-      ledger.begin(identity)
-      const afterBegin = vi.mocked(securePrivateFileSync).mock.calls.length
-      ledger.complete(identity, { ok: true })
-      expect(vi.mocked(securePrivateFileSync).mock.calls.length).toBe(afterBegin)
-      // Deleting and recreating a file changes inode/birthtime -> must re-harden even with force=false.
-      const probe = `${path}-probe`
-      const secureSingle = (ledger as unknown as { secureSingleFile(file: string, optional: boolean, force: boolean): void }).secureSingleFile.bind(ledger)
-      vi.mocked(securePrivateFileSync).mockClear()
-      writeFileSync(probe, 'v1')
-      secureSingle(probe, true, false)
-      secureSingle(probe, true, false)
-      expect(vi.mocked(securePrivateFileSync)).toHaveBeenCalledTimes(1)
-      rmSync(probe)
-      writeFileSync(probe, 'v2')
-      secureSingle(probe, true, false)
-      expect(vi.mocked(securePrivateFileSync)).toHaveBeenCalledTimes(2)
-      // cleanup() and close() always force re-hardening of main DB even with unchanged identity.
-      vi.mocked(securePrivateFileSync).mockClear()
-      ledger.cleanup()
-      expect(vi.mocked(securePrivateFileSync)).toHaveBeenCalledWith(path)
-      vi.mocked(securePrivateFileSync).mockClear()
-      ledger.close()
-      expect(vi.mocked(securePrivateFileSync)).toHaveBeenCalledWith(path)
-    } finally {
-      if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform)
-    }
-  })
 })

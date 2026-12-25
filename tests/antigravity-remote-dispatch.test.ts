@@ -1330,4 +1330,90 @@ describe('AntigravityRemoteDispatchController', () => {
       controller.dispose()
     }
   })
+
+  it('streams >4MiB legal PLANNER_RESPONSE lines without losing short replies, handles 2-part append, and deduplicates across restart', async () => {
+    const { homeDir, stateDir } = createSandbox()
+    const convId = 'conv-huge-legal'
+    const logDir = path.join(homeDir, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs')
+    mkdirSync(logDir, { recursive: true })
+    const transcriptPath = path.join(logDir, 'transcript.jsonl')
+    const statePath = path.join(stateDir, 'antigravity-remote-dispatch.json')
+    writeFileSync(statePath, JSON.stringify({
+      version: 1,
+      accounts: {
+        'prod:96': {
+          enabled: true,
+          workspaceTeamId: 96,
+          sourceId: 'src_96',
+          ingestToken: 'agt_96',
+          ingestOwnerUserId: 96,
+          ingestEnvironment: 'prod',
+          ingestApiOrigin: 'https://team.jotmo.cc',
+          dispatchedConversations: [
+            { conversationId: convId, title: 'huge-legal', createdAt: 1, lastSyncedLineCount: 0, nextSeq: 2 },
+          ],
+        },
+      },
+    }))
+
+    // Build a > 4 MiB valid JSONL line where giant padding precedes model/type/content.
+    const part1 = `{"step_index":0,"giant_blob":{"nested":["${'X'.repeat(3 * 1024 * 1024)}`
+    const part2 = `${'Y'.repeat(1.5 * 1024 * 1024)}"]},"model":"gemini-4-pro","created_at":"2026-12-25T02:00:00Z","type":"PLANNER_RESPONSE","content":"大记录\\u4e2d\\u7684短回复 \\uD83D\\uDE00"}\n`
+    const postedEvents: Array<Record<string, unknown>> = []
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input) === 'https://team.jotmo.cc/api/public/v1/team-agent/ingest/events') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { events: Array<Record<string, unknown>> }
+        postedEvents.push(...body.events)
+        return new Response(JSON.stringify({ code: 200, data: { accepted: body.events.length } }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }) as unknown as typeof fetch
+
+    const makeController = () => new AntigravityRemoteDispatchController({
+      environment: 'prod',
+      stateDirectory: stateDir,
+      teamBaseUrl: 'https://team.jotmo.cc',
+      homeDir,
+      platform: 'darwin',
+      service: {
+        currentAccountScope: async () => ({ scope: 'prod:96', userId: 96 }),
+        resolveAccessToken: async () => 'jwt_96',
+        listBots: async () => ({ items: [] }),
+        createBot: async () => { throw new Error('unused') },
+        manageBotProfile: async () => { throw new Error('unused') },
+        revealManagedBotToken: async () => { throw new Error('unused') },
+      },
+      fetchImpl,
+      isPidAlive: () => false,
+    })
+
+    const c1 = makeController()
+    try {
+      // Append first 3 MiB without newline -> must NOT emit or advance byte offset yet.
+      writeFileSync(transcriptPath, part1)
+      await c1.syncAllowlistedConversations('prod:96')
+      expect(postedEvents).toHaveLength(0)
+
+      // Append remaining 1.5 MiB + newline -> extracts short reply + model + unicode escapes cleanly!
+      appendFileSync(transcriptPath, part2)
+      await c1.syncAllowlistedConversations('prod:96')
+      expect(postedEvents).toHaveLength(1)
+      expect(postedEvents[0]).toMatchObject({
+        kind: 'turn_end',
+        model_name: 'gemini-4-pro',
+        reply_text: '大记录中的短回复 😀',
+      })
+    } finally {
+      c1.dispose()
+    }
+
+    // Restart controller from persisted state -> cursor already past the >4 MiB line, must NOT resend!
+    const c2 = makeController()
+    try {
+      await c2.syncAllowlistedConversations('prod:96')
+      expect(postedEvents).toHaveLength(1)
+    } finally {
+      c2.dispose()
+    }
+  })
 })
