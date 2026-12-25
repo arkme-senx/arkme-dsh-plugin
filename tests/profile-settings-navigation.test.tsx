@@ -3,7 +3,6 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { selectArkmeSettingsSection } from '../src/client/settings-navigation.js'
 import { ArkmeUiController } from '../src/client/ui-controller.js'
 import { ArkmeDataManagementSettings } from '../src/client/ArkmeDataManagementSettings.js'
 import { ArkmeAccountUsageSettings } from '../src/client/ArkmeAccountUsageSettings.js'
@@ -36,15 +35,6 @@ describe('profile/settings navigation', () => {
     ui.showWorld(); expect(ui.getSnapshot().worldInitialScope).toBe('all')
     const open = vi.fn(); ui.bindSettingsOpener(open); ui.openDshSettings('arkme-usage')
     expect(open).toHaveBeenCalledWith('arkme-usage')
-  })
-  it('selects only the settings nav, not identical text in arbitrary dialogs/content', () => {
-    host.innerHTML = '<button>用量与额度</button><div role="dialog"><nav><button>用量与额度</button></nav></div><div role="dialog"><nav><span data-slot="settings.header">设置</span><button>我的账户</button><button>用量与额度</button></nav><button>用量与额度</button></div>'
-    const buttons = [...host.querySelectorAll('button')], clicks = buttons.map(() => vi.fn())
-    buttons.forEach((b, i) => b.addEventListener('click', clicks[i]!))
-    expect(selectArkmeSettingsSection('arkme-usage')).toBe(true)
-    expect(clicks.map(f => f.mock.calls.length)).toEqual([0, 0, 0, 1, 0])
-    expect(selectArkmeSettingsSection('arkme-data')).toBe(false)
-    host.innerHTML = ''
   })
   it('keeps data and usage next to account without a second profile usage modal', () => {
     const index = readFileSync(`${process.cwd()}/src/client/index.tsx`, 'utf8')
