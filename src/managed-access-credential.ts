@@ -5,6 +5,7 @@ const MAX_JWT_PAYLOAD_CHARS = 16 * 1024
 
 export interface ManagedAccessCredentialProvider {
   resolveManagedAccessCredential(): Promise<SecretValue>
+  refreshManagedAccessCredential?(staleBearer: string): Promise<SecretValue>
 }
 
 export interface ManagedAccessCredentialRuntime {

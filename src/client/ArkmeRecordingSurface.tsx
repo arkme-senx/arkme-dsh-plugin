@@ -1345,16 +1345,19 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     ...(serverFilteredPage ? { serverFilteredPage } : {}),
     retryOriginFilter,
   }
-  const [showOriginIndicators, setShowOriginIndicators] = useState<boolean>(() => readOriginIndicatorsPreference())
+  const [showOriginIndicators, setShowOriginIndicators] = useState<boolean>(() => readOriginIndicatorsPreference(watchAccountScope))
+  useEffect(() => {
+    setShowOriginIndicators(readOriginIndicatorsPreference(watchAccountScope))
+  }, [watchAccountScope])
   const setOriginIndicatorsVisible = useCallback((visible: boolean) => {
     setShowOriginIndicators(visible)
-    writeOriginIndicatorsPreference(visible)
+    writeOriginIndicatorsPreference(visible, watchAccountScope)
     if (!visible) {
       handleHoverOriginSlot(null)
       setOriginPopover(undefined)
       if (activeOriginKeys !== null) handleResetOrigins()
     }
-  }, [activeOriginKeys, handleHoverOriginSlot, handleResetOrigins])
+  }, [activeOriginKeys, handleHoverOriginSlot, handleResetOrigins, watchAccountScope])
   useEffect(() => {
     if (!showOriginIndicators && activeOriginKeys !== null) {
       handleResetOrigins()

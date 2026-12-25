@@ -499,6 +499,8 @@ function sanitizeRecordingDevicePayload(
   return Object.keys(out).length > 0 ? out as unknown as import('../recording-snapshot.js').RecordingDevice : undefined
 }
 
+const RECORDING_IMPORT_MAX_RETRY_ATTEMPTS = 512
+
 export class RecordingService {
   private readonly readOwner: RecordingReadOwner
   private readonly transcriptVersions: RecordingTranscriptVersions
@@ -540,11 +542,7 @@ export class RecordingService {
     this.transcriptVersions = new RecordingTranscriptVersions(runtime)
     this.overviewReadOwner = new RecordingReadOwner(runtime, 'background-read')
     this.unsubscribeSpeakerAccount = runtime.subscribeAccountScope(() => {
-      this.stopTaskSync()
-      this.speakerCacheRevision++
-      for (const run of this.importRuns.values()) run.controller.abort()
-      for (const timer of this.importRetryTimers.values()) clearTimeout(timer)
-      this.importRetryTimers.clear()
+      this.clearAccountState()
     })
     this.profile = dependencies.profile
     this.media = dependencies.media
@@ -567,6 +565,15 @@ export class RecordingService {
     )
   }
 
+  clearAccountState(): void {
+    this.stopTaskSync()
+    this.speakerCacheRevision++
+    for (const run of this.importRuns.values()) run.controller.abort()
+    for (const timer of this.importRetryTimers.values()) clearTimeout(timer)
+    this.importRetryTimers.clear()
+    this.importRetryAttempts.clear()
+  }
+
   hasActiveRecordingImports(): boolean {
     return this.importRuns.size > 0
   }
@@ -578,6 +585,7 @@ export class RecordingService {
     this.unsubscribeSpeakerAccount()
     for (const timer of this.importRetryTimers.values()) clearTimeout(timer)
     this.importRetryTimers.clear()
+    this.importRetryAttempts.clear()
     for (const run of this.importRuns.values()) run.controller.abort()
     this.cache?.dispose()
   }
@@ -2701,7 +2709,15 @@ export class RecordingService {
     })
     this.cache?.invalidateAccount(this.runtime.config.environment, session.userId)
     await Promise.all(jobs.filter(job => job.sessionId === target.sessionId)
-      .map(async job => await this.runtime.stateStore.removeRecordingImportJob(session.userId, job.jobId)))
+      .map(async job => {
+        const timer = this.importRetryTimers.get(job.jobId)
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          this.importRetryTimers.delete(job.jobId)
+        }
+        this.importRetryAttempts.delete(job.jobId)
+        await this.runtime.stateStore.removeRecordingImportJob(session.userId, job.jobId)
+      }))
   }
 
   async retryRecordingImport(importRef: string, expectedRevision: number, signal?: AbortSignal): Promise<PublicRecordingImportJob> {
@@ -2743,6 +2759,12 @@ export class RecordingService {
         ? undefined
         : await this.runtime.stateStore.getRecordingImportJob(userId, jobId)
       const cancelled = await this.recordingImports.cancel(userId, jobId, current?.revision ?? expectedRevision)
+      const timer = this.importRetryTimers.get(jobId)
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        this.importRetryTimers.delete(jobId)
+      }
+      this.importRetryAttempts.delete(jobId)
       return toPublicRecordingImportJob(cancelled, importRef)
     } finally {
       this.importCommands.delete(jobId)
@@ -2819,17 +2841,30 @@ export class RecordingService {
   }
 
   private scheduleRecordingImportRetry(job: RecordingImportJob): void {
-    if (this.importDisposed || job.phase !== 'failed' || job.retryable !== true || job.errorCode === 'recording_storage_exhausted'
-      || job.errorCode?.startsWith('login-') || job.errorCode?.includes('account-')) return
+    if (job.phase !== 'failed' || job.retryable !== true || job.errorCode === 'recording_storage_exhausted'
+      || job.errorCode?.startsWith('login-') || job.errorCode?.includes('account-')) {
+      this.importRetryAttempts.delete(job.jobId)
+      return
+    }
+    if (this.importDisposed) return
     if (this.importRetryTimers.has(job.jobId)) return
     const attempt = this.importRetryAttempts.get(job.jobId) ?? 0
+    this.importRetryAttempts.delete(job.jobId)
     this.importRetryAttempts.set(job.jobId, attempt + 1)
+    while (this.importRetryAttempts.size > RECORDING_IMPORT_MAX_RETRY_ATTEMPTS) {
+      const oldest = this.importRetryAttempts.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      this.importRetryAttempts.delete(oldest)
+    }
     const timer = setTimeout(() => {
       this.importRetryTimers.delete(job.jobId)
       void (async () => {
         await this.requireRecordingImportSession(job.userId)
         const current = await this.runtime.stateStore.getRecordingImportJob(job.userId, job.jobId)
-        if (current?.phase !== 'failed' || current.revision !== job.revision) return
+        if (current?.phase !== 'failed' || current.revision !== job.revision) {
+          this.importRetryAttempts.delete(job.jobId)
+          return
+        }
         const resumed = await this.recordingImports.resumeRetry(job.userId, job.jobId, job.revision)
         this.runRecordingImport(resumed)
       })().catch(() => undefined)

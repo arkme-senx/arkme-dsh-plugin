@@ -226,6 +226,11 @@ export function ArkmeWebRemoteSessionSurface({
   const timelineRef = useRef<HTMLDivElement>(null)
   const prevCanExecuteRef = useRef<boolean | undefined>(undefined)
   const shouldScrollBottomRef = useRef(true)
+  const accountScopeRef = useRef(accountScope)
+  accountScopeRef.current = accountScope
+  const loadAbortRef = useRef<AbortController | undefined>(undefined)
+  const loadOlderAbortRef = useRef<AbortController | undefined>(undefined)
+  const mutationAbortRef = useRef<AbortController | undefined>(undefined)
 
   const desktopInfo = useMemo(
     () => workrooms.desktopTargets.find(item => item.runtimeRef === runtimeRef),
@@ -247,6 +252,10 @@ export function ArkmeWebRemoteSessionSurface({
 
   const loadLatest = useCallback(async (options?: { silent?: boolean; forceHost?: boolean; resetPages?: boolean }) => {
     const silent = options?.silent === true
+    const requestScope = accountScope
+    loadAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadAbortRef.current = controller
     if (!silent) setLoading(true)
     setError('')
     try {
@@ -254,7 +263,8 @@ export function ArkmeWebRemoteSessionSurface({
         runtimeRef,
         sessionRef,
         ...(options?.forceHost ? { source: 'host' } : {}),
-      })
+      }, controller.signal)
+      if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
       setHistoryOnline(next.online)
       setWarning(next.warning)
       const resetPages = options?.resetPages === true
@@ -276,14 +286,20 @@ export function ArkmeWebRemoteSessionSurface({
         }
       }
     } catch (caught) {
+      if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
       setError(caught instanceof Error ? caught.message : tr('无法读取远程会话内容'))
     } finally {
-      if (!silent) setLoading(false)
+      if (loadAbortRef.current === controller) loadAbortRef.current = undefined
+      if (!silent && !controller.signal.aborted && accountScopeRef.current === requestScope) setLoading(false)
     }
-  }, [runtimeRef, sessionRef, loadedOlderPages])
+  }, [accountScope, runtimeRef, sessionRef, loadedOlderPages])
 
   const loadOlder = useCallback(async () => {
     if (!olderCursor || loadingOlder) return
+    const requestScope = accountScope
+    loadOlderAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadOlderAbortRef.current = controller
     setLoadingOlder(true)
     setError('')
     try {
@@ -291,22 +307,43 @@ export function ArkmeWebRemoteSessionSurface({
         runtimeRef,
         sessionRef,
         cursor: olderCursor,
-      })
+      }, controller.signal)
+      if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
       shouldScrollBottomRef.current = false
       setNodes(curr => mergeTimelineNodes(page.nodes, curr))
       setOlderCursor(page.nextCursor)
       setComplete(page.complete)
       setLoadedOlderPages(true)
     } catch (caught) {
+      if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
       setError(caught instanceof Error ? caught.message : tr('加载更早历史失败'))
     } finally {
-      setLoadingOlder(false)
+      if (loadOlderAbortRef.current === controller) loadOlderAbortRef.current = undefined
+      if (!controller.signal.aborted && accountScopeRef.current === requestScope) setLoadingOlder(false)
     }
-  }, [runtimeRef, sessionRef, olderCursor, loadingOlder])
+  }, [accountScope, runtimeRef, sessionRef, olderCursor, loadingOlder])
 
   useEffect(() => {
+    setNodes([])
+    setWarning(undefined)
+    setHistoryOnline(undefined)
+    setOlderCursor(undefined)
+    setComplete(true)
+    setLoadedOlderPages(false)
+    setLoadingOlder(false)
+    setError('')
+    setDraft('')
+    setSending(false)
+    setCancelling(false)
+    prevCanExecuteRef.current = undefined
+    shouldScrollBottomRef.current = true
     void loadLatest({ silent: false, resetPages: true })
-  }, [runtimeRef, sessionRef]) // eslint-disable-line react-hooks/exhaustive-deps
+    return () => {
+      loadAbortRef.current?.abort()
+      loadOlderAbortRef.current?.abort()
+      mutationAbortRef.current?.abort()
+    }
+  }, [runtimeRef, sessionRef, accountScope]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // When a previously offline computer comes online in the directory, refresh
   // immediately from host so live history replaces stale offline state.
@@ -335,6 +372,9 @@ export function ArkmeWebRemoteSessionSurface({
   const sendPrompt = async () => {
     const trimmed = draft.trim()
     if (!trimmed || sending || !canExecute) return
+    const requestScope = accountScope
+    const controller = new AbortController()
+    mutationAbortRef.current = controller
     setSending(true)
     setError('')
     try {
@@ -347,19 +387,25 @@ export function ArkmeWebRemoteSessionSurface({
           mode: 'queue',
           content: { type: 'text', text: trimmed },
         },
-      })
+      }, controller.signal)
+      if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
       setDraft('')
       shouldScrollBottomRef.current = true
       await loadLatest({ silent: true })
     } catch (caught) {
+      if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
       setError(caught instanceof Error ? caught.message : tr('发送指令到远程电脑失败'))
     } finally {
-      setSending(false)
+      if (mutationAbortRef.current === controller) mutationAbortRef.current = undefined
+      if (!controller.signal.aborted && accountScopeRef.current === requestScope) setSending(false)
     }
   }
 
   const cancelTurn = async () => {
     if (cancelling || !canExecute) return
+    const requestScope = accountScope
+    const controller = new AbortController()
+    mutationAbortRef.current = controller
     setCancelling(true)
     try {
       await callArkme('remote.session.command', {
@@ -368,12 +414,15 @@ export function ArkmeWebRemoteSessionSurface({
         requestRef: crypto.randomUUID(),
         operation: 'session.cancel',
         body: {},
-      })
+      }, controller.signal)
+      if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
       await loadLatest({ silent: true })
     } catch (caught) {
+      if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
       setError(caught instanceof Error ? caught.message : tr('取消远程执行失败'))
     } finally {
-      setCancelling(false)
+      if (mutationAbortRef.current === controller) mutationAbortRef.current = undefined
+      if (!controller.signal.aborted && accountScopeRef.current === requestScope) setCancelling(false)
     }
   }
 

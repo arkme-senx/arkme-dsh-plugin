@@ -106,6 +106,33 @@ export function forgetFileSendAdmissions(scope: string, recordUids: ReadonlySet<
   if (next.length !== entries.length) publish(next)
 }
 
+export function clearFileSendAdmissionsForAccount(
+  accountKey: string,
+  storage?: Pick<Storage, 'length' | 'key' | 'getItem' | 'removeItem'>,
+): void {
+  if (filePolicy?.accountKey === accountKey) filePolicy = undefined
+  const next = entries.filter(entry => entry.scope !== accountKey)
+  if (next.length !== entries.length) publish(next)
+  try {
+    const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined)
+    if (!target) return
+    const toRemove: string[] = []
+    for (let i = 0; i < target.length; i++) {
+      const key = target.key(i)
+      if (!key?.startsWith(prefix)) continue
+      try {
+        const parsed = JSON.parse(target.getItem(key) ?? 'null') as { scope?: unknown } | null
+        if (parsed?.scope === accountKey) toRemove.push(key)
+      } catch {
+        // Leave malformed or unreadable entries untouched.
+      }
+    }
+    for (const key of toRemove) {
+      try { target.removeItem(key) } catch { /* Ignore restricted storage errors. */ }
+    }
+  } catch { /* Ignore restricted storage access errors. */ }
+}
+
 export async function retryFileSendAdmission(entry: Admission, accountKey: string): Promise<ArkmeFileSendTask> {
   const policy = await fileSendPolicy(accountKey)
   if (policy?.admissionRecoveryVersion !== 1) throw new Error('当前插件无法安全核对原消息，请更新插件后重试')

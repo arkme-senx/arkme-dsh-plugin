@@ -85,6 +85,7 @@ export interface ManagedAiTransportOptions {
   resolveAttachmentReader: () => ManagedImageAttachmentReader | undefined
   fetchImpl: typeof fetch
   resolveBearer: () => Promise<string>
+  refreshBearer?: (staleBearer: string) => Promise<string>
   resolveAnonymousUserId: () => AnonymousUserId
   prepareOperation?: (request: GenerateOptions, bearer: string) => string | undefined
 }
@@ -836,10 +837,12 @@ export class ManagedAiTransport {
     try {
       const imageAttachments = requestImageAttachments(request)
       assertImageRequestWithinCapability(imageAttachments, capability)
-      const bearer = await this.options.resolveBearer()
+      let bearer = await this.options.resolveBearer()
       const operationUid = this.options.prepareOperation?.(request, bearer)
       const imageCapability = capability.image
-      for (let dispatchAttempt = 0; ; dispatchAttempt++) {
+      let authRetried = false
+      let assetRefreshed = false
+      for (;;) {
         let resolvedImageBytes = 0
         const body = await serializeRequest(request, async (attachment) => {
           if (!capability.inputModalities.includes('image') || imageCapability === undefined) {
@@ -881,10 +884,31 @@ export class ManagedAiTransport {
           signal,
         })
         if (!response.ok) {
+          if (!authRetried && (response.status === 401 || response.status === 403)
+            && this.options.refreshBearer !== undefined) {
+            authRetried = true
+            await response.body?.cancel().catch(() => undefined)
+            const authError = new ManagedAiProtocolError(
+              `Arkme AI HTTP ${response.status}`,
+              'AUTH',
+              '',
+              { status: response.status },
+            )
+            let refreshed = ''
+            try {
+              refreshed = (await this.options.refreshBearer(bearer)).trim()
+            } catch {
+              throw authError
+            }
+            if (refreshed === '' || refreshed === bearer) throw authError
+            bearer = refreshed
+            continue
+          }
           const error = await parseHttpError(response)
-          if (dispatchAttempt === 0 && imageAttachments.length > 0
+          if (!assetRefreshed && imageAttachments.length > 0
             && error instanceof ManagedAiProtocolError
             && error.applicationCode === 'input_asset_refresh_required') {
+            assetRefreshed = true
             this.forgetInputAssets(imageAttachments, bearer)
             continue
           }

@@ -24,7 +24,7 @@ export class RecordReeditBackgroundQueue {
   private revision = 0
   private epoch = 0
   private readonly storageKey = 'arkme.record-reedit.pending.v1'
-  constructor(private readonly storage?: Pick<Storage, 'getItem' | 'setItem'>) {
+  constructor(private readonly storage?: Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>) {
     try {
       const saved: unknown = JSON.parse(storage?.getItem(this.storageKey) ?? '[]')
       if (Array.isArray(saved)) for (const value of saved.slice(0, 100)) {
@@ -45,7 +45,12 @@ export class RecordReeditBackgroundQueue {
   private key(accountKey: string, itemUid: string) { return JSON.stringify([accountKey, itemUid]) }
   private publish() { this.revision++; for (const listener of this.listeners) listener() }
   private persist() {
-    this.storage?.setItem(this.storageKey, JSON.stringify([...this.entries.values()].filter(entry => entry.phase !== 'accepted')))
+    const remaining = [...this.entries.values()].filter(entry => entry.phase !== 'accepted')
+    if (remaining.length === 0 && typeof this.storage?.removeItem === 'function') {
+      this.storage.removeItem(this.storageKey)
+    } else {
+      this.storage?.setItem(this.storageKey, JSON.stringify(remaining))
+    }
   }
   recovery(accountKey: string, itemUid: string) {
     const entry = this.entries.get(this.key(accountKey, itemUid))
@@ -123,6 +128,17 @@ export class RecordReeditBackgroundQueue {
       this.entries.delete(key); this.publish()
       try { this.persist() } catch { /* The editor now owns recovery. */ }
     }
+  }
+  clearAccount(accountKey: string) {
+    let changed = false
+    for (const [key, entry] of this.entries) {
+      if (entry.accountKey !== accountKey) continue
+      this.entries.delete(key)
+      changed = true
+    }
+    if (!changed) return
+    this.publish()
+    try { this.persist() } catch { /* No retained candidates remain for that account. */ }
   }
   clear() {
     this.entries.clear(); this.publish()

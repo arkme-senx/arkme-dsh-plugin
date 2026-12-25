@@ -394,6 +394,10 @@ export function apply(ctx: Context, config: Config): void {
             await assertAccount(scope)
             return await service.resolveManagedAccessCredential()
           },
+          refreshManagedAccessCredential: async staleBearer => {
+            await assertAccount(scope)
+            return await service.refreshManagedAccessCredential(staleBearer)
+          },
         },
       }),
     }),
@@ -584,7 +588,9 @@ export function apply(ctx: Context, config: Config): void {
       prepareOperation: (request, bearer) => funding.prepare(request, bearer),
     })
   })
-  registerDSHAgentInputRecordSync(ctx, service)
+  registerDSHAgentInputRecordSync(ctx, service, {
+    onAccountChange: listener => service.accountScope.subscribe(listener),
+  })
   const currentAccountUserId = async () => {
     await service.accountScope.start()
     return (await service.accountScope.scopedSession())?.userId
@@ -826,11 +832,25 @@ export function apply(ctx: Context, config: Config): void {
       path: join(stateDirectory, 'dsh-remote', 'connection-diagnostics.json'),
       log: fields => { ctx.logger.info('dsh-remote lifecycle %s', JSON.stringify({ ...fields, app_version: appVersion, harness_version: dshRuntimeVersion })) },
     })
+    let lastRealtimeSession: import('./keychain-store.js').ArkmeSessionCredentials | undefined
     const realtime = new ArkmeRemoteRealtimeTransport(async input => {
       const session = await service.accountScope.scopedSession()
       if (session === undefined) throw new Error('Arkme session is unavailable')
+      lastRealtimeSession = session
       return await authenticatedSocketFactory({ ...input, accessToken: session.accessToken })
-    }, 10_000, { onDiagnostic: (event, fields) => diagnostics.record(event, fields) })
+    }, 10_000, {
+      onDiagnostic: (event, fields) => diagnostics.record(event, fields),
+      refreshAccessToken: async ({ signal }) => {
+        const previous = lastRealtimeSession
+        if (previous === undefined) return false
+        const refreshed = await service.refreshRealtimeAccessSession(previous, signal)
+        const current = await service.accountScope.scopedSession()
+        return current !== undefined
+          && current.userId === previous.userId
+          && current.refreshToken === previous.refreshToken
+          && refreshed.accessToken !== previous.accessToken
+      },
+    })
     const secretBroker = new DshRemoteRuntimeSecretBroker(createArkmeSecureValueStore(
       `${config.keychainServicePrefix}.${config.environment}.dsh-remote-desktop`,
     ))

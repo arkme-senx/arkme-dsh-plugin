@@ -366,10 +366,31 @@ export function ArkmeArkoThreadPane({
   const sendingRef = useRef(false)
   const accountKeyRef = useRef(accountKey)
   accountKeyRef.current = accountKey
+  const prevAccountKeyRef = useRef(accountKey)
   const [highlightedMsgId, setHighlightedMsgId] = useState<number>()
   const [screenshotActions, setScreenshotActions] = useState<Record<string, DesktopPendingScreenshotAction>>({})
   useEffect(() => { setScreenshotActions({}) }, [accountKey, sessionId])
   const originHighlightTimerRef = useRef<number | undefined>(undefined)
+
+  useEffect(() => {
+    if (prevAccountKeyRef.current === accountKey) return
+    prevAccountKeyRef.current = accountKey
+    if (originHighlightTimerRef.current !== undefined) {
+      window.clearTimeout(originHighlightTimerRef.current)
+      originHighlightTimerRef.current = undefined
+    }
+    sendingRef.current = false
+    setMessages([])
+    setLoadedSessionId(undefined)
+    setDraft('')
+    setError('')
+    setActiveRun(undefined)
+    setDestination('cloud')
+    setSending(false)
+    setHighlightedMsgId(undefined)
+    setShareThemeTarget(undefined)
+    setLoading(accountKey !== undefined)
+  }, [accountKey])
 
   useEffect(() => () => {
     if (originHighlightTimerRef.current !== undefined) {
@@ -424,6 +445,7 @@ export function ArkmeArkoThreadPane({
   }, [])
 
   const loadThreadMessages = useCallback(async (signal?: AbortSignal) => {
+    const requestAccountKey = accountKey
     setError('')
     try {
       const page = await callArkme<ArkmeArkoMessagePage>('arko.messages', {
@@ -431,7 +453,7 @@ export function ArkmeArkoThreadPane({
         lane: 'session',
         limit: 50,
       }, signal)
-      if (signal?.aborted) return
+      if (signal?.aborted || accountKeyRef.current !== requestAccountKey) return
       setMessages(current => mergeThreadMessages(current, page.items))
       const running = [...page.items].reverse().find(item =>
         item.role === 'assistant' && item.runUid && isRunActive(item.runStatus),
@@ -442,24 +464,24 @@ export function ArkmeArkoThreadPane({
       }
       scrollToBottom()
     } catch {
-      if (signal?.aborted) return
+      if (signal?.aborted || accountKeyRef.current !== requestAccountKey) return
       try {
         const legacy = await callArkme<ArkmeArkoHistoryPage>('arko.history', { sessionId, limit: 50, offset: 0 }, signal)
-        if (signal?.aborted) return
+        if (signal?.aborted || accountKeyRef.current !== requestAccountKey) return
         setMessages(current => mergeThreadMessages(current, legacy.items))
         scrollToBottom()
       } catch (caught) {
-        if (!signal?.aborted) {
+        if (!signal?.aborted && accountKeyRef.current === requestAccountKey) {
           setError(caught instanceof Error ? caught.message : tr('加载分支对话失败'))
         }
       }
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && accountKeyRef.current === requestAccountKey) {
         setLoadedSessionId(sessionId)
         setLoading(false)
       }
     }
-  }, [scrollToBottom, sessionId])
+  }, [accountKey, scrollToBottom, sessionId])
 
   useEffect(() => {
     if (!accountKey) return
@@ -491,33 +513,43 @@ export function ArkmeArkoThreadPane({
     setLoadedSessionId(undefined)
     setActiveRun(undefined)
     setSending(false)
+    if (!accountKey) {
+      setLoading(false)
+      return
+    }
     setLoading(true)
     const controller = new AbortController()
     void loadThreadMessages(controller.signal)
     return () => { controller.abort() }
-  }, [loadThreadMessages])
+  }, [accountKey, loadThreadMessages])
 
   const sendText = useCallback(async (textOverride?: string) => {
     const text = (textOverride ?? draft).trim()
     if (text === '' || sendingRef.current || activeRun !== undefined || userId === undefined) return
 
     // Support spawning a brand-new independent cloud branch right from the picker.
+    const requestAccountKey = accountKey
     if (textOverride === undefined && destination === 'cloud-thread') {
-      if (!accountKey) return
+      if (!requestAccountKey) return
       sendingRef.current = true
       setSending(true)
       setError('')
       try {
-        const nextThreadId = await arkoWorkroomsStore.createThread(accountKey)
+        const nextThreadId = await arkoWorkroomsStore.createThread(requestAccountKey)
+        if (accountKeyRef.current !== requestAccountKey) return
         stageInitialArkoThreadPrompt(nextThreadId, text)
         setDraft('')
         setDestination('cloud')
         arkmeUi.showArkoThread(nextThreadId)
       } catch (caught) {
-        setError(caught instanceof Error ? caught.message : tr('新建分支对话失败'))
+        if (accountKeyRef.current === requestAccountKey) {
+          setError(caught instanceof Error ? caught.message : tr('新建分支对话失败'))
+        }
       } finally {
-        sendingRef.current = false
-        setSending(false)
+        if (accountKeyRef.current === requestAccountKey) {
+          sendingRef.current = false
+          setSending(false)
+        }
       }
       return
     }
@@ -602,6 +634,7 @@ export function ArkmeArkoThreadPane({
         expectedUserId: userId,
         thinkingMode: thinking.mode,
       })
+      if (accountKeyRef.current !== requestAccountKey) return
       const runStatus = result.run?.status ?? result.status
       const active = isRunActive(runStatus)
       setMessages(current => current.map(item => {
@@ -643,13 +676,14 @@ export function ArkmeArkoThreadPane({
       if (accountKey) void arkoWorkroomsStore.refresh(accountKey, { silent: true })
       scrollToBottom()
     } catch (caught) {
+      if (accountKeyRef.current !== requestAccountKey) return
       setError(caught instanceof Error ? caught.message : tr('发送失败'))
       setMessages(current => current.map(item =>
         item.id === localAssistantId ? { ...item, status: 'error', text: tr('发送失败') } : item,
       ))
       setSending(false)
     } finally {
-      sendingRef.current = false
+      if (accountKeyRef.current === requestAccountKey) sendingRef.current = false
     }
   }, [accountKey, activeRun, destination, draft, scrollToBottom, sessionId, thinking.mode, userId])
 
@@ -661,7 +695,8 @@ export function ArkmeArkoThreadPane({
   }, [sendText, sessionId, userId])
 
   useEffect(() => {
-    if (!activeRun) return
+    if (!activeRun || !accountKey) return
+    const requestAccountKey = accountKey
     const controller = new AbortController()
     const poll = async () => {
       while (!controller.signal.aborted) {
@@ -669,13 +704,13 @@ export function ArkmeArkoThreadPane({
           const timer = setTimeout(resolve, 1_400)
           controller.signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
         })
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || accountKeyRef.current !== requestAccountKey) return
         try {
           const status = await callArkme<ArkmeArkoRunStatus>('arko.run.status', {
             sessionId: activeRun.sessionId,
             runUid: activeRun.runUid,
           }, controller.signal)
-          if (controller.signal.aborted) return
+          if (controller.signal.aborted || accountKeyRef.current !== requestAccountKey) return
           const assistantId = status.surfaceAssistantMsgId || activeRun.assistantMsgId
           const screenshotAction = parseDesktopScreenshotActionFromRaw(
             status.clientAction as Record<string, unknown> | undefined,

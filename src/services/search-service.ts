@@ -70,6 +70,10 @@ export class SearchService {
     private readonly profile?: ProfileService,
   ) {}
 
+  clearAccountState(): void {
+    this.conversationLocations?.clearAccountState()
+  }
+
   async searchLocations(query: LocationQuery, signal?: AbortSignal) {
     return await new LocationSearchService(this.runtime, this.privacy, async (items, locked, requestSignal) =>
       (await this.withNavigationTargets(this.recordSearchResult({ items }, locked), requestSignal)).items,

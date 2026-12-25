@@ -926,6 +926,12 @@ function managedAiAdapter(options: ManagedAiLlmAdapterOptions): { adapter: LlmAd
     resolveAttachmentReader: options.resolveAttachmentReader ?? (() => undefined),
     fetchImpl,
     resolveBearer: async () => await resolveBearer(options.credentialOwner),
+    ...(options.credentialOwner.refreshManagedAccessCredential === undefined
+      ? {}
+      : {
+          refreshBearer: async staleBearer =>
+            (await options.credentialOwner.refreshManagedAccessCredential!(staleBearer)).reveal(),
+        }),
     resolveAnonymousUserId,
     ...(options.prepareOperation === undefined ? {} : { prepareOperation: options.prepareOperation }),
   })
