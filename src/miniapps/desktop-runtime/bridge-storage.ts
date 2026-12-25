@@ -1,0 +1,779 @@
+import {
+  MINIAPP_ID_RE,
+  isPlainObject,
+  type ArkmeDesktopMiniAppRuntimeOptions,
+  type DesktopMiniAppSessionInternal,
+  type LocalTeamCollectionBucket,
+  type LocalTeamCollectionDoc,
+} from './types.js'
+import { extractStrictPositiveTeamId } from './open-policy.js'
+
+export interface BridgeStorageHost {
+  readonly options: Pick<ArkmeDesktopMiniAppRuntimeOptions, 'extensionPost'>
+  readonly sessions: Map<string, DesktopMiniAppSessionInternal>
+  readonly localTeamCollections: Map<string, LocalTeamCollectionBucket>
+}
+
+export function handleLocalStoreMethod(
+  session: DesktopMiniAppSessionInternal,
+  method: string,
+  params: Record<string, unknown>,
+): { ok: true; data: unknown } | { ok: false; code: string; message: string } {
+  const MAX_KEY_BYTES = 128
+  const MAX_VALUE_BYTES = 64 * 1024
+  const MAX_BATCH_KEYS = 20
+  const MAX_BATCH_BYTES = 192 * 1024
+  const MAX_TOTAL_KEYS = 500
+  const MAX_TOTAL_BYTES = 2 * 1024 * 1024
+
+  const store = session.localOnlyKV
+  const isValidKey = (k: string): boolean => {
+    if (!k || k.includes('\0')) return false
+    const b = Buffer.byteLength(k, 'utf8')
+    return b >= 1 && b <= MAX_KEY_BYTES
+  }
+  const bytesOfMap = (m: Map<string, string>): number => {
+    let total = 0
+    for (const [k, v] of m.entries()) total += Buffer.byteLength(k, 'utf8') + Buffer.byteLength(v, 'utf8')
+    return total
+  }
+
+  if (method === 'mp.local.get') {
+    if (!Array.isArray(params.keys) || params.keys.length === 0) {
+      return { ok: false, code: 'invalid_request', message: 'mp.local.get 需要非空 keys 数组' }
+    }
+    if (params.keys.length > MAX_BATCH_KEYS) {
+      return { ok: false, code: 'invalid_request', message: '单批本地存储读写键数必须在 1..20 之间' }
+    }
+    const items: Record<string, string | null> = {}
+    let responseBytes = 2
+    for (const rawKey of params.keys) {
+      if (typeof rawKey !== 'string' || !isValidKey(rawKey)) {
+        return { ok: false, code: 'invalid_request', message: '本地存储键名不合法（1..128 字节且不含空字符）' }
+      }
+      const val = store.get(rawKey) ?? null
+      responseBytes += Buffer.byteLength(JSON.stringify(rawKey), 'utf8') + Buffer.byteLength(JSON.stringify(val), 'utf8') + 2
+      if (responseBytes > MAX_BATCH_BYTES) {
+        return { ok: false, code: 'payload_too_large', message: '单批本地存储读取总大小超过 192 KiB 上限' }
+      }
+      items[rawKey] = val
+    }
+    return { ok: true, data: { items } }
+  }
+  if (method === 'mp.local.set') {
+    const rawItems = params.items
+    if (!rawItems || typeof rawItems !== 'object' || Array.isArray(rawItems)) {
+      return { ok: false, code: 'invalid_request', message: 'mp.local.set 需要非空 items 对象（Record<string, string>）' }
+    }
+    const entries = Object.entries(rawItems as Record<string, unknown>)
+    if (entries.length === 0) {
+      return { ok: false, code: 'invalid_request', message: 'mp.local.set 需要非空 items 对象（Record<string, string>）' }
+    }
+    if (entries.length > MAX_BATCH_KEYS) {
+      return { ok: false, code: 'invalid_request', message: '单批本地存储读写键数必须在 1..20 之间' }
+    }
+    let batchBytes = 2
+    const validated: Array<[string, string]> = []
+    for (const [k, v] of entries) {
+      if (!isValidKey(k)) {
+        return { ok: false, code: 'invalid_request', message: '本地存储键名不合法（1..128 字节且不含空字符）' }
+      }
+      if (typeof v !== 'string') {
+        return { ok: false, code: 'invalid_request', message: 'mp.local.set 所有值必须为字符串（对象请先 JSON.stringify）' }
+      }
+      if (Buffer.byteLength(v, 'utf8') > MAX_VALUE_BYTES) {
+        return { ok: false, code: 'payload_too_large', message: '单条本地存储值超过 64 KiB 上限' }
+      }
+      batchBytes += Buffer.byteLength(JSON.stringify(k), 'utf8') + Buffer.byteLength(JSON.stringify(v), 'utf8') + 2
+      if (batchBytes > MAX_BATCH_BYTES) {
+        return { ok: false, code: 'payload_too_large', message: '单批本地存储写入总大小超过 192 KiB 上限' }
+      }
+      validated.push([k, v])
+    }
+    // Atomic candidate check before mutating store
+    const candidate = new Map(store)
+    for (const [k, v] of validated) candidate.set(k, v)
+    const nextBytes = bytesOfMap(candidate)
+    if (candidate.size > MAX_TOTAL_KEYS || nextBytes > MAX_TOTAL_BYTES) {
+      return { ok: false, code: 'quota_exceeded', message: '本地离线存储已达上限（2 MiB / 500 键）' }
+    }
+    for (const [k, v] of validated) store.set(k, v)
+    return {
+      ok: true,
+      data: { key_count: store.size, bytes_used: nextBytes, max_bytes: MAX_TOTAL_BYTES, max_keys: MAX_TOTAL_KEYS },
+    }
+  }
+  if (method === 'mp.local.remove') {
+    if (!Array.isArray(params.keys) || params.keys.length === 0) {
+      return { ok: false, code: 'invalid_request', message: 'mp.local.remove 需要非空 keys 数组' }
+    }
+    if (params.keys.length > MAX_BATCH_KEYS) {
+      return { ok: false, code: 'invalid_request', message: '单批本地存储读写键数必须在 1..20 之间' }
+    }
+    const validKeys: string[] = []
+    for (const rawKey of params.keys) {
+      if (typeof rawKey !== 'string' || !isValidKey(rawKey)) {
+        return { ok: false, code: 'invalid_request', message: '本地存储键名不合法（1..128 字节且不含空字符）' }
+      }
+      validKeys.push(rawKey)
+    }
+    for (const k of validKeys) store.delete(k)
+    return { ok: true, data: { key_count: store.size, bytes_used: bytesOfMap(store) } }
+  }
+  if (method === 'mp.local.listKeys') {
+    const prefix = typeof params.prefix === 'string' ? params.prefix : ''
+    const keys = [...store.keys()].filter((k) => k.startsWith(prefix)).sort()
+    return { ok: true, data: { keys, key_count: store.size, bytes_used: bytesOfMap(store) } }
+  }
+  if (method === 'mp.local.getMeta') {
+    return {
+      ok: true,
+      data: { key_count: store.size, bytes_used: bytesOfMap(store), max_bytes: MAX_TOTAL_BYTES, max_keys: MAX_TOTAL_KEYS },
+    }
+  }
+  if (method === 'mp.local.clear') {
+    store.clear()
+    return { ok: true, data: { cleared: true, key_count: 0, bytes_used: 0 } }
+  }
+  return { ok: false, code: 'method_not_found', message: `不支持的 local 存储方法: ${method}` }
+}
+
+export async function handleStorageMethod(
+  host: BridgeStorageHost,
+  
+  session: DesktopMiniAppSessionInternal,
+  method: string,
+  params: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  if (MINIAPP_ID_RE.test(session.extensionId)) {
+    const base = { installation_id: session.installationId, extension_id: session.extensionId }
+    if (method === 'mp.storage.get') {
+      const keys = Array.isArray(params.keys) ? params.keys.map(String) : []
+      const res = await host.options.extensionPost<{ values?: Record<string, string>; missing_keys?: string[] }>(
+        '/api/v1/miniapps/storage/get',
+        { ...base, keys },
+        signal,
+      )
+      const items: Record<string, string | null> = {}
+      for (const k of keys) {
+        items[k] = res.values && Object.prototype.hasOwnProperty.call(res.values, k) ? res.values[k]! : null
+      }
+      return { items }
+    }
+    if (method === 'mp.storage.set') {
+      const rawItems = params.items && typeof params.items === 'object' ? params.items as Record<string, unknown> : {}
+      const items = Object.entries(rawItems).map(([key, value]) => ({ key, value: String(value) }))
+      const res = await host.options.extensionPost<{ key_count?: number; total_bytes?: number }>(
+        '/api/v1/miniapps/storage/set',
+        { ...base, client_schema_version: session.storageSchemaVersion, items },
+        signal,
+      )
+      return { bytes_used: res.total_bytes ?? 0, key_count: res.key_count ?? 0 }
+    }
+    if (method === 'mp.storage.remove') {
+      const keys = Array.isArray(params.keys) ? params.keys.map(String) : []
+      const res = await host.options.extensionPost<{ key_count?: number; total_bytes?: number }>(
+        '/api/v1/miniapps/storage/delete',
+        { ...base, client_schema_version: session.storageSchemaVersion, keys },
+        signal,
+      )
+      return { bytes_used: res.total_bytes ?? 0, key_count: res.key_count ?? 0 }
+    }
+    if (method === 'mp.storage.listKeys') {
+      return await host.options.extensionPost('/api/v1/miniapps/storage/list-keys', {
+        ...base,
+        ...(typeof params.prefix === 'string' ? { prefix: params.prefix } : {}),
+        ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
+      }, signal)
+    }
+    if (method === 'mp.storage.getMeta') {
+      return await host.options.extensionPost('/api/v1/miniapps/storage/meta', base, signal)
+    }
+    if (method === 'mp.storage.commitMigration') {
+      const migrationToken = typeof params.migration_token === 'string' ? params.migration_token.trim() : ''
+      if (!migrationToken) {
+        throw new Error('migration_token is required')
+      }
+      return await host.options.extensionPost('/api/v1/miniapps/storage/migration/commit', {
+        ...base,
+        migration_token: migrationToken,
+      }, signal)
+    }
+  }
+
+  // Unpublished local directory preview -> ephemeral in-memory KV
+  if (method === 'mp.storage.get') {
+    const keys = Array.isArray(params.keys) ? params.keys.map(String) : []
+    const items: Record<string, string | null> = {}
+    for (const k of keys) items[k] = session.localKV.get(k) ?? null
+    return { items }
+  }
+  if (method === 'mp.storage.set') {
+    const rawItems = params.items && typeof params.items === 'object' ? params.items as Record<string, unknown> : {}
+    for (const [k, v] of Object.entries(rawItems)) session.localKV.set(k, String(v))
+    let totalBytes = 0
+    for (const [k, v] of session.localKV.entries()) totalBytes += Buffer.byteLength(k) + Buffer.byteLength(v)
+    return { bytes_used: totalBytes, key_count: session.localKV.size }
+  }
+  if (method === 'mp.storage.remove') {
+    const keys = Array.isArray(params.keys) ? params.keys.map(String) : []
+    for (const k of keys) session.localKV.delete(k)
+    let totalBytes = 0
+    for (const [k, v] of session.localKV.entries()) totalBytes += Buffer.byteLength(k) + Buffer.byteLength(v)
+    return { bytes_used: totalBytes, key_count: session.localKV.size }
+  }
+  if (method === 'mp.storage.listKeys') {
+    const prefix = typeof params.prefix === 'string' ? params.prefix : ''
+    const keys = [...session.localKV.keys()].filter((k) => k.startsWith(prefix)).sort()
+    return { keys, has_more: false }
+  }
+  if (method === 'mp.storage.getMeta') {
+    let totalBytes = 0
+    for (const [k, v] of session.localKV.entries()) totalBytes += Buffer.byteLength(k) + Buffer.byteLength(v)
+    return { stored_schema_version: session.storageSchemaVersion, key_count: session.localKV.size, total_bytes: totalBytes }
+  }
+  throw new Error('本地未上架预览不支持 commitMigration')
+}
+
+export async function handleCollectionMethod(
+  host: BridgeStorageHost,
+  
+  session: DesktopMiniAppSessionInternal,
+  method: string,
+  params: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const actionMap: Record<string, { path: string; isWrite: boolean }> = {
+    'mp.collection.upsert': { path: '/api/v1/miniapps/collection/upsert', isWrite: true },
+    'mp.collection.delete': { path: '/api/v1/miniapps/collection/delete', isWrite: true },
+    'mp.collection.query': { path: '/api/v1/miniapps/collection/query', isWrite: false },
+    'mp.collection.sync': { path: '/api/v1/miniapps/collection/sync', isWrite: false },
+    'mp.collection.beginMigration': { path: '/api/v1/miniapps/collection/migration/begin', isWrite: false },
+    'mp.collection.commitMigration': { path: '/api/v1/miniapps/collection/migration/commit', isWrite: false },
+    'mp.collection.abortMigration': { path: '/api/v1/miniapps/collection/migration/abort', isWrite: false },
+  }
+  const spec = actionMap[method]
+  if (!spec) {
+    throw new Error(`不支持的 collection 方法: ${method}`)
+  }
+  if (MINIAPP_ID_RE.test(session.extensionId)) {
+    const payload: Record<string, unknown> = {
+      ...params,
+      installation_id: session.installationId,
+      extension_id: session.extensionId,
+    }
+    if (spec.isWrite && typeof payload.client_schema_version !== 'number') {
+      payload.client_schema_version = session.storageSchemaVersion
+    }
+    return await host.options.extensionPost(spec.path, payload, signal)
+  }
+
+  // Unpublished local directory preview -> ephemeral in-memory collection store
+  if (method === 'mp.collection.upsert') {
+    const items = Array.isArray(params.items) ? params.items as Array<Record<string, unknown>> : []
+    const results: Array<Record<string, unknown>> = []
+    const now = Date.now()
+    for (const item of items) {
+      const col = String(item.collection ?? '')
+      const docId = String(item.doc_id ?? '')
+      const key = `${col}\0${docId}`
+      const existing = session.localCollections.get(key)
+      const curVer = existing?.version ?? 0
+      const isActive = Boolean(existing && !existing.deleted)
+      const expVer = typeof item.expected_version === 'number' ? item.expected_version : undefined
+      if (expVer !== undefined) {
+        if ((expVer === 0 && isActive) || (expVer > 0 && (!isActive || curVer !== expVer))) {
+          results.push({ collection: col, doc_id: docId, status: 'rejected', reason: 'version_changed', current_version: curVer })
+          continue
+        }
+      }
+      session.localCollectionSeq += 1
+      const nextVer = curVer + 1
+      session.localCollections.set(key, {
+        collection: col,
+        doc_id: docId,
+        version: nextVer,
+        seq: session.localCollectionSeq,
+        sort_key: typeof item.sort_key === 'string' ? item.sort_key : undefined,
+        tags: Array.isArray(item.tags) ? item.tags.map(String) : undefined,
+        summary: typeof item.summary === 'string' ? item.summary : undefined,
+        payload: (item.payload && typeof item.payload === 'object' ? item.payload as Record<string, unknown> : {}),
+        deleted: false,
+        updated_at: now,
+      })
+      results.push({ collection: col, doc_id: docId, status: 'applied', version: nextVer, seq: session.localCollectionSeq })
+    }
+    return {
+      stored_schema_version: session.storageSchemaVersion,
+      latest_seq: session.localCollectionSeq,
+      doc_count: [...session.localCollections.values()].filter((d) => !d.deleted).length,
+      total_bytes: 0,
+      results,
+    }
+  }
+  if (method === 'mp.collection.delete') {
+    const items = Array.isArray(params.items) ? params.items as Array<Record<string, unknown>> : []
+    const results: Array<Record<string, unknown>> = []
+    const now = Date.now()
+    for (const item of items) {
+      const col = String(item.collection ?? '')
+      const docId = String(item.doc_id ?? '')
+      const key = `${col}\0${docId}`
+      const existing = session.localCollections.get(key)
+      if (!existing || existing.deleted) {
+        results.push({ collection: col, doc_id: docId, status: 'applied', version: existing?.version ?? 0, seq: existing?.seq ?? 0 })
+        continue
+      }
+      session.localCollectionSeq += 1
+      const nextVer = existing.version + 1
+      session.localCollections.set(key, { ...existing, version: nextVer, seq: session.localCollectionSeq, payload: undefined, deleted: true, updated_at: now })
+      results.push({ collection: col, doc_id: docId, status: 'applied', version: nextVer, seq: session.localCollectionSeq })
+    }
+    return {
+      stored_schema_version: session.storageSchemaVersion,
+      latest_seq: session.localCollectionSeq,
+      doc_count: [...session.localCollections.values()].filter((d) => !d.deleted).length,
+      total_bytes: 0,
+      results,
+    }
+  }
+  if (method === 'mp.collection.query') {
+    const col = String(params.collection ?? '')
+    const limit = typeof params.limit === 'number' && params.limit > 0 ? Math.min(params.limit, 100) : 50
+    const desc = String(params.order ?? '').toLowerCase() === 'desc'
+    const list = [...session.localCollections.values()]
+      .filter((d) => d.collection === col && !d.deleted)
+      .sort((a, b) => {
+        const ka = a.sort_key ?? ''
+        const kb = b.sort_key ?? ''
+        const cmp = ka !== kb ? (ka < kb ? -1 : 1) : (a.doc_id < b.doc_id ? -1 : a.doc_id > b.doc_id ? 1 : 0)
+        return desc ? -cmp : cmp
+      })
+    return {
+      stored_schema_version: session.storageSchemaVersion,
+      latest_seq: session.localCollectionSeq,
+      items: list.slice(0, limit),
+      has_more: list.length > limit,
+    }
+  }
+  if (method === 'mp.collection.sync') {
+    const col = typeof params.collection === 'string' ? params.collection : ''
+    const sinceSeq = typeof params.since_seq === 'number' ? params.since_seq : 0
+    const limit = typeof params.limit === 'number' && params.limit > 0 ? Math.min(params.limit, 100) : 100
+    const list = [...session.localCollections.values()]
+      .filter((d) => (!col || d.collection === col) && d.seq > sinceSeq)
+      .sort((a, b) => a.seq - b.seq)
+    return {
+      stored_schema_version: session.storageSchemaVersion,
+      latest_seq: session.localCollectionSeq,
+      min_available_seq: 1,
+      items: list.slice(0, limit),
+      has_more: list.length > limit,
+      full_resync_required: false,
+    }
+  }
+  throw new Error(`本地未上架预览不支持 ${method}`)
+}
+
+export function mapTeamCollectionError(error: unknown): { code: string; message: string } {
+  const message = error instanceof Error ? error.message : String(error)
+  if (error && typeof error === 'object') {
+    const maybeData = (error as { data?: unknown }).data
+    const dataErrorCode = maybeData && typeof maybeData === 'object' && !Array.isArray(maybeData)
+      ? String((maybeData as { error_code?: unknown }).error_code ?? '').trim()
+      : ''
+    if (dataErrorCode !== '') {
+      return { code: dataErrorCode, message }
+    }
+    const errCode = typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code.trim()
+      : ''
+    if (
+      errCode === 'invalid_request' ||
+      errCode === 'permission_denied' ||
+      errCode === 'team_access_denied' ||
+      errCode === 'miniapp_team_write_forbidden' ||
+      errCode === 'miniapp_team_delete_forbidden' ||
+      errCode === 'version_conflict' ||
+      errCode === 'quota_exceeded'
+    ) {
+      return { code: errCode, message }
+    }
+  }
+  return { code: 'upstream_unavailable', message }
+}
+
+export function getOrCreateLocalTeamCollectionBucket(
+  host: BridgeStorageHost,
+  
+  session: DesktopMiniAppSessionInternal,
+  teamId: number,
+): LocalTeamCollectionBucket {
+  const extKey = session.extensionId !== '' ? session.extensionId : session.rootDir
+  const bucketKey = `${extKey}\0${teamId}`
+  let bucket = host.localTeamCollections.get(bucketKey)
+  if (!bucket) {
+    bucket = { docs: new Map(), seq: 0, idempotency: new Map() }
+    host.localTeamCollections.set(bucketKey, bucket)
+  }
+  return bucket
+}
+
+export async function handleTeamCollectionMethod(
+  host: BridgeStorageHost,
+  
+  session: DesktopMiniAppSessionInternal,
+  method: string,
+  teamId: number,
+  params: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const actionMap: Record<string, { action: string; path: string; isWrite: boolean }> = {
+    'mp.teamCollection.upsert': { action: 'upsert', path: '/api/v1/miniapps/team-collection/upsert', isWrite: true },
+    'mp.teamCollection.delete': { action: 'delete', path: '/api/v1/miniapps/team-collection/delete', isWrite: true },
+    'mp.teamCollection.query': { action: 'query', path: '/api/v1/miniapps/team-collection/query', isWrite: false },
+    'mp.teamCollection.sync': { action: 'sync', path: '/api/v1/miniapps/team-collection/sync', isWrite: false },
+  }
+  const spec = actionMap[method]
+  if (!spec) {
+    throw Object.assign(new Error(`不支持的 teamCollection 方法: ${method}`), { code: 'invalid_request' })
+  }
+  if (MINIAPP_ID_RE.test(session.extensionId)) {
+    const payload: Record<string, unknown> = {
+      ...params,
+      team_id: teamId,
+      installation_id: session.installationId,
+      extension_id: session.extensionId,
+    }
+    if (spec.isWrite && typeof payload.client_schema_version !== 'number') {
+      payload.client_schema_version = session.storageSchemaVersion
+    }
+    return await host.options.extensionPost(
+      spec.path,
+      payload,
+      signal,
+      { headers: { 'X-Arkme-MiniApp-Bridge': '1' } },
+    )
+  }
+
+  // Unpublished local directory preview -> ephemeral in-memory team collection store isolated by (extensionId, team_id)
+  const LOCAL_TEAM_COLLECTION_MAX_BATCH_ITEMS = 50
+  const LOCAL_TEAM_COLLECTION_MAX_DOC_PAYLOAD_BYTES = 64 * 1024
+  const LOCAL_TEAM_COLLECTION_MAX_ACTIVE_DOCS = 2000
+  const LOCAL_TEAM_COLLECTION_MAX_BUCKET_BYTES = 10 * 1024 * 1024
+  const LOCAL_TEAM_COLLECTION_MAX_IDEMPOTENCY = 2048
+  const bucket = getOrCreateLocalTeamCollectionBucket(host, session, teamId)
+  const recordIdempotency = (idemKey: string, value: Record<string, unknown>): void => {
+    if (!idemKey) return
+    if (bucket.idempotency.has(idemKey)) {
+      bucket.idempotency.delete(idemKey)
+    } else {
+      while (bucket.idempotency.size >= LOCAL_TEAM_COLLECTION_MAX_IDEMPOTENCY) {
+        const oldestKey = bucket.idempotency.keys().next().value
+        if (oldestKey === undefined) break
+        bucket.idempotency.delete(oldestKey)
+      }
+    }
+    bucket.idempotency.set(idemKey, value)
+  }
+  const calcBucketUsage = (): { activeDocs: number; totalBytes: number } => {
+    let activeDocs = 0
+    let totalBytes = 0
+    for (const d of bucket.docs.values()) {
+      if (!d.deleted) {
+        activeDocs += 1
+        if (d.payload) totalBytes += Buffer.byteLength(JSON.stringify(d.payload), 'utf8')
+      }
+    }
+    return { activeDocs, totalBytes }
+  }
+
+  if (method === 'mp.teamCollection.upsert') {
+    if (!Array.isArray(params.items) || params.items.length === 0) {
+      throw Object.assign(new Error('mp.teamCollection.upsert 需要非空 items 数组'), { code: 'invalid_request' })
+    }
+    if (params.items.length > LOCAL_TEAM_COLLECTION_MAX_BATCH_ITEMS) {
+      throw Object.assign(new Error(`mp.teamCollection.upsert 单次最多写入 ${LOCAL_TEAM_COLLECTION_MAX_BATCH_ITEMS} 条文档`), { code: 'invalid_request' })
+    }
+    const items = params.items as Array<Record<string, unknown>>
+    const results: Array<Record<string, unknown>> = []
+    const now = Date.now()
+    let { activeDocs, totalBytes } = calcBucketUsage()
+    for (const item of items) {
+      const col = String(item.collection ?? '').trim()
+      const docId = String(item.doc_id ?? '').trim()
+      if (!col || !docId) {
+        results.push({ collection: col, doc_id: docId, status: 'rejected', reason: 'invalid_request' })
+        continue
+      }
+      const idemKey = typeof item.idempotency_key === 'string' && item.idempotency_key.trim() !== ''
+        ? `upsert\0${col}\0${docId}\0${item.idempotency_key.trim()}`
+        : ''
+      if (idemKey) {
+        const replay = bucket.idempotency.get(idemKey)
+        if (replay) {
+          results.push({ ...replay, idempotent_replay: true })
+          continue
+        }
+      }
+      const key = `${col}\0${docId}`
+      const existing = bucket.docs.get(key)
+      const curVer = existing?.version ?? 0
+      const isActive = Boolean(existing && !existing.deleted)
+      const expVer = typeof item.expected_version === 'number' ? item.expected_version : undefined
+      if (expVer !== undefined) {
+        if ((expVer === 0 && isActive) || (expVer > 0 && (!isActive || curVer !== expVer))) {
+          results.push({ collection: col, doc_id: docId, status: 'rejected', reason: 'version_changed', current_version: curVer })
+          continue
+        }
+      }
+      const payloadObj = isPlainObject(item.payload) ? item.payload : {}
+      const payloadBytes = Buffer.byteLength(JSON.stringify(payloadObj), 'utf8')
+      if (payloadBytes > LOCAL_TEAM_COLLECTION_MAX_DOC_PAYLOAD_BYTES) {
+        throw Object.assign(
+          new Error(`团队集合文档 ${col}/${docId} payload 超过 64 KiB 上限（${payloadBytes} bytes）`),
+          { code: 'quota_exceeded' },
+        )
+      }
+      const prevBytes = isActive && existing?.payload
+        ? Buffer.byteLength(JSON.stringify(existing.payload), 'utf8')
+        : 0
+      const nextActiveDocs = isActive ? activeDocs : activeDocs + 1
+      const nextTotalBytes = totalBytes - prevBytes + payloadBytes
+      if (nextActiveDocs > LOCAL_TEAM_COLLECTION_MAX_ACTIVE_DOCS) {
+        throw Object.assign(
+          new Error(`团队集合活跃文档数超过 ${LOCAL_TEAM_COLLECTION_MAX_ACTIVE_DOCS} 条上限`),
+          { code: 'quota_exceeded' },
+        )
+      }
+      if (nextTotalBytes > LOCAL_TEAM_COLLECTION_MAX_BUCKET_BYTES) {
+        throw Object.assign(
+          new Error('团队集合存储容量超过 10 MiB 上限'),
+          { code: 'quota_exceeded' },
+        )
+      }
+      bucket.seq += 1
+      const nextVer = curVer + 1
+      const doc: LocalTeamCollectionDoc = {
+        collection: col,
+        doc_id: docId,
+        team_id: teamId,
+        version: nextVer,
+        seq: bucket.seq,
+        sort_key: typeof item.sort_key === 'string' ? item.sort_key : undefined,
+        tags: Array.isArray(item.tags) ? item.tags.map(String) : undefined,
+        summary: typeof item.summary === 'string' ? item.summary : undefined,
+        payload: payloadObj,
+        permissions: { can_edit: true, can_delete: true },
+        deleted: false,
+        created_at: existing?.created_at ?? now,
+        updated_at: now,
+      }
+      bucket.docs.set(key, doc)
+      activeDocs = nextActiveDocs
+      totalBytes = nextTotalBytes
+      const itemRes = { collection: col, doc_id: docId, status: 'applied', version: nextVer, seq: bucket.seq }
+      recordIdempotency(idemKey, itemRes)
+      results.push(itemRes)
+    }
+    return {
+      team_id: teamId,
+      stored_schema_version: session.storageSchemaVersion,
+      latest_seq: bucket.seq,
+      doc_count: activeDocs,
+      total_bytes: totalBytes,
+      results,
+    }
+  }
+
+  if (method === 'mp.teamCollection.delete') {
+    if (!Array.isArray(params.items) || params.items.length === 0) {
+      throw Object.assign(new Error('mp.teamCollection.delete 需要非空 items 数组'), { code: 'invalid_request' })
+    }
+    if (params.items.length > LOCAL_TEAM_COLLECTION_MAX_BATCH_ITEMS) {
+      throw Object.assign(new Error(`mp.teamCollection.delete 单次最多删除 ${LOCAL_TEAM_COLLECTION_MAX_BATCH_ITEMS} 条文档`), { code: 'invalid_request' })
+    }
+    const items = params.items as Array<Record<string, unknown>>
+    const results: Array<Record<string, unknown>> = []
+    const now = Date.now()
+    for (const item of items) {
+      const col = String(item.collection ?? '').trim()
+      const docId = String(item.doc_id ?? '').trim()
+      if (!col || !docId) {
+        results.push({ collection: col, doc_id: docId, status: 'rejected', reason: 'invalid_request' })
+        continue
+      }
+      const idemKey = typeof item.idempotency_key === 'string' && item.idempotency_key.trim() !== ''
+        ? `delete\0${col}\0${docId}\0${item.idempotency_key.trim()}`
+        : ''
+      if (idemKey) {
+        const replay = bucket.idempotency.get(idemKey)
+        if (replay) {
+          results.push({ ...replay, idempotent_replay: true })
+          continue
+        }
+      }
+      const key = `${col}\0${docId}`
+      const existing = bucket.docs.get(key)
+      const curVer = existing?.version ?? 0
+      const expVer = typeof item.expected_version === 'number' ? item.expected_version : undefined
+      if (!existing || existing.deleted) {
+        if (expVer !== undefined && expVer > 0 && curVer !== expVer) {
+          results.push({ collection: col, doc_id: docId, status: 'rejected', reason: 'version_changed', current_version: curVer })
+          continue
+        }
+        // Match server behavior (miniapp_collection_memory.go): deleting a non-existent/already-deleted
+        // doc succeeds idempotently WITHOUT writing to the idempotency cache.
+        const itemRes = { collection: col, doc_id: docId, status: 'applied', version: curVer, seq: existing?.seq ?? 0 }
+        results.push(itemRes)
+        continue
+      }
+      if (expVer !== undefined && expVer > 0 && curVer !== expVer) {
+        results.push({ collection: col, doc_id: docId, status: 'rejected', reason: 'version_changed', current_version: curVer })
+        continue
+      }
+      bucket.seq += 1
+      const nextVer = curVer + 1
+      bucket.docs.set(key, {
+        ...existing,
+        version: nextVer,
+        seq: bucket.seq,
+        payload: undefined,
+        deleted: true,
+        updated_at: now,
+      })
+      const itemRes = { collection: col, doc_id: docId, status: 'applied', version: nextVer, seq: bucket.seq }
+      recordIdempotency(idemKey, itemRes)
+      results.push(itemRes)
+    }
+    const usageAfterDelete = calcBucketUsage()
+    return {
+      team_id: teamId,
+      stored_schema_version: session.storageSchemaVersion,
+      latest_seq: bucket.seq,
+      doc_count: usageAfterDelete.activeDocs,
+      total_bytes: usageAfterDelete.totalBytes,
+      results,
+    }
+  }
+
+  if (method === 'mp.teamCollection.query') {
+    const col = String(params.collection ?? '').trim()
+    if (!col) {
+      throw Object.assign(new Error('mp.teamCollection.query 需要非空 collection'), { code: 'invalid_request' })
+    }
+    const limit = typeof params.limit === 'number' && params.limit > 0 ? Math.min(Math.trunc(params.limit), 100) : 50
+    const offset = typeof params.cursor === 'string' && /^\d+$/.test(params.cursor.trim())
+      ? Number.parseInt(params.cursor.trim(), 10)
+      : 0
+    const desc = String(params.order ?? '').toLowerCase() === 'desc'
+    const sortStart = typeof params.sort_start === 'string' && params.sort_start !== '' ? params.sort_start : undefined
+    const sortEnd = typeof params.sort_end === 'string' && params.sort_end !== '' ? params.sort_end : undefined
+    const filterTags = Array.isArray(params.tags)
+      ? params.tags.filter((t): t is string => typeof t === 'string' && t.trim() !== '').map((t) => t.trim())
+      : []
+    const list = [...bucket.docs.values()]
+      .filter((d) => {
+        if (d.collection !== col || d.deleted) return false
+        const sk = d.sort_key ?? ''
+        if (sortStart !== undefined && sk < sortStart) return false
+        if (sortEnd !== undefined && sk > sortEnd) return false
+        if (filterTags.length > 0) {
+          const docTags = d.tags ?? []
+          if (!filterTags.every((t) => docTags.includes(t))) return false
+        }
+        return true
+      })
+      .sort((a, b) => {
+        const ka = a.sort_key ?? ''
+        const kb = b.sort_key ?? ''
+        const cmp = ka !== kb ? (ka < kb ? -1 : 1) : (a.doc_id < b.doc_id ? -1 : a.doc_id > b.doc_id ? 1 : 0)
+        return desc ? -cmp : cmp
+      })
+    const page = list.slice(offset, offset + limit)
+    const hasMore = offset + page.length < list.length
+    return {
+      team_id: teamId,
+      stored_schema_version: session.storageSchemaVersion,
+      latest_seq: bucket.seq,
+      items: page,
+      has_more: hasMore,
+      ...(hasMore ? { next_cursor: String(offset + page.length) } : {}),
+    }
+  }
+
+  if (method === 'mp.teamCollection.sync') {
+    const col = typeof params.collection === 'string' ? params.collection.trim() : ''
+    const sinceSeq = typeof params.since_seq === 'number' && Number.isFinite(params.since_seq)
+      ? Math.max(0, Math.trunc(params.since_seq))
+      : 0
+    const limit = typeof params.limit === 'number' && params.limit > 0 ? Math.min(Math.trunc(params.limit), 100) : 100
+    if (sinceSeq > bucket.seq) {
+      return {
+        team_id: teamId,
+        stored_schema_version: session.storageSchemaVersion,
+        latest_seq: bucket.seq,
+        min_available_seq: 1,
+        items: [],
+        has_more: false,
+        full_resync_required: true,
+      }
+    }
+    const list = [...bucket.docs.values()]
+      .filter((d) => (!col || d.collection === col) && d.seq > sinceSeq)
+      .sort((a, b) => a.seq - b.seq)
+    return {
+      team_id: teamId,
+      stored_schema_version: session.storageSchemaVersion,
+      latest_seq: bucket.seq,
+      min_available_seq: 1,
+      items: list.slice(0, limit),
+      has_more: list.length > limit,
+      full_resync_required: false,
+    }
+  }
+
+  throw Object.assign(new Error(`本地未上架预览不支持 ${method}`), { code: 'invalid_request' })
+}
+
+/**
+ * Waits for lightweight cross-device `data.changed` notifications for a published MiniApp
+ * (`POST /api/v1/miniapps/collection/events/wait`). Never carries private document payloads.
+ */
+export async function waitCollectionChanges(
+  host: BridgeStorageHost,
+  input: {
+  sessionId: string
+  lastKnownSeq: number
+  timeoutMs?: number
+  signal?: AbortSignal
+}): Promise<{ changed: boolean; latest_seq: number; collections?: string[]; full_resync_required?: boolean; active?: boolean }> {
+  const session = host.sessions.get(input.sessionId)
+  const safeLastKnownSeq = Number.isFinite(input.lastKnownSeq) && input.lastKnownSeq > 0 ? Math.trunc(input.lastKnownSeq) : 0
+  if (!session || !MINIAPP_ID_RE.test(session.extensionId)) {
+    return { changed: false, latest_seq: safeLastKnownSeq, active: false }
+  }
+  if (!session.grantsConfirmed || !session.grantedPermissions.some((g) => g.scope === 'storage:private')) {
+    return { changed: false, latest_seq: safeLastKnownSeq, active: false }
+  }
+  const clampedTimeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+    ? Math.min(25_000, Math.max(1_000, Math.trunc(input.timeoutMs)))
+    : undefined
+  const res = await host.options.extensionPost<{
+    changed: boolean
+    latest_seq: number
+    collections?: string[]
+    full_resync_required?: boolean
+  }>(
+    '/api/v1/miniapps/collection/events/wait',
+    {
+      installation_id: session.installationId,
+      extension_id: session.extensionId,
+      last_known_seq: safeLastKnownSeq,
+      ...(clampedTimeoutMs !== undefined ? { timeout_ms: clampedTimeoutMs } : {}),
+    },
+    input.signal,
+  )
+  return { ...res, active: true }
+}
