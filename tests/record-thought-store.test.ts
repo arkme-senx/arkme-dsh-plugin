@@ -134,3 +134,58 @@ it('clears an invalidated message and ignores a read that was already in flight'
   expect(store.get('note').items).toEqual([])
   await vi.advanceTimersByTimeAsync(32); expect(read).toHaveBeenCalledTimes(2)
 })
+it('keeps snapshot identity stable on empty version updates and ignores stale version downgrades', async () => {
+  const read = vi.fn(async () => ({ accountScope: scope, items: [thought()] }))
+  const store = create(read)
+  const listenerA = vi.fn()
+  const listenerB = vi.fn()
+  const offA = store.subscribe('note', 1, 1, listenerA)
+  const before = store.get('note')
+  // Before any result is loaded, advancing version must not allocate a fresh empty snapshot or ping-pong listeners.
+  const offB = store.subscribe('note', 1, 2, listenerB)
+  expect(store.get('note')).toBe(before)
+  expect(listenerA).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(32)
+  expect(store.get('note').items).toEqual([thought()])
+  const loaded = store.get('note')
+  // A stale subscriber re-attaching with an older version must not wipe newer cached thoughts or notify listeners.
+  listenerA.mockClear()
+  listenerB.mockClear()
+  const offStale = store.subscribe('note', 1, 1, () => {})
+  expect(store.get('note')).toBe(loaded)
+  expect(listenerA).not.toHaveBeenCalled()
+  expect(listenerB).not.toHaveBeenCalled()
+  offStale(); offB(); offA()
+
+  // A settled empty record (`loaded: true, items: []`) advancing version must also avoid synchronous empty-state publish.
+  const emptyStore = create(async () => ({ accountScope: scope, items: [] }))
+  const emptyListener = vi.fn()
+  const offEmpty = emptyStore.subscribe('empty-note', 1, 1, emptyListener)
+  await vi.advanceTimersByTimeAsync(32)
+  const settledEmpty = emptyStore.get('empty-note')
+  expect(settledEmpty).toMatchObject({ items: [], loaded: true, loading: false, error: '' })
+  emptyListener.mockClear()
+  const offEmptyV2 = emptyStore.subscribe('empty-note', 1, 2, emptyListener)
+  expect(emptyStore.get('empty-note')).toBe(settledEmpty)
+  expect(emptyListener).not.toHaveBeenCalled()
+  offEmptyV2(); offEmpty()
+})
+it('preserves newer watch actionRef and timelineItemKey when a stale-version subscriber joins', async () => {
+  const seenActionRefs: string[][] = []
+  const read = vi.fn(async (accountScope: string, uids: string[], _signal: AbortSignal, actionRefs: string[]) => {
+    seenActionRefs.push([...actionRefs])
+    return { accountScope, items: uids.map(thought) }
+  })
+  const store = new RecordThoughtStore(scope, read); stores.push(store); store.setActive(true)
+  const offNew = store.subscribe('note', 200, 2, () => {}, 'act-v2', 'rel-1')
+  const offOld = store.subscribe('note', 100, 1, () => {}, 'act-v1', undefined)
+  await vi.advanceTimersByTimeAsync(32)
+  expect(seenActionRefs).toEqual([['act-v2']])
+  expect(store.get('note').items).toEqual([thought('note')])
+  // Invalidation by timelineItemKey must still match 'rel-1' rather than being clobbered by stale subscriber.
+  store.invalidate('rel-1')
+  expect(store.get('note').items).toEqual([])
+  await vi.advanceTimersByTimeAsync(32)
+  expect(seenActionRefs).toEqual([['act-v2'], ['act-v2']])
+  offOld(); offNew()
+})

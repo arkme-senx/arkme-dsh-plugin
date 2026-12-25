@@ -767,6 +767,464 @@ describe('workspace React #185 regression & error boundary classification', () =
     }
   }, 20000)
 
+  it('projects committed sync changes without SyncLane nested write-back commits, preserves version order, and survives interleaved live deltas and refreshes', async () => {
+    const groupSource: ArkmeSourceItem = {
+      kind: 'group_chat',
+      sourceRef: 'group-sync-ref',
+      sourceKey: 'chat:group-sync-185',
+      displayName: '同步投影回归群',
+      activeAtMillis: 1_700_000_000_000,
+      unreadCount: 0,
+      latestSequence: 40,
+    }
+    const baseItems: ArkmeTimelineItem[] = Array.from({ length: 40 }, (_, index) => ({
+      itemUid: `sync-seed-${index + 1}`,
+      timelineEventId: `ev-sync-seed-${index + 1}`,
+      timelineOrderTie: String(index + 1).padStart(12, '0'),
+      timelineItemKey: `rel-sync-seed-${index + 1}`,
+      sequence: index + 1,
+      recordVersion: index + 1 === 39 ? 3 : 1,
+      version: index + 1 === 39 ? 3 : 1,
+      senderName: index % 2 === 0 ? '我' : '群友',
+      isMe: index % 2 === 0,
+      sendAtMillis: 1_700_000_000_000 + index * 1000,
+      title: '',
+      textContent: index + 1 === 39 ? '最新版本正文 v3' : `同步基线消息 #${index + 1}#`,
+      status: 1,
+      messageActionRef: `act-sync-seed-${index + 1}`,
+      messageActionsV2: true,
+    }))
+    let allItems = [...baseItems]
+    let nextSequence = 40
+    let holdNextNetworkTimeline = false
+    let releaseNetworkTimeline: (() => void) | undefined
+
+    vi.mocked(callArkme).mockImplementation(async (method, params: any) => {
+      if (method === 'source.timeline' && params?.cursor?.unified?.cacheOnly) {
+        return {
+          source: { ...groupSource, latestSequence: nextSequence },
+          items: [...allItems],
+          unified: buildUnifiedWindow(allItems),
+          hasMore: false,
+          cache: { origin: 'local', persistence: 'durable', stale: false },
+        } as never
+      }
+      if (method === 'source.timeline') {
+        const snapshotItems = [...allItems]
+        const snapshotSeq = nextSequence
+        if (holdNextNetworkTimeline) {
+          holdNextNetworkTimeline = false
+          await new Promise<void>(resolve => { releaseNetworkTimeline = resolve })
+        }
+        return {
+          source: { ...groupSource, latestSequence: snapshotSeq },
+          items: snapshotItems,
+          unified: buildUnifiedWindow(snapshotItems),
+          hasMore: false,
+        } as never
+      }
+      if (method === 'conversation.viewport.read') return [] as never
+      if (method === 'source.timeline-cache.read') return undefined as never
+      if (method === 'source.members') return { items: [], total: 2, activeCount: 2 } as never
+      if (method === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 } as never
+      if (method === 'files.send.tasks') return [] as never
+      if (method === 'files.capabilities') return { version: 1 } as never
+      if (method === 'provider.capabilities') return { features: { markdownQuickNotes: true } } as never
+      if (method === 'user.profile' || method === 'user.profile.refresh') {
+        const snapshot: ArkmeUserProfileSnapshot = {
+          profile: {
+            userId: 42,
+            displayName: '测试用户',
+            nickname: '测试用户',
+            avatarRef: '',
+            arkmeId: 'test_42',
+            accountType: 1,
+            createdAt: 1,
+            bindings: { apple: false, wechat: false, google: false },
+            contact: { phoneMasked: '138****0000' },
+          },
+          cachedAtMillis: Date.now(),
+          revision: 1,
+        }
+        return snapshot as never
+      }
+      if (method === 'source.ai-polish.settings') return { enabled: false } as never
+      if (method === 'source.read-receipts.summary-list') return { sourceRef: groupSource.sourceRef, items: [] } as never
+      if (method === 'chat.thoughts.query') return { accountScope: 'test:42', items: [] } as never
+      if (method === 'source.message-extension.summaries') return [] as never
+      if (method === 'reactions') return { items: [] } as never
+      return new Promise(() => {}) as never
+    })
+
+    const trace = new WorkspaceNavigationTrace()
+    const surfacePhases: Array<'mount' | 'update' | 'nested-update'> = []
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 42 })
+    arkmeChatDirectory.activateAccount('test:42')
+    arkmeChatDirectory.publish([groupSource])
+    arkmeUi.selectSource(groupSource)
+
+    await act(async () => {
+      root.render(
+        <StandaloneChunkErrorBoundary locale="zh">
+          <WorkspaceCrashDiagnostics trace={trace}>
+            <Profiler
+              id="arkme-surface-sync-185"
+              onRender={(_id, phase) => { surfacePhases.push(phase) }}
+            >
+              <ArkmeSurface productChrome={false} />
+            </Profiler>
+          </WorkspaceCrashDiagnostics>
+        </StandaloneChunkErrorBoundary>,
+      )
+      await new Promise(resolve => setTimeout(resolve, 120))
+    })
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain('同步基线消息 #40#')
+      expect(host.textContent).toContain('最新版本正文 v3')
+    })
+    expect(host.querySelector('[data-arkme-workspace-error]')).toBeNull()
+
+    // 1a. Committed syncChanges edits (with messageActionsV2 omitted, matching wire bodies)
+    // must project directly in render without any SyncLane nested-update write-back commit.
+    surfacePhases.length = 0
+    const { messageActionsV2: _omitted, ...wireSeed40 } = baseItems[39]!
+    const { messageActionsV2: _omitted39, ...wireSeed39 } = baseItems[38]!
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: groupSource.sourceKey!,
+        changes: [
+          {
+            itemKey: 'rel-sync-seed-40',
+            revision: 100,
+            version: 2,
+            item: { ...wireSeed40, recordVersion: 2, version: 2, textContent: '同步提交后的正文 v2' },
+          },
+          // Zero-version stale body must NOT regress newer recordVersion=3 item.
+          {
+            itemKey: 'rel-sync-seed-39',
+            revision: 101,
+            version: 0,
+            item: { ...wireSeed39, recordVersion: 1, version: 1, textContent: '不应回退的旧正文 v1' },
+          },
+        ],
+      }])
+    })
+
+    expect(host.querySelector('[data-arkme-workspace-error]')).toBeNull()
+    expect(surfacePhases.filter(phase => phase === 'nested-update')).toHaveLength(0)
+    expect(host.textContent).toContain('同步提交后的正文 v2')
+    expect(host.textContent).not.toContain('同步基线消息 #40#')
+    expect(host.textContent).toContain('最新版本正文 v3')
+    expect(host.textContent).not.toContain('不应回退的旧正文 v1')
+
+    // 1b. Tombstone must immediately hide the removed row.
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: groupSource.sourceKey!,
+        changes: [{
+          itemKey: 'rel-sync-seed-38',
+          revision: 102,
+          version: 0,
+        }],
+      }])
+    })
+    expect(host.querySelector('[data-arkme-workspace-error]')).toBeNull()
+    expect(host.textContent).not.toContain('同步基线消息 #38#')
+
+    // 2. High-frequency burst of 60 interleaved committed syncChanges + live tail deltas +
+    // localCacheUpdated notifications must never trigger React #185 or resurrect tombstoned rows.
+    for (let step = 1; step <= 60; step++) {
+      nextSequence += 1
+      const seq = nextSequence
+      const liveItem: ArkmeTimelineItem = {
+        itemUid: `sync-live-${seq}`,
+        timelineEventId: `ev-sync-live-${seq}`,
+        timelineOrderTie: String(seq).padStart(12, '0'),
+        timelineItemKey: `rel-sync-live-${seq}`,
+        sequence: seq,
+        recordVersion: 1,
+        version: 1,
+        senderName: step % 2 === 0 ? '我' : '群友',
+        isMe: step % 2 === 0,
+        sendAtMillis: 1_700_000_200_000 + step * 100,
+        title: '',
+        textContent: `实时增量消息 ${seq}`,
+        status: 1,
+        messageActionRef: `act-sync-live-${seq}`,
+        messageActionsV2: true,
+      }
+      allItems = [...allItems, liveItem]
+      await act(async () => {
+        arkmeChatTimelineDelta.applySyncProjections([{
+          sourceKey: groupSource.sourceKey!,
+          changes: [{
+            itemKey: 'rel-sync-seed-40',
+            revision: 100 + step,
+            version: 2 + step,
+            item: { ...wireSeed40, recordVersion: 2 + step, version: 2 + step, textContent: `同步迭代正文 #${step}` },
+          }],
+        }])
+        arkmeChatTimelineDelta.publish([{
+          source: { sourceRef: groupSource.sourceRef, sourceKey: groupSource.sourceKey, latestSequence: seq },
+          items: [liveItem],
+        }])
+        if (step % 10 === 0) arkmeChatTimelineDelta.localCacheUpdated([groupSource.sourceKey!])
+      })
+    }
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+
+    expect(host.querySelector('[data-arkme-workspace-error]')).toBeNull()
+    expect(host.textContent).toContain('同步迭代正文 #60')
+    expect(host.textContent).toContain(`实时增量消息 ${nextSequence}`)
+    expect(host.textContent).not.toContain('同步基线消息 #38#')
+
+    // 3. Stale in-flight network source.timeline resolving after committed sync edits/tombstones
+    // must project syncChanges at the write boundary (no tombstone resurrection, no stale revert).
+    holdNextNetworkTimeline = true
+    await act(async () => {
+      arkmeChatTimelineDelta.invalidateWindows([groupSource.sourceKey!])
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(releaseNetworkTimeline).toBeDefined()
+    await act(async () => {
+      releaseNetworkTimeline!()
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(host.querySelector('[data-arkme-workspace-error]')).toBeNull()
+    expect(host.textContent).toContain('同步迭代正文 #60')
+    expect(host.textContent).not.toContain('同步基线消息 #38#')
+    expect(host.textContent).toContain('最新版本正文 v3')
+  }, 20000)
+
+  it('preserves history cursors and in-flight older pagination when localCacheUpdated appends a contiguous tail alongside syncChanges', async () => {
+    const groupSource: ArkmeSourceItem = {
+      kind: 'group_chat',
+      sourceRef: 'group-local-tail-ref',
+      sourceKey: 'chat:group-local-tail',
+      displayName: '本地连续尾翻页回归群',
+      activeAtMillis: 1_700_000_000_000,
+      unreadCount: 0,
+      latestSequence: 20,
+    }
+    const makeMsg = (seq: number, text = `历史消息 #${seq}#`): ArkmeTimelineItem => ({
+      itemUid: `lt-${seq}`,
+      timelineEventId: `ev-lt-${seq}`,
+      timelineOrderTie: String(seq).padStart(12, '0'),
+      timelineItemKey: `rel-lt-${seq}`,
+      sequence: seq,
+      recordVersion: 1,
+      version: 1,
+      senderName: seq % 2 === 0 ? '我' : '群友',
+      isMe: seq % 2 === 0,
+      sendAtMillis: 1_700_000_000_000 + seq * 1000,
+      title: '',
+      textContent: text,
+      status: 1,
+      messageActionRef: `act-lt-${seq}`,
+      messageActionsV2: true,
+    })
+    const initialItems = Array.from({ length: 10 }, (_, idx) => makeMsg(idx + 11))
+    const olderItems = Array.from({ length: 5 }, (_, idx) => makeMsg(idx + 6))
+    let localCacheItems = [...initialItems]
+    let olderSignal: AbortSignal | undefined
+    let resolveOlderPage: (() => void) | undefined
+    let olderRequestCursors: unknown[] = []
+
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600)
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(1200)
+    const intersectCallbacks: Array<(entries: Array<{ target: Element; isIntersecting: boolean }>) => void> = []
+    const observedSentinels = new Set<Element>()
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private readonly callback: (entries: Array<{ target: Element; isIntersecting: boolean }>) => void) {
+        intersectCallbacks.push(callback)
+      }
+      observe(target: Element) { observedSentinels.add(target) }
+      unobserve(target: Element) { observedSentinels.delete(target) }
+      disconnect() {}
+    })
+
+    vi.mocked(callArkme).mockImplementation(async (method, params: any, signal?: AbortSignal) => {
+      if (method === 'source.timeline' && params?.cursor?.unified?.mode === 'older') {
+        if (params?.cursor?.unified?.cacheOnly) throw new Error('cache-miss')
+        olderRequestCursors.push(params.cursor)
+        olderSignal = signal
+        await new Promise<void>(resolve => { resolveOlderPage = resolve })
+        return {
+          source: { ...groupSource, latestSequence: 21 },
+          items: olderItems,
+          unified: {
+            ...buildUnifiedWindow(olderItems),
+            olderHasMore: true,
+            hasMore: true,
+            olderCursor: 'older-cursor-page-2',
+            windowTokens: ['tok-older-1'],
+          },
+          hasMore: true,
+          nextCursor: { unified: { mode: 'older', cursor: 'older-cursor-page-2' } },
+        } as never
+      }
+      if (method === 'source.timeline' && params?.cursor?.unified?.cacheOnly) {
+        return {
+          source: { ...groupSource, latestSequence: localCacheItems.at(-1)?.sequence ?? 20 },
+          items: localCacheItems,
+          unified: {
+            ...buildUnifiedWindow(localCacheItems),
+            olderHasMore: true,
+            hasMore: true,
+            olderCursor: 'local-slice-cursor-must-not-overwrite',
+            windowTokens: ['tok-local'],
+          },
+          hasMore: true,
+          nextCursor: { unified: { mode: 'older', cursor: 'local-slice-cursor-must-not-overwrite' } },
+          cache: { origin: 'local', persistence: 'durable', stale: false },
+        } as never
+      }
+      if (method === 'source.timeline') {
+        return {
+          source: groupSource,
+          items: initialItems,
+          unified: {
+            ...buildUnifiedWindow(initialItems),
+            olderHasMore: true,
+            hasMore: true,
+            olderCursor: 'server-history-cursor-1',
+            windowTokens: ['tok-initial'],
+          },
+          hasMore: true,
+          nextCursor: { unified: { mode: 'older', cursor: 'server-history-cursor-1' } },
+        } as never
+      }
+      if (method === 'conversation.viewport.read') return [] as never
+      if (method === 'source.timeline-cache.read') return undefined as never
+      if (method === 'source.members') return { items: [], total: 2, activeCount: 2 } as never
+      if (method === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 } as never
+      if (method === 'files.send.tasks') return [] as never
+      if (method === 'files.capabilities') return { version: 1 } as never
+      if (method === 'provider.capabilities') return { features: { markdownQuickNotes: true } } as never
+      if (method === 'user.profile' || method === 'user.profile.refresh') {
+        return {
+          profile: {
+            userId: 42, displayName: '测试用户', nickname: '测试用户', avatarRef: '', arkmeId: 'test_42',
+            accountType: 1, createdAt: 1, bindings: { apple: false, wechat: false, google: false },
+            contact: { phoneMasked: '138****0000' },
+          },
+          cachedAtMillis: Date.now(), revision: 1,
+        } as never
+      }
+      if (method === 'source.ai-polish.settings') return { enabled: false } as never
+      if (method === 'source.read-receipts.summary-list') return { sourceRef: groupSource.sourceRef, items: [] } as never
+      return new Promise(() => {}) as never
+    })
+
+    const trace = new WorkspaceNavigationTrace()
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 42 })
+    arkmeChatDirectory.activateAccount('test:42')
+    arkmeChatDirectory.publish([groupSource])
+    arkmeUi.selectSource(groupSource)
+
+    await act(async () => {
+      root.render(
+        <StandaloneChunkErrorBoundary locale="zh">
+          <WorkspaceCrashDiagnostics trace={trace}>
+            <ArkmeSurface productChrome={false} />
+          </WorkspaceCrashDiagnostics>
+        </StandaloneChunkErrorBoundary>,
+      )
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+
+    expect(host.textContent).toContain('历史消息 #20#')
+
+    // Start an in-flight older history load using the server cursor.
+    await act(async () => {
+      for (const callback of intersectCallbacks) {
+        callback([...observedSentinels].map(target => ({ target, isIntersecting: true })))
+      }
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(olderRequestCursors).toEqual([{ unified: { mode: 'older', cursor: 'server-history-cursor-1' } }])
+    expect(resolveOlderPage).toBeDefined()
+    expect(olderSignal?.aborted).toBe(false)
+
+    // Deliver syncChanges (editing an existing row + removing another) together with a contiguous
+    // seq=21 localCacheUpdated slice. Contiguous tail append must preserve cached.nextCursor and
+    // must NOT abort the in-flight older pagination request.
+    const msg21 = makeMsg(21, '连续尾新消息 #21#')
+    localCacheItems = [...initialItems, msg21]
+    const { messageActionsV2: _omit, ...wireMsg20 } = initialItems.at(-1)!
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: groupSource.sourceKey!,
+        changes: [
+          {
+            itemKey: 'rel-lt-20',
+            revision: 1,
+            version: 2,
+            item: { ...wireMsg20, recordVersion: 2, version: 2, textContent: '连续尾同步编辑 #20#' },
+          },
+          {
+            itemKey: 'rel-lt-19',
+            revision: 2,
+            version: 0,
+          },
+        ],
+      }])
+      arkmeChatTimelineDelta.localCacheUpdated([groupSource.sourceKey!])
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+
+    expect(olderSignal?.aborted).toBe(false)
+    expect(host.textContent).toContain('连续尾新消息 #21#')
+    expect(host.textContent).toContain('连续尾同步编辑 #20#')
+    expect(host.textContent).not.toContain('历史消息 #19#')
+
+    // Resolving the in-flight older page must commit older history rows (windowRevision was NOT bumped)
+    // and keep server history cursors intact instead of overwriting with local.nextCursor.
+    await act(async () => {
+      resolveOlderPage!()
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(host.textContent).toContain('历史消息 #6#')
+    expect(host.textContent).toContain('连续尾新消息 #21#')
+    expect(host.textContent).toContain('连续尾同步编辑 #20#')
+    expect(host.textContent).not.toContain('历史消息 #19#')
+
+    // Also verify a subsequent contiguous localCacheUpdated with removedItemKeys (and empty syncChanges)
+    // still preserves the multi-page history cursor ('older-cursor-page-2') rather than local-slice cursor.
+    const msg22 = makeMsg(22, '连续尾新消息 #22#')
+    localCacheItems = [...localCacheItems, msg22]
+    await act(async () => {
+      arkmeChatTimelineDelta.applyTimelineChange({
+        sourceKey: groupSource.sourceKey!,
+        timelineItemKey: 'rel-lt-18',
+        changeKind: 'deleted',
+        changeVersion: 2,
+        relationTerminal: true,
+        throughSequence: 22,
+      })
+      arkmeChatTimelineDelta.localCacheUpdated([groupSource.sourceKey!])
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(host.textContent).toContain('连续尾新消息 #22#')
+    expect(host.textContent).not.toContain('历史消息 #18#')
+
+    // Triggering older pagination again must request 'older-cursor-page-2', never 'local-slice-cursor-must-not-overwrite'.
+    resolveOlderPage = undefined
+    await act(async () => {
+      for (const callback of intersectCallbacks) {
+        callback([...observedSentinels].map(target => ({ target, isIntersecting: false })))
+        callback([...observedSentinels].map(target => ({ target, isIntersecting: true })))
+      }
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(olderRequestCursors).toEqual([
+      { unified: { mode: 'older', cursor: 'server-history-cursor-1' } },
+      { unified: { mode: 'older', cursor: 'older-cursor-page-2' } },
+    ])
+    resolveOlderPage?.()
+  }, 20000)
+
   it('distinguishes dynamic chunk load errors from runtime React #185 crashes in StandaloneChunkErrorBoundary', async () => {
     expect(isDynamicChunkLoadError(new TypeError('Failed to fetch dynamically imported module: https://app/x.js'))).toBe(true)
     expect(isDynamicChunkLoadError(new TypeError('Importing a module script failed.'))).toBe(true)

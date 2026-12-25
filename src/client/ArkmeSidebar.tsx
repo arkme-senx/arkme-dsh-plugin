@@ -82,7 +82,7 @@ import { ExploreSurface } from './explore/ExploreSurface.js'
 import { MessageQuoteThreadsProvider, MessageQuoteThreadTimestamp, MessageWorldPublicationBadge } from './MessageQuoteThreads.js'
 import { RecordThoughtContent, RecordThoughtMessageFooter, RecordThoughtsProvider } from './RecordThoughts.js'
 import { TimelineRefreshScheduler } from './timeline-refresh-scheduler.js'
-import { projectChatRecall, projectCommittedChatMessage, projectCommittedChatWindow, removeUnifiedTimelineItems,
+import { projectChatRecall, projectCommittedChatItems, projectCommittedChatMessage, projectCommittedChatWindow, removeUnifiedTimelineItems,
   UnifiedTimelineLiveTail, type ChatRecallNotice } from './unified-timeline-live-tail.js'
 import { ConversationReadAckQueue } from './conversation-read-ack-queue.js'
 import { WindowedTimelineRows } from './WindowedTimelineRows.js'
@@ -2014,28 +2014,16 @@ export function ArkmeSurface({
   const removedItemKeySet = useMemo(() => (chatDelta.removedItemKeys.length ? new Set(chatDelta.removedItemKeys) : undefined), [chatDelta.removedItemKeys])
   const unifiedWindow = useMemo(() => hideSyncWindow ? undefined
     : rawUnifiedWindow && (syncChanges?.size || removedItemKeySet?.size)
-      ? projectCommittedChatWindow(rawUnifiedWindow, syncChanges ?? new Map(), removedItemKeySet)
+      ? projectCommittedChatWindow(rawUnifiedWindow, syncChanges, removedItemKeySet)
       : rawUnifiedWindow,
   [hideSyncWindow, rawUnifiedWindow, removedItemKeySet, syncChanges])
   const items = useMemo(() => {
     if (hideSyncWindow) return []
     if (!syncChanges?.size && !removedItemKeySet?.size) return rawItems
-    return rawItems.flatMap(item => {
-      if (removedItemKeySet?.size && item.timelineItemKey && removedItemKeySet.has(item.timelineItemKey)) return []
-      return syncChanges?.size ? (projectCommittedChatMessage(item, syncChanges) ?? []) : [item]
-    })
+    return projectCommittedChatItems(rawItems, syncChanges, removedItemKeySet)
   }, [hideSyncWindow, rawItems, removedItemKeySet, syncChanges])
   const timelineBotPresentations = useTimelineBotPresentations(authenticatedAccountKey, conversationKey,
     timelineStateKey === conversationKey && !hideSyncWindow ? source?.sourceRef : undefined, items)
-  useLayoutEffect(() => {
-    if (hideSyncWindow || timelineStateKey !== conversationKey || !syncChanges?.size) return
-    const itemsChanged = items.length !== rawItems.length || items.some((item, index) => item !== rawItems[index])
-    if (!itemsChanged && unifiedWindow === rawUnifiedWindow) return
-    setTimelineView(current => current.sourceKey === timelineStateKey
-      && current.items === rawItems && current.unified === rawUnifiedWindow
-      ? { ...current, items, unified: unifiedWindow }
-      : current)
-  }, [conversationKey, hideSyncWindow, items, rawItems, rawUnifiedWindow, syncChanges, timelineStateKey, unifiedWindow])
   const aiPolishSettingsRef = useRef(aiPolishSettings)
   const aiPolishNoticesRef = useRef(aiPolishNotices)
   aiPolishSettingsRef.current = aiPolishSettings
@@ -3851,8 +3839,9 @@ export function ArkmeSurface({
           const applyLocalTimelinePage = (localPage: ArkmeTimelinePage, isAnchorFallback: boolean) => {
             const localUnified = localPage.unified
             if (!localUnified) return
-            const removedKeys = new Set(arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).removedItemKeys)
-            const localWindow = removeUnifiedTimelineItems(localUnified, removedKeys)
+            const deltaSnapshot = arkmeChatTimelineDelta.getSnapshotForSource(sourceKey)
+            const removedKeys = deltaSnapshot.removedItemKeys.length ? new Set(deltaSnapshot.removedItemKeys) : undefined
+            const localWindow = projectCommittedChatWindow(localUnified, deltaSnapshot.syncChanges, removedKeys)
             const readable = localWindow.events.length > 0
             if (isAnchorFallback) {
               if (!readable) return
@@ -4338,7 +4327,8 @@ export function ArkmeSurface({
       let canonical = rebuilt || direction === 'refresh' || intent === 'newer-refresh' || restoredLocalTimeline ? page.unified : mergeUnifiedTimelineWindow(cached?.unified, page.unified,
         cursor?.unified?.mode ?? 'initial')
       const scopeKey = watermarkScopeKey(sourceKey)
-      const removedKeys = new Set(arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).removedItemKeys)
+      const deltaSnapshot = arkmeChatTimelineDelta.getSnapshotForSource(sourceKey)
+      const removedKeys = new Set(deltaSnapshot.removedItemKeys)
       messageMerge.removeOccurrences(sourceKey, removedKeys)
       liveTimelineTail.remove(removedKeys)
       messageMerge.forget(sourceKey, (cached?.items ?? []).filter(item => removedKeys.has(item.timelineItemKey ?? '')).map(item => item.itemUid))
@@ -4383,11 +4373,14 @@ export function ArkmeSurface({
         // Reuse the bounded contiguous overlay instead of letting rows regress.
         liveTimelineTail.receive(canonical, cachedTailMessages)
       }
-      const unified = liveTimelineTail.reconcile(
+      const reconciledUnified = liveTimelineTail.reconcile(
         removeUnifiedTimelineItems(canonical, removedKeys),
         direction === 'initial' || direction === 'refresh' || intent === 'newer-refresh' || intent === 'tail' || rebuilt ? liveReadRevision : -1,
         !keepingLocalTail && !fellBackToDeferredLocal ? page.unified : undefined,
       )
+      const unified = deltaSnapshot.syncChanges?.size
+        ? projectCommittedChatWindow(reconciledUnified, deltaSnapshot.syncChanges, removedKeys)
+        : reconciledUnified
       if (unified.events.length > MAX_ACTIVE_TIMELINE_EVENTS || unified.windowTokens.length > MAX_ACTIVE_TIMELINE_TOKENS) {
         throw new Error('已加载历史较多，请通过搜索或日历重新定位后继续')
       }
@@ -4397,7 +4390,10 @@ export function ArkmeSurface({
         getConversationReadSource()?.latestSequence ?? 0,
         arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).latestSequence ?? 0,
       )
-      const unifiedMessageSequence = unifiedTimelineMessageSequence(unified)
+      const unifiedMessageSequence = Math.max(
+        unifiedTimelineMessageSequence(reconciledUnified),
+        unifiedTimelineMessageSequence(unified),
+      )
       const cachedHistory = !fellBackToDeferredLocal && (direction === 'older' || direction === 'newer') && page.cache?.origin === 'local' && cached !== undefined
       const effectiveCache = keepingLocalTail || cachedHistory ? cached?.cache
         : !liveTimelineTail.hasPending ? page.cache : { origin: 'network' as const, persistence: 'deferred' as const, stale: true }
@@ -4632,7 +4628,10 @@ export function ArkmeSurface({
       : []
     const delta = sourceIsChat ? arkmeChatTimelineDelta.getSnapshotForSource(sourceKey) : undefined
     const removedKeys = new Set(delta?.removedItemKeys ?? [])
-    const authoritativeItems = mergeItems(pendingProjectionItems, reconcileTimelinePage(cached?.items ?? [], delta, page.items, readStartDeltas))
+    const rawAuthoritativeItems = mergeItems(pendingProjectionItems, reconcileTimelinePage(cached?.items ?? [], delta, page.items, readStartDeltas))
+    const authoritativeItems = delta?.syncChanges?.size || removedKeys.size
+      ? projectCommittedChatItems(rawAuthoritativeItems, delta?.syncChanges, removedKeys)
+      : rawAuthoritativeItems
     const refreshRange = refreshWindow?.mode === 'around' ? refreshWindow.aroundSequenceRange : undefined
     const refreshedIds = new Set(refreshWindow?.items.filter(item => item.status === 1
       && (refreshRange === undefined
@@ -4877,8 +4876,9 @@ export function ArkmeSurface({
         || !activeConversationRef.current
         || cacheAccountKeyRef.current !== authenticatedAccountKey
         || conversationCacheRef.current.getTimeline(targetKey) !== undefined) return false
-      const removedKeys = new Set(arkmeChatTimelineDelta.getSnapshotForSource(targetKey).removedItemKeys)
-      const localWindow = removeUnifiedTimelineItems(localUnified, removedKeys)
+      const deltaSnapshot = arkmeChatTimelineDelta.getSnapshotForSource(targetKey)
+      const removedKeys = deltaSnapshot.removedItemKeys.length ? new Set(deltaSnapshot.removedItemKeys) : undefined
+      const localWindow = projectCommittedChatWindow(localUnified, deltaSnapshot.syncChanges, removedKeys)
       if (localWindow.events.length === 0) return false
       // Lock auto-read for skipped unread sequences while locating the first unread message.
       activateUnreadFallbackGuard(visibleUnreadLocateKey, readThrough)
@@ -5800,14 +5800,19 @@ export function ArkmeSurface({
     const cached = conversationCacheRef.current.getTimeline(conversationKey)
     if (!cached?.unified) return
     const removedKeys = new Set(chatDelta.removedItemKeys)
-    messageMerge.removeOccurrences(conversationKey, removedKeys)
-    liveTimelineTail.remove(removedKeys)
-    messageMerge.forget(conversationKey, cached.items.filter(item => removedKeys.has(item.timelineItemKey ?? '')).map(item => item.itemUid))
+    if (removedKeys.size > 0) {
+      messageMerge.removeOccurrences(conversationKey, removedKeys)
+      liveTimelineTail.remove(removedKeys)
+      messageMerge.forget(conversationKey, cached.items.filter(item => removedKeys.has(item.timelineItemKey ?? '')).map(item => item.itemUid))
+    }
     const delta = conversationCacheRef.current.unappliedTimelineDeltaItems(conversationKey, chatDelta.items)
     const visible = removeUnifiedTimelineItems(cached.unified, removedKeys)
-    const unified = liveTimelineTail.receive(visible, delta)
-    if (unified === cached.unified) return
-    if (unified !== visible) conversationCacheRef.current.consumeTimelineDeltaItems(conversationKey, delta)
+    const received = liveTimelineTail.receive(visible, delta)
+    if (received === cached.unified) return
+    if (received !== visible) conversationCacheRef.current.consumeTimelineDeltaItems(conversationKey, delta)
+    const unified = chatDelta.syncChanges?.size
+      ? projectCommittedChatWindow(received, chatDelta.syncChanges, removedKeys)
+      : received
     const nextItems = messageMerge.merge(conversationKey, unified.events.flatMap(event => event.kind === 'message' ? [event.item] : []), Date.now(), cached.items)
     const snapshot = { ...cached, unified, items: nextItems,
       latestSequence: Math.max(cached.latestSequence ?? 0, ...nextItems.map(item => item.sequence ?? 0)),
@@ -5836,32 +5841,38 @@ export function ArkmeSurface({
         || !local.unified) return
       const cached = conversationCacheRef.current.getTimeline(conversationKey)
       if (!cached?.unified) return
-      const removedKeys = new Set(arkmeChatTimelineDelta.getSnapshotForSource(conversationKey).removedItemKeys)
-      let unified = removeUnifiedTimelineItems(local.unified, removedKeys)
+      const deltaSnapshot = arkmeChatTimelineDelta.getSnapshotForSource(conversationKey)
+      const removedKeys = new Set(deltaSnapshot.removedItemKeys)
+      let unified = projectCommittedChatWindow(local.unified, deltaSnapshot.syncChanges, removedKeys)
       let nativeItems = unified.events.flatMap(event => event.kind === 'message' ? [event.item] : [])
       if (!nativeItems.length) return
       const projected = cached.unified && liveTimelineTail.receive(cached.unified, unified.events.flatMap(event => event.kind === 'message'
         ? [{ ...event.item, timelineEventId: event.eventId, timelineOrderTie: event.orderTie }] : []), { allowAuxiliaryGap: true })
       if (projected === cached.unified && Math.max(0, ...nativeItems.map(item => item.sequence ?? 0))
         <= (cached.unified ? unifiedTimelineMessageSequence(cached.unified) : Math.max(0, ...cached.items.map(item => item.sequence ?? 0)))) return
-      if (projected && projected !== cached.unified) unified = projected
+      const usedContiguousTail = Boolean(projected && projected !== cached.unified)
+      if (usedContiguousTail) {
+        unified = deltaSnapshot.syncChanges?.size || removedKeys.size
+          ? projectCommittedChatWindow(projected!, deltaSnapshot.syncChanges, removedKeys)
+          : projected!
+      }
       else if (cached.mode !== 'latest' || conversationCacheRef.current.getViewport(conversationKey)?.stickToBottom === false
         || bodyRef.current && !arkmeConversationViewport(bodyRef.current).stickToBottom) return
       // A contiguous tail preserves the loaded history. A disconnected local
       // page can only replace a latest view whose reader is following the tail.
       nativeItems = unified.events.flatMap(event => event.kind === 'message' ? [event.item] : [])
       const { nextCursor: _previousNext, newerCursor: _previousNewer, ...cachedBase } = cached
-      const next = unified === projected ? cached.nextCursor : local.nextCursor
-      const newer = unified === projected ? cached.newerCursor
+      const next = usedContiguousTail ? cached.nextCursor : local.nextCursor
+      const newer = usedContiguousTail ? cached.newerCursor
         : unified.newerCursor ? { unified: { mode: 'newer' as const, cursor: unified.newerCursor } } : undefined
       const snapshot: ArkmeConversationTimelineSnapshot = { ...cachedBase,
-        cache: unified === projected ? { origin: 'local', persistence: 'deferred', stale: true } : local.cache, unified,
+        cache: usedContiguousTail ? { origin: 'local', persistence: 'deferred', stale: true } : local.cache, unified,
         items: messageMerge.merge(conversationKey, nativeItems, Date.now(), cached.items, unified),
         latestSequence: Math.max(0, ...nativeItems.map(item => item.sequence ?? 0)), hasMore: unified.olderHasMore,
         ...(next ? { nextCursor: next } : {}), ...(newer ? { newerCursor: newer } : {}), newerHasMore: unified.newerHasMore }
       pendingViewportRestoreRef.current = { sourceKey: conversationKey, followLatest: true,
         viewport: bodyRef.current ? arkmeConversationViewport(bodyRef.current, 'latest-anchor') : undefined }
-      const replacedWindowGeneration = unified !== projected
+      const replacedWindowGeneration = !usedContiguousTail
       if (replacedWindowGeneration) {
         timelineCommitRevisionRef.current += 1
         timelineWindowRevisionRef.current += 1
@@ -6108,7 +6119,7 @@ export function ArkmeSurface({
   }, [activeConversation, activateUnreadFallbackGuard, authenticated, chatDelta.items, chatDelta.latestSequence, conversationKey, conversationReadSource?.latestSequence, foregroundReadRevision, hydrateUnreadLocalPreview, loadTimeline, notificationActivationRevision, source, sourceIsChat, sourceProjectionRevision, timelineRefreshScheduler, syncReset,
     timelineStateKey, ui.conversationTarget?.revision, ui.conversationUnreadSelection, visibleUnreadLocateKey, getConversationReadSource, locateFirstUnread, viewportPersistence])
   useEffect(() => {
-    if (!authenticated || source === undefined || timelineStateKey !== conversationKey) return
+    if (!authenticated || source === undefined || timelineStateKey !== conversationKey || hideSyncWindow) return
     if (conversationCacheRef.current.getTimeline(conversationKey) === undefined) return
     conversationCacheRef.current.storeTimeline(conversationKey, {
       cache: timelineCache,
@@ -6123,7 +6134,7 @@ export function ArkmeSurface({
       ...(newerCursor === undefined ? {} : { newerCursor }),
       newerHasMore,
     })
-  }, [timelineCache, unifiedWindow, aiPolishNotices, aiPolishSettings, aroundSequenceRange, authenticated, conversationKey, hasMore, items, newerCursor, newerHasMore, nextCursor, source, timelineMode, timelineStateKey])
+  }, [timelineCache, unifiedWindow, aiPolishNotices, aiPolishSettings, aroundSequenceRange, authenticated, conversationKey, hasMore, hideSyncWindow, items, newerCursor, newerHasMore, nextCursor, source, timelineMode, timelineStateKey])
   useEffect(() => {
     if (!activeConversation || !authenticated || (!sourceIsChat && source?.kind !== 'send_to_self') || hideSyncWindow) return
     const refresh = () => timelineRefreshScheduler.request(0)
