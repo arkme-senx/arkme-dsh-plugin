@@ -32,4 +32,26 @@ export interface ArkmeWorldToolPort {
     options?: { forceRefresh?: boolean; signal?: AbortSignal },
   ): Promise<ArkmeWorldVoiceprintSocialContext>
   publishWorldTextForConversation(recordUid: string, textContent: string, signal?: AbortSignal): Promise<ArkmeWorldPublishResult>
+  listPublicMusicWorks(
+    options?: { sort?: import('../../music-work-contract.js').MusicWorkPublicSort; query?: string; cursor?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<import('../../music-work-contract.js').MusicWorkListPage>
+  listMyMusicWorks(
+    options?: { visibility?: '' | 'all' | 'public' | 'private'; cursor?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<import('../../music-work-contract.js').MusicWorkListPage>
+  getMusicWorkDetail(
+    workId: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../music-work-contract.js').MusicWorkDetailView>
+  publishMusicWork(
+    input: import('../../music-work-contract.js').MusicWorkPublishInput,
+    signal?: AbortSignal,
+    expectedAccountScope?: string,
+  ): Promise<import('../../music-work-contract.js').MusicWorkPublishResult>
+  unpublishMusicWork(
+    workId: string,
+    signal?: AbortSignal,
+    expectedAccountScope?: string,
+  ): Promise<import('../../music-work-contract.js').MusicWorkDetailView | undefined>
 }

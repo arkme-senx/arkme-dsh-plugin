@@ -10,6 +10,7 @@ import {
   ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS,
   ARKME_SDK_MIN_PUBLISHED_VERSION,
   ARKME_SDK_PUBLIC_METHODS,
+  ARKME_SDK_UNPUBLISHED_METHODS,
   ArkmeClientError,
   ArkmeSdk,
   callArkme,
@@ -328,6 +329,14 @@ describe('contracts and SDK modularization', () => {
     // Every capability-gated method must be a valid public SDK method
     for (const method of Object.keys(ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS)) {
       expect(ARKME_SDK_PUBLIC_METHODS).toContain(method)
+    }
+
+    // Unpublished source SDK methods must never be advertised under ^3.0.156
+    expect(ARKME_SDK_UNPUBLISHED_METHODS.size).toBe(17)
+    for (const method of ARKME_SDK_UNPUBLISHED_METHODS) {
+      expect(ARKME_SDK_PUBLIC_METHODS).toContain(method)
+      expect(defaultContract.availableMethods).not.toContain(method)
+      expect(desktopContract.availableMethods).not.toContain(method)
     }
   })
 })

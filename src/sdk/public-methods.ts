@@ -112,8 +112,20 @@ export const ARKME_SDK_PUBLIC_METHODS = [
   'transferGroupOwner',
   'listBots',
   'createBot',
+  'manageBotProfile',
+  'updateManagedBot',
+  'deleteManagedBot',
   'listSources',
   'setBotDirectoryPin',
+  'createTopic',
+  'moveTopicHierarchy',
+  'listTopicCandidates',
+  'hiddenTopicSource',
+  'previewDocsLink',
+  'docsNotificationSummary',
+  'listDocsNotifications',
+  'markDocsNotificationsRead',
+  'renameGroup',
   'listCommonGroups',
   'syncCommonGroups',
   'listGroupMembers',
@@ -476,10 +488,40 @@ export const ARKME_SDK_PUBLIC_METHODS = [
   'prepareWorldReactions',
   'worldReactions',
   'worldReactionArchive',
+  'listPublicMusicWorks',
+  'listMyMusicWorks',
+  'musicWorkDetail',
+  'publishMusicWork',
+  'unpublishMusicWork',
 ] as const
 
 export type ArkmeSdkPublicMethod = (typeof ARKME_SDK_PUBLIC_METHODS)[number]
 export type ArkmeSdkCapabilityKey = keyof ArkmeProviderCapabilities['features'] | 'localRecorders'
+
+/**
+ * Source SDK methods added after the last npm-published stable version (`3.0.156`).
+ * Excluded from `filterAvailableSdkMethods` so `arkme_plugin_contract` never advertises
+ * methods absent from the declared `^3.0.156` dependency to external consumers.
+ */
+export const ARKME_SDK_UNPUBLISHED_METHODS: ReadonlySet<ArkmeSdkPublicMethod> = new Set([
+  'createTopic',
+  'moveTopicHierarchy',
+  'listTopicCandidates',
+  'hiddenTopicSource',
+  'listPublicMusicWorks',
+  'listMyMusicWorks',
+  'musicWorkDetail',
+  'publishMusicWork',
+  'unpublishMusicWork',
+  'previewDocsLink',
+  'docsNotificationSummary',
+  'listDocsNotifications',
+  'markDocsNotificationsRead',
+  'renameGroup',
+  'manageBotProfile',
+  'updateManagedBot',
+  'deleteManagedBot',
+])
 
 /**
  * Maps SDK methods that require an optional Host capability flag onto the capability key(s)
@@ -737,6 +779,7 @@ export function filterAvailableSdkMethods(
   features: Partial<ArkmeProviderCapabilities['features']> | undefined,
 ): ArkmeSdkPublicMethod[] {
   return ARKME_SDK_PUBLIC_METHODS.filter((method) => {
+    if (ARKME_SDK_UNPUBLISHED_METHODS.has(method)) return false
     const required = ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS[method]
     if (!required || required.length === 0) return true
     return required.every(key => isArkmeFeatureEnabled(features, key))

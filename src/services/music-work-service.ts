@@ -8,6 +8,7 @@ import type {
   MusicWorkPublishResult,
   MusicWorkSummaryView,
 } from '../music-work-contract.js'
+import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import { ArkmePluginError, type ServiceRuntime } from './service.js'
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -123,6 +124,17 @@ function normalizeListPage(data: Record<string, unknown>): MusicWorkListPage {
 export class MusicWorkService {
   constructor(private readonly runtime: ServiceRuntime) {}
 
+  private async requireMatchingSession(expectedAccountScope?: string): Promise<ArkmeSessionCredentials | undefined> {
+    if (expectedAccountScope === undefined) return undefined
+    const session = await this.runtime.requireSession()
+    const expected = expectedAccountScope.trim()
+    const currentScope = `${this.runtime.config.environment}:${String(session.userId)}`
+    if (expected === '' || currentScope !== expected) {
+      throw new ArkmePluginError('music-work-account-changed', '账号已变化，请重新确认', false, 409)
+    }
+    return session
+  }
+
   async listPublic(
     options: { sort?: MusicWorkPublicSort; query?: string; cursor?: string; limit?: number } = {},
     signal?: AbortSignal,
@@ -181,9 +193,14 @@ export class MusicWorkService {
     return detail
   }
 
-  async publish(input: MusicWorkPublishInput, signal?: AbortSignal): Promise<MusicWorkPublishResult> {
+  async publish(
+    input: MusicWorkPublishInput,
+    signal?: AbortSignal,
+    expectedAccountScope?: string,
+  ): Promise<MusicWorkPublishResult> {
     const workId = input.work_id.trim()
     if (!workId) throw new ArkmePluginError('music-work-invalid', '缺少音乐作品标识', false, 400)
+    const session = await this.requireMatchingSession(expectedAccountScope)
     const body: Record<string, unknown> = {
       work_id: workId,
       ...(input.title?.trim() ? { title: input.title.trim() } : {}),
@@ -197,7 +214,7 @@ export class MusicWorkService {
     const data = asRecord(await this.runtime.authenticatedWorldPost<Record<string, unknown>>(
       '/api/v1/music-works/publish',
       body,
-      undefined,
+      session,
       signal,
     ))
     const work = normalizeDetail(data.work)
@@ -209,13 +226,18 @@ export class MusicWorkService {
     }
   }
 
-  async unpublish(workId: string, signal?: AbortSignal): Promise<MusicWorkDetailView | undefined> {
+  async unpublish(
+    workId: string,
+    signal?: AbortSignal,
+    expectedAccountScope?: string,
+  ): Promise<MusicWorkDetailView | undefined> {
     const trimmed = workId.trim()
     if (!trimmed) throw new ArkmePluginError('music-work-invalid', '缺少音乐作品标识', false, 400)
+    const session = await this.requireMatchingSession(expectedAccountScope)
     const data = asRecord(await this.runtime.authenticatedWorldPost<Record<string, unknown>>(
       '/api/v1/music-works/unpublish',
       { work_id: trimmed },
-      undefined,
+      session,
       signal,
     ))
     return normalizeDetail(data.work ?? data)

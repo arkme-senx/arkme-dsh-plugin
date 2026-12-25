@@ -181,6 +181,12 @@ export type {
   ArkmeBotProvider,
   ArkmeBotStatus,
   ArkmeBotSummary,
+  ArkmeBotManageProfile,
+  ArkmeBotWebhookSecurity,
+  ArkmeBotJoinedGroup,
+  ArkmeGroupProjectionResult,
+  ArkmeTopicCreateResult,
+  ArkmeTopicHierarchyMoveResult,
   ArkmeCalendarBucketDay,
   ArkmeCalendarBucketPage,
   ArkmeCalendarDayRecordPage,
@@ -413,6 +419,21 @@ export type { ModelBinding, ModelExecutionMetadata } from '../model-execution.js
 export type {AccountModelSettings,AccountModelSave,AccountModelPreferences,AccountModelCapabilities,AccountModelScene,ModelUsageQuery,ModelUsagePage} from '../account-models.js'
 export type { LocalRecorderSnapshot, LocalRecorderDevice, LocalRecorderRecording, LocalRecorderAudio } from '../local-recorder/contract.js'
 export type { ChatMessageActionResult, TeamMessageDeletionResult } from "../chat-message-actions.js"
+export type {
+  ArkmeDocsLinkPreview,
+  ArkmeDocsNotification,
+  ArkmeDocsNotificationPage,
+  ArkmeDocsNotificationSummary,
+} from '../docs-contract.js'
+export type {
+  MusicWorkAuthorView,
+  MusicWorkDetailView,
+  MusicWorkListPage,
+  MusicWorkPublicSort,
+  MusicWorkPublishInput,
+  MusicWorkPublishResult,
+  MusicWorkSummaryView,
+} from '../music-work-contract.js'
 
 export {
   ArkmeClientError,
@@ -426,6 +447,7 @@ export {
   ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS,
   ARKME_SDK_MIN_PUBLISHED_VERSION,
   ARKME_SDK_PUBLIC_METHODS,
+  ARKME_SDK_UNPUBLISHED_METHODS,
   filterAvailableSdkMethods,
   groupOptionalSdkMethodsByCapability,
   type ArkmeSdkPublicMethod,
