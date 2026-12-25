@@ -3,6 +3,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import SessionStore from '@deepseek-ai/dsh-session'
 import { createSessionInput } from '../helpers/session-input.js'
+import { appendAssistantQuestion } from '../helpers/tool-session.js'
 import { ToolCallId as CallId, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { expect, it, vi } from 'vitest'
 import { registerArkmeTools } from '../../src/tools/registry/registrar.js'
@@ -47,7 +48,8 @@ it.each(['record_thought', 'record_entity', 'call_summary'])('official DSH confi
     }
     expect(JSON.stringify(await invoke())).toContain('confirmation_required')
     expect(update).not.toHaveBeenCalled()
-    inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认关闭快记实体识别' }], source: { kind: 'user' } }))
+    appendAssistantQuestion(session)
+    inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认关闭' }], source: { kind: 'user' } }))
     for (const message of inbox.claim('next-step', 0)) session.append('user/message', message, { surfaceOp: 'append' })
     expect((await invoke()).isError).toBe(false)
     expect(update).toHaveBeenCalledOnce()

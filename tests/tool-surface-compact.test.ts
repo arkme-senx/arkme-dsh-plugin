@@ -378,7 +378,8 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       expect(JSON.stringify(untrusted.content)).toContain('confirmation_required')
       expect(createGroup).not.toHaveBeenCalled()
 
-      events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认创建测试群' }] } })
+      events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: (JSON.parse(JSON.stringify(prepared.content)) as Array<{ text?: string }>).map(b => b.text ?? '').join('\n').match(/"question"\s*:\s*"((?:[^"\\]|\\.)*)"/)?.[1]?.replace(/\\"/g, '"') ?? '' }] } } })
+      events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认创建' }] } })
       const executed = await invokeGroupCreate('c-3')
       expect(executed.isError).toBe(false)
       expect(createGroup).toHaveBeenCalledOnce()
@@ -423,7 +424,15 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         return result
       }
       const userReply = (kind: 'user' | 'plugin' = 'user') => {
-        inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认移出成员' }], source: kind === 'user' ? { kind } : { kind, plugin: 'x' } }))
+        if (kind === 'user') {
+          const last = [...session.snapshotEvents()].reverse().find(e => e.type === 'tool/result')
+          if (last && last.type === 'tool/result') {
+            const text = last.data.message.content.map(b => ('text' in b && typeof b.text === 'string' ? b.text : '')).join('\n')
+            const q = /"question"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text)?.[1]
+            if (q) session.append('assistant/message', { turn: count, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: JSON.parse(`"${q}"`) }], source: { kind: 'model' } } } as never, { surfaceOp: 'append' })
+          }
+        }
+        inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认' }], source: kind === 'user' ? { kind } : { kind, plugin: 'x' } }))
         for (const msg of inbox.claim('next-step', 0)) session.append('user/message', msg, { surfaceOp: 'append' })
       }
 
@@ -800,8 +809,13 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
 
       const prep = await invokeRemove()
       expect(prep.isError && prep.error.info?.code).toBe('ARKME_CONFIRMATION_REQUIRED')
+      const prepText = prep.content.map(b => ('text' in b && typeof b.text === 'string' ? b.text : '')).join('\n')
+      const prepQuestion = /"question"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(prepText)?.[1]
+      if (prepQuestion) {
+        session.append('assistant/message', { turn: seq, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: JSON.parse(`"${prepQuestion}"`) }], source: { kind: 'model' } } } as never, { surfaceOp: 'append' })
+      }
 
-      inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认移出' }], source: { kind: 'user' } }))
+      inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认' }], source: { kind: 'user' } }))
       for (const msg of inbox.claim('next-step', 0)) session.append('user/message', msg, { surfaceOp: 'append' })
 
       const pendingRun = invokeRemove()
@@ -1360,6 +1374,61 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         ctxMsg.content.some(b => b.type === 'image'),
       )
       expect(ptcImgExtra).toHaveLength(1)
+
+      // Case 5 (B13): propagatedErrors is cleaned up in finally even if a downstream tools/execute middleware throws.
+      compact.ctx.tools.register(defineTool({
+        name: 'arkme_test_error_probe',
+        description: 'Emits an error result via inner execute.',
+        parameters: {},
+        output: {
+          schema: { type: 'object', properties: {}, additionalProperties: false },
+          render: () => [{ type: 'text', text: 'err' }],
+        },
+        execute: async () => { throw new Error('inner-failure') },
+      }))
+      compact.ctx.tools.register(defineTool({
+        name: 'arkme_test_ok_probe',
+        description: 'Succeeds cleanly.',
+        parameters: {},
+        output: {
+          schema: { type: 'object', properties: { ok: { type: 'boolean' } }, additionalProperties: false },
+          render: () => [{ type: 'text', text: 'ok' }],
+        },
+        execute: async () => ({ ok: true }),
+      }))
+      let shouldThrowMiddleware = true
+      const disposeThrowHook = compact.ctx.on('tools/execute', async (exec, next) => {
+        const res = await next()
+        if (exec.name === ARKME_TOOL_INVOKE_NAME && shouldThrowMiddleware) {
+          throw new Error('downstream-middleware-failure')
+        }
+        return res
+      })
+      try {
+        const sharedToken = Symbol('b13-shared-token')
+        const thrownRes = await compact.ctx.tools.execute({
+          callId: CallId('b13-propagated-err-throw'),
+          name: ARKME_TOOL_INVOKE_NAME,
+          arguments: { tool_name: 'arkme_test_error_probe', arguments: {} },
+          token: sharedToken,
+          signal: new AbortController().signal,
+        })
+        expect(thrownRes.isError).toBe(true)
+        expect(JSON.stringify(thrownRes)).toContain('downstream-middleware-failure')
+
+        shouldThrowMiddleware = false
+        // Reusing the same execution token with an ok tool must NOT observe stale propagatedErrors!
+        const postHookRes = await compact.ctx.tools.execute({
+          callId: CallId('b13-propagated-err-ok'),
+          name: ARKME_TOOL_INVOKE_NAME,
+          arguments: { tool_name: 'arkme_test_ok_probe', arguments: {} },
+          token: sharedToken,
+          signal: new AbortController().signal,
+        })
+        expect(postHookRes.isError).toBe(false)
+      } finally {
+        disposeThrowHook()
+      }
     } finally {
       await compact.dispose()
     }

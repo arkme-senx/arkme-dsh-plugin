@@ -5,6 +5,7 @@ import type { ArkmeContentBlock, ArkmeLongArticleDraft } from '../types.js'
 import { createArkmeSdk } from '../sdk/index.js'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
 import { articleImageUrl } from './ArkmeLongArticleBody.js'
+import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import { ArkmeRichText } from './ArkmeRichText.js'
 import { arkmeTheme as theme } from './arkme-theme.js'
 import { tr, useArkmeLocale } from './locale.js'
@@ -55,7 +56,7 @@ export function ArkmeLongArticleDraftDialog({ draft, blocks = [], preview, onPre
             const block = blocks.find(value => value.kind === 'image' && `arkme-asset:${value.fileAssetUid}` === ref)
             let url = block ? articleImageUrl(block) : undefined
             if (ref.startsWith('arkme-local:')) { try { url = sdk.localFileUrl(ref.slice('arkme-local:'.length)) } catch { /* Invalid stored reference is shown as unavailable. */ } }
-            return url ? <img src={url} alt={alt} style={{ maxWidth: '100%', height: 'auto' }} /> : undefined
+            return url ? renderAdmittedMediaImage({ src: url, alt, style: { maxWidth: '100%', height: 'auto' } }) : undefined
           }} />
           : <p style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', lineHeight: 1.7 }}><ArkmeRichText text={draft.textContent} linkLabelMode="raw" /></p>}
       </div>}

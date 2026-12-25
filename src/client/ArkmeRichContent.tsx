@@ -10,6 +10,8 @@ import { SelectedTextSelfNoteContent } from './SelectedTextSelfNoteContent.js'
 import { selectedTextNotePresentation } from '../selected-text-note.js'
 import { arkmeMessageCopyText } from './message-copy-text.js'
 import { ArkmeMediaAccessContext, useArkmeMediaUrl, type ArkmeMediaAccess,type ArkmeMediaReadState } from './media-access.js'
+import { isAdmittedBrowserMediaUrl, renderAdmittedMediaImage } from './admitted-media-image.js'
+import { runArkmeBrowserMediaSlot } from '../sdk/browser-request-admission.js'
 import {TeamGalleryImage} from './team-gallery-image.js'
 import { openLongArticleWindow } from './long-article-window.js'
 import { AttachmentPreviewSurface, AttachmentPreviewImageContext, type AttachmentPreviewImages, attachmentPreviewBridge, showAttachmentPreview, closeAttachmentPreview, closeAttachmentPreviewSource } from './attachment-preview-window.js'
@@ -613,7 +615,7 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
         {block.kind === 'image'
           ? photoPlaceholder ? null : mediaAccess?.prepareImageWhileChecking
             ? <TeamGalleryImage {...imageProps} readScopeKey={mediaAccess.readScopeKey??''} onUnavailable={imageProps.onError}/>
-            : <img {...imageProps}/>
+            : renderAdmittedMediaImage(imageProps)
           : <GalleryVideoPreview key={src} src={src} block={block} onFailure={onFailure} />}
         {block.kind === 'image' && block.dynamicPhoto !== undefined && <span style={{ position: 'absolute', display: 'flex', left: 6, bottom: 6, pointerEvents: 'none' }} aria-label={tr("实况照片")}>
           <ArkmeLivePhotoBadge variant="thumbnail" />
@@ -672,19 +674,19 @@ function GalleryVideoPreview({ src, block, onFailure }: {
   // The <video> player is mounted only on play/preview click.
   if (staticPosterSrc !== undefined) {
     return <>
-      <img
-        src={staticPosterSrc}
-        alt=""
-        aria-hidden
-        loading="lazy"
-        style={{ ...styles.mediaImage, objectFit: 'contain', background: '#111', pointerEvents: 'none' }}
-        onError={() => {
+      {renderAdmittedMediaImage({
+        src: staticPosterSrc,
+        alt: '',
+        'aria-hidden': true,
+        loading: 'lazy',
+        style: { ...styles.mediaImage, objectFit: 'contain', background: '#111', pointerEvents: 'none' },
+        onError: () => {
           if (explicitPosterUrl === undefined && frame !== undefined) {
             forgetVideoPreviewFrame(frameScope, src)
           }
           setPosterFailed(true)
-        }}
-      />
+        },
+      })}
       <span style={styles.videoBadge} aria-hidden>▶ {videoBadgeLabel(effectiveDuration)}</span>
     </>
   }
@@ -756,7 +758,7 @@ function PreviewVideoPlayer({ originalUrl, block }: { originalUrl: string; block
   // HEVC-capable desktops never start fetching H.264 only to abort and double-fetch HEVC.
   if (needsHevcProbe && hevcSupported === undefined) {
     return block.videoVariants?.posterUrl
-      ? <img src={block.videoVariants.posterUrl} alt={block.fileName} style={styles.previewMedia} />
+      ? renderAdmittedMediaImage({ eagerVisibility: true, src: block.videoVariants.posterUrl, alt: block.fileName, style: styles.previewMedia })
       : <div style={{ ...styles.previewMedia, background: '#000' }} aria-label={block.fileName} />
   }
   if (terminalFailed) {
@@ -982,11 +984,30 @@ function ReusablePreviewImage({reuse,url,name,style,imageRef,onLoad,onError}:{re
     const parent=container.current;if(!parent)return
     const retained=reuse.store.take(reuse.key),image=retained??parent.ownerDocument.createElement('img')
     imageRef.current=image;decorate(image)
-    const load=()=>latest.current.onLoad?.(retained!==undefined),error=()=>latest.current.onError?.()
+    let disposed=false
+    let finishPermit:(()=>void)|undefined
+    const permit=new AbortController()
+    const settlePermit=()=>{const done=finishPermit;finishPermit=undefined;done?.()}
+    const load=()=>{settlePermit();latest.current.onLoad?.(retained!==undefined)}
+    const error=()=>{settlePermit();latest.current.onError?.()}
     image.addEventListener('load',load);image.addEventListener('error',error);parent.append(image)
     if(retained){if(!reuse.store.isPending(image)&&image.complete&&image.naturalWidth>0&&image.naturalHeight>0)latest.current.onLoad?.(true)}
-    else image.setAttribute('src',url)
+    else if(isAdmittedBrowserMediaUrl(url)){
+      void runArkmeBrowserMediaSlot(permit.signal,admittedSignal=>{
+        const effectiveSignal=admittedSignal??permit.signal
+        effectiveSignal.throwIfAborted()
+        return new Promise<void>((resolve,reject)=>{
+          const abort=()=>{finishPermit=undefined;image.removeAttribute('src');reject(effectiveSignal.reason)}
+          finishPermit=()=>{effectiveSignal.removeEventListener('abort',abort);resolve()}
+          effectiveSignal.addEventListener('abort',abort,{once:true})
+          image.setAttribute('src',url)
+        })
+      },'preview').catch(()=>{
+        if(!disposed&&!permit.signal.aborted)latest.current.onError?.()
+      })
+    } else image.setAttribute('src',url)
     return()=>{
+      disposed=true;settlePermit();permit.abort()
       image.removeEventListener('load',load);image.removeEventListener('error',error);imageRef.current=null;image.remove()
       reuse.store.releaseActive(image)
       const owner=latest.current.reuse
@@ -1048,13 +1069,17 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
   const previousDisabled = navigation === undefined ? index <= 0 : navigation.previous === undefined
   const nextDisabled = navigation === undefined ? index >= blocks.length - 1 : navigation.next === undefined
 
+  const admittedPreviewImage = !imageReuse && selected.kind === 'image' && isAdmittedBrowserMediaUrl(originalUrl)
+  const latestDirectPreviewUrlRef = useRef<string | undefined>(undefined)
+  latestDirectPreviewUrlRef.current = admittedPreviewImage ? undefined : originalUrl
   useEffect(() => {
-    if(imageReuse)return // The window's bounded image owner releases this DOM.
+    if (imageReuse || admittedPreviewImage) return // ReusablePreviewImage or AdmittedMediaImage solely owns src lifecycle.
     const image = previewImageRef.current
     // StrictMode replays setup after cleanup without replacing the image node.
-    if (image && !image.hasAttribute('src') && originalUrl) image.setAttribute('src', originalUrl)
+    const directUrl = latestDirectPreviewUrlRef.current
+    if (image && !image.hasAttribute('src') && directUrl) image.setAttribute('src', directUrl)
     return () => { image?.removeAttribute('src') }
-  }, [])
+  }, [imageReuse, admittedPreviewImage])
 
   useLayoutEffect(() => {
     const image = previewImageRef.current
@@ -1279,16 +1304,18 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
           >
             <div style={{ ...(imageMode === 'contained' ? styles.previewCanvasContained : { width: zoomSize?.width, height: zoomSize?.height, minWidth: '100%', minHeight: '100%', display: 'grid', placeItems: 'center' }), position: 'relative' }}>
               {imageReuse?<ReusablePreviewImage reuse={imageReuse} url={originalUrl} name={selected.fileName} imageRef={previewImageRef} onLoad={onImageLoad} onError={onImageError}
-                style={{ ...(imageMode === 'contained' ? styles.previewImageContained : { display:'block',width:zoomSize?.width,height:zoomSize?.height,maxWidth:'none',userSelect:'none' }),cursor:'inherit' }} />:<img
-                ref={previewImageRef}
-                {...{fetchpriority:'high'}}
-                src={originalUrl}
-                alt={selected.fileName}
-                onError={onImageError}
-                onLoad={()=>onImageLoad?.(false)}
-                draggable={false}
-                style={{ ...(imageMode === 'contained' ? styles.previewImageContained : { display: 'block', width: zoomSize?.width, height: zoomSize?.height, maxWidth: 'none', userSelect: 'none' as const }), cursor: 'inherit' }}
-              />}
+                style={{ ...(imageMode === 'contained' ? styles.previewImageContained : { display:'block',width:zoomSize?.width,height:zoomSize?.height,maxWidth:'none',userSelect:'none' }),cursor:'inherit' }} />:renderAdmittedMediaImage({
+                eagerVisibility: true,
+                admissionLane: 'preview',
+                ref: previewImageRef,
+                ...({ fetchpriority: 'high' } as Record<string, unknown>),
+                src: originalUrl,
+                alt: selected.fileName,
+                onError: onImageError,
+                onLoad: () => onImageLoad?.(false),
+                draggable: false,
+                style: { ...(imageMode === 'contained' ? styles.previewImageContained : { display: 'block', width: zoomSize?.width, height: zoomSize?.height, maxWidth: 'none', userSelect: 'none' as const }), cursor: 'inherit' },
+              })}
               {hasLiveControl && <div ref={liveControlRef} data-arkme-live-photo-overlay style={{ position: 'absolute', display: 'flex', visibility: 'hidden', transform: 'translateY(-100%)', zIndex: 1 }} onPointerDown={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()}>
                 {livePhoto.control}
               </div>}
@@ -1843,7 +1870,7 @@ export function ArkmeAttachmentDraftTile({ asset, previewUrl, onRemove, onOpen, 
     style={{ position: 'relative', width: 48, height: 48, flex: 'none', display: 'inline-grid', placeItems: 'center', overflow: 'hidden', borderRadius: 8, background: 'var(--dsw-alias-bg-subtle, #f0f2f5)' }}
   >
     <button type="button" aria-label={`预览 ${asset.fileName}`} onClick={onOpen} disabled={onOpen === undefined || imagePreviewFailed} style={{ border: 0, padding: 0, width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'transparent', cursor: imagePreviewFailed ? 'default' : 'pointer' }}>{visualPreview && asset.fileKind === 1
-      ? <img src={previewUrl} alt={asset.fileName} onError={() => { setFailedPreviewUrl(previewUrl) }} style={{ width: '100%', height: '100%', display: 'block', objectFit: 'cover' }} />
+      ? renderAdmittedMediaImage({ src: previewUrl, alt: asset.fileName, onError: () => { setFailedPreviewUrl(previewUrl) }, style: { width: '100%', height: '100%', display: 'block', objectFit: 'cover' } })
       : visualPreview && asset.fileKind === 3
         ? <><video src={previewUrl} muted playsInline preload="metadata" aria-label={asset.fileName} onError={() => { setFailedPreviewUrl(previewUrl) }} style={{ width: '100%', height: '100%', display: 'block', objectFit: 'cover', background: '#111' }} /><span aria-hidden style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: '#fff', fontSize: 16, textShadow: '0 1px 4px rgba(0,0,0,.55)' }}>▶</span></>
       : imagePreviewFailed

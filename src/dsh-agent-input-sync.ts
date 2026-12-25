@@ -110,6 +110,7 @@ export function registerDSHAgentInputRecordSync(
             }
             sync(key, recordUid, text, sendAtMillis, attempt + 1)
           }, retryDelayMillis)
+          timer.unref?.()
           timers.add(timer)
           return
         }

@@ -345,8 +345,10 @@ export class AppMigrationManager {
             let total: number | undefined;
             try {
                 const response = await this.request(target.downloadUrl, this.artifactOrigin, AbortSignal.any([signal, AbortSignal.timeout(2 * 60 * 60 * 1000)]));
-                if (response.status !== 200 || !response.body)
+                if (response.status !== 200 || !response.body) {
+                    await response.body?.cancel().catch(() => undefined);
                     throw new Error(`下载失败（HTTP ${response.status}）`);
+                }
                 const length = response.headers.get('content-length');
                 const encoding = response.headers.get('content-encoding');
                 if (length !== null && (!encoding || encoding === 'identity')) {

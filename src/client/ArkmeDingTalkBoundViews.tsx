@@ -12,8 +12,9 @@ import { callArkme } from './api.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { tr, useArkmeLocale } from './locale.js'
 
-// Short-TTL (60s) negative cache for confirmed empty lists only (never caches transient network errors).
+// Short-TTL (60s) bounded LRU negative cache for confirmed empty lists only (never caches transient network errors).
 const NEGATIVE_CACHE_TTL_MS = 60_000
+const MAX_NEGATIVE_CACHE_ENTRIES = 500
 const emptySessionBindingsCache = new Map<string, number>()
 const emptySpeakerBindingsCache = new Map<string, number>()
 
@@ -24,7 +25,19 @@ function isNegativelyCached(cache: Map<string, number>, key: string): boolean {
     cache.delete(key)
     return false
   }
+  cache.delete(key)
+  cache.set(key, expiresAt)
   return true
+}
+
+function setNegativelyCached(cache: Map<string, number>, key: string): void {
+  cache.delete(key)
+  while (cache.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
+  cache.set(key, Date.now() + NEGATIVE_CACHE_TTL_MS)
 }
 
 export function clearDingTalkBoundNegativeCacheForSession(key?: string) {
@@ -537,8 +550,9 @@ export function ArkmeChatDingTalkHeaderEntry({
   const [pickerOpen, setPickerOpen] = useState(false)
 
   useEffect(() => {
-    const cacheKey = `${currentUserId ?? 0}:${sourceRef}`
-    if (isNegativelyCached(emptySessionBindingsCache, cacheKey)) {
+    const canUseCache = currentUserId !== undefined && currentUserId > 0
+    const cacheKey = canUseCache ? `${currentUserId}:${sourceRef}` : undefined
+    if (cacheKey !== undefined && isNegativelyCached(emptySessionBindingsCache, cacheKey)) {
       setBindings([])
       setPickerOpen(false)
       return
@@ -554,8 +568,10 @@ export function ArkmeChatDingTalkHeaderEntry({
             const isPeer = !item.isOwner && (currentUserId === undefined || item.ownerUserId <= 0 || item.ownerUserId !== currentUserId)
             return !(isPeer && item.peerHidden)
           })
-          if (items.length === 0) emptySessionBindingsCache.set(cacheKey, Date.now() + NEGATIVE_CACHE_TTL_MS)
-          else emptySessionBindingsCache.delete(cacheKey)
+          if (cacheKey !== undefined) {
+            if (items.length === 0) setNegativelyCached(emptySessionBindingsCache, cacheKey)
+            else emptySessionBindingsCache.delete(cacheKey)
+          }
           setBindings(visible)
         }
       })
@@ -650,9 +666,13 @@ export function ArkmeChatDingTalkHeaderEntry({
 }
 
 export function ArkmeSpeakerDingTalkBoundSection({
+  accountKey,
+  currentUserId,
   speakerRef,
   speakerName,
 }: {
+  accountKey?: string
+  currentUserId?: number
   speakerRef: string
   speakerName: string
 }) {
@@ -663,27 +683,33 @@ export function ArkmeSpeakerDingTalkBoundSection({
   const [feedback, setFeedback] = useState('')
   const [error, setError] = useState('')
 
+  const resolvedAccountKey = accountKey?.trim() || (currentUserId !== undefined && currentUserId > 0 ? String(currentUserId) : '')
+
   useEffect(() => {
-    if (isNegativelyCached(emptySpeakerBindingsCache, speakerRef)) {
+    const cacheKey = resolvedAccountKey !== '' ? `${resolvedAccountKey}:${speakerRef}` : undefined
+    if (cacheKey !== undefined && isNegativelyCached(emptySpeakerBindingsCache, cacheKey)) {
       setBindings([])
       return
     }
     const controller = new AbortController()
     setBindings([])
+    setActive(undefined)
     setFeedback('')
     setError('')
     void callArkme<ArkmeDingTalkBoundStatusItem[]>('dingtalk.bound.list-by-speaker', { speakerRef }, controller.signal)
       .then(items => {
         if (!controller.signal.aborted) {
           const activeItems = items.filter(item => item.isActive && item.canView)
-          if (activeItems.length === 0) emptySpeakerBindingsCache.set(speakerRef, Date.now() + NEGATIVE_CACHE_TTL_MS)
-          else emptySpeakerBindingsCache.delete(speakerRef)
+          if (cacheKey !== undefined) {
+            if (activeItems.length === 0) setNegativelyCached(emptySpeakerBindingsCache, cacheKey)
+            else emptySpeakerBindingsCache.delete(cacheKey)
+          }
           setBindings(activeItems)
         }
       })
       .catch(() => {})
     return () => controller.abort()
-  }, [speakerRef])
+  }, [resolvedAccountKey, speakerRef])
 
   if (bindings.length === 0) return null
 

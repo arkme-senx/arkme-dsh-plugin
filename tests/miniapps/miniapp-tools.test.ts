@@ -415,8 +415,14 @@ describe('DSH MiniApp tool and prompt wiring', () => {
       },
       {
         seq: 9,
+        type: 'assistant/message',
+        surfaceOp: 'append',
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: String(pubConfirmOut.question) }] } },
+      },
+      {
+        seq: 10,
         type: 'user/message',
-        data: { id: 'msg-confirm-pub', source: { kind: 'user' }, content: [{ type: 'text', text: '确认上架' }] },
+        data: { id: 'msg-confirm-pub', source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] },
       },
     )
     const pubPublicOut = JSON.parse(await tools.get('arkme_miniapp_publish_public')!.execute(
@@ -437,7 +443,7 @@ describe('DSH MiniApp tool and prompt wiring', () => {
 
     sessionEvents.push(
       {
-        seq: 10,
+        seq: 11,
         type: 'tool/result',
         surfaceOp: 'append',
         data: {
@@ -451,9 +457,15 @@ describe('DSH MiniApp tool and prompt wiring', () => {
         },
       },
       {
-        seq: 11,
+        seq: 12,
+        type: 'assistant/message',
+        surfaceOp: 'append',
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: String(unpubConfirmOut.question) }] } },
+      },
+      {
+        seq: 13,
         type: 'user/message',
-        data: { id: 'msg-confirm-unpub', source: { kind: 'user' }, content: [{ type: 'text', text: '确定设为私有' }] },
+        data: { id: 'msg-confirm-unpub', source: { kind: 'user' }, content: [{ type: 'text', text: '确认执行' }] },
       },
     )
     const unpubOut = JSON.parse(await tools.get('arkme_miniapp_unpublish')!.execute(

@@ -67,6 +67,7 @@ export const teamAvatarImages = new InMemoryArkmeAvatarImageStore({
   canProbeCache: imageRef => imageRef.startsWith('team-app-image.'),
   cachedReader: readTeamAvatarFromDisk,
   warmReader: readTeamAvatarFromDisk,
+  failureBackoffMs: [5_000, 15_000, 30_000, 60_000],
   invalidateOnError: error => error instanceof ArkmeClientError && [
     'team-reference-invalid', 'team-not_accessible', 'team-account-changed',
   ].includes(error.body.code),

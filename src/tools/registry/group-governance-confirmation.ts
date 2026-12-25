@@ -28,6 +28,7 @@ export function registerGroupGovernanceConfirmation(ctx: Context, conversation: 
       agent: execution.agent as Agent,
       callId: execution.callId, rootCallId: execution.rootCallId,
       operationKey: execution.name, arguments: { account, input: execution.arguments },
+      allowedActions: groupGovernanceAllowedActions(execution.name, execution.arguments),
       question: groupGovernanceQuestion(execution.name, execution.arguments),
       execute: () => execution.name === REMOVE && presentation !== undefined
         ? presentation.withGroupMemberInvalidation([...new Set((execution.arguments as { items: { chat_session_uid: string }[] }).items.map(item => item.chat_session_uid))], next)
@@ -39,6 +40,15 @@ export function registerGroupGovernanceConfirmation(ctx: Context, conversation: 
     // must keep the server's output schema; never forge a successful empty batch.
     return { isError: true, content: [{ type: 'text', text }], error: { message: text, info: { name: 'ArkmeConfirmationRequired', code: 'ARKME_CONFIRMATION_REQUIRED' } } }
   })
+}
+
+function groupGovernanceAllowedActions(name: string, args: unknown): readonly string[] {
+  if (name === WITHDRAW) return ['撤回']
+  if (name === REMOVE) return ['移出', '移除']
+  const items = (args as { items: Record<string, unknown>[] }).items
+  if (items.length > 0 && items.every(item => item.restricted === true)) return ['禁止', '限制']
+  if (items.length > 0 && items.every(item => item.restricted === false)) return ['解除']
+  return ['设置']
 }
 
 function groupGovernanceQuestion(name: string, args: unknown): string {

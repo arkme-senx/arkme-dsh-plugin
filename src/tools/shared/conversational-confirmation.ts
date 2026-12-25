@@ -9,6 +9,60 @@ import { ArkmePluginError } from '../../services/service-error.js'
 const DEFAULT_CONFIRMATION_TTL_MILLIS = 10 * 60_000
 const MAX_PENDING_CONFIRMATIONS = 1024
 
+const DEFAULT_REJECT_REPLY_RE = /(?:取消|放弃|停止|终止|撤回|拒绝|算了|不要(?!紧)|别(?:发|删|执行|改|调|做|创建|加|移|播|打|弄|继续|上传|导入|提交)?|不用了|不同意|不行|不可以|不对|不需要|先别|暂不|先不|暂时不|不发|不删|不确认|改发|换成|改成|改为|另发|替换|转给|改到|改去|换个|改用|no(?!\s+problem\b)|nope|nah|cancel|cancelled|canceled|abort|stop|don'?t|do\s+not|never|reject|deny|decline|skip|hold\s+off|never\s*mind)/iu
+const DEFAULT_QUESTION_OR_AMBIGUOUS_RE = /[?？]|(?:发给谁|发到哪|给谁|发什么|哪个|哪种|哪条|谁啊|是谁|是什么|什么意思|为什么|怎么|多少|是否|会不会|能不能|确认一下|等一下|等等|稍等|我想想|考虑一下|还是先|但是|不过|如果|要不|吗|呢|么)$/u
+const DEFAULT_QUESTION_CLAUSE_RE = /(?:发给谁|发到哪|发给哪|给谁看|谁能看|谁会收到|什么意思|为什么|多少钱|会不会|能不能|确认一下|等一下|等等|稍等|我想想|先等等|先别急)/u
+const DEFAULT_GENERIC_APPROVE_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认(?:执行)?|同意(?:执行)?|批准|允许|继续|就按这个来|按这个来|没问题|好(?:的|吧)?|行(?:的|吧)?|可以(?:的|吧)?|执行)(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
+const DEFAULT_APPROVE_EN_RE = /^(?:(?:yes|yep|yeah|ok|okay|sure|please)[,\s]+)?(?:confirm(?:ed)?|approve[d]?|allow|proceed|go\s+ahead|yes|yep|yeah|ok|okay|sure|no\s+problem)(?:[,\s]+(?:please|thanks|thank\s+you|go\s+ahead|proceed|do\s+it|it|this|that))*$/iu
+const DEFAULT_EXACT_ACTION_APPROVE_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认|同意|批准|允许)[，,、\s]*([\u4e00-\u9fa5]{1,8})(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
+
+/**
+ * Default reply verifier accepts either:
+ * 1) an unconditional, action-neutral approval ("确认"/"同意"/"好的"/"yes"), or
+ * 2) an exact action-specific approval ("确认<verb>") where `<verb>` belongs to
+ *    the operation's explicitly declared `allowedActions` for the active branch.
+ * Operations that do not declare `allowedActions` accept only unconditional approvals.
+ */
+export function defaultVerifyConfirmationUserReply(
+  messages: readonly ArkmeDirectUserMessage[],
+  allowedActions?: readonly string[],
+): ArkmeConfirmationReplyDecision {
+  if (messages.length === 1 && allowedActions !== undefined && allowedActions.length > 0) {
+    const single = messages[0]!.text.trim()
+    if (single !== '' && single.length <= 80 && !/[\r\n]/u.test(single)
+      && !DEFAULT_QUESTION_OR_AMBIGUOUS_RE.test(single) && !DEFAULT_QUESTION_CLAUSE_RE.test(single)) {
+      const stripped = single.replace(/^[\s"'`“”‘’【】[\]()（）!！。.,，~～]+|[\s"'`“”‘’【】[\]()（）!！。.,，~～]+$/gu, '')
+      const match = DEFAULT_EXACT_ACTION_APPROVE_ZH_RE.exec(stripped)
+      if (match !== null && allowedActions.includes(match[1]!)) return 'approved'
+    }
+  }
+  for (const message of messages) {
+    const trimmed = message.text.trim()
+    if (trimmed !== '' && DEFAULT_REJECT_REPLY_RE.test(trimmed)) return 'rejected'
+  }
+  if (messages.length !== 1) return 'unrelated'
+  const single = messages[0]!.text.trim()
+  if (single === '' || single.length > 80 || /[\r\n]/u.test(single)) return 'unrelated'
+  if (DEFAULT_QUESTION_OR_AMBIGUOUS_RE.test(single) || DEFAULT_QUESTION_CLAUSE_RE.test(single)) return 'unrelated'
+  const stripped = single.replace(/^[\s"'`“”‘’【】[\]()（）!！。.,，~～]+|[\s"'`“”‘’【】[\]()（）!！。.,，~～]+$/gu, '')
+  if (stripped === '') return 'unrelated'
+  if (DEFAULT_GENERIC_APPROVE_ZH_RE.test(stripped) || DEFAULT_APPROVE_EN_RE.test(stripped)) return 'approved'
+  return 'unrelated'
+}
+
+export function defaultVerifyConfirmationPresentedPrompt(
+  assistantTexts: readonly string[],
+  question: string,
+): boolean {
+  if (assistantTexts.length === 0) return false
+  const expected = question.trim()
+  if (expected === '') return false
+  return assistantTexts.some(text => {
+    const trimmed = text.trim()
+    return trimmed !== '' && trimmed.includes(expected)
+  })
+}
+
 export interface ArkmeConversationalConfirmationRequired {
   status: 'confirmation_required'
   question: string
@@ -25,6 +79,7 @@ interface PendingConfirmation {
   expiresAtMillis: number
   preparedContext: unknown
   preparedContextFingerprint: string
+  allowedActions: readonly string[]
   verifyPresentedPrompt?: ((assistantTexts: readonly string[], preparedContext: unknown) => boolean) | undefined
   verifyUserReply?: ((messages: readonly ArkmeDirectUserMessage[], preparedContext: unknown) => ArkmeConfirmationReplyDecision) | undefined
   ptcPreparedSucceeded?: boolean | undefined
@@ -126,6 +181,7 @@ export class ArkmeConversationalConfirmation {
     arguments: unknown
     forcePrepare?: boolean
     question: string | ((preparedContext: PreparedContext | undefined) => string | undefined)
+    allowedActions?: readonly string[] | undefined
     prepare?: () => PreparedContext | Promise<PreparedContext>
     verifyPresentedPrompt?: ((assistantTexts: readonly string[], preparedContext: PreparedContext | undefined) => boolean) | undefined
     verifyUserReply?: ((messages: readonly ArkmeDirectUserMessage[], preparedContext: PreparedContext | undefined) => ArkmeConfirmationReplyDecision) | undefined
@@ -140,15 +196,16 @@ export class ArkmeConversationalConfirmation {
 
     this.clearExpired()
     const argumentsFingerprint = fingerprintArguments(operationKey, input.arguments)
+    const allowedActions = input.allowedActions ?? []
     let existing = this.pending.get(agentId)
     const verifyPresentedPromptUntyped = input.verifyPresentedPrompt === undefined
       ? undefined
       : (assistantTexts: readonly string[], context: unknown) =>
         input.verifyPresentedPrompt!(assistantTexts, context as PreparedContext | undefined)
-    const verifyUserReplyUntyped = input.verifyUserReply === undefined
-      ? undefined
-      : (messages: readonly ArkmeDirectUserMessage[], context: unknown) =>
-        input.verifyUserReply!(messages, context as PreparedContext | undefined)
+    const preparedVerifyUserReply = (messages: readonly ArkmeDirectUserMessage[], context: unknown) =>
+      input.verifyUserReply !== undefined
+        ? input.verifyUserReply(messages, context as PreparedContext | undefined)
+        : defaultVerifyConfirmationUserReply(messages, allowedActions)
     const onDiscardUntyped = input.onDiscard === undefined
       ? undefined
       : (context: unknown) => input.onDiscard!(context as PreparedContext | undefined)
@@ -183,8 +240,8 @@ export class ArkmeConversationalConfirmation {
         }
         return await this.prepare(
           agentId, input.agent, input.callId, input.rootCallId,
-          operationKey, argumentsFingerprint, question.trim(), preparedContext,
-          verifyPresentedPromptUntyped, verifyUserReplyUntyped, onDiscardUntyped,
+          operationKey, argumentsFingerprint, question.trim(), preparedContext, allowedActions,
+          verifyPresentedPromptUntyped, preparedVerifyUserReply, onDiscardUntyped,
         )
       } finally {
         this.running.delete(runningKey)
@@ -234,36 +291,38 @@ export class ArkmeConversationalConfirmation {
         expiresAtMillis: existing.expiresAtMillis,
       }
     }
-    if (input.verifyUserReply !== undefined) {
-      const laterMessages = directUserMessagesFromEvents(events, published.seq)
-      const unconsumedInboxMessages = unconsumedInboxDirectUserMessagesAfter(events, published.seq)
-      for (const message of [...laterMessages, ...unconsumedInboxMessages]) {
-        const msgDecision = input.verifyUserReply([message], existing.preparedContext as PreparedContext | undefined)
-        if (msgDecision === 'rejected') {
-          this.pending.delete(agentId)
-          await this.discardPendingEntryAsync(existing)
-          throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
-        }
-        if (msgDecision === 'superseded') {
-          this.pending.delete(agentId)
-          await this.discardPendingEntryAsync(existing)
-          throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
-        }
-      }
-      if (laterMessages.length === 0) {
-        return {
-          status: 'confirmation_required',
-          question: existing.question,
-          expiresAtMillis: existing.expiresAtMillis,
-        }
-      }
-      const firstReply = laterMessages[0]!
-      const hasLaterSteeredInput = unconsumedInboxMessages.some(message => message.seq > firstReply.seq)
-      if (laterMessages.length > 1 || hasLaterSteeredInput || hasSessionMovedPastReply(events, firstReply.seq, operationKey, input.callId, input.rootCallId)) {
+    const laterMessages = directUserMessagesFromEvents(events, published.seq)
+    const unconsumedInboxMessages = unconsumedInboxDirectUserMessagesAfter(events, published.seq)
+    const verifyExistingUserReply = input.verifyUserReply
+      ?? ((messages: readonly ArkmeDirectUserMessage[]) => defaultVerifyConfirmationUserReply(messages, existing.allowedActions))
+    for (const message of [...laterMessages, ...unconsumedInboxMessages]) {
+      const msgDecision = verifyExistingUserReply([message], existing.preparedContext as PreparedContext | undefined)
+      if (msgDecision === 'rejected') {
         this.pending.delete(agentId)
         await this.discardPendingEntryAsync(existing)
-        throw new ArkmePluginError('confirmation-stale', '原待确认暂存批次已因对话切换失效并清理，如需暂存请先向用户重新确认', false, 409)
+        throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
       }
+      if (msgDecision === 'superseded') {
+        this.pending.delete(agentId)
+        await this.discardPendingEntryAsync(existing)
+        throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
+      }
+    }
+    if (laterMessages.length === 0) {
+      return {
+        status: 'confirmation_required',
+        question: existing.question,
+        expiresAtMillis: existing.expiresAtMillis,
+      }
+    }
+    const firstReply = laterMessages[0]!
+    const hasLaterSteeredInput = unconsumedInboxMessages.some(message => message.seq > firstReply.seq)
+    if (laterMessages.length > 1 || hasLaterSteeredInput || hasSessionMovedPastReply(events, firstReply.seq, operationKey, input.callId, input.rootCallId)) {
+      this.pending.delete(agentId)
+      await this.discardPendingEntryAsync(existing)
+      throw new ArkmePluginError('confirmation-stale', '原待确认暂存批次已因对话切换失效并清理，如需暂存请先向用户重新确认', false, 409)
+    }
+    if (input.verifyUserReply !== undefined) {
       if (input.verifyPresentedPrompt !== undefined) {
         const lastVisiblePrompt = lastVisibleAssistantMessageBetween(events, published.seq, firstReply.seq)
         const presentedTexts = lastVisiblePrompt === undefined ? [] : [lastVisiblePrompt]
@@ -283,6 +342,33 @@ export class ArkmeConversationalConfirmation {
         this.pending.delete(agentId)
         await this.discardPendingEntryAsync(existing)
         throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
+      }
+      if (decision === 'unrelated') {
+        existing.preparedAfterSeq = lastSessionSeq(input.agent)
+        existing.preparedCallId = input.callId
+        existing.preparedRootCallId = input.rootCallId
+        existing.ptcPreparedSucceeded = input.callId === input.rootCallId
+        existing.publishedSeq = undefined
+        existing.firstDirectUserSeq = undefined
+        return {
+          status: 'confirmation_required',
+          question: existing.question,
+          expiresAtMillis: existing.expiresAtMillis,
+        }
+      }
+    } else {
+      const lastVisiblePrompt = lastVisibleAssistantMessageBetween(events, published.seq, firstReply.seq)
+      const presentedTexts = lastVisiblePrompt === undefined ? [] : [lastVisiblePrompt]
+      if (!defaultVerifyConfirmationPresentedPrompt(presentedTexts, existing.question)) {
+        this.pending.delete(agentId)
+        await this.discardPendingEntryAsync(existing)
+        throw new ArkmePluginError('confirmation-not-presented', '尚未向用户完整展示本次操作的确认问题，已清理待确认操作，请先向用户展示确认问题后再等待明确确认', false, 409)
+      }
+      const decision = defaultVerifyConfirmationUserReply([firstReply], existing.allowedActions)
+      if (decision === 'rejected') {
+        this.pending.delete(agentId)
+        await this.discardPendingEntryAsync(existing)
+        throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
       }
       if (decision === 'unrelated') {
         existing.preparedAfterSeq = lastSessionSeq(input.agent)
@@ -524,6 +610,7 @@ export class ArkmeConversationalConfirmation {
     argumentsFingerprint: string,
     question: string,
     preparedContext: unknown,
+    allowedActions: readonly string[],
     verifyPresentedPrompt?: (assistantTexts: readonly string[], preparedContext: unknown) => boolean,
     verifyUserReply?: (messages: readonly ArkmeDirectUserMessage[], preparedContext: unknown) => ArkmeConfirmationReplyDecision,
     onDiscard?: (preparedContext: unknown) => void | Promise<void>,
@@ -556,6 +643,7 @@ export class ArkmeConversationalConfirmation {
       expiresAtMillis,
       preparedContext: capturedContext,
       preparedContextFingerprint: fingerprintPreparedContext(operationKey, capturedContext),
+      allowedActions,
       ...(verifyPresentedPrompt === undefined ? {} : { verifyPresentedPrompt }),
       ...(verifyUserReply === undefined ? {} : { verifyUserReply }),
       ...(onDiscard === undefined ? {} : { onDiscard }),
@@ -753,9 +841,9 @@ function matchConfirmationToolResult(
   // establishes publication; arbitrary failures still require preparation.
   const isDirectCall = pending.preparedCallId === pending.preparedRootCallId
   const publishedConfirmation = isDirectCall && isPreparedConfirmation(result.content, pending)
-  if (!isDirectCall && pending.verifyPresentedPrompt !== undefined) {
+  if (!isDirectCall) {
     // In PTC mode, a run_code script that swallows confirmation_required and returns unrelated output
-    // must never establish publication for a strict Host-verified confirmation.
+    // must never establish publication for any confirmation.
     const rootText = result.content
       .filter((block): block is { type: 'text'; text: string } => block.type === 'text' && typeof block.text === 'string')
       .map(block => block.text)

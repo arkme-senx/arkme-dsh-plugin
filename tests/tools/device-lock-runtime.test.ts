@@ -1,6 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createSessionInput } from '../helpers/session-input.js'
+import { appendAssistantQuestion } from '../helpers/tool-session.js'
 import { ToolCallId as CallId, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -36,7 +37,8 @@ it('discovers safe lock tools in an official session and requires human grants w
     human('请求解锁电脑')
     expect(JSON.stringify(await invoke('arkme_device_unlock_request'))).toContain('confirmation_required')
     expect(request).not.toHaveBeenCalled()
-    human('确认请求解锁电脑，我会在手机或系统窗口验证')
+    appendAssistantQuestion(session)
+    human('确认执行')
     const result = await invoke('arkme_device_unlock_request')
     expect(result.isError).toBe(false); expect(request).toHaveBeenCalledOnce()
     expect(JSON.stringify(result)).toContain('awaiting_confirmation')

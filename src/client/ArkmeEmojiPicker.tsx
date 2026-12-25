@@ -9,6 +9,7 @@ import type {
 } from '../sticker-pack-contract.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { ArkmeActionMenu } from './ArkmeDshMenu.js'
+import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
 import { ArkmeStickerMarketModal } from './ArkmeStickerMarketModal.js'
 import { ArkmeStickerMedia } from './ArkmeStickerMedia.js'
@@ -501,20 +502,31 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
     setPanelGeometry(next)
   }
 
+  const updatePanelGeometryRef = useRef(updatePanelGeometry)
+  updatePanelGeometryRef.current = updatePanelGeometry
+
   useLayoutEffect(() => { updatePanelGeometry() })
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return
-    const update = () => { requestAnimationFrame(updatePanelGeometry) }
+    let frame = 0
+    const update = () => {
+      if (frame) cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        updatePanelGeometryRef.current()
+      })
+    }
     document.addEventListener('selectionchange', update)
     window.addEventListener('resize', update)
     window.addEventListener('scroll', update, true)
     return () => {
+      if (frame) cancelAnimationFrame(frame)
       document.removeEventListener('selectionchange', update)
       window.removeEventListener('resize', update)
       window.removeEventListener('scroll', update, true)
     }
-  }, [open, getCaretGeometry, getEditorGeometry])
+  }, [open])
 
   useEffect(() => {
     pendingStickersRef.current = pendingStickers
@@ -944,12 +956,14 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
                 else if (available) void sendSticker(sticker)
               }}
               onContextMenu={event => { showContextMenu(event, sticker.fileAssetUid, 'remote') }}
-            >{sticker.mediaRef !== undefined && !previewFailed ? <img
-                key={`${sticker.mediaRef}:${String(previewRevision)}`}
-                src={`/arkme-self/api/media?ref=${encodeURIComponent(sticker.mediaRef)}&retry=${String(previewRevision)}`}
-                alt="" draggable={false} style={styles.stickerImage}
-                onError={() => { setPreviewFailedIds(current => new Set(current).add(sticker.fileAssetUid)) }}
-              /> : <span style={styles.stickerFallback}><StickerFallbackIcon /></span>}
+            >{sticker.mediaRef !== undefined && !previewFailed ? renderAdmittedMediaImage({
+                key: `${sticker.mediaRef}:${String(previewRevision)}`,
+                src: `/arkme-self/api/media?ref=${encodeURIComponent(sticker.mediaRef)}&retry=${String(previewRevision)}`,
+                alt: '',
+                draggable: false,
+                style: styles.stickerImage,
+                onError: () => { setPreviewFailedIds(current => new Set(current).add(sticker.fileAssetUid)) },
+              }) : <span style={styles.stickerFallback}><StickerFallbackIcon /></span>}
               {busyStickerId === sticker.fileAssetUid && <span style={styles.stickerOverlay}><span style={styles.spinner} />{tr("处理中")}</span>}
               {busyStickerId !== sticker.fileAssetUid && previewFailed && <span style={styles.stickerOverlay}><RefreshIcon />{tr("点击重试")}</span>}
               {busyStickerId !== sticker.fileAssetUid && !sticker.isAvailable && !previewFailed && <span style={styles.stickerOverlay}>{tr("不可用")}</span>}
@@ -1119,7 +1133,7 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
             onClick={() => { setTab(packTabId) }}
           >
             {coverUrl !== undefined
-              ? <img src={coverUrl} alt="" draggable={false} style={styles.packTabImage} />
+              ? renderAdmittedMediaImage({ src: coverUrl, alt: '', draggable: false, style: styles.packTabImage })
               : <span aria-hidden style={styles.packTabFallback}>{pack.availability_status === 'revoked' ? '!' : initial}</span>}
           </button>
         })}

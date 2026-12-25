@@ -11,6 +11,7 @@ import { normalizeGitHubRepositoryURL } from '../../extensions/source.js'
 
 const DEFAULT_CONFIRMATION_TTL_MILLIS = 10 * 60_000
 const MAX_PUBLISH_BATCH_SIZE = 10
+const MAX_PENDING_CONVERSATIONS = 256
 
 export type ArkmeExtensionPublishDraft = Omit<ArkmeMyExtensionPublishInput, 'clientMutationId'>
 
@@ -63,6 +64,7 @@ export interface ArkmeExtensionPublishConversationOptions {
   now?: () => number
   createMutationId?: () => string
   confirmationTtlMillis?: number
+  maxPendingConversations?: number
 }
 
 export class ArkmeExtensionPublishConversation {
@@ -70,20 +72,31 @@ export class ArkmeExtensionPublishConversation {
   private readonly now: () => number
   private readonly createMutationId: () => string
   private readonly confirmationTtlMillis: number
+  private readonly maxPendingConversations: number
 
   constructor(private readonly options: ArkmeExtensionPublishConversationOptions) {
     this.now = options.now ?? Date.now
     this.createMutationId = options.createMutationId ?? randomUUID
     this.confirmationTtlMillis = options.confirmationTtlMillis ?? DEFAULT_CONFIRMATION_TTL_MILLIS
+    this.maxPendingConversations = Math.max(1, Math.trunc(options.maxPendingConversations ?? MAX_PENDING_CONVERSATIONS))
+  }
+
+  dispose(): void {
+    this.pending.clear()
+  }
+
+  private pruneExpired(now = this.now()): void {
+    for (const [key, entry] of this.pending) {
+      if (now > entry.expiresAtMillis) this.pending.delete(key)
+    }
   }
 
   async prepare(agent: Agent, drafts: ArkmeExtensionPublishDraft[], signal?: AbortSignal): Promise<ArkmeExtensionPublishBatchPreview> {
     const agentId = requiredAgentId(agent)
+    this.pruneExpired()
     const existing = this.pending.get(agentId)
     if (existing !== undefined) {
-      if (this.now() > existing.expiresAtMillis) {
-        this.pending.delete(agentId)
-      } else if (!hasLaterDirectUserMessage(agent, existing.preparedAfterSeq)) {
+      if (!hasLaterDirectUserMessage(agent, existing.preparedAfterSeq)) {
         throw new Error('当前已有等待确认的扩展发布批次，请先在对话中处理该批次')
       }
     }
@@ -106,6 +119,12 @@ export class ArkmeExtensionPublishConversation {
       throw new Error('同一批次不能重复更新同一个已有扩展')
     }
     const expiresAtMillis = this.now() + this.confirmationTtlMillis
+    this.pending.delete(agentId)
+    while (this.pending.size >= this.maxPendingConversations) {
+      const oldestKey = this.pending.keys().next().value
+      if (oldestKey === undefined) break
+      this.pending.delete(oldestKey)
+    }
     this.pending.set(agentId, {
       preparedAfterSeq: lastSessionSeq(agent),
       expiresAtMillis,

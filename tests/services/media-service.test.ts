@@ -1458,3 +1458,186 @@ it('allows bot avatars up to 8 MiB and cancels rejected image/media response bod
     await new Promise<void>(resolve => { server.closeAllConnections?.(); server.close(() => resolve()) })
   }
 })
+
+describe('background pool isolation & avatar timeout convergence', () => {
+  it('routes OSS/CDN/media/avatar/stream downloads to background pool while keeping PUT uploads on interactive pool', async () => {
+    const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { createArkmePooledFetch } = await import('../../src/services/http-transport.js')
+    const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64')
+    const poolsUsed: Array<{ pool: string; method: string; url: string }> = []
+    const server = createServer((req, res) => {
+      if (req.method === 'PUT') {
+        req.resume()
+        req.once('end', () => {
+          res.writeHead(200, { etag: '"etag-put"' })
+          res.end()
+        })
+        return
+      }
+      if (req.url === '/api/v1/audio/clips/123456789012345678901234/primary/0/' + 'a'.repeat(64)) {
+        res.writeHead(200, { 'content-type': 'audio/ogg', 'content-length': '5' })
+        res.end('audio')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'image/png', 'content-length': String(pngBytes.byteLength) })
+      res.end(pngBytes)
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const baseUrl = `http://127.0.0.1:${String((server.address() as AddressInfo).port)}`
+    const pooled = createArkmePooledFetch({ interactiveMaxSockets: 4, backgroundMaxSockets: 2 })
+    const rewrite = (input: RequestInfo | URL): string => {
+      const raw = input instanceof URL ? input.href : String(input)
+      return raw.replace(/^https:\/\/(?:jotmo-userfiles-test\.oss-cn-hangzhou\.aliyuncs\.com|audio\.test)/, baseUrl)
+    }
+    const routedPooledFetch = Object.assign(
+      (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input instanceof URL ? input.href : String(input)
+        poolsUsed.push({ pool: 'interactive', method: (init?.method ?? 'GET').toUpperCase(), url })
+        return pooled.fetchPool('interactive', rewrite(input), init)
+      },
+      {
+        isArkmePooledFetch: true as const,
+        fetchPool: (pool: 'interactive' | 'background', input: RequestInfo | URL, init?: RequestInit) => {
+          const url = input instanceof URL ? input.href : String(input)
+          poolsUsed.push({ pool, method: (init?.method ?? 'GET').toUpperCase(), url })
+          return pooled.fetchPool(pool, rewrite(input), init)
+        },
+        stats: () => pooled.stats(),
+        dispose: () => pooled.dispose(),
+      },
+    )
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'a', refreshToken: 'r' } },
+      async write() {}, async delete() {},
+    }
+    const runtime = new ServiceRuntime(config, sessions, {} as StateStore, routedPooledFetch)
+    vi.spyOn(runtime, 'authenticatedPost').mockImplementation(async path => {
+      if (path === '/api/v1/files/prepare-upload') {
+        return { upload_session_uid: 'sess-1', upload_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/upload.bin', upload_headers: {} }
+      }
+      return { file_asset_uid: 'asset-1', file_name: 'sample.bin', mime_type: 'application/octet-stream', size: 4, file_kind: 4 }
+    })
+    const profile = new ProfileService(runtime)
+    const media = new MediaService(runtime, profile, {} as never, { recordUid: () => '' })
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-pool-isolation-'))
+    const filePath = join(dir, 'sample.bin')
+    await writeFile(filePath, Buffer.from('test'))
+    try {
+      // 1. Media download -> background pool
+      const ref = media.issueMediaRef(42, {
+        remoteUrl: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/photo.png',
+        mimeType: 'image/png',
+        fileName: 'photo.png',
+        size: pngBytes.byteLength,
+      })
+      await (await media.fetchMedia(ref)).response.arrayBuffer()
+      // 2. Signed avatar download -> background pool
+      await media.downloadSignedImage(new URL('https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/avatar.png?x-oss-signature=sig'), 1024 * 1024, undefined, 'user:42')
+      // 3. Authenticated audio media stream -> background pool
+      const audioRes = await runtime.authenticatedAudioStream('/api/v1/audio/clips/123456789012345678901234/primary/0/' + 'a'.repeat(64), { expectedUserId: 42 })
+      expect(await audioRes.text()).toBe('audio')
+      // 4. PUT upload -> interactive pool (must NOT be starved behind background downloads)
+      await media.uploadLocalFile(filePath, {
+        fileName: 'sample.bin',
+        mimeType: 'application/octet-stream',
+        size: 4,
+        fileKind: 4,
+        sha256: 'a'.repeat(64),
+      })
+
+      const getCalls = poolsUsed.filter(entry => entry.method === 'GET')
+      expect(getCalls).toHaveLength(3)
+      expect(getCalls.every(entry => entry.pool === 'background')).toBe(true)
+      expect(pooled.stats().background.requests).toBe(3)
+      expect(poolsUsed.filter(entry => entry.method === 'PUT')).toEqual([
+        expect.objectContaining({ pool: 'interactive', method: 'PUT', url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/upload.bin' }),
+      ])
+    } finally {
+      media.dispose()
+      runtime.dispose()
+      pooled.dispose()
+      await new Promise<void>(resolve => { server.closeAllConnections?.(); server.close(() => resolve()) })
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('caps avatar download timeout at 15s and never triggers a second profile refresh/download on image-download-timeout', async () => {
+    vi.useFakeTimers()
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'a', refreshToken: 'r' } },
+      async write() {}, async delete() {},
+    }
+    let fetchCalls = 0
+    const fetchImpl = vi.fn((_input: URL | RequestInfo, init?: RequestInit) => {
+      fetchCalls += 1
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(Object.assign(new Error('socket prematurely closed after timeout'), { code: 'ERR_STREAM_PREMATURE_CLOSE' }))
+        }, { once: true })
+      })
+    }) as unknown as typeof fetch
+
+    const runtime = new ServiceRuntime(
+      { ...config, requestTimeoutMs: 30_000 },
+      sessions,
+      {
+        uniqueCode: async () => 'test-secret',
+        cachedProfile: async () => ({
+          profile: {
+            userId: 42, nickname: 'Me', avatarRef: 'own',
+            avatarUrl: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/own.png?x-oss-signature=sig',
+          },
+        }),
+      } as unknown as StateStore,
+      fetchImpl,
+    )
+    const profile = new ProfileService(runtime)
+    vi.spyOn(profile, 'publicProfilesByUserIds').mockResolvedValue(new Map([[7, {
+      userId: 7, nickname: 'Peer', avatarRef: 'peer',
+      avatarUrl: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/peer.png?x-oss-signature=sig',
+    }]]))
+    vi.spyOn(profile, 'resolveHistoricalAvatarUrl').mockResolvedValue(
+      'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/hist.png?x-oss-signature=sig',
+    )
+    const invalidatePublic = vi.spyOn(profile, 'invalidatePublicProfile')
+    const refreshPublic = vi.spyOn(profile, 'publicProfileSummariesByUserIds')
+    const refreshOwn = vi.spyOn(profile, 'refreshProfileForSession')
+    const media = new MediaService(runtime, profile, {} as never, { recordUid: () => '' })
+    try {
+      // 1. Public profile avatar: aborts at 15s (not 30s) and does NOT invalidate/refresh/retry.
+      const publicRef = await profile.sealProfileImageRef(42, 7)
+      const publicPromise = media.readImage(publicRef)
+      const publicExpect = expect(publicPromise).rejects.toMatchObject({ code: 'image-download-timeout', httpStatus: 504 })
+      await vi.advanceTimersByTimeAsync(15_000)
+      await publicExpect
+      expect(fetchCalls).toBe(1)
+      expect(invalidatePublic).not.toHaveBeenCalled()
+      expect(refreshPublic).not.toHaveBeenCalled()
+
+      // 2. Own profile avatar: aborts at 15s and does NOT refreshProfileForSession.
+      const ownRef = await profile.sealProfileImageRef(42, 42)
+      const ownPromise = media.readImage(ownRef)
+      const ownExpect = expect(ownPromise).rejects.toMatchObject({ code: 'image-download-timeout', httpStatus: 504 })
+      await vi.advanceTimersByTimeAsync(15_000)
+      await ownExpect
+      expect(fetchCalls).toBe(2)
+      expect(refreshOwn).not.toHaveBeenCalled()
+
+      // 3. Historical avatar snapshot: aborts at 15s and does NOT call resolveHistoricalAvatarUrl a second time.
+      const histRef = await profile.sealHistoricalAvatarRef(42, 7, 'file_asset://historical-avatar-01')
+      expect(histRef).toBeDefined()
+      const histPromise = media.readImage(histRef!)
+      const histExpect = expect(histPromise).rejects.toMatchObject({ code: 'image-download-timeout', httpStatus: 504 })
+      await vi.advanceTimersByTimeAsync(15_000)
+      await histExpect
+      expect(fetchCalls).toBe(3)
+      expect(profile.resolveHistoricalAvatarUrl).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+      media.dispose()
+      runtime.dispose()
+    }
+  })
+})

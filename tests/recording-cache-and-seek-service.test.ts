@@ -2348,4 +2348,139 @@ describe('RecordingService fast overview, unchanged check and instant seek', () 
       service.dispose()
     }
   })
+
+  it('evicts oldest snapshots globally across accounts/environments and slices seek/page in SQL without parsing unrelated rows (B12)', () => {
+    const dir = tempDir()
+    const base = new Date(2026, 10, 18).getTime()
+    const store = new RecordingCacheStore(dir, {
+      maxDaysPerAccount: 60,
+      maxBytesPerAccount: 50 * 1024,
+      maxDayBytes: 30 * 1024,
+      maxCalendarMonthsPerAccount: 24,
+      maxTotalBytes: 8 * 1024,
+    })
+    try {
+      const makeDay = (label: string, size: number) => ({
+        dateStamp: base,
+        totalDurationMillis: 60_000,
+        transcript: {
+          dateStamp: base, transcriptSource: 'system' as const, viewRef: `v-${label}`, nextCursor: '',
+          state: 'ready' as const, message: '', totalDurationMillis: 60_000, processingCount: 0,
+          items: [makeItem(0, base, `${label}:${'x'.repeat(size)}`)],
+        },
+      })
+      // Account 1 writes ~3.5KB, Account 2 (test) writes ~3.5KB, Account 3 (prod) writes ~3.5KB -> total > 8KB global budget.
+      store.writeDayPart('prod', 1, 'local:1', base, makeDay('a1', 3_000))
+      store.writeDayPart('test', 2, 'local:2', base, makeDay('a2', 3_000))
+      store.writeDayPart('prod', 3, 'local:3', base, makeDay('a3', 3_000))
+      expect(store.readDay('prod', 1, 'local:1', 10)).toBeNull()
+      expect(store.readDay('prod', 3, 'local:3', 10)).not.toBeNull()
+    } finally {
+      store.dispose()
+    }
+
+    // Verify seekDayItems and pageDayItems only JSON.parse the returned SQL LIMIT/OFFSET window.
+    const seekDir = tempDir()
+    const seekStore = new RecordingCacheStore(seekDir)
+    try {
+      const items = Array.from({ length: 50 }, (_, i) => makeItem(i, base, `句-${i}`))
+      seekStore.writeDayPart('prod', 7, 'local:7', base, {
+        dateStamp: base,
+        totalDurationMillis: 3_000_000,
+        transcript: {
+          dateStamp: base, transcriptSource: 'system', viewRef: 'v-sql', nextCursor: '',
+          state: 'ready', message: '', totalDurationMillis: 3_000_000, processingCount: 0, items,
+        },
+      }, { itemsComplete: true })
+      const rawDb = new DatabaseSync(join(seekDir, 'recordings', 'recording-cache-v1.sqlite3'))
+      // Corrupt item-0 JSON outside the sought window [22..27] to prove SQL LIMIT/OFFSET never parses it!
+      rawDb.prepare("UPDATE recording_day_items SET item_json='{not-json' WHERE item_id='item-0'").run()
+      rawDb.close()
+      const seekRes = seekStore.seekDayItems('prod', 7, 'local:7', items[25]!.startAtMillis + 100, 3, 6)
+      expect(seekRes?.focusItemId).toBe('item-25')
+      expect(seekRes?.items.map(i => i.itemId)).toEqual(['item-22', 'item-23', 'item-24', 'item-25', 'item-26', 'item-27'])
+      const pageRes = seekStore.pageDayItems('prod', 7, 'local:7', 'v-sql', 22, 4, false)
+      expect(pageRes?.items.map(i => i.itemId)).toEqual(['item-22', 'item-23', 'item-24', 'item-25'])
+    } finally {
+      seekStore.dispose()
+    }
+
+    // Verify overlapping non-monotonic endAtMillis items locate the exact focus item (R1-002).
+    const overlapDir = tempDir()
+    const overlapStore = new RecordingCacheStore(overlapDir)
+    try {
+      const overlapItems: ArkmeRecordingWorkbenchItem[] = [
+        { ...makeItem(0, base, 'long-0'), startAtMillis: base + 0, endAtMillis: base + 50_000 },
+        { ...makeItem(1, base, 'short-1'), startAtMillis: base + 10_000, endAtMillis: base + 15_000 },
+        { ...makeItem(2, base, 'mid-2'), startAtMillis: base + 20_000, endAtMillis: base + 25_000 },
+        { ...makeItem(3, base, 'tail-3'), startAtMillis: base + 30_000, endAtMillis: base + 35_000 },
+      ]
+      overlapStore.writeDayPart('prod', 9, 'local:9', base, {
+        dateStamp: base,
+        totalDurationMillis: 60_000,
+        transcript: {
+          dateStamp: base, transcriptSource: 'system', viewRef: 'v-ov', nextCursor: '',
+          state: 'ready', message: '', totalDurationMillis: 60_000, processingCount: 0, items: overlapItems,
+        },
+      }, { itemsComplete: true })
+      // At base + 16_000, item-0 still has endAtMillis (50_000) > 16_000 even though item-1 already ended at 15_000!
+      const ov = overlapStore.seekDayItems('prod', 9, 'local:9', base + 16_000, 0, 2)
+      expect(ov?.focusItemId).toBe('item-0')
+      expect(ov?.startOffset).toBe(0)
+      expect(ov?.items.map(i => i.itemId)).toEqual(['item-0', 'item-1'])
+      // Past all ends falls back to the last item.
+      const tail = overlapStore.seekDayItems('prod', 9, 'local:9', base + 99_000, 1, 2)
+      expect(tail?.focusItemId).toBe('item-3')
+    } finally {
+      overlapStore.dispose()
+    }
+
+    // Verify readDay does not truncate a contiguous prefix over 2000 items (R1-003).
+    const bigDir = tempDir()
+    const bigStore = new RecordingCacheStore(bigDir)
+    try {
+      const many = Array.from({ length: 2050 }, (_, i) => makeItem(i, base, `s${i}`))
+      bigStore.writeDayPart('prod', 10, 'local:10', base, {
+        dateStamp: base,
+        totalDurationMillis: 200_000_000,
+        transcript: {
+          dateStamp: base, transcriptSource: 'system', viewRef: 'v-big', nextCursor: 'next-p',
+          state: 'ready', message: '', totalDurationMillis: 200_000_000, processingCount: 0, items: many,
+        },
+      })
+      const hydrated = bigStore.readDay('prod', 10, 'local:10', 120)
+      expect(hydrated?.day?.transcript.items).toHaveLength(2050)
+      expect(hydrated?.day?.transcript.nextCursor).toBe('next-p')
+    } finally {
+      bigStore.dispose()
+    }
+
+    // Verify opening a legacy database already at max_page_count does not disable cache when creating optional index (R1-008/R1-015).
+    const fullDir = tempDir()
+    const initStore = new RecordingCacheStore(fullDir, {
+      maxDaysPerAccount: 60, maxBytesPerAccount: 50_000, maxDayBytes: 30_000, maxCalendarMonthsPerAccount: 24, maxTotalBytes: 4_000,
+    })
+    initStore.writeDayPart('prod', 1, 'local:old-1', base, {
+      dateStamp: base, totalDurationMillis: 60_000,
+      transcript: {
+        dateStamp: base, transcriptSource: 'system', viewRef: 'v1', nextCursor: '',
+        state: 'ready', message: '', totalDurationMillis: 60_000, processingCount: 0,
+        items: [makeItem(0, base, 'old-1-' + 'z'.repeat(2_000))],
+      },
+    })
+    initStore.dispose()
+    const legacyDb = new DatabaseSync(join(fullDir, 'recordings', 'recording-cache-v1.sqlite3'))
+    legacyDb.exec('DROP INDEX IF EXISTS idx_rec_day_snap_global_lru;')
+    const pages = (legacyDb.prepare('PRAGMA page_count').get() as { page_count: number }).page_count
+    legacyDb.exec(`PRAGMA max_page_count = ${String(pages)};`)
+    legacyDb.close()
+    const reopened = new RecordingCacheStore(fullDir, {
+      maxDaysPerAccount: 60, maxBytesPerAccount: 50_000, maxDayBytes: 30_000, maxCalendarMonthsPerAccount: 24, maxTotalBytes: 4_000,
+    })
+    try {
+      expect(reopened.readDay('prod', 1, 'local:old-1', 10)?.day?.transcript.items[0]?.itemId).toBe('item-0')
+    } finally {
+      reopened.dispose()
+    }
+  })
 })

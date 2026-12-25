@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -9,6 +10,7 @@ import {
   type SyntheticEvent as ReactSyntheticEvent,
 } from 'react'
 import { tr, useArkmeLocale } from './locale.js'
+import { renderAdmittedMediaImage } from './admitted-media-image.js'
 
 export type StickerMediaPlaybackState = 'static' | 'playing' | 'paused'
 
@@ -265,8 +267,17 @@ export function ArkmeStickerMedia({
   const [failedUrls, setFailedUrls] = useState<ReadonlySet<string>>(() => new Set())
   const [pausedFrameUrl, setPausedFrameUrl] = useState<string | undefined>()
   const hostRef = useRef<HTMLSpanElement>(null)
-  const imgRef = useRef<HTMLImageElement>(null)
+  const imgRef = useRef<HTMLImageElement | null>(null)
+  const lastObservedImgRef = useRef<HTMLImageElement | null>(null)
+  const [imgNodeVersion, setImgNodeVersion] = useState(0)
   const pausedNodeRef = useRef<HTMLSpanElement>(null)
+  const attachImg = useCallback((node: HTMLImageElement | null) => {
+    imgRef.current = node
+    if (node !== null && lastObservedImgRef.current !== null && lastObservedImgRef.current !== node) {
+      setImgNodeVersion(version => version + 1)
+    }
+    if (node !== null) lastObservedImgRef.current = node
+  }, [])
 
   const safePreview = safeStickerMediaUrl(previewUrl)
   const safeThumb = safeStickerMediaUrl(thumbUrl)
@@ -317,7 +328,7 @@ export function ArkmeStickerMedia({
     return observeStickerViewport(target, nextIntersecting => {
       setInViewport(nextIntersecting)
     })
-  }, [shouldObserveViewport, usesWrapper, hasRenderableNode, resolved.pausedWithoutStaticFrame, safePreview, safeThumb])
+  }, [shouldObserveViewport, usesWrapper, hasRenderableNode, resolved.pausedWithoutStaticFrame, safePreview, safeThumb, imgNodeVersion])
 
   if (!hasRenderableNode) {
     return <>{fallback}</>
@@ -387,22 +398,22 @@ export function ArkmeStickerMedia({
         onClick: event => { onClick(event as unknown as ReactMouseEvent<HTMLImageElement>) },
       })}
     >{!usesWrapper ? tr('动') : null}</span>
-    : <img
-      ref={usesWrapper ? undefined : imgRef}
-      src={resolved.src}
-      alt={alt}
-      {...(title === undefined ? {} : { title })}
-      draggable={false}
-      loading={playAnimation ? undefined : 'lazy'}
-      decoding="async"
-      style={imgStyle}
-      data-arkme-sticker-playback={resolved.playback}
-      {...extraAttrs}
-      {...(usesWrapper ? {} : interactiveHoverHandlers)}
-      {...(onClick === undefined ? {} : { onClick })}
-      onLoad={handleLoad}
-      onError={handleError}
-    />
+    : renderAdmittedMediaImage({
+      ref: usesWrapper ? undefined : attachImg,
+      src: resolved.src,
+      alt,
+      ...(title === undefined ? {} : { title }),
+      draggable: false,
+      loading: playAnimation ? undefined : 'lazy',
+      decoding: 'async',
+      style: imgStyle,
+      ...({ 'data-arkme-sticker-playback': resolved.playback } as Record<string, unknown>),
+      ...extraAttrs,
+      ...(usesWrapper ? {} : interactiveHoverHandlers),
+      ...(onClick === undefined ? {} : { onClick }),
+      onLoad: handleLoad,
+      onError: handleError,
+    })
 
   if (!usesWrapper) {
     return mediaNode

@@ -130,3 +130,30 @@ it('does not replay after cancellation of an opened batch', async () => {
   expect(errors.every(error => (error as { writeOutcomeUnknown?: boolean }).writeOutcomeUnknown)).toBe(true)
   expect(f.fetcher).toHaveBeenCalledTimes(2)
 })
+
+it('keeps the batch request alive when only one entry signal aborts and aborts only when all entries abort', async () => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  let batchSignal: AbortSignal | null | undefined
+  const f = setup(init => {
+    batchSignal = init?.signal
+    return new Response(new ReadableStream({ start(controller) { stream = controller } }), {
+      headers: { 'Content-Type': 'application/x-ndjson' },
+    })
+  })
+  await f.send(0)
+  const c1 = new AbortController()
+  const c2 = new AbortController()
+  const results: unknown[] = []
+  const flight = f.runtime.runOrderedChatSends([
+    async () => { results[1] = await f.runtime.authenticatedChatPost('/api/v1/chats/records/send', body(1), session, c1.signal) },
+    async () => { results[2] = await f.runtime.authenticatedChatPost('/api/v1/chats/records/send', body(2), session, c2.signal) },
+  ])
+  await vi.waitFor(() => expect(f.fetcher).toHaveBeenCalledTimes(2))
+  c1.abort()
+  expect(batchSignal?.aborted).toBe(false)
+  stream.enqueue(new TextEncoder().encode(frame(0, 1) + frame(1, 2)))
+  stream.close()
+  await flight
+  expect(results[1]).toMatchObject({ record_uid: 'record-1' })
+  expect(results[2]).toMatchObject({ record_uid: 'record-2' })
+})

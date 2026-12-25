@@ -422,3 +422,268 @@ it('ignores callbacks and cleanup from registrations belonging to a previous acc
   current.dispose()
   store.activateAccount(undefined)
 })
+
+it('invalidates delegated group receipts and detail observers via canonicalSourceKey while isolating cache keys by team scope', async () => {
+  vi.useFakeTimers()
+  const loadSummaries = vi.fn(async (sourceRef: string, items: readonly { itemUid: string; sequence: number }[]) => ({
+    sourceRef, conversationKind: 'group_chat' as const,
+    items: items.map(item => ({ ...item, readCount: sourceRef === 'team-a-ref' ? 1 : 2, unreadCount: 1, totalMemberCount: sourceRef === 'team-a-ref' ? 2 : 3, status: 'partially_read' as const })),
+  }))
+  const store = new ArkmeMessageReadReceiptStore({ loadSummaries })
+  store.activateAccount(42)
+  const teamATarget: ArkmeMessageReadReceiptTarget = {
+    sourceRef: 'team-a-ref', sourceKey: 'team-a-scope-key', canonicalSourceKey: 'canonical-group-key',
+    accessKind: 'team_delegation', conversationKind: 'group_chat', itemUid: 'item-8', sequence: 8,
+  }
+  const teamBTarget: ArkmeMessageReadReceiptTarget = {
+    sourceRef: 'team-b-ref', sourceKey: 'team-b-scope-key', canonicalSourceKey: 'canonical-group-key',
+    accessKind: 'team_delegation', conversationKind: 'group_chat', itemUid: 'item-8', sequence: 8,
+  }
+  const regA = store.register(teamATarget)
+  const regB = store.register(teamBTarget)
+  regA.setVisible(true)
+  regB.setVisible(true)
+  await vi.advanceTimersByTimeAsync(180)
+  expect(store.get(teamATarget)?.summary?.readCount).toBe(1)
+  expect(store.get(teamBTarget)?.summary?.readCount).toBe(2)
+
+  const detailRefresh = vi.fn()
+  const stopObserve = store.observeDetail(teamATarget, detailRefresh)
+  store.invalidate('canonical-group-key', 8)
+  await vi.advanceTimersByTimeAsync(180)
+  expect(loadSummaries).toHaveBeenCalledTimes(4)
+  expect(detailRefresh).toHaveBeenCalledOnce()
+
+  stopObserve()
+  regA.dispose()
+  regB.dispose()
+  store.activateAccount(undefined)
+})
+
+it('stops polling when delegated group returns zero personal members and resumes after canonical invalidation', async () => {
+  vi.useFakeTimers()
+  let memberJoined = false
+  const loadSummaries = vi.fn(async (sourceRef: string, items: readonly { itemUid: string; sequence: number }[]) => ({
+    sourceRef, conversationKind: 'group_chat' as const,
+    items: items.map(item => memberJoined
+      ? { ...item, readCount: 0, unreadCount: 1, totalMemberCount: 1, status: 'unread' as const }
+      : { ...item, readCount: 0, unreadCount: 0, totalMemberCount: 0, status: 'unread' as const }),
+  }))
+  const store = new ArkmeMessageReadReceiptStore({ loadSummaries })
+  store.activateAccount(42)
+  const delegated: ArkmeMessageReadReceiptTarget = {
+    sourceRef: 'team-ref', sourceKey: 'team-scope-key', canonicalSourceKey: 'canonical-group-key',
+    accessKind: 'team_delegation', conversationKind: 'group_chat', itemUid: 'item-8', sequence: 8,
+  }
+  store.provision(delegated)
+  const reg = store.register(delegated)
+  reg.setVisible(true)
+  await vi.advanceTimersByTimeAsync(180)
+  expect(loadSummaries).toHaveBeenCalledTimes(1)
+  expect(store.get(delegated)).toMatchObject({ status: 'ready', summary: { totalMemberCount: 0 } })
+  expect(store.get(delegated)?.provisionalUnread).toBeUndefined()
+  expect(vi.getTimerCount()).toBe(0)
+
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(loadSummaries).toHaveBeenCalledTimes(1)
+
+  memberJoined = true
+  store.invalidate('canonical-group-key', Number.MAX_SAFE_INTEGER)
+  await vi.advanceTimersByTimeAsync(180)
+  expect(loadSummaries).toHaveBeenCalledTimes(2)
+  expect(store.get(delegated)).toMatchObject({ status: 'ready', summary: { totalMemberCount: 1, unreadCount: 1 } })
+
+  reg.dispose()
+  store.activateAccount(undefined)
+})
+
+it('stops background polling on non-retryable failure (top-level or body.retryable) and clears flag on sourceRef refresh', async () => {
+  vi.useFakeTimers()
+  let mode: 'revoked_body' | 'revoked_top' | 'transient' | 'ok' = 'revoked_body'
+  const loadSummaries = vi.fn(async (sourceRef: string, items: readonly { itemUid: string; sequence: number }[]) => {
+    if (mode === 'revoked_body') throw Object.assign(new Error('无操作权限'), { body: { retryable: false } })
+    if (mode === 'revoked_top') throw Object.assign(new Error('无操作权限'), { retryable: false })
+    if (mode === 'transient') throw Object.assign(new Error('网络波动'), { retryable: true })
+    return {
+      sourceRef, conversationKind: 'group_chat' as const,
+      items: items.map(item => ({ ...item, readCount: 1, unreadCount: 0, totalMemberCount: 1, status: 'read' as const })),
+    }
+  })
+  const store = new ArkmeMessageReadReceiptStore({ loadSummaries })
+  store.activateAccount(42)
+  const delegated: ArkmeMessageReadReceiptTarget = {
+    sourceRef: 'team-ref', sourceKey: 'team-scope-key', canonicalSourceKey: 'canonical-group-key',
+    accessKind: 'team_delegation', conversationKind: 'group_chat', itemUid: 'item-8', sequence: 8,
+  }
+  const reg = store.register(delegated)
+  reg.setVisible(true)
+  await vi.advanceTimersByTimeAsync(180)
+  expect(loadSummaries).toHaveBeenCalledTimes(1)
+  expect(store.get(delegated)).toMatchObject({ status: 'error', nonRetryable: true })
+  expect(vi.getTimerCount()).toBe(0)
+
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(loadSummaries).toHaveBeenCalledTimes(1)
+
+  // Re-sealing sourceRef clears nonRetryable so a subsequent transient error still schedules polling.
+  mode = 'transient'
+  const reseeded = { ...delegated, sourceRef: 'team-ref-2' }
+  const reg2 = store.register(reseeded)
+  reg2.setVisible(true)
+  reg.dispose()
+  await vi.advanceTimersByTimeAsync(180)
+  expect(loadSummaries).toHaveBeenCalledTimes(2)
+  expect(store.get(reseeded)?.status).toBe('error')
+  expect(store.get(reseeded)?.nonRetryable).toBeUndefined()
+  expect(vi.getTimerCount()).toBe(1)
+
+  // Top-level retryable: false (ArkmePluginError shape) also halts polling cleanly.
+  mode = 'revoked_top'
+  store.retry(reseeded)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(store.get(reseeded)).toMatchObject({ status: 'error', nonRetryable: true })
+  expect(vi.getTimerCount()).toBe(0)
+
+  mode = 'ok'
+  store.retry(reseeded)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(store.get(reseeded)).toMatchObject({ status: 'ready', summary: { readCount: 1, totalMemberCount: 1 } })
+
+  reg2.dispose()
+  store.activateAccount(undefined)
+})
+
+it('preserves in-flight flush response when register updates canonicalSourceKey metadata in place', async () => {
+  vi.useFakeTimers()
+  const reply = Promise.withResolvers<ArkmeMessageReadReceiptSummaryList>()
+  const loadSummaries = vi.fn(async () => reply.promise)
+  const store = new ArkmeMessageReadReceiptStore({ loadSummaries })
+  store.activateAccount(42)
+  const initial: ArkmeMessageReadReceiptTarget = {
+    sourceRef: 'team-ref', sourceKey: 'team-scope-key', accessKind: 'team_delegation',
+    conversationKind: 'group_chat', itemUid: 'item-8', sequence: 8,
+  }
+  const reg1 = store.register(initial)
+  reg1.setVisible(true)
+  await vi.advanceTimersByTimeAsync(180)
+  expect(store.get(initial)?.status).toBe('loading')
+
+  const enriched: ArkmeMessageReadReceiptTarget = { ...initial, canonicalSourceKey: 'canonical-group-key' }
+  const reg2 = store.register(enriched)
+  reg2.setVisible(true)
+  reg1.dispose()
+
+  reply.resolve({
+    sourceRef: 'team-ref', conversationKind: 'group_chat',
+    items: [{ itemUid: 'item-8', sequence: 8, readCount: 2, unreadCount: 1, totalMemberCount: 3, status: 'partially_read' }],
+  })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(store.get(enriched)).toMatchObject({ status: 'ready', summary: { readCount: 2, totalMemberCount: 3 } })
+
+  reg2.dispose()
+  store.activateAccount(undefined)
+})
+
+it('retains updated canonicalSourceKey when the sole registration disposes and re-registers during an in-flight flush', async () => {
+  vi.useFakeTimers()
+  let resolveFirst!: (value: ArkmeMessageReadReceiptSummaryList) => void
+  const loadSummaries = vi.fn<NonNullable<ArkmeMessageReadReceiptStoreOptions['loadSummaries']>>()
+    .mockImplementationOnce(async () => await new Promise<ArkmeMessageReadReceiptSummaryList>(resolve => { resolveFirst = resolve }))
+    .mockResolvedValueOnce({
+      sourceRef: 'delegated-ref',
+      conversationKind: 'group_chat',
+      items: [{ itemUid: 'item-8', sequence: 8, readCount: 3, unreadCount: 0, totalMemberCount: 3, status: 'read' }],
+    })
+  const store = new ArkmeMessageReadReceiptStore({ loadSummaries })
+  store.activateAccount(11)
+
+  const initial: ArkmeMessageReadReceiptTarget = {
+    sourceRef: 'delegated-ref',
+    sourceKey: 'team-group:42:group-1',
+    accessKind: 'team_delegation',
+    conversationKind: 'group_chat',
+    itemUid: 'item-8',
+    sequence: 8,
+  }
+  const reg1 = store.register(initial)
+  reg1.setVisible(true)
+  await vi.advanceTimersByTimeAsync(180)
+  expect(loadSummaries).toHaveBeenCalledTimes(1)
+
+  // Mirror React effect cleanup-before-setup when target gains canonicalSourceKey mid-flight.
+  reg1.dispose()
+  const enriched: ArkmeMessageReadReceiptTarget = {
+    ...initial,
+    canonicalSourceKey: 'group:canonical-1',
+  }
+  const reg2 = store.register(enriched)
+  reg2.setVisible(true)
+
+  resolveFirst({
+    sourceRef: 'delegated-ref',
+    conversationKind: 'group_chat',
+    items: [{ itemUid: 'item-8', sequence: 8, readCount: 2, unreadCount: 0, totalMemberCount: 2, status: 'read' }],
+  })
+  await vi.advanceTimersByTimeAsync(0)
+
+  expect(store.get(enriched)?.target.canonicalSourceKey).toBe('group:canonical-1')
+  expect(store.get(enriched)).toMatchObject({ status: 'ready', summary: { readCount: 2, totalMemberCount: 2 } })
+
+  store.invalidate('group:canonical-1', 8)
+  await vi.advanceTimersByTimeAsync(180)
+  expect(loadSummaries).toHaveBeenCalledTimes(2)
+  expect(store.get(enriched)).toMatchObject({ status: 'ready', summary: { readCount: 3, totalMemberCount: 3 } })
+
+  reg2.dispose()
+  store.activateAccount(undefined)
+})
+
+it('preserves nonRetryable errors across foreground reconcile and invalidations until explicit retry or sourceRef change, and strips unknown accessKind', async () => {
+  vi.useFakeTimers()
+  const nonRetryableError = Object.assign(new Error('无操作权限'), {
+    body: { code: 'arkme-code-1004', message: '无操作权限', retryable: false },
+  })
+  const loadSummaries = vi.fn<NonNullable<ArkmeMessageReadReceiptStoreOptions['loadSummaries']>>()
+    .mockRejectedValueOnce(nonRetryableError)
+    .mockResolvedValueOnce({
+      sourceRef: 'delegated-ref',
+      conversationKind: 'group_chat',
+      items: [{ itemUid: 'item-8', sequence: 8, readCount: 1, unreadCount: 1, totalMemberCount: 2, status: 'partially_read' }],
+    })
+  const store = new ArkmeMessageReadReceiptStore({ loadSummaries })
+  store.activateAccount(11)
+
+  const unknownAccessTarget = {
+    sourceRef: 'delegated-ref',
+    sourceKey: 'team-group:42:group-1',
+    canonicalSourceKey: 'group:canonical-1',
+    accessKind: 'unexpected_runtime_value' as unknown as ArkmeMessageReadReceiptTarget['accessKind'],
+    conversationKind: 'group_chat' as const,
+    itemUid: 'item-8',
+    sequence: 8,
+  }
+  const reg = store.register(unknownAccessTarget)
+  expect(store.get(unknownAccessTarget)?.target.accessKind).toBeUndefined()
+
+  reg.setVisible(true)
+  await vi.advanceTimersByTimeAsync(180)
+  expect(loadSummaries).toHaveBeenCalledTimes(1)
+  expect(store.get(unknownAccessTarget)).toMatchObject({ status: 'error', nonRetryable: true })
+  expect(vi.getTimerCount()).toBe(0)
+
+  store.invalidate('group:canonical-1', 8)
+  store.setForeground(false)
+  store.setForeground(true)
+  store.reconcile()
+  await vi.advanceTimersByTimeAsync(20_000)
+  expect(loadSummaries).toHaveBeenCalledTimes(1)
+  expect(store.get(unknownAccessTarget)).toMatchObject({ status: 'error', nonRetryable: true })
+
+  store.retry(unknownAccessTarget)
+  await vi.advanceTimersByTimeAsync(180)
+  expect(loadSummaries).toHaveBeenCalledTimes(2)
+  expect(store.get(unknownAccessTarget)).toMatchObject({ status: 'ready', summary: { readCount: 1, totalMemberCount: 2 } })
+
+  reg.dispose()
+  store.activateAccount(undefined)
+})

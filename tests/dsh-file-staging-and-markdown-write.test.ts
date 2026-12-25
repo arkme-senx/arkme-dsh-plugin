@@ -433,7 +433,10 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         signal,
       })
       expect(openPrep.isError).toBe(false)
-      expect(String(openPrep.isError ? '' : openPrep.value)).toContain('confirmation_required')
+      const openPrepText = String(openPrep.isError ? '' : openPrep.value)
+      expect(openPrepText).toContain('confirmation_required')
+      const openQuestion = (JSON.parse(openPrepText) as { question: string }).question
+      events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: openQuestion }] } } })
       events.push({ type: 'user/message', data: { id: 'msg-confirm-open', source: { kind: 'user' }, content: [{ type: 'text', text: '确认打开' }] } })
       const openResult = await ctx.tools.execute({
         callId: CallId('open-local-confirm'),
@@ -454,6 +457,8 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         signal,
       })
       expect(sendPrep.isError).toBe(false)
+      const sendQuestion = (JSON.parse(String(sendPrep.isError ? '' : sendPrep.value)) as { question: string }).question
+      events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: sendQuestion }] } } })
       events.push({ type: 'user/message', data: { id: 'msg-confirm-send', source: { kind: 'user' }, content: [{ type: 'text', text: '确认发送' }] } })
       const sendResult = await ctx.tools.execute({
         callId: CallId('files-send-confirm'),
@@ -474,7 +479,9 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         signal,
       })
       expect(prepareInlinePrep.isError).toBe(false)
-      events.push({ type: 'user/message', data: { id: 'msg-confirm-prepare', source: { kind: 'user' }, content: [{ type: 'text', text: '确认暂存 tiny.png' }] } })
+      const prepareInlineQuestion = (JSON.parse(String(prepareInlinePrep.isError ? '' : prepareInlinePrep.value)) as { question: string }).question
+      events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: prepareInlineQuestion }] } } })
+      events.push({ type: 'user/message', data: { id: 'msg-confirm-prepare', source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } })
       const preparedInline = await ctx.tools.execute({
         callId: CallId('file-prepare-confirm'),
         name: 'arkme_file_prepare',
@@ -2313,18 +2320,14 @@ describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatS
     apiOptions.expectedPort = addr.port
     const base = `http://127.0.0.1:${addr.port}`
 
-    const sdkDisabled = createArkmeSdk({
-      route: '/disabled',
-      fetchImpl: (url, init) => fetch(new URL(String(url), base), init),
-    })
-    const sdkEnabled = createArkmeSdk({
-      route: '/enabled',
-      fetchImpl: (url, init) => fetch(new URL(String(url), base), init),
-    })
-    const sdkLegacy = createArkmeSdk({
-      route: '/legacy',
-      fetchImpl: (url, init) => fetch(new URL(String(url), base), init),
-    })
+    const sameOriginFetch: typeof fetch = (url, init) => {
+      const headers = new Headers(init?.headers)
+      if (!headers.has('origin')) headers.set('origin', base)
+      return fetch(new URL(String(url), base), { ...init, headers })
+    }
+    const sdkDisabled = createArkmeSdk({ route: '/disabled', fetchImpl: sameOriginFetch })
+    const sdkEnabled = createArkmeSdk({ route: '/enabled', fetchImpl: sameOriginFetch })
+    const sdkLegacy = createArkmeSdk({ route: '/legacy', fetchImpl: sameOriginFetch })
 
     try {
       // 1. Old Host advertising markdownQuickNotes without markdownTextSendV1 MUST reject explicit Markdown before writing (R1-008).

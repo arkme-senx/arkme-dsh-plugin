@@ -57,7 +57,10 @@ it('owns profile composition and rejects unsupported scopes before migration', a
   expect(patch).toContain(JSON.stringify(join(input.root, 'sessions')))
   expect(patch).not.toMatch(/credentials|stateDirectory/)
   expect(() => localSessionProfilePatch({...input, environment: 'prod'})).toThrow('测试环境')
-  expect(() => localSessionProfilePatch({...input, dshVersion: '0.1.5'})).toThrow('0.2.1-rc.2')
+  for (const bad of ['0.1.5', '0.2.2-alpha.2', '0.3.0-rc.4', '0.3.0']) {
+    expect(() => localSessionProfilePatch({...input, dshVersion: bad})).toThrow('0.2.1-rc.2')
+  }
+  expect(localSessionProfilePatch({...input, dshVersion: '0.2.1-rc.2'})).toContain('local-session/index.js')
   await expect(prepareLocalSessionStore({...input, environment: 'prod', dshHome: join(input.root, 'unused')})).rejects.toThrow('测试环境')
 })
 

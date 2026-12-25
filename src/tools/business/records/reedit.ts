@@ -6,7 +6,12 @@ import type {
 } from '../../../record-reedit-contract.js'
 import { parseArkmeRecordReeditAttachments } from '../../../record-reedit-contract.js'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
-import { withArkmeConfirmationContext } from '../../shared/conversational-confirmation.js'
+import {
+  defaultVerifyConfirmationPresentedPrompt,
+  defaultVerifyConfirmationUserReply,
+  withArkmeConfirmationContext,
+  type ArkmeDirectUserMessage,
+} from '../../shared/conversational-confirmation.js'
 import { taggedJSON, TEXT_OUTPUT } from '../../shared/output.js'
 
 type PreparedRecordReedit =
@@ -137,6 +142,25 @@ export const reeditRecordToolModule = defineArkmeCoreToolModule({
       }
     },
     question: (_args, prepared) => confirmationQuestion(prepared),
+    verifyPresentedPrompt: (assistantTexts, prepared) =>
+      defaultVerifyConfirmationPresentedPrompt(assistantTexts, confirmationQuestion(prepared)),
+    verifyUserReply: (messages: readonly ArkmeDirectUserMessage[], prepared) => {
+      if (prepared.action !== 'discard') {
+        return defaultVerifyConfirmationUserReply(messages, ['提交', '保存', '更新', '编辑', '修改'])
+      }
+      for (const message of messages) {
+        const trimmed = message.text.trim()
+        if (trimmed !== '' && /(?:取消|不放弃|别放弃|保留|算了|不要|不用了|不同意|不行|no\b|cancel|keep)/iu.test(trimmed)) {
+          return 'rejected'
+        }
+      }
+      if (messages.length !== 1) return 'unrelated'
+      const single = messages[0]!.text.trim()
+      if (single === '' || single.length > 64 || /[?？\r\n]/u.test(single)) return 'unrelated'
+      return /^(?:(?:嗯|好(?:的|吧)?|行|可以|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认|同意|批准|允许)[，,、\s]*(?:放弃|丢弃|删除草稿)?(?:[，,、\s]*(?:吧|草稿|本机草稿|谢谢))?$/u.test(single)
+        ? 'approved'
+        : 'unrelated'
+    },
     execute: async (args, _exec, prepared) => {
       const input = recordReeditArguments(args)
       if ((prepared.action === 'discard') !== input.discardDraft) throw new Error('重新编辑操作已变化，请重新发起')

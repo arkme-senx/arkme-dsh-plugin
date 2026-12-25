@@ -1,6 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createSessionInput } from '../helpers/session-input.js'
+import { appendAssistantQuestion } from '../helpers/tool-session.js'
 import { ToolCallId as CallId, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -43,7 +44,8 @@ it('discovers archive tools in an official DSH session, requires a human grant, 
     const args = { source_ref: 'opaque', self_archived: false, expected_revision: 2 }
     expect(JSON.stringify(await invoke('arkme_archive_set', args))).toContain('confirmation_required')
     expect(write).not.toHaveBeenCalled()
-    human('确认取消单独归档，保留父级归档')
+    appendAssistantQuestion(session)
+    human('确认')
     const result = await invoke('arkme_archive_set', args)
     expect(result.isError).toBe(false)
     expect(write).toHaveBeenCalledExactlyOnceWith({ sourceRef: 'opaque', selfArchived: false, expectedRevision: 2 }, signal)

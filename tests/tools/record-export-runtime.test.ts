@@ -1,6 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createSessionInput } from '../helpers/session-input.js'
+import { appendAssistantQuestion } from '../helpers/tool-session.js'
 import { ToolCallId as CallId, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -41,7 +42,8 @@ it('discovers record export tools in an official DSH session, requires a human g
     const args = { account_scope: 'test:11', order: 'newest' }
     expect(JSON.stringify(await invoke('arkme_records_export', args))).toContain('confirmation_required')
     expect(write).not.toHaveBeenCalled()
-    human('确认导出完整备份，使用导出额度')
+    appendAssistantQuestion(session)
+    human('确认导出')
     const result = await invoke('arkme_records_export', args)
     expect(result.isError).toBe(false)
     expect(write).toHaveBeenCalledExactlyOnceWith({ expectedAccountScope: 'test:11', orderKind: 1, confirmed: true }, signal)

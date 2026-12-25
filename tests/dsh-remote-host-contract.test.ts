@@ -1070,3 +1070,105 @@ it.each(['session.rename', 'session.archive'] as const)('authorizes and deduplic
     expect(edit).toHaveBeenCalledOnce()
   } finally { ledger.close() }
 })
+
+it('serializes stop() against an in-flight syncSession() and keeps connectionFlight occupied until aborted connectHost unwinds (B16)', async () => {
+  vi.useFakeTimers()
+  const closeLedger = vi.fn()
+  const openLedger = vi.fn(() => ({ cleanup: vi.fn(), close: closeLedger, isOpen: true }))
+  let releaseLedger!: () => void
+  let ledgerEntered = false
+  const ledgerReady = new Promise<void>(resolve => { releaseLedger = resolve })
+  const realtime = {
+    subscribeDisconnect: () => () => {},
+    subscribeHostLease: () => () => {},
+    disconnect: vi.fn(async () => {}),
+    unregisterHost: vi.fn(async () => {}),
+    revalidate: vi.fn(),
+  } as unknown as DshRemoteRealtimeTransport
+  const apiProxy = new DshApiProxyAdapter({})
+  vi.spyOn(apiProxy, 'capabilities').mockReturnValue(['session.history'])
+  const host = new ArkmeRemoteRealtimeHost({
+    featureEnabled: true, profileRef: 'web', hostClientRef: 'hc-1',
+    readSession: async () => ({ userId: 1, clientId: 7, accessToken: 'a', refreshToken: 'r' }),
+    secretBroker: { ledgerKey: async () => Buffer.alloc(32, 1) } as unknown as DshRemoteRuntimeSecretBroker,
+    runtimeStore: { activateRuntime: async () => ({ runtimeRef: 'rt-1', profileRef: 'web', accountId: '1', hostGeneration: 1, capabilities: [], updatedAtMillis: 1 }) } as unknown as DshRemoteRuntimeStore,
+    sessionOwnership: new MemorySessionOwnership(),
+    controlPlane: {} as DshRemoteControlPlane,
+    realtime,
+    apiProxy,
+    ledgerForAccount: async () => { ledgerEntered = true; await ledgerReady; return openLedger() as unknown as DshRemoteCommandLedger },
+    now: () => 1_000,
+  })
+  const startPromise = host.start()
+  await vi.waitFor(() => expect(ledgerEntered).toBe(true))
+  const stopPromise = host.stop()
+  releaseLedger()
+  await Promise.all([startPromise, stopPromise])
+  expect(closeLedger).toHaveBeenCalledOnce()
+  expect((host as any).ledger).toBeUndefined()
+  expect((host as any).connected).toBe(false)
+  expect((host as any).sessionTimer).toBeUndefined()
+
+  // Clear stale timers and verify 30s connectHost timeout releases connectionFlight immediately
+  // without blocking stop/reconnect, and late ACKs cannot clobber the active state (R1-001).
+  let finishStaleConnect!: () => void
+  let connectCalls = 0
+  vi.spyOn(host as any, 'connectHost').mockImplementation(async (signal: AbortSignal, epoch: number) => {
+    connectCalls += 1
+    if (connectCalls === 1) {
+      await new Promise<void>(resolve => {
+        signal.addEventListener('abort', () => {
+          void new Promise<void>(r => { finishStaleConnect = r }).then(resolve)
+        }, { once: true })
+      })
+      if (epoch !== (host as any).connectionEpoch) return
+    }
+    Object.assign(host, { connected: true })
+  })
+  Object.assign(host, {
+    started: true, stopping: false, accountInitialized: true, accountId: '1',
+    runtime: { runtimeRef: 'rt-1', profileRef: 'web', accountId: '1', hostGeneration: 1, capabilities: [], updatedAtMillis: 1 },
+  })
+  const firstOutcome = (host as any).ensureAutomaticConnection().then(
+    () => undefined,
+    (error: unknown) => error,
+  )
+  await vi.advanceTimersByTimeAsync(30_001)
+  expect(await firstOutcome).toMatchObject({ message: expect.stringContaining('超时') })
+  expect((host as any).connectionFlight).toBeUndefined()
+
+  // Clear reconnect timer and establish replacement connection while stale connect is still pending.
+  if ((host as any).reconnectTimer !== undefined) clearTimeout((host as any).reconnectTimer)
+  ;(host as any).reconnectTimer = undefined
+  await (host as any).ensureAutomaticConnection()
+  expect((host as any).connected).toBe(true)
+  finishStaleConnect()
+  await Promise.resolve()
+  expect((host as any).connected).toBe(true)
+
+  // Verify normal stop() rejects new commands via requireReady(), closes nativeTransport only after
+  // flushing the final turn/end batch, and clears started afterwards (R1-004/R2-005).
+  let releaseFlush!: () => void
+  const published = vi.fn(async () => { await new Promise<void>(r => { releaseFlush = r }) })
+  const closeNative = vi.fn()
+  Object.assign(host, {
+    connected: true,
+    channelManager: { publishProjectionEvent: published, close: vi.fn(async () => {}) },
+    sessionOwnership: new MemorySessionOwnership([['session-drain', '1']]),
+    ledger: undefined,
+    sessionLedger: undefined,
+    options: { ...(host as any).options, nativeTransport: { close: closeNative } },
+  })
+  await (host as any).publishProjectionEvent({
+    kind: 'session-event', sessionId: 'session-drain',
+    entry: { event: { type: 'turn/end', seq: 1, time: 1_500, data: {} } },
+  })
+  const drainStop = host.stop()
+  await vi.waitFor(() => expect(published).toHaveBeenCalledOnce())
+  expect(() => (host as any).requireReady()).toThrow()
+  expect(closeNative).not.toHaveBeenCalled()
+  releaseFlush()
+  await drainStop
+  expect(closeNative).toHaveBeenCalled()
+  expect((host as any).started).toBe(false)
+})

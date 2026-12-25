@@ -7,6 +7,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { expect, it, vi } from 'vitest'
 import { registerArkmeTools, type ArkmeToolPorts } from '../../src/tools/index.js'
 import { createSessionInput } from '../helpers/session-input.js'
+import { appendAssistantQuestion } from '../helpers/tool-session.js'
 
 it('discovers private sharing suggestions in a DSH session and requires a later human message before analysis', async () => {
   const ctx = new Context(); await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime)
@@ -29,7 +30,8 @@ it('discovers private sharing suggestions in a DSH session and requires a later 
     const command = { accountKey: 'test:7', action: 'create', days: 30, requestId: 'stable-command-uid', confirmed: true }
     expect(JSON.stringify(await invoke('arkme_world_suggestions_change', command))).toContain('confirmation_required')
     expect(owner).not.toHaveBeenCalled()
-    inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认使用模型分析最近三十天的本人快记，生成私密分享建议' }], source: { kind: 'user' } }))
+    appendAssistantQuestion(session)
+    inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认生成' }], source: { kind: 'user' } }))
     for (const m of inbox.claim('next-step', 0)) session.append('user/message', m, { surfaceOp: 'append' })
     expect((await invoke('arkme_world_suggestions_change', command)).isError).toBe(false)
     expect(owner).toHaveBeenCalledWith(command, expect.any(AbortSignal))

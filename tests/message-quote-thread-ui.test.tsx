@@ -105,3 +105,29 @@ it('exposes a keyboard-accessible retry after failure and recovers the complete 
   await act(async () => { retry.click(); await tick(); await tick(); await tick() })
   await vi.waitFor(() => expect(host.querySelector('[data-arkme-quote-comments]')?.textContent).toContain('125'))
 })
+
+it('does not abort in-flight summary requests or rebind global listeners when items array reference changes (B21)', async () => {
+  const capturedSignals: AbortSignal[] = []
+  let resolveSummary!: (value: unknown) => void
+  vi.mocked(callArkme).mockImplementation(async (_op, _params, signal) => {
+    if (signal) capturedSignals.push(signal)
+    return await new Promise(resolve => { resolveSummary = resolve }) as never
+  })
+  const addWindow = vi.spyOn(window, 'addEventListener')
+  const render = (list: ArkmeTimelineItem[]) => root.render(
+    <MessageQuoteThreadsProvider scope="stable:chat" sourceRef="source" chat items={list} onOpenComments={() => {}}>
+      <ArkmeMessageContent item={original} sourceRef="source"/><MessageQuoteThreadBadge item={original}/>
+    </MessageQuoteThreadsProvider>,
+  )
+  await act(async () => { render([original]); await tick() })
+  await vi.waitFor(() => expect(capturedSignals.length).toBe(1))
+  const focusAdds = addWindow.mock.calls.filter(([name]) => name === 'focus').length
+  await act(async () => { render([original, reply]); await tick() })
+  expect(capturedSignals[0]?.aborted).toBe(false)
+  expect(addWindow.mock.calls.filter(([name]) => name === 'focus').length).toBe(focusAdds)
+  await act(async () => {
+    resolveSummary([{ actionRef: 'action', summary: { accessible: true, complete: true, commentCount: 3, quoteCount: 3, sourceRecordVersion: 1, anchors: [quote] } }])
+    await tick()
+  })
+  await vi.waitFor(() => expect(host.querySelector('[data-arkme-quote-comments]')?.textContent).toContain('3'))
+})

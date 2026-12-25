@@ -115,3 +115,24 @@ it('applies Model Hub slot.chat.main to native desktop default model and restore
   expect(mem.has('system-default:prod:11')).toBe(false)
   cleanups.forEach(fn => fn())
 })
+
+it('releases non-durable turnStream entries in finally so >512 calls never hit MODEL_LIMIT', async () => {
+  const adapter = new AccountModelAdapter({
+    accountModels: async () => ({ enabled: true, models: [base] } as any),
+    currentScope: async () => 'prod:11',
+    bearer: async () => 'arkme-session',
+    operation: () => undefined,
+  }, 'https://intelligent.example')
+  const options = { provider: 'arkme-user-api', model: base.route, messages: [], purpose: 'session-title' } as any
+  for (let i = 0; i < 520; i += 1) {
+    const call = await adapter.prepareCall('', base.route)
+    if (i % 10 === 0) {
+      const iter = call.stream(options)[Symbol.asyncIterator]()
+      await iter.next()
+      await iter.return?.()
+    } else {
+      for await (const _ of call.stream(options)) {}
+    }
+  }
+  expect((adapter as unknown as { turns: Map<string, unknown> }).turns.size).toBe(0)
+})

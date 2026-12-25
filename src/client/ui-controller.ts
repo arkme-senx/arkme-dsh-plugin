@@ -1225,9 +1225,16 @@ export class ArkmeUiController {
       && next.arkoSplitWorkroom?.title === this.state.arkoSplitWorkroom?.title
       && next.arkoSwitcherPinned === this.state.arkoSwitcherPinned
       && next.arkoDirectoryOpen === this.state.arkoDirectoryOpen
+      && next.composerFocusRevision === this.state.composerFocusRevision
+      && next.teamHub?.tab === this.state.teamHub?.tab
+      && next.teamHub?.teamJotmoId === this.state.teamHub?.teamJotmoId
       && next.evidenceRecordTarget?.revision === this.state.evidenceRecordTarget?.revision
+      && next.evidenceRecordTarget?.recordUid === this.state.evidenceRecordTarget?.recordUid
       && next.calendarInitialDate === this.state.calendarInitialDate
       && next.exploreModule === this.state.exploreModule
+      && next.exploreTarget?.revision === this.state.exploreTarget?.revision
+      && next.exploreTarget?.module === this.state.exploreTarget?.module
+      && next.exploreTarget?.item === this.state.exploreTarget?.item
       && next.teamIntent === this.state.teamIntent
       && next.teamDirectory === this.state.teamDirectory
       && next.productMode === this.state.productMode
@@ -1241,11 +1248,26 @@ export class ArkmeUiController {
       && next.conversationTarget?.sendAtMillis === this.state.conversationTarget?.sendAtMillis
       && next.conversationTarget?.recordOwnerUserId === this.state.conversationTarget?.recordOwnerUserId
       && next.conversationTarget?.sequence === this.state.conversationTarget?.sequence
+      && next.conversationTarget?.momentId === this.state.conversationTarget?.momentId
+      && next.conversationTarget?.contextRef === this.state.conversationTarget?.contextRef
+      && next.conversationTarget?.systemRef === this.state.conversationTarget?.systemRef
+      && next.conversationTarget?.transientHighlight === this.state.conversationTarget?.transientHighlight
+      && next.conversationTarget?.openDetail === this.state.conversationTarget?.openDetail
+      && next.conversationTarget?.firstUnread === this.state.conversationTarget?.firstUnread
+      && next.conversationTarget?.unreadLocate?.deadlineAt === this.state.conversationTarget?.unreadLocate?.deadlineAt
+      && next.conversationTarget?.unreadLocate?.through === this.state.conversationTarget?.unreadLocate?.through
+      && next.recordingTarget?.identityHash === this.state.recordingTarget?.identityHash
+      && JSON.stringify(next.recordingTarget?.window) === JSON.stringify(this.state.recordingTarget?.window)
       && next.recordingTarget?.dateStamp === this.state.recordingTarget?.dateStamp
       && next.recordingTarget?.startAtMillis === this.state.recordingTarget?.startAtMillis
+      && next.recordingTarget?.transcriptSearchQuery === this.state.recordingTarget?.transcriptSearchQuery
       && JSON.stringify(next.recordingTarget?.segment) === JSON.stringify(this.state.recordingTarget?.segment)
       && JSON.stringify(next.recordingTarget?.summary) === JSON.stringify(this.state.recordingTarget?.summary)
+      && JSON.stringify(next.recordingTarget?.timeline) === JSON.stringify(this.state.recordingTarget?.timeline)
       && next.recordingTarget?.revision === this.state.recordingTarget?.revision
+      && next.recordingFavorite?.favoriteRef === this.state.recordingFavorite?.favoriteRef
+      && next.recordingFavorite?.fromNotifications === this.state.recordingFavorite?.fromNotifications
+      && next.recordingReturnDateStamp === this.state.recordingReturnDateStamp
       && next.searchTarget?.revision === this.state.searchTarget?.revision
       && next.searchTarget?.query === this.state.searchTarget?.query
       && next.arrangementTargetRef === this.state.arrangementTargetRef
@@ -1257,6 +1279,8 @@ export class ArkmeUiController {
       && next.extensionMarketplaceIntent?.revision === this.state.extensionMarketplaceIntent?.revision
       && next.miniAppLaunchRequest?.revision === this.state.miniAppLaunchRequest?.revision
       && next.arkoPrefillDraft?.revision === this.state.arkoPrefillDraft?.revision
+      && next.arkoOriginAnchor?.revision === this.state.arkoOriginAnchor?.revision
+      && JSON.stringify(next.arkoOriginAnchor?.origin) === JSON.stringify(this.state.arkoOriginAnchor?.origin)
       && next.webLoginDialogOpen === this.state.webLoginDialogOpen
       && sameWorldTarget(next.worldTarget, this.state.worldTarget)
       && JSON.stringify(next.worldTeamTarget) === JSON.stringify(this.state.worldTeamTarget)

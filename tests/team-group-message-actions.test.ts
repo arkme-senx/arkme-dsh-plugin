@@ -5,24 +5,96 @@ import {MediaService} from '../src/services/media-service.js'
 import {ServiceRuntime,type ArkmeServiceConfig,type StateStore} from '../src/services/service.js'
 import {dispatchArkmeHostOperation} from '../src/host-api.js'
 import {createArkmeSdk} from '../src/sdk/index.js'
+import {ArkmeMessageReadReceiptStore} from '../src/client/message-read-receipt-store.js'
 
-it('rejects personal member read receipts for delegated sources before upstream I/O, including SDK dispatch',async()=>{
+it('forwards exact X-Chat-Access-Ref for delegated group read receipts across Host and SDK, including zero-member groups',async()=>{
  const session={userId:42,accessToken:'fake',refreshToken:'refresh'}
- const fetchImpl=vi.fn(async()=>new Response('{}'))
- const runtime=new ServiceRuntime({environment:'test',chatBaseUrl:'https://chat.example',requestTimeoutMs:1000} as ArkmeServiceConfig,{read:async()=>session,write:async()=>{},delete:async()=>{}},{uniqueCode:async()=> 'receipt-scope-key'} as StateStore,fetchImpl)
+ const wire:{path:string;frame:string|null}[]=[]
+ let emptyGroup=false
+ let revoked=false
+ const fetchImpl=vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{
+  const path=new URL(String(input)).pathname
+  wire.push({path,frame:new Headers(init?.headers).get('X-Chat-Access-Ref')})
+  if(revoked)return new Response(JSON.stringify({code:1004,message:'无操作权限',data:{reason:'team_group_forbidden'}}),{status:200})
+  if(path.endsWith('/read-receipts/summary-list')){
+   return new Response(JSON.stringify({code:200,data:{chat_session_uid:'group',items:[emptyGroup
+    ?{chat_session_uid:'group',record_uid:'own-record',seq:7,read_count:0,unread_count:0,total_member_count:0,is_all_read:false}
+    :{chat_session_uid:'group',record_uid:'own-record',seq:7,read_count:1,unread_count:2,total_member_count:3,is_all_read:false}]}}))
+  }
+  if(path.endsWith('/read-receipts/detail')){
+   return new Response(JSON.stringify({code:200,data:{chat_session_uid:'group',record_uid:'own-record',seq:7,items:emptyGroup?[]:[
+    {user_id:101,display_name:'会员A',read_status:'read',read_at:1700000000100},
+    {user_id:102,display_name:'会员B',read_status:'unread',read_at:0},
+    {user_id:103,display_name:'会员C',read_status:'unread',read_at:0},
+   ]}}))
+  }
+  return new Response('{}',{status:404})
+ })
+ const runtime=new ServiceRuntime({environment:'test',chatBaseUrl:'https://chat.example',requestTimeoutMs:1000} as ArkmeServiceConfig,{read:async()=>session,write:async()=>{},delete:async()=>{}},{uniqueCode:async()=> 'receipt-scope-key'} as StateStore,fetchImpl as typeof fetch)
  const sources=new SourceService(runtime,{} as never,{} as never)
  const chat=new ChatService(runtime,sources,{} as never,{} as never,{} as never,{} as never,{} as never,{} as never,{} as never)
  const sourceRef=await sources.sealSourceRef(42,'group_chat','group','客户群',{groupDelegation:{accessRef:'frame',teamId:'42',membershipKind:'member',membershipRevision:4,groupMembershipUid:'admission',groupMembershipRevision:1,visibleFromSeq:7}})
  const service={messageReadReceiptSummaries:chat.messageReadReceiptSummaries.bind(chat),messageReadReceiptDetail:chat.messageReadReceiptDetail.bind(chat)}
  const sdk=createArkmeSdk({fetchImpl:async(_input,init)=>{
-  const request=JSON.parse(String(init?.body)),value=await dispatchArkmeHostOperation(service as never,request.operation,request.params)
-  return new Response(JSON.stringify({ok:true,value}))
+  const request=JSON.parse(String(init?.body))
+  try {
+   const value=await dispatchArkmeHostOperation(service as never,request.operation,request.params)
+   return new Response(JSON.stringify({ok:true,value}))
+  } catch (error) {
+   const body = typeof error === 'object' && error !== null
+    ? { code: String((error as { code?: unknown }).code ?? 'host-error'), message: (error as Error).message ?? 'error', retryable: Boolean((error as { retryable?: unknown }).retryable) }
+    : { code: 'host-error', message: String(error), retryable: false }
+   return new Response(JSON.stringify({ok:false,error:body}),{status:403})
+  }
  }})
  try {
-  await expect(chat.messageReadReceiptSummaries(sourceRef,[{itemUid:'own-record',sequence:7}])).rejects.toMatchObject({code:'message-read-receipt-unavailable'})
-  await expect(chat.messageReadReceiptDetail(sourceRef,'own-record',7)).rejects.toMatchObject({code:'message-read-receipt-unavailable'})
-  await expect(sdk.messageReadReceiptSummaries(sourceRef,[{itemUid:'own-record',sequence:7}])).rejects.toThrow('个人群成员')
-  expect(fetchImpl).not.toHaveBeenCalled()
+  await expect(chat.messageReadReceiptSummaries(sourceRef,[{itemUid:'own-record',sequence:7}])).resolves.toMatchObject({
+   sourceRef,conversationKind:'group_chat',items:[{itemUid:'own-record',sequence:7,readCount:1,unreadCount:2,totalMemberCount:3,status:'partially_read'}],
+  })
+  await expect(chat.messageReadReceiptDetail(sourceRef,'own-record',7,{basicOnly:true})).resolves.toMatchObject({
+   sourceRef,itemUid:'own-record',sequence:7,readCount:1,unreadCount:2,totalMemberCount:3,
+  })
+  await expect(sdk.messageReadReceiptSummaries(sourceRef,[{itemUid:'own-record',sequence:7}])).resolves.toMatchObject({
+   items:[{readCount:1,unreadCount:2,totalMemberCount:3,status:'partially_read'}],
+  })
+  emptyGroup=true
+  await expect(chat.messageReadReceiptSummaries(sourceRef,[{itemUid:'own-record',sequence:7}])).resolves.toMatchObject({
+   items:[{readCount:0,unreadCount:0,totalMemberCount:0,status:'unread'}],
+  })
+  await expect(chat.messageReadReceiptDetail(sourceRef,'own-record',7,{basicOnly:true})).resolves.toMatchObject({
+   readCount:0,unreadCount:0,totalMemberCount:0,items:[],
+  })
+  revoked=true
+  await expect(chat.messageReadReceiptSummaries(sourceRef,[{itemUid:'own-record',sequence:7}])).rejects.toMatchObject({code:'arkme-code-1004',retryable:false})
+  vi.useFakeTimers()
+  try {
+   const store=new ArkmeMessageReadReceiptStore({
+    loadSummaries:async(ref,items,signal)=>await sdk.messageReadReceiptSummaries(ref,items,signal),
+   })
+   store.activateAccount(42)
+   const delegatedTarget={sourceRef,sourceKey:'team-scope-key',canonicalSourceKey:'canonical-group-key',accessKind:'team_delegation' as const,conversationKind:'group_chat' as const,itemUid:'own-record',sequence:7}
+   const reg=store.register(delegatedTarget)
+   reg.setVisible(true)
+   await vi.advanceTimersByTimeAsync(180)
+   expect(store.get(delegatedTarget)).toMatchObject({status:'error',nonRetryable:true})
+   expect(vi.getTimerCount()).toBe(0)
+   store.invalidate('canonical-group-key',7)
+   store.reconcile()
+   await vi.advanceTimersByTimeAsync(20_000)
+   expect(store.get(delegatedTarget)).toMatchObject({status:'error',nonRetryable:true})
+   expect(vi.getTimerCount()).toBe(0)
+   reg.dispose()
+   store.activateAccount(undefined)
+  } finally {vi.useRealTimers()}
+  expect(wire).toEqual([
+   {path:'/api/v1/chats/read-receipts/summary-list',frame:'frame'},
+   {path:'/api/v1/chats/read-receipts/detail',frame:'frame'},
+   {path:'/api/v1/chats/read-receipts/summary-list',frame:'frame'},
+   {path:'/api/v1/chats/read-receipts/summary-list',frame:'frame'},
+   {path:'/api/v1/chats/read-receipts/detail',frame:'frame'},
+   {path:'/api/v1/chats/read-receipts/summary-list',frame:'frame'},
+   {path:'/api/v1/chats/read-receipts/summary-list',frame:'frame'},
+  ])
  } finally {runtime.dispose()}
 })
 

@@ -1073,7 +1073,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
   }, [queueReady, dialogOpen, pending, rows])
 
   useEffect(() => {
-    if (!foreground) {
+    if (!foreground || !dialogOpen) {
       setProcessingDetails(undefined)
       return
     }
@@ -1081,7 +1081,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     setDurationNowMillis(Date.now())
     const timer = setInterval(() => { setDurationNowMillis(Date.now()) }, 1_000)
     return () => { clearInterval(timer) }
-  }, [foreground, hasLiveDuration])
+  }, [foreground, dialogOpen, hasLiveDuration])
 
   useEffect(() => {
     if (processingDetails === undefined || typeof window === 'undefined') return

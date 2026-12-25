@@ -44,3 +44,41 @@ it('keeps a native call on its originally attested account when the account swit
  for await(const _ of connector.observe({provider:'native',model:'local',messages:[]}as never,async function*(){await owner.write({userId:22,accessToken:'test-b',refreshToken:'test-b'});yield{type:'finish',reason:{kind:'stop'}}as never})){}
  await new Promise(resolve=>setTimeout(resolve,0));expect(owner.readyAccountUserId()).toBe(22);expect(events).toHaveLength(1);expect(events[0].scope).toBe('prod:11')
 })
+
+it('cancels non-200 response bodies before reading and cancels reader on mid-stream errors', async () => {
+  const cancelNon200 = vi.fn(async () => undefined)
+  const readNon200 = vi.fn(async () => ({ done: true, value: undefined }))
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    status: 502,
+    body: { cancel: cancelNon200, getReader: () => ({ read: readNon200, cancel: vi.fn(async () => undefined) }) },
+  })))
+  const connector = new AccountModelConnector(
+    {} as never,
+    { resolveManagedAccessCredential: async () => ({ reveal: () => 'arkme-session' }) } as never,
+    'https://isolated.example',
+    {} as never,
+    '/tmp/not-used',
+    scope,
+  )
+  await expect((connector as any).post('prod:11', { id: 'host', secret: 's' }, 'poll', {}, new AbortController().signal))
+    .rejects.toThrow('Connector request failed')
+  expect(cancelNon200).toHaveBeenCalledOnce()
+  expect(readNon200).not.toHaveBeenCalled()
+
+  const cancelMidStream = vi.fn(async () => undefined)
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    status: 200,
+    body: {
+      cancel: vi.fn(async () => undefined),
+      getReader: () => ({
+        read: vi.fn()
+          .mockResolvedValueOnce({ done: false, value: new Uint8Array([1, 2, 3]) })
+          .mockRejectedValueOnce(new Error('stream aborted')),
+        cancel: cancelMidStream,
+      }),
+    },
+  })))
+  await expect((connector as any).post('prod:11', { id: 'host', secret: 's' }, 'poll', {}, new AbortController().signal))
+    .rejects.toThrow('stream aborted')
+  expect(cancelMidStream).toHaveBeenCalledOnce()
+})

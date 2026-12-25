@@ -14,7 +14,7 @@ const req = createRequire(join(runtime, 'package.json')), dshReq = createRequire
 const load = name => import(pathToFileURL(dshReq.resolve(name)).href)
 const { runProfile } = await load('@deepseek-ai/dsh/profile-boot')
 const { createLaunchEnvironmentSnapshot } = await load('@deepseek-ai/dsh-launch-environment')
-const { createUserMessage, createToolResultMessage } = await load('@deepseek-ai/dsh-llm')
+const { createAssistantMessage, createUserMessage, createToolResultMessage } = await load('@deepseek-ai/dsh-llm')
 const { chromium } = createRequire(anchor)('playwright')
 for (const name of ['ARKME_DESKTOP_BRIDGE_URL', 'ARKME_DESKTOP_BRIDGE_TOKEN', 'ARKME_DESKTOP_BRIDGE_SESSION_ID']) delete process.env[name]
 const profile = join(home, 'profiles/web'), manifest = JSON.parse(await readFile(join(profile, 'package.json'), 'utf8'))
@@ -46,9 +46,12 @@ try {
   }
   check('real session read tool succeeds without marking read', !(await invoke('arkme_recording_favorites', { action: 'page' })).isError)
   const command = { action: 'remove', account_key: saved.accountKey, favorite_ref: saved.favoriteRef, expected_version: saved.version }
-  check('mutation tool requires conversational authorization', JSON.stringify(await invoke('arkme_recording_favorites_change', command)).includes('confirmation_required'))
+  const preparedFav = await invoke('arkme_recording_favorites_change', command)
+  const parsedFav = JSON.parse(preparedFav.content.filter(item => item.type === 'text').map(item => item.text).join('\n'))
+  check('mutation tool requires conversational authorization', parsedFav.status === 'confirmation_required')
   check('unapproved mutation does not change collection', (await host.recordingFavorites({ action: 'status', sid })).saved)
-  agent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认取消刚才选定的这段测试录音收藏。' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+  agent.session.append('assistant/message', { turn: 1, step, message: createAssistantMessage({ source: { kind: 'model', provider: 'fixture', model: 'fixture' }, content: [{ type: 'text', text: parsedFav.question }] }) }, { surfaceOp: 'append' })
+  agent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认取消收藏' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
   check('authorized tool removes the exact collection', !(await invoke('arkme_recording_favorites_change', command)).isError)
   const removed = await host.recordingFavorites({ action: 'status', sid })
   check('removed collection is absent', !removed.saved)

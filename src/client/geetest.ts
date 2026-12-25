@@ -36,7 +36,7 @@ function loadGeetestScript(): Promise<void> {
     const existing = document.querySelector<HTMLScriptElement>('script[data-dsh-arkme-geetest]')
     if (existing !== null) {
       existing.addEventListener('load', () => { resolve() }, { once: true })
-      existing.addEventListener('error', () => { reject(new Error('安全验证组件加载失败')) }, { once: true })
+      existing.addEventListener('error', () => { existing.remove(); reject(new Error('安全验证组件加载失败')) }, { once: true })
       return
     }
     const script = document.createElement('script')
@@ -45,7 +45,7 @@ function loadGeetestScript(): Promise<void> {
     script.defer = true
     script.dataset.dshArkmeGeetest = 'true'
     script.addEventListener('load', () => { resolve() }, { once: true })
-    script.addEventListener('error', () => { reject(new Error('安全验证组件加载失败')) }, { once: true })
+    script.addEventListener('error', () => { script.remove(); reject(new Error('安全验证组件加载失败')) }, { once: true })
     document.head.appendChild(script)
   }).catch(error => {
     scriptPromise = undefined

@@ -173,7 +173,7 @@ describe('packed Arkme group governance through official DSH session and MCP', (
       let confirmations = 0
       while (adapter.index < steps.length && confirmations < 8) {
         expect(adapter.question).toBeTruthy()
-        await send('现在确认执行刚才列出的操作。')
+        await send('确认执行')
         confirmations++
       }
       expect(adapter.index, await frame.locator('body').innerText()).toBe(steps.length)

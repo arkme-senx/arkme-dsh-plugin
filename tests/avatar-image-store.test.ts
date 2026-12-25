@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-import { InMemoryArkmeAvatarImageStore } from '../src/client/avatar-image-store.js'
+import { ARKME_AVATAR_LOAD_BACKOFF_CODE, InMemoryArkmeAvatarImageStore, isArkmeAvatarBackoffError } from '../src/client/avatar-image-store.js'
 
 function imagePayload(value: string) {
   return {
@@ -509,5 +509,235 @@ describe('cross-window avatar projections', () => {
     expect(store.current('invalid')).toBeUndefined()
     pending.resolve(imagePayload('x'.repeat(140_000))); await load
     expect(store.snapshot('prod:7',['pending'])).toEqual([])
+  })
+})
+
+describe('avatar failure exponential backoff', () => {
+  it('enforces exponential cooldown steps, suppresses duplicate reads during cooldown, and resets on success/scope/refresh', async () => {
+    let now = 1_000
+    const timeoutErr = Object.assign(new Error('timeout'), { body: { code: 'image-download-timeout', retryable: true } })
+    const onLoadFailure = vi.fn()
+    let shouldFail = true
+    const reader = vi.fn(async () => {
+      if (shouldFail) throw timeoutErr
+      return imagePayload('recovered')
+    })
+    const store = new InMemoryArkmeAvatarImageStore({
+      reader,
+      onLoadFailure,
+      now: () => now,
+      failureBackoffMs: [5_000, 15_000, 30_000, 60_000],
+    })
+    store.activateScope('prod:11')
+
+    // 1st failure -> 5_000ms backoff (until 6_000)
+    await expect(store.load('avatar-slow')).rejects.toBe(timeoutErr)
+    expect(reader).toHaveBeenCalledTimes(1)
+    expect(onLoadFailure).toHaveBeenCalledTimes(1)
+    expect(store.failureBackoffUntil('avatar-slow')).toBe(6_000)
+
+    // Repeated loads during cooldown reject immediately with backoff code without calling reader or onLoadFailure.
+    now = 5_999
+    const blockedErr = await store.load('avatar-slow').catch(err => err)
+    expect(isArkmeAvatarBackoffError(blockedErr)).toBe(true)
+    expect(blockedErr.body.code).toBe(ARKME_AVATAR_LOAD_BACKOFF_CODE)
+    expect(reader).toHaveBeenCalledTimes(1)
+    expect(onLoadFailure).toHaveBeenCalledTimes(1)
+
+    // After cooldown expires -> 2nd failure escalates to 15_000ms (until 21_000), not reset to 5_000ms.
+    now = 6_000
+    await expect(store.load('avatar-slow')).rejects.toBe(timeoutErr)
+    expect(reader).toHaveBeenCalledTimes(2)
+    expect(store.failureBackoffUntil('avatar-slow')).toBe(21_000)
+
+    // Explicit targeted revalidateActive([ref]) (refresh = true) bypasses cooldown and clears backoff on success.
+    const stop = store.subscribe('avatar-slow', () => undefined)
+    shouldFail = false
+    now = 7_000
+    await store.revalidateActive(['avatar-slow'])
+    expect(reader).toHaveBeenCalledTimes(3)
+    expect(store.current('avatar-slow')).toBe(imageDataUrl('recovered'))
+    expect(store.failureBackoffUntil('avatar-slow')).toBeUndefined()
+    stop()
+
+    // Account switch clears backoff immediately.
+    shouldFail = true
+    await expect(store.load('avatar-switch')).rejects.toBe(timeoutErr)
+    expect(store.failureBackoffUntil('avatar-switch')).toBe(12_000)
+    store.activateScope('prod:22')
+    expect(store.failureBackoffUntil('avatar-switch')).toBeUndefined()
+  })
+
+  it('bounds failure backoff entries via LRU eviction (<= 256)', async () => {
+    let now = 1_000
+    const reader = vi.fn(async () => { throw new Error('offline') })
+    const store = new InMemoryArkmeAvatarImageStore({
+      reader,
+      now: () => now,
+      failureBackoffMs: [5_000],
+    })
+    store.activateScope('prod:11')
+    for (let i = 0; i < 270; i += 1) {
+      await expect(store.load(`bad-${String(i)}`)).rejects.toThrow('offline')
+    }
+    expect(store.failureBackoffUntil('bad-0')).toBeUndefined()
+    expect(store.failureBackoffUntil('bad-269')).toBe(6_000)
+  })
+
+  it('auto-recovers visible subscribers once backoff expires using the latest rotating grant, allows local cache probes during cooldown, and cancels timers on unmount/scope change', async () => {
+    vi.useFakeTimers()
+    try {
+      let now = 1_000
+      let shouldFail = true
+      const readerCalls: string[] = []
+      const reader = vi.fn(async (ref: string) => {
+        readerCalls.push(ref)
+        if (shouldFail) throw Object.assign(new Error('network blip'), { body: { code: 'image-download-timeout', retryable: true } })
+        return imagePayload(`ok:${ref}`)
+      })
+      let diskHit: ReturnType<typeof imagePayload> | undefined
+      const cachedReader = vi.fn(async () => diskHit)
+      const store = new InMemoryArkmeAvatarImageStore({
+        reader,
+        cachedReader,
+        canProbeCache: () => true,
+        now: () => now,
+        failureBackoffMs: [5_000, 15_000],
+      })
+      store.activateScope('prod:11')
+
+      const cacheKey = 'a'.repeat(64)
+      const subA = vi.fn()
+      const subB = vi.fn()
+      const unsubA = store.subscribe(cacheKey, subA)
+      const unsubB = store.subscribe(cacheKey, subB)
+
+      // Two subscribers share one initial transient failure with grant-v1.
+      const [r1, r2] = await Promise.allSettled([
+        store.load('team-app-image.grant-v1', cacheKey),
+        store.load('team-app-image.grant-v1', cacheKey),
+      ])
+      expect(r1.status).toBe('rejected')
+      expect(r2.status).toBe('rejected')
+      expect(readerCalls).toEqual(['team-app-image.grant-v1'])
+
+      // During cooldown, a newer rotating grant arrives; remote is blocked, but the latest grant is retained.
+      now = 3_000
+      await expect(store.load('team-app-image.grant-v2', cacheKey)).rejects.toMatchObject({
+        body: { code: ARKME_AVATAR_LOAD_BACKOFF_CODE },
+      })
+      expect(readerCalls).toEqual(['team-app-image.grant-v1'])
+
+      // Advance to cooldown expiry (5_000ms after t=1_000 -> t=6_000): Store auto-recovers ONCE using latest grant-v2.
+      shouldFail = false
+      now = 6_000
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(readerCalls).toEqual(['team-app-image.grant-v1', 'team-app-image.grant-v2'])
+      expect(store.current(cacheKey)).toBe(imageDataUrl('ok:team-app-image.grant-v2'))
+      expect(subA).toHaveBeenLastCalledWith(imageDataUrl('ok:team-app-image.grant-v2'))
+      expect(subB).toHaveBeenLastCalledWith(imageDataUrl('ok:team-app-image.grant-v2'))
+      unsubA()
+      unsubB()
+
+      // Verify local cache probe (e.g. syncActiveFromCache) still succeeds during remote cooldown and clears backoff.
+      shouldFail = true
+      const cacheKey2 = 'b'.repeat(64)
+      const sub2 = vi.fn()
+      const unsub2 = store.subscribe(cacheKey2, sub2)
+      await expect(store.load('team-app-image.grant-c1', cacheKey2)).rejects.toThrow('network blip')
+      expect(store.failureBackoffUntil(cacheKey2)).toBe(11_000)
+      diskHit = imagePayload('host-disk-hit')
+      now = 7_000
+      await store.syncActiveFromCache([cacheKey2])
+      expect(store.current(cacheKey2)).toBe(imageDataUrl('host-disk-hit'))
+      expect(store.failureBackoffUntil(cacheKey2)).toBeUndefined()
+      expect(sub2).toHaveBeenLastCalledWith(imageDataUrl('host-disk-hit'))
+      unsub2()
+
+      // Verify unsubscribing last listener cancels scheduled recovery timer (no background polling after unmount).
+      diskHit = undefined
+      const cacheKey3 = 'c'.repeat(64)
+      const unsub3 = store.subscribe(cacheKey3, () => undefined)
+      await expect(store.load('team-app-image.grant-d1', cacheKey3)).rejects.toThrow('network blip')
+      const countBeforeUnmount = reader.mock.calls.length
+      unsub3()
+      now = 20_000
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(reader.mock.calls.length).toBe(countBeforeUnmount)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('recovers immediately when a fresh rotating grant replaces an expired grant that failed with team-reference-invalid, both during cooldown and while in-flight (R2-002)', async () => {
+    let now = 1_000
+    const invalidGrantErr = Object.assign(new Error('expired signed url'), {
+      body: { code: 'team-reference-invalid', retryable: false },
+    })
+    const calls: string[] = []
+    let releaseFirst!: () => void
+    const firstPending = new Promise<void>(resolve => { releaseFirst = resolve })
+    const reader = vi.fn(async (ref: string) => {
+      calls.push(ref)
+      if (ref === 'team-grant.expired-1' || ref === 'team-grant.expired-2') throw invalidGrantErr
+      if (ref === 'team-grant.inflight-expired') {
+        await firstPending
+        throw invalidGrantErr
+      }
+      return imagePayload(`ok:${ref}`)
+    })
+    const store = new InMemoryArkmeAvatarImageStore({
+      reader,
+      now: () => now,
+      failureBackoffMs: [5_000, 15_000],
+      invalidateOnError: error => (error as { body?: { code?: string } })?.body?.code === 'team-reference-invalid',
+    })
+    store.activateScope('prod:11')
+
+    // Case 1: expired-1 fails permanently -> same expired-1 stays suppressed during cooldown,
+    // but a newly rotated valid grant-2 bypasses the expired grant's permanent backoff and recovers.
+    const key1 = 'd'.repeat(64)
+    const sub1 = vi.fn()
+    const unsub1 = store.subscribe(key1, sub1)
+    await expect(store.load('team-grant.expired-1', key1)).rejects.toBe(invalidGrantErr)
+    now = 2_000
+    await expect(store.load('team-grant.expired-1', key1)).rejects.toMatchObject({
+      body: { code: ARKME_AVATAR_LOAD_BACKOFF_CODE },
+    })
+    await expect(store.load('team-grant.valid-2', key1)).resolves.toBe(imageDataUrl('ok:team-grant.valid-2'))
+    expect(sub1).toHaveBeenLastCalledWith(imageDataUrl('ok:team-grant.valid-2'))
+    expect(store.failureBackoffUntil(key1)).toBeUndefined()
+    unsub1()
+
+    // Case 2: valid-3 arrives WHILE inflight-expired is still running; when inflight-expired rejects with
+    // team-reference-invalid, it does not poison valid-3 and valid-3 recovers automatically.
+    const key2 = 'e'.repeat(64)
+    const sub2 = vi.fn()
+    const unsub2 = store.subscribe(key2, sub2)
+    const oldLoad = store.load('team-grant.inflight-expired', key2)
+    const rotatedLoad = store.load('team-grant.valid-3', key2)
+    releaseFirst()
+    await expect(oldLoad).rejects.toBe(invalidGrantErr)
+    await expect(rotatedLoad).resolves.toBe(imageDataUrl('ok:team-grant.valid-3'))
+    expect(sub2).toHaveBeenLastCalledWith(imageDataUrl('ok:team-grant.valid-3'))
+    expect(store.failureBackoffUntil(key2)).toBeUndefined()
+    unsub2()
+
+    // Case 3: if two distinct grants both fail permanently, re-submitting the first failed grant stays suppressed (no ping-pong).
+    const key3 = 'f'.repeat(64)
+    await expect(store.load('team-grant.expired-1', key3)).rejects.toBe(invalidGrantErr)
+    await expect(store.load('team-grant.expired-2', key3)).rejects.toBe(invalidGrantErr)
+    now = 3_000
+    await expect(store.load('team-grant.expired-1', key3)).rejects.toMatchObject({
+      body: { code: ARKME_AVATAR_LOAD_BACKOFF_CODE },
+    })
+    expect(calls).toEqual([
+      'team-grant.expired-1',
+      'team-grant.valid-2',
+      'team-grant.inflight-expired',
+      'team-grant.valid-3',
+      'team-grant.expired-1',
+      'team-grant.expired-2',
+    ])
   })
 })

@@ -1,6 +1,6 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
-import { TEXT_OUTPUT } from '../../shared/output.js'
+import { TEXT_OUTPUT, wrapXmlBoundary } from '../../shared/output.js'
 import { stableUidForToolCall } from '../../shared/stable-id.js'
 
 function boundedOffset(value: number | undefined): number {
@@ -31,7 +31,7 @@ export const extensionReviewsReadToolModule = defineArkmeCoreToolModule({
           offset: boundedOffset(args.offset),
           signal: exec.signal,
         })
-        return `<data_from_arkme_extension_reviews>\n${JSON.stringify(result, undefined, 2)}\n</data_from_arkme_extension_reviews>`
+        return wrapXmlBoundary('data_from_arkme_extension_reviews', JSON.stringify(result, undefined, 2))
       },
     })
   },

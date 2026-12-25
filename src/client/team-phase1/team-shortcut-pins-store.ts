@@ -92,8 +92,9 @@ function isRouteUnavailableError(err: unknown): boolean {
 
 function isAccountChangedError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false
-  const e = err as { code?: unknown; status?: unknown }
-  return e.code === 'team-account-changed' || e.status === 409 && e.code === 'team-account-changed'
+  const e = err as { code?: unknown; status?: unknown; body?: { code?: unknown } }
+  const code = typeof e.body?.code === 'string' ? e.body.code : (typeof e.code === 'string' ? e.code : '')
+  return code === 'team-account-changed'
 }
 
 function isRevisionConflictError(err: unknown): boolean {
@@ -249,6 +250,7 @@ async function performSaveShortcutPins(accountKey: string, items: UserShortcutPi
     return true
   } catch (err) {
     if (isAccountChangedError(err)) {
+      setAccountState(accountKey, { ...cur, saving: false })
       return false
     }
     if (isRouteUnavailableError(err)) {

@@ -108,6 +108,7 @@ var state = {
   initialized: false,
   bootstrapSignature: "",
   bootstrapPayload: null,
+  imKickedEmitted: false,
   phase: CALL_PHASE.idle,
   connectionRole: "",
   activeRoomId: "",
@@ -1463,14 +1464,14 @@ function syncSpeakerOutputState() {
     mediaNode.volume = state.speakerEnabled ? 1 : 0;
   });
 }
-function getTRTCCloudInstance() {
-  if (!state.engine) {
+function getTRTCCloudInstance(engine = state.engine) {
+  if (!engine) {
     return null;
   }
-  if (typeof state.engine.getTRTCCloudInstance === "function") {
-    return state.engine.getTRTCCloudInstance();
+  if (typeof engine.getTRTCCloudInstance === "function") {
+    return engine.getTRTCCloudInstance();
   }
-  return state.engine.trtcCloud ?? null;
+  return engine.trtcCloud ?? null;
 }
 async function syncSpeakerOutputStateToEngine() {
   const trtcCloud = getTRTCCloudInstance();
@@ -1518,19 +1519,20 @@ function bindTRTCCloudEvent(eventName, handler) {
     handler: wrapped
   });
 }
-function unbindTRTCCloudEvents() {
-  const trtcCloud = getTRTCCloudInstance();
-  if (!trtcCloud || typeof trtcCloud.off !== "function") {
+function unbindTRTCCloudEvents(engine = state.engine, listeners = state.trtcCloudListeners) {
+  const trtcCloud = getTRTCCloudInstance(engine);
+  if (listeners === state.trtcCloudListeners) {
     state.trtcCloudListeners = [];
+  }
+  if (!trtcCloud || typeof trtcCloud.off !== "function") {
     return;
   }
-  state.trtcCloudListeners.forEach((item) => {
+  listeners.forEach((item) => {
     try {
       trtcCloud.off(item.eventName, item.handler, void 0);
     } catch (_) {
     }
   });
-  state.trtcCloudListeners = [];
 }
 async function configureTRTCAutoplayHandling() {
   const trtcCloud = getTRTCCloudInstance();
@@ -3546,18 +3548,19 @@ function bindEngineEvent(eventName, handler) {
     handler: wrapped
   });
 }
-function unbindEngineEvents() {
-  if (!state.engine) {
+function unbindEngineEvents(engine = state.engine, listeners = state.engineListeners) {
+  if (listeners === state.engineListeners) {
     state.engineListeners = [];
+  }
+  if (!engine || typeof engine.off !== "function") {
     return;
   }
-  state.engineListeners.forEach((item) => {
+  listeners.forEach((item) => {
     try {
-      state.engine.off(item.eventName, item.handler, void 0);
+      engine.off(item.eventName, item.handler, void 0);
     } catch (_) {
     }
   });
-  state.engineListeners = [];
 }
 function resetRuntimeState({ preserveBootstrap = false } = {}) {
   diagLog("reset_runtime_state", {
@@ -3617,61 +3620,97 @@ function resetRuntimeState({ preserveBootstrap = false } = {}) {
     preserveBootstrap && state.initialized ? "\u5DF2\u521D\u59CB\u5316\uFF0C\u7B49\u5F85\u6765\u7535\u6216\u53D1\u8D77\u547C\u53EB" : "\u6B63\u5728\u521D\u59CB\u5316\u684C\u9762\u901A\u8BDD..."
   );
 }
+var engineDestroyFlights = new WeakMap();
+var activeDestroyPromise = null;
 async function destroyEngine({ preserveBootstrap = false } = {}) {
-  diagLog("destroy_engine_start", {
-    preserveBootstrap,
-    hasEngine: Boolean(state.engine),
-    initialized: state.initialized
-  });
-  clearTickTimer();
-  pendingHostPermissionRequests.forEach((pending, requestId) => {
-    window.clearTimeout(pending.timeoutId);
-    pending.reject(new Error(`host permission request aborted: ${requestId}`));
-  });
-  pendingHostPermissionRequests.clear();
-  if (state.engine) {
-    unbindTRTCCloudEvents();
-    unbindEngineEvents();
-    try {
-      await withTimeout(
-        state.engine.destroyInstance(),
-        ENGINE_DESTROY_TIMEOUT_MS,
-        `destroyInstance timeout after ${ENGINE_DESTROY_TIMEOUT_MS}ms`
-      );
-    } catch (error) {
-      console.warn("[DesktopCall] destroyInstance failed", error);
+  const targetEngine = state.engine;
+  const targetIM = sharedIM;
+  if (targetEngine && engineDestroyFlights.has(targetEngine)) {
+    return engineDestroyFlights.get(targetEngine);
+  }
+  if (!targetEngine && !targetIM && activeDestroyPromise) {
+    return activeDestroyPromise;
+  }
+  // Snapshot listener lists and detach from the captured SDK instances synchronously
+  // BEFORE clearing state.engine so module-level SDK listeners are never leaked.
+  const targetTrtcListeners = state.trtcCloudListeners;
+  const targetEngineListeners = state.engineListeners;
+  state.trtcCloudListeners = [];
+  state.engineListeners = [];
+  state.engine = null;
+  sharedIM = undefined;
+  if (targetEngine) {
+    unbindTRTCCloudEvents(targetEngine, targetTrtcListeners);
+    unbindEngineEvents(targetEngine, targetEngineListeners);
+  }
+  const run = (async () => {
+    diagLog("destroy_engine_start", {
+      preserveBootstrap,
+      hasEngine: Boolean(targetEngine),
+      initialized: state.initialized
+    });
+    clearTickTimer();
+    pendingHostPermissionRequests.forEach((pending, requestId) => {
+      window.clearTimeout(pending.timeoutId);
+      pending.reject(new Error(`host permission request aborted: ${requestId}`));
+    });
+    pendingHostPermissionRequests.clear();
+    if (targetEngine) {
       try {
         await withTimeout(
-          state.engine.logout(),
+          targetEngine.destroyInstance(),
           ENGINE_DESTROY_TIMEOUT_MS,
-          `logout timeout after ${ENGINE_DESTROY_TIMEOUT_MS}ms`
+          `destroyInstance timeout after ${ENGINE_DESTROY_TIMEOUT_MS}ms`
         );
-      } catch (_) {
+      } catch (error) {
+        console.warn("[DesktopCall] destroyInstance failed", error);
+        try {
+          await withTimeout(
+            targetEngine.logout(),
+            ENGINE_DESTROY_TIMEOUT_MS,
+            `logout timeout after ${ENGINE_DESTROY_TIMEOUT_MS}ms`
+          );
+        } catch (_) {
+        }
       }
     }
-  }
-  diagLog("destroy_engine_done", {
-    preserveBootstrap
+    diagLog("destroy_engine_done", {
+      preserveBootstrap
+    });
+    if (targetIM) {
+      await targetIM.dispose();
+    }
+    // Only reset shared state if no newer bootstrap installed a replacement engine.
+    if (state.engine === null) {
+      state.cameraPipelineTainted = false;
+      state.cameraTaintReason = "";
+      state.cameraUnsupportedClient = false;
+      state.cameraUnsupportedReason = "";
+      state.cameraPermissionGrantedOnce = false;
+      state.cameraOpenInFlight = false;
+      state.cameraCloseInFlight = false;
+      state.cameraOwnerOpId = 0;
+      state.cameraIntentGeneration += 1;
+      state.mediaCleanupInFlight = false;
+      state.initialized = preserveBootstrap && state.initialized;
+      if (!preserveBootstrap) {
+        state.bootstrapPayload = null;
+        state.bootstrapSignature = "";
+        state.imKickedEmitted = false;
+      }
+      resetRuntimeState({ preserveBootstrap });
+      render();
+    }
+  })().finally(() => {
+    if (activeDestroyPromise === run) {
+      activeDestroyPromise = null;
+    }
   });
-  if (sharedIM) { await sharedIM.dispose(); sharedIM = undefined; }
-  state.engine = null;
-  state.cameraPipelineTainted = false;
-  state.cameraTaintReason = "";
-  state.cameraUnsupportedClient = false;
-  state.cameraUnsupportedReason = "";
-  state.cameraPermissionGrantedOnce = false;
-  state.cameraOpenInFlight = false;
-  state.cameraCloseInFlight = false;
-  state.cameraOwnerOpId = 0;
-  state.cameraIntentGeneration += 1;
-  state.mediaCleanupInFlight = false;
-  state.initialized = preserveBootstrap && state.initialized;
-  if (!preserveBootstrap) {
-    state.bootstrapPayload = null;
-    state.bootstrapSignature = "";
+  if (targetEngine) {
+    engineDestroyFlights.set(targetEngine, run);
   }
-  resetRuntimeState({ preserveBootstrap });
-  render();
+  activeDestroyPromise = run;
+  return run;
 }
 async function updateCallerFromIncoming(eventPayload) {
   const profile = await resolveIncomingCallerProfile(eventPayload);
@@ -4761,6 +4800,7 @@ async function acceptIncomingCall() {
   if (!state.engine) {
     return;
   }
+  const engine = state.engine;
   const expectedSessionKey = resolveCallSessionKey();
   const expectedSessionGeneration = state.sessionGeneration;
   const withCamera = state.activeMediaType === CALL_MEDIA.video && state.preferredVideoEnabled === true && !state.cameraPipelineTainted;
@@ -4773,11 +4813,19 @@ async function acceptIncomingCall() {
     expectedSessionGeneration
   });
   if (micResult.aborted || isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
+    if (withMicrophone && state.audioEnabled && state.engine === engine && state.sessionGeneration === expectedSessionGeneration) {
+      await cleanupActiveMedia({ expectedEngine: engine, expectedSessionGeneration });
+    }
     return;
   }
   state.preferredAudioEnabled = withMicrophone;
   state.activeDevicePopover = "";
-  await state.engine.accept();
+  try {
+    await engine.accept();
+  } catch (error) {
+    await cleanupActiveMedia({ expectedEngine: engine, expectedSessionGeneration });
+    throw error;
+  }
   if (withCamera && !state.videoEnabled && !isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
     void ensureLocalMediaActive({
       withCamera: true,
@@ -4929,7 +4977,8 @@ async function bootstrap(payload = {}) {
     safeString(payload.userId),
     safeString(payload.userSig),
     safeString(payload.nickName),
-    safeString(payload.avatar)
+    safeString(payload.avatar),
+    payload.outgoingOnly === true ? "outgoing" : "duplex"
   ].join("|");
   if (state.initialized && state.bootstrapSignature === signature && state.engine && !state.cameraPipelineTainted) {
     await configureTRTCAutoplayHandling();
@@ -4951,7 +5000,21 @@ async function bootstrap(payload = {}) {
     type: typeof callEngineExport.value
   });
   await waitForCallEngineReady(callEngineExport);
-  sharedIM = createIMBridge(TencentChat, safeNumber(payload.sdkAppId), safeString(payload.userId), postToFlutter);
+  const emitKickedOnce = (reason = "kicked_out") => {
+    if (state.imKickedEmitted) {
+      return;
+    }
+    state.imKickedEmitted = true;
+    postToFlutter("im_kicked", { reason: safeString(reason) || "kicked_out" });
+  };
+  state.imKickedEmitted = false;
+  sharedIM = createIMBridge(TencentChat, safeNumber(payload.sdkAppId), safeString(payload.userId), (type, extra) => {
+    if (type === "im_kicked") {
+      emitKickedOnce(extra?.reason);
+      return;
+    }
+    postToFlutter(type, extra);
+  });
   const engine = callEngineExport.value.createInstance({
     SDKAppID: safeNumber(payload.sdkAppId), tim: sharedIM.chat
   });
@@ -5194,10 +5257,16 @@ async function bootstrap(payload = {}) {
     render();
   });
   bindEngineEvent(import_call_engine_lite_js.TUICallEvent.KICKED_OUT, async () => {
-    postToFlutter("im_kicked", { reason: "kicked_out" });
+    if (state.engine !== engine) {
+      return;
+    }
+    emitKickedOnce("kicked_out");
     diagLog("engine_kicked_out", {
       userId: safeString(payload.userId)
     });
+    await cleanupActiveMedia({ expectedEngine: engine }).catch(() => {
+    });
+    await destroyEngine();
     emitFatalError(new Error("\u5F53\u524D\u767B\u5F55\u5DF2\u5728\u5176\u4ED6\u8BBE\u5907\u63A5\u7BA1\uFF0C\u684C\u9762\u901A\u8BDD\u5DF2\u9000\u51FA"));
   });
   bindEngineEvent(import_call_engine_lite_js.TUICallEvent.ERROR, async (eventPayload) => {
@@ -5209,43 +5278,50 @@ async function bootstrap(payload = {}) {
   diagLog("bootstrap_login_start", {
     userId: safeString(payload.userId)
   });
-  await engine.login({
-    userID: safeString(payload.userId),
-    userSig: safeString(payload.userSig)
-  });
-  diagLog("bootstrap_login_success", {
-    userId: safeString(payload.userId)
-  });
-  await configureTRTCAutoplayHandling();
-  if (safeString(payload.nickName) || safeString(payload.avatar)) {
-    try {
-      await engine.setSelfInfo({
-        nickName: safeString(payload.nickName),
-        avatar: safeString(payload.avatar)
-      });
-    } catch (error) {
-      diagLog("bootstrap_set_self_info_failed", {
-        userId: safeString(payload.userId),
-        error: trimDiagText(error?.message || error)
-      });
-      console.warn("[DesktopCall] setSelfInfo failed", error);
+  try {
+    await engine.login({
+      userID: safeString(payload.userId),
+      userSig: safeString(payload.userSig)
+    });
+    diagLog("bootstrap_login_success", {
+      userId: safeString(payload.userId)
+    });
+    await configureTRTCAutoplayHandling();
+    if (safeString(payload.nickName) || safeString(payload.avatar)) {
+      try {
+        await engine.setSelfInfo({
+          nickName: safeString(payload.nickName),
+          avatar: safeString(payload.avatar)
+        });
+      } catch (error) {
+        diagLog("bootstrap_set_self_info_failed", {
+          userId: safeString(payload.userId),
+          error: trimDiagText(error?.message || error)
+        });
+        console.warn("[DesktopCall] setSelfInfo failed", error);
+      }
     }
+    state.initialized = true;
+    resetRuntimeState({ preserveBootstrap: true });
+    diagLog("bootstrap_skip_device_inventory_preload", {
+      userId: safeString(payload.userId)
+    });
+    diagLog("bootstrap_ready", {
+      userId: safeString(payload.userId),
+      devices: {
+        cameraCount: state.devices.cameraList.length,
+        microphoneCount: state.devices.microphoneList.length,
+        speakerCount: state.devices.speakerList.length
+      }
+    });
+    render();
+    postToFlutter("ready");
+  } catch (error) {
+    if (state.engine === engine) {
+      await destroyEngine();
+    }
+    throw error;
   }
-  state.initialized = true;
-  resetRuntimeState({ preserveBootstrap: true });
-  diagLog("bootstrap_skip_device_inventory_preload", {
-    userId: safeString(payload.userId)
-  });
-  diagLog("bootstrap_ready", {
-    userId: safeString(payload.userId),
-    devices: {
-      cameraCount: state.devices.cameraList.length,
-      microphoneCount: state.devices.microphoneList.length,
-      speakerCount: state.devices.speakerList.length
-    }
-  });
-  render();
-  postToFlutter("ready");
 }
 async function startOutgoingCall(payload = {}) {
   if (!state.engine) {

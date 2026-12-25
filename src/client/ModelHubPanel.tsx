@@ -297,8 +297,14 @@ export function ModelHubPanel({
   const [quickTry, setQuickTry] = useState<QuickTryDraft>()
 
   const alive = useRef(true)
+  const scopeEpochRef = useRef(0)
+  const prevScopeRef = useRef<string | undefined>(undefined)
   const quickTrySessionSeq = useRef(0)
+  const loadController = useRef<AbortController>()
   const mutationController = useRef<AbortController>()
+  const identifyController = useRef<AbortController>()
+  const platformTestController = useRef<AbortController>()
+  const quickTryController = useRef<AbortController>()
   const moreWrapRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -364,29 +370,78 @@ export function ModelHubPanel({
     })
   }, [catalog, onSummaryChange])
 
-  const loadCatalog = async (signal?: AbortSignal) => {
+  const loadCatalog = async (signal?: AbortSignal, epoch = scopeEpochRef.current) => {
     setLoading(true)
     setLoadError('')
     try {
       const value = await callArkme<CatalogQueryResponse>('models.hub.catalog', { expectedAccountScope: scope }, signal)
-      if (signal?.aborted || !alive.current) return
+      if (signal?.aborted || !alive.current || epoch !== scopeEpochRef.current) return
       if (value.accountScope && value.accountScope !== scope) return
       setCatalog(value)
     } catch (error) {
-      if (!signal?.aborted && alive.current) setLoadError(errorMessage(error))
+      if (!signal?.aborted && alive.current && epoch === scopeEpochRef.current) setLoadError(errorMessage(error))
     } finally {
-      if (!signal?.aborted && alive.current) setLoading(false)
+      if (!signal?.aborted && alive.current && epoch === scopeEpochRef.current) setLoading(false)
     }
   }
 
   useEffect(() => {
     alive.current = true
+    const epoch = ++scopeEpochRef.current
+    const scopeChanged = prevScopeRef.current !== undefined && prevScopeRef.current !== scope
+    prevScopeRef.current = scope
+
+    loadController.current?.abort()
+    mutationController.current?.abort()
+    mutationController.current = undefined
+    identifyController.current?.abort()
+    identifyController.current = undefined
+    platformTestController.current?.abort()
+    platformTestController.current = undefined
+    quickTryController.current?.abort()
+    quickTryController.current = undefined
+
+    if (scopeChanged) {
+      quickTrySessionSeq.current += 1
+      setCatalog(undefined)
+      setLoading(true)
+      setLoadError('')
+      setBusy(false)
+      setNotice('')
+      setNoticeIsError(false)
+      setSearch('')
+      setMoreMenuOpen(false)
+      setPlatformsListOpen(false)
+      setCustomModelsListOpen(false)
+      setDetailCanonicalId(undefined)
+      setSmartApiKey('')
+      setIdentifying(false)
+      setIdentifyError('')
+      setUnlockBanner(undefined)
+      setShowManualFallback(false)
+      setPlatformDraft(undefined)
+      setTestingPlatform(false)
+      setTestResult(undefined)
+      setCustomDraft(undefined)
+      setQuickTry(undefined)
+    }
+
     const controller = new AbortController()
-    void loadCatalog(controller.signal)
+    loadController.current = controller
+    void loadCatalog(controller.signal, epoch)
     return () => {
       alive.current = false
+      scopeEpochRef.current += 1
       controller.abort()
+      if (loadController.current === controller) loadController.current = undefined
       mutationController.current?.abort()
+      mutationController.current = undefined
+      identifyController.current?.abort()
+      identifyController.current = undefined
+      platformTestController.current?.abort()
+      platformTestController.current = undefined
+      quickTryController.current?.abort()
+      quickTryController.current = undefined
     }
   }, [scope])
 
@@ -403,6 +458,7 @@ export function ModelHubPanel({
     onSuccess?: (next: CatalogQueryResponse) => void,
   ): Promise<CatalogQueryResponse | undefined> => {
     if (busy || mutationController.current) return undefined
+    const epoch = scopeEpochRef.current
     const controller = new AbortController()
     mutationController.current = controller
     setBusy(true)
@@ -414,7 +470,7 @@ export function ModelHubPanel({
         { expectedAccountScope: scope, input },
         controller.signal,
       )
-      if (controller.signal.aborted || !alive.current) return undefined
+      if (controller.signal.aborted || !alive.current || epoch !== scopeEpochRef.current) return undefined
       if (next.accountScope && next.accountScope !== scope) return undefined
       arkoModelCache.invalidate(scope)
       setCatalog(next)
@@ -425,14 +481,14 @@ export function ModelHubPanel({
       onSuccess?.(next)
       return next
     } catch (error) {
-      if (!controller.signal.aborted && alive.current) {
+      if (!controller.signal.aborted && alive.current && epoch === scopeEpochRef.current) {
         setNotice(errorMessage(error))
         setNoticeIsError(true)
       }
       return undefined
     } finally {
       if (mutationController.current === controller) mutationController.current = undefined
-      if (!controller.signal.aborted && alive.current) setBusy(false)
+      if (!controller.signal.aborted && alive.current && epoch === scopeEpochRef.current) setBusy(false)
     }
   }
 
@@ -484,6 +540,10 @@ export function ModelHubPanel({
 
   const handleTestPlatform = async () => {
     if (!platformDraft || testingPlatform) return
+    const epoch = scopeEpochRef.current
+    platformTestController.current?.abort()
+    const controller = new AbortController()
+    platformTestController.current = controller
     setTestingPlatform(true)
     setTestResult(undefined)
     try {
@@ -497,10 +557,10 @@ export function ModelHubPanel({
             : {}),
           ...(platformDraft.apiKey.trim() ? { api_key: platformDraft.apiKey.trim() } : {}),
         },
-      })
-      if (alive.current) setTestResult(result)
+      }, controller.signal)
+      if (!controller.signal.aborted && alive.current && epoch === scopeEpochRef.current) setTestResult(result)
     } catch (error) {
-      if (alive.current) {
+      if (!controller.signal.aborted && alive.current && epoch === scopeEpochRef.current) {
         setTestResult({
           platform: platformDraft.platform.platform,
           reachable: false,
@@ -509,7 +569,8 @@ export function ModelHubPanel({
         })
       }
     } finally {
-      if (alive.current) setTestingPlatform(false)
+      if (platformTestController.current === controller) platformTestController.current = undefined
+      if (!controller.signal.aborted && alive.current && epoch === scopeEpochRef.current) setTestingPlatform(false)
     }
   }
 
@@ -621,6 +682,10 @@ export function ModelHubPanel({
     event.preventDefault()
     const trimmed = smartApiKey.trim()
     if (!trimmed || !catalog || identifying || busy) return
+    const epoch = scopeEpochRef.current
+    identifyController.current?.abort()
+    const controller = new AbortController()
+    identifyController.current = controller
     setIdentifying(true)
     setIdentifyError('')
     setUnlockBanner(undefined)
@@ -628,8 +693,8 @@ export function ModelHubPanel({
       const res = await callArkme<ModelHubIdentifyKeyResponse>('models.hub.platform.identifyKey', {
         expectedAccountScope: scope,
         input: { api_key: trimmed, canonical_id: model.canonical_id },
-      })
-      if (!alive.current) return
+      }, controller.signal)
+      if (controller.signal.aborted || !alive.current || epoch !== scopeEpochRef.current) return
       if (!res.matched) {
         setIdentifyError(res.message || tr('未识别出该 Key 的所属平台，请在下方手动选择云厂商或自定义接口。'))
         setShowManualFallback(true)
@@ -647,7 +712,7 @@ export function ModelHubPanel({
           },
           '',
         )
-        if (!updated || !alive.current) return
+        if (!updated || controller.signal.aborted || !alive.current || epoch !== scopeEpochRef.current) return
         const others = (res.unlocked_models ?? [])
           .filter(item => item.canonical_id !== model.canonical_id)
           .map(item => item.display_name)
@@ -674,7 +739,7 @@ export function ModelHubPanel({
           },
           '',
         )
-        if (!updated || !alive.current) return
+        if (!updated || controller.signal.aborted || !alive.current || epoch !== scopeEpochRef.current) return
         setSmartApiKey('')
         setUnlockBanner({
           platformName: res.platform_name || tr('模型官方直连'),
@@ -686,12 +751,13 @@ export function ModelHubPanel({
         setShowManualFallback(true)
       }
     } catch (error) {
-      if (alive.current) {
+      if (!controller.signal.aborted && alive.current && epoch === scopeEpochRef.current) {
         setIdentifyError(errorMessage(error))
         setShowManualFallback(true)
       }
     } finally {
-      if (alive.current) setIdentifying(false)
+      if (identifyController.current === controller) identifyController.current = undefined
+      if (!controller.signal.aborted && alive.current && epoch === scopeEpochRef.current) setIdentifying(false)
     }
   }
 
@@ -753,16 +819,22 @@ export function ModelHubPanel({
       input.audio_asset = current.audioAsset.trim()
       if (current.prompt.trim()) input.prompt = current.prompt.trim()
     }
+    const epoch = scopeEpochRef.current
+    quickTryController.current?.abort()
+    const controller = new AbortController()
+    quickTryController.current = controller
     try {
       const response = await callArkme<ModelHubMediaExecuteResponse>('models.hub.media.execute', {
         expectedAccountScope: scope,
         input,
-      })
-      if (!alive.current) return
+      }, controller.signal)
+      if (controller.signal.aborted || !alive.current || epoch !== scopeEpochRef.current) return
       setQuickTry(prev => prev && prev.sessionId === sessionId ? { ...prev, submitting: false, error: '', response } : prev)
     } catch (error) {
-      if (!alive.current) return
+      if (controller.signal.aborted || !alive.current || epoch !== scopeEpochRef.current) return
       setQuickTry(prev => prev && prev.sessionId === sessionId ? { ...prev, submitting: false, error: errorMessage(error) } : prev)
+    } finally {
+      if (quickTryController.current === controller) quickTryController.current = undefined
     }
   }
 
@@ -773,13 +845,14 @@ export function ModelHubPanel({
 
   useEffect(() => {
     if (!quickTryPending || !quickTryJobUid || !quickTrySessionId) return
+    const epoch = scopeEpochRef.current
     let cancelled = false
     const timer = setInterval(() => {
       void callArkme<ModelHubMediaJobsQueryResponse>('models.hub.media.jobs', {
         expectedAccountScope: scope,
         input: { job_uid: quickTryJobUid, refresh: true },
       }).then(res => {
-        if (cancelled || !alive.current || !res.job) return
+        if (cancelled || !alive.current || epoch !== scopeEpochRef.current || !res.job) return
         const polledJob = res.job
         const nextStatus = polledJob.status
         setQuickTry(prev => prev && prev.sessionId === quickTrySessionId && prev.response?.job?.job_uid === quickTryJobUid

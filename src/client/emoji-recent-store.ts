@@ -11,12 +11,12 @@ const empty: Snapshot = {ids: [], phase: 'idle'}
 /** One account cache per Browser module; Host SQLite remains the sole durable authority. */
 export class RecentEmojiCache implements RecentEmojiStore {
  private accounts = new Map<string, Account>()
- private account(key: string): Account {
+ private tryAccount(key: string): Account | undefined {
   let state = this.accounts.get(key)
   if (!state) {
    if (this.accounts.size >= 8) {
     const idle = [...this.accounts].find(([,value]) => !value.listeners.size && !value.pending && !value.read && !value.dirty.size)
-    if (!idle) throw new Error('最近表情缓存繁忙')
+    if (!idle) return undefined
     this.accounts.delete(idle[0])
    }
    state = {snapshot: empty, revision: 0, listeners: new Set(), pending: 0, tail: Promise.resolve(), dirty: new Map(), failed: new Set()}
@@ -24,11 +24,19 @@ export class RecentEmojiCache implements RecentEmojiStore {
   }
   return state
  }
+ private account(key: string): Account {
+  const state = this.tryAccount(key)
+  if (!state) throw new Error('最近表情缓存繁忙')
+  return state
+ }
  private notify(state: Account, next: Snapshot): void { state.snapshot = next; for (const listener of state.listeners) listener() }
- snapshot = (key?: string): Snapshot => key ? this.account(key).snapshot : empty
+ // Pure read-only snapshot for useSyncExternalStore: never mutates cache or throws during render.
+ snapshot = (key?: string): Snapshot => key ? (this.accounts.get(key)?.snapshot ?? empty) : empty
  subscribe = (key: string | undefined, listener: () => void): (() => void) => {
   if (!key) return () => {}
-  const state = this.account(key); state.listeners.add(listener)
+  const state = this.tryAccount(key)
+  if (!state) return () => {}
+  state.listeners.add(listener)
   return () => { state.listeners.delete(listener) }
  }
  recentEmojiIds(key: string): Promise<string[]> {

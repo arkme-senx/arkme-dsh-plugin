@@ -1,6 +1,6 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
-import { TEXT_OUTPUT } from '../../shared/output.js'
+import { TEXT_OUTPUT, wrapXmlBoundary } from '../../shared/output.js'
 
 function positiveInteger(value: number, name: string): number {
   if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`${name} 必须是正整数`)
@@ -32,7 +32,7 @@ export const worldUserToolModule = defineArkmeCoreToolModule({
           offset: offset(args.offset),
           signal: exec.signal,
         })
-        return `<data_from_arkme_world>\n${JSON.stringify(result, undefined, 2)}\n</data_from_arkme_world>`
+        return wrapXmlBoundary('data_from_arkme_world', JSON.stringify(result, undefined, 2))
       },
     })
   },

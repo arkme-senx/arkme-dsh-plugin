@@ -435,6 +435,7 @@ it('filters across 6 categories, sets slot defaults, smart-identifies keys in mo
       expectedAccountScope: 'prod:11',
       input: { api_key: 'ark-smart-test-key', canonical_id: 'seedance-pro' },
     }),
+    expect.any(AbortSignal),
   )
   const banner = detailDialog.querySelector('[data-unlock-celebration]')!
   expect(banner.textContent).toContain('火山方舟')
@@ -639,6 +640,7 @@ it('runs quick-try flow across confirmation_required -> confirmed: true -> runni
         confirmed: true,
       }),
     }),
+    expect.any(AbortSignal),
   )
   const progressBar = dialog.querySelector<HTMLElement>('[role="progressbar"]')!
   expect(progressBar.getAttribute('aria-valuenow')).toBe('40')
@@ -1195,4 +1197,72 @@ it('rejects stale Quick Try media-card refresh updates after closing and opening
   })
   expect(dialogB.querySelector('img')?.getAttribute('src')).toBe('https://oss.example/model-b.png')
   expect(dialogB.textContent).not.toContain('混元生图 3.5')
+})
+
+it('clears catalog, plaintext smartApiKey, modals, and ignores stale identifyKey response across account switch', async () => {
+  let resolveIdentifyA: ((value: unknown) => void) | undefined
+  let resolveCatalogB: ((value: CatalogQueryResponse) => void) | undefined
+  const saveCalls: unknown[] = []
+
+  mocks.call.mockImplementation((op: string, params: { expectedAccountScope?: string }) => {
+    if (op === 'models.hub.catalog') {
+      if (params.expectedAccountScope === 'prod:11') return Promise.resolve(makeCatalog({ accountScope: 'prod:11' }))
+      return new Promise<CatalogQueryResponse>(resolve => { resolveCatalogB = resolve })
+    }
+    if (op === 'models.hub.platform.identifyKey') {
+      return new Promise(resolve => { resolveIdentifyA = resolve })
+    }
+    if (op === 'models.hub.platform.save') {
+      saveCalls.push(params)
+      return Promise.resolve(makeCatalog({ accountScope: params.expectedAccountScope ?? 'prod:22', revision: 2 }))
+    }
+    return Promise.resolve(makeCatalog())
+  })
+
+  await act(async () => {
+    root.render(<ModelHubPanel scope="prod:11" />)
+  })
+
+  // Open model detail modal and enter a plaintext API key for account A.
+  const card = host.querySelector<HTMLElement>('[data-canonical-id="qwen-max"]')!
+  const inputKeyBtn = [...card.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '输入 API Key')!
+  await act(async () => inputKeyBtn.click())
+  const detailDialog = host.querySelector<HTMLElement>('[data-model-detail-modal="qwen-max"]')!
+  const keyInput = detailDialog.querySelector<HTMLInputElement>('input[type="password"]')!
+  await act(async () => setInputValue(keyInput, 'sk-account-a-secret-key'))
+  expect(keyInput.value).toBe('sk-account-a-secret-key')
+
+  const form = keyInput.closest('form')!
+  await act(async () => {
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+  })
+  expect(resolveIdentifyA).toBeTypeOf('function')
+
+  // Switch to account B -> modal & plaintext key & catalog must immediately clear.
+  await act(async () => {
+    root.render(<ModelHubPanel scope="prod:22" />)
+  })
+  expect(host.querySelector('input[type="password"]')).toBeNull()
+  expect(host.textContent).not.toContain('sk-account-a-secret-key')
+  expect(host.querySelector('[data-canonical-id="qwen-max"]')).toBeNull()
+
+  // Resolve account A's late identifyKey response -> must NOT save account A's key under account B!
+  await act(async () => {
+    resolveIdentifyA?.({
+      matched: true,
+      match_kind: 'cloud_platform',
+      platform: 'aliyun-bailian',
+      platform_name: '阿里云百炼',
+      region: 'cn-beijing',
+      unlocked_models: [],
+    })
+  })
+  expect(saveCalls).toHaveLength(0)
+
+  // Resolve account B's catalog and verify modal stays closed & no leaked key.
+  await act(async () => {
+    resolveCatalogB?.(makeCatalog({ accountScope: 'prod:22', revision: 9 }))
+  })
+  expect(host.querySelector('[data-canonical-id="qwen-max"]')).not.toBeNull()
+  expect(host.querySelector('input[type="password"]')).toBeNull()
 })

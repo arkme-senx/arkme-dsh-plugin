@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/team-group-read-receipts.md
 import { ArkmeReadReceiptPanel, ArkmeReadReceiptMember, readReceiptStyles as styles } from './ArkmeReadReceiptPanel.js'
 export { arkmeMessageReadReceiptPanelLayout } from './ArkmeReadReceiptPanel.js'
 import { tr, useArkmeLocale } from './locale.js'
@@ -161,22 +162,25 @@ export function ArkmeMessageReadReceipt(props: {
   onOpenMember?: ((member: MemberActionTarget) => void) | undefined
 }) {
   useArkmeLocale()
-  const hostRef = useRef<HTMLSpanElement>(null)
+  const [hostElement, setHostElement] = useState<HTMLSpanElement | null>(null)
+  const registrationRef = useRef<{ setVisible(visible: boolean): void; dispose(): void } | undefined>(undefined)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const [detailOpen, setDetailOpen] = useState(false)
   const publiclyVisible = isConversationMessagePubliclyVisible(props.item)
   const target = useMemo<ArkmeMessageReadReceiptTarget | undefined>(() => {
-    if (props.source.accessKind === 'team_delegation' || !props.item.isMe || !publiclyVisible
+    if (!props.item.isMe || !publiclyVisible
       || props.item.sequence === undefined || props.item.sequence <= 0
       || (props.source.kind !== 'private_chat' && props.source.kind !== 'group_chat')) return undefined
     return {
       sourceRef: props.source.sourceRef,
       sourceKey: props.source.sourceKey ?? props.source.sourceRef,
+      ...(props.source.canonicalChatSourceKey === undefined ? {} : { canonicalSourceKey: props.source.canonicalChatSourceKey }),
+      ...(props.source.accessKind === undefined ? {} : { accessKind: props.source.accessKind }),
       conversationKind: props.source.kind,
       itemUid: props.item.itemUid,
       sequence: props.item.sequence,
     }
-  }, [props.item.isMe, props.item.itemUid, props.item.sequence, publiclyVisible, props.source.kind, props.source.accessKind, props.source.sourceKey, props.source.sourceRef])
+  }, [props.item.isMe, props.item.itemUid, props.item.sequence, publiclyVisible, props.source.kind, props.source.accessKind, props.source.canonicalChatSourceKey, props.source.sourceKey, props.source.sourceRef])
   useSyncExternalStore(
     arkmeMessageReadReceipts.subscribe,
     arkmeMessageReadReceipts.getSnapshot,
@@ -184,34 +188,62 @@ export function ArkmeMessageReadReceipt(props: {
   )
 
   useEffect(() => {
-    if (target === undefined) return
-    const registration = arkmeMessageReadReceipts.register(target)
-    const element = hostRef.current
-    if (element === null || typeof IntersectionObserver === 'undefined') {
-      registration.setVisible(true)
-      return () => {
-        registration.dispose()
-      }
+    if (target === undefined) {
+      registrationRef.current = undefined
+      return
     }
-    const observer = new IntersectionObserver(entries => {
-      const visible = entries.some(entry => entry.target === element && entry.isIntersecting)
-      registration.setVisible(visible)
-    }, { rootMargin: '120px 0px' })
-    observer.observe(element)
+    const registration = arkmeMessageReadReceipts.register(target)
+    registrationRef.current = registration
     return () => {
-      observer.disconnect()
+      registrationRef.current = undefined
       registration.dispose()
     }
   }, [target])
 
-  const defaultUnread = props.source.accessKind !== 'team_delegation' && props.defaultUnread === true
+  useEffect(() => {
+    const registration = registrationRef.current
+    if (target === undefined || registration === undefined) return
+    if (typeof IntersectionObserver === 'undefined') {
+      registration.setVisible(true)
+      return
+    }
+    if (hostElement === null) {
+      registration.setVisible(false)
+      return
+    }
+    const observer = new IntersectionObserver(entries => {
+      const visible = entries.some(entry => entry.target === hostElement && entry.isIntersecting)
+      registration.setVisible(visible)
+    }, { rootMargin: '120px 0px' })
+    observer.observe(hostElement)
+    return () => {
+      observer.disconnect()
+    }
+  }, [target, hostElement])
+
+  const defaultUnread = props.defaultUnread === true
     && props.item.isMe && publiclyVisible
     && (props.source.kind === 'private_chat' || props.source.kind === 'group_chat')
-  if (target === undefined && !defaultUnread) return null
   const entry = target === undefined ? undefined : arkmeMessageReadReceipts.get(target)
   const summary = entry?.summary
+  const isEmptyDelegated = props.source.accessKind === 'team_delegation'
+    && entry?.status === 'ready'
+    && summary !== undefined
+    && summary.totalMemberCount === 0
+    && summary.readCount === 0
+    && summary.unreadCount === 0
   const hasTruth = summary !== undefined && summary.totalMemberCount > 0
-  const canOpen = hasTruth && target?.conversationKind === 'group_chat'
+  const canOpen = !isEmptyDelegated && hasTruth && target?.conversationKind === 'group_chat'
+
+  useEffect(() => {
+    if (!canOpen && detailOpen) setDetailOpen(false)
+  }, [canOpen, detailOpen])
+
+  if (target === undefined && !defaultUnread) return null
+  if (isEmptyDelegated) {
+    return <span ref={setHostElement} data-arkme-read-receipt="empty" aria-hidden="true"
+      style={{ display: 'inline-block', width: 1, height: 1, overflow: 'hidden', pointerEvents: 'none', opacity: 0 }} />
+  }
   const isFailure = entry?.status === 'error' && !hasTruth
   const isProvisional = !hasTruth && (defaultUnread || entry?.provisionalUnread === true || entry?.status === 'provisional')
   let indicator: 'unread' | 'all-read' | 'partial-read' | 'error' | 'placeholder'
@@ -236,7 +268,7 @@ export function ArkmeMessageReadReceipt(props: {
     label = '已读状态同步中'
   }
 
-  return <ArkmeReadReceiptControl hostRef={hostRef} buttonRef={buttonRef} state={indicator} status={entry?.status ?? (defaultUnread ? 'provisional' : 'unknown')}
+  return <ArkmeReadReceiptControl hostRef={setHostElement} buttonRef={buttonRef} state={indicator} status={entry?.status ?? (defaultUnread ? 'provisional' : 'unknown')}
     {...(indicator === 'partial-read' && summary ? { count: summary.readCount } : {})}
     label={canOpen ? tr("{v0}，查看成员已读详情", { v0: label }) : label}
     {...(canOpen || isFailure ? { onClick: () => {

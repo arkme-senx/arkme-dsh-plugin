@@ -39,7 +39,13 @@ function persistentClientFactory(requireModule: (id: string) => unknown, spec: P
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ operation, params }),
     })
-    const envelope = await response.json() as { ok?: boolean; value?: unknown; error?: { code?: string; message?: string } }
+    let envelope: { ok?: boolean; value?: unknown; error?: { code?: string; message?: string } }
+    try {
+      envelope = await response.json() as { ok?: boolean; value?: unknown; error?: { code?: string; message?: string } }
+    } catch (error) {
+      await response.body?.cancel().catch(() => undefined)
+      throw error
+    }
     if (!response.ok || envelope.ok !== true) {
       const error = new Error(envelope.error?.message ?? `Arkme Host returned HTTP ${String(response.status)}`) as Error & { code?: string }
       if (envelope.error?.code !== undefined) error.code = envelope.error.code

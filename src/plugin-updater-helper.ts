@@ -303,7 +303,11 @@ function restartDsh(plan: PluginUpdaterPlan): ChildProcess {
 async function webRootReady(plan: PluginUpdaterPlan): Promise<boolean> {
   try {
     const response = await fetch(new URL('/', plan.healthUrl), { signal: AbortSignal.timeout(2_000) })
-    return response.ok || response.status === 401 || response.status === 403
+    try {
+      return response.ok || response.status === 401 || response.status === 403
+    } finally {
+      await response.body?.cancel().catch(() => undefined)
+    }
   } catch {
     return false
   }
@@ -322,8 +326,15 @@ async function waitForHealthy(plan: PluginUpdaterPlan, expectedVersion: string):
         signal: AbortSignal.timeout(2_000),
       })
       if (response.ok) {
-        const body = await response.json() as { ok?: boolean, value?: { installedVersion?: string } }
-        pluginReady = body.ok === true && body.value?.installedVersion === expectedVersion
+        try {
+          const body = await response.json() as { ok?: boolean, value?: { installedVersion?: string } }
+          pluginReady = body.ok === true && body.value?.installedVersion === expectedVersion
+        } catch (error) {
+          await response.body?.cancel().catch(() => undefined)
+          throw error
+        }
+      } else {
+        await response.body?.cancel().catch(() => undefined)
       }
     } catch { /* The old process is down or the new process is still booting. */ }
     if ((pluginReady || installedVersion === expectedVersion) && await webRootReady(plan)) return true

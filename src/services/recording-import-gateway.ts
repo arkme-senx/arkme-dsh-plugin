@@ -662,6 +662,7 @@ export class AudioRecordingImportGateway implements RecordingImportGateway, Reco
       if (renewal !== undefined) return
       renewal = renew().catch(error => { renewalError = error; controller.abort(error) }).finally(() => { renewal = undefined })
     }, 5 * 60 * 1000)
+    timer.unref?.()
     try {
       await this.uploadFile(
         job,

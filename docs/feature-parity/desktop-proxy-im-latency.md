@@ -1,6 +1,6 @@
-# 桌面端全局代理 / 高延迟网络下 IM 传输复用、SSE 无损续传、未读即时消除与发消息超时收敛契约 v3
+# 桌面端全局代理 / 高延迟网络下 IM 传输复用、SSE 无损续传、未读即时消除、发消息超时收敛与媒体连接池隔离契约 v4
 
-> 最新编辑时间：2026-12-23 13:34 (UTC+08:00)
+> 最新编辑时间：2026-12-24 17:15 (UTC+08:00)
 
 本契约沉淀桌面端（`arkme-dsh-plugin`）在全局代理（如 Clash Verge TUN Fake-IP `198.18.0.0/16` + IPv6 `2001:2::/32`）及高 RTT 网络下消除消息收发慢、SSE 重连风暴与未读角标反复回弹的架构边界与负向红线，供各端对齐时先读后改。
 
@@ -14,6 +14,8 @@
 - **严禁在 `startArkmeStandaloneCore` 入口层把 `options.fetchImpl` 兜底成 `globalThis.fetch`**：否则下层 `createArkmeCoreRuntime` 的 `providedFetchImpl === undefined` 判定失效，生产独立宿主会静默退回 Node Undici（默认 10s 连接超时 + 4s 短连接保活），完全绕过 `createArkmePooledFetch()`。
 - **严禁在发消息/引用延展热路径里同步阻塞 `profile.refreshProfile()`**：`extendSourceMessage` 发送前仅允许从本地零网络缓存 `profile.cachedProfileForSend(userId)` 读取发送者快照，防止代理抖动下 profile 请求超时或挤占发消息时序。
 - **严禁对 `发送结果待确认` 的消息同时保留待确认气泡与输入框自动回填双份副本**：`uncertain` 态草稿采用**互斥单主权**——气泡挂起保留冻结快照并给出 `[核对结果]` + `[取回编辑]`，输入框保持清空且停止计时；只有明确确认 `writeOutcome: 'not_written'`（或 `retryable === false && writeOutcomeUnknown !== true`）时，才自动撤回乐观气泡并回填输入框。
+- **严禁让只读媒体/头像/导出下载走 `interactive` 连接池或绕过浏览器回环并发准入**：`MediaService`、`TeamAppService`、`RecordExportService`、`RecordDirectoryExportService` 与 `ServiceRuntime.openMediaStream` 的只读下载必须通过 `ServiceRuntime.fetchOnPool('background', ...)` 隔离至 `background` 池（`maxSockets=4`），仅保留 `PUT` 上传在 `interactive` 池；浏览器端同源 `/api/media`、`/api/team/media` 媒体 `<img>`（含 `AdmittedMediaImage` 与 `TeamGalleryImage`）必须统一接入 `browser-request-admission.ts` 的 `media.asset.read`（共享 `image` 2 槽 / `oss` 4 槽上限），防止占满 Chromium 对 `127.0.0.1` 的 6 条 HTTP/1.1 连接饿死发消息与本地 SQLite 快读。
+- **严禁在头像下载发生 `image-download-timeout` 时刷新 profile 重跑第二轮下载或在 UI Hook 再套一层 `2s/6s` 重试**：签名过期返回的是 HTTP 403（`image-download-failed`），不是超时；超时立即收敛失败，并由头像 Store 单一 owner 执行有界指数退避。
 
 ## 2. 关键传输、实时与交互口径
 
@@ -45,6 +47,12 @@
      - `accepted === false` → 改判为 `writeOutcome: 'not_written'`（移除 `writeOutcomeUnknown`），前端自动撤回乐观气泡并回填草稿；
      - 核对超时/网络错误/边信息不匹配 → 保留原始 `writeOutcomeUnknown: true` 错误，交由前端单主权挂起。
    - UI 侧 `ArkmeSidebar` 对真实 `uncertain` 气泡保持单主权（最多保留 16 条账号隔离快照、登出/切账号/卸载/SSE 确认自动释放）：输入框保持清空并停表，气泡下方提供 `[核对结果]`（复用 `loadTimeline(..., 'refresh')`）与 `[取回编辑]`（原子撤回气泡并恢复文本、引用目标、附件、输入采集与幂等 `fileSendIdentity`；若输入框已有新内容则先弹窗确认再替换）。
+6. **媒体连接池隔离、浏览器回环 `<img>` 统一准入与头像超时退避收口（`src/services/{http-transport,service,media-service,team-app-service,record-export-service,record-directory-export-service}.ts` + `src/rich-media-routes.ts` + `src/sdk/browser-request-admission.ts` + `src/client/{admitted-media-image,team-gallery-image,attachment-preview-window,ArkmeRichContent,ArkoImageAttachments,ArkmeSearchCategories,ArkmeSearchSurface,ArkmeEmojiPicker,ArkmeExtensionParentPreview,ArkmeStickerMedia,ArkmeComposerResourcePicker,ArkmeLongArticleBody,ArkmeDingTalkArchiveSurface,avatar-image-store,avatar-image-runtime,team-avatar-image-runtime,use-arkme-avatar-image}.ts(x)`）**：
+   - `ServiceRuntime.fetchOnPool(pool, url, init)` 与兼容 helper `fetchWithRuntimePool` 作为唯一底层连接池入口：所有只读 OSS/CDN/媒体/头像/团队附件/导出下载统一路由至 `background` 池（`maxSockets=4`，GET/HEAD 开启 `retryOnStaleSocket: true`，POST 保持关闭），所有 `PUT` 上传留在 `interactive` 池；并在 `http-transport.ts` 按上游 origin 将 `backgroundPriority: 'bulk'`（导出、大媒体流、后台 304 校验）并发限制在 `max(1, backgroundMaxSockets - 1)` 且许可持有至响应体完成/取消，确保每个同源至少保留 1 条连接给可见头像与 8s 源缩略图（`'short'`）。
+   - `browser-request-admission.ts` 将 `media.asset.read` 并入 `imageOperations` 并导出 `runArkmeBrowserMediaSlot`；全仓同源 `/api/media`、`/api/team/media` 媒体 `<img>`（`AdmittedMediaImage` 覆盖聊天画廊、视频封面、全局搜索图片墙与大图、收藏表情、表情包封面、贴纸、引用缩略图、资源选择器、长文正文图、钉钉导入图、Arko 图片，以及 `TeamGalleryImage`、`ReusablePreviewImage` 与 `AttachmentPreviewImages` 相邻预取）均受控于同一 `image`（2 槽）与 `oss`（4 槽）总预算，确保第 5 槽始终留给发消息与 `localFast` SQLite 快读，第 6 槽留给 Harness SSE。
+   - `createArkmeTeamMediaHandler` 响应头超时与 `createArkmeMediaHandler` 对齐为 `options.requestTimeoutMs ?? 35_000`，响应头到达后立即 `clearTimeout` 不误杀大流传输；`TeamAppService.fetchMedia` 与 `ServiceRuntime.authenticatedTeamPost` 在 401 刷新令牌等待时透传调用方 `signal`（仅脱离当前等待者，不取消共享刷新），确保超时准点返回 502。
+   - `MediaService.downloadSignedImageDirect` 单次超时上限收敛为 `Math.min(requestTimeoutMs, 15_000)`；`readImageUncached` 在历史快照、本人头像、公开头像三路径遭遇 `image-download-timeout`（含超时拆毁触发的底层流错误）时不再刷新 profile 重跑第二轮下载（HTTP 403 `image-download-failed` 仍保留 1 次刷新重试）。
+   - `InMemoryArkmeAvatarImageStore` 持有唯一有界 LRU（`<= 256`）指数失败退避（生产运行时配置 `[5_000, 15_000, 30_000, 60_000]`）：仅约束远端下载而不拦截本地缓存探测（`persistentCache` / `cachedReader` / `syncActiveFromCache`），保留最新旋转授权引用，并为仍挂载的活跃订阅安排有界到期自动恢复（退避期满自动试 1 次；卸载最后订阅/切号/成功/显式 `refresh=true` 立即取消定时器并清零）；`useArkmeAvatarImage` 遇 `image-download-timeout`、`image-load-backoff` 或 Store 已持退避时不再叠层触发 `[2s, 6s]` 重试。
 
 ## 3. 实测与评审已踩坑清单（Gotchas）
 
@@ -66,3 +74,4 @@
 - [ ] `POST /api/v1/sse/chat/noty` 断开后带 `Last-Event-ID` 重连返回 `X-Jotmo-SSE-Resumed: 1`，日志记录 `sse_resumed` 且不触发 `/api/v1/chats/list` 全量扫描；`X-Jotmo-SSE-Resumed: 0` 时回退全量对账。
 - [ ] 点击含 `1–20` 条未读的会话后立即（<16ms）切到另一会话，原会话未读角标立即清零且不回弹；`source-read-pending` 期间角标保持 0 且 `readSequence` 待 `read-ack` 推进。
 - [ ] `jotmo-chat` 开启 `gzip` 后 `/api/v1/chats/list` 体积压缩 `≥ 5x`，`/api/v1/sse/` 与 `/api/internal/` 保持透传不压缩。
+- [ ] 多图聊天、搜索媒体墙与团队图片在加载期间最多占用 2 个 `image` 回环槽（与普通读共享 4 槽），第 5 槽发消息与 `directory.preferences.read` 零队头阻塞；OSS/头像/媒体下载全部计入 `ArkmePooledFetch.stats().background`，头像超时单次 `<= 15s` 且触发有界指数退避不再形成 60s/180s 重试风暴。

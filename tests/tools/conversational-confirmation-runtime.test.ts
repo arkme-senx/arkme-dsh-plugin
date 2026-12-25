@@ -52,9 +52,23 @@ async function fixture(code = false, snapshotOnly = false) {
     }, { surfaceOp: 'append', sourceEventSeqs: [call.seq] })
     return result
   }
-  const enqueue = (text: string, kind: 'user' | 'plugin' = 'user') => inbox.append('next-step', createUserMessage({
-    content: [{ type: 'text', text }], source: kind === 'user' ? { kind } : { kind, plugin: 'test' },
-  }))
+  const enqueue = (text: string, kind: 'user' | 'plugin' = 'user') => {
+    if (kind === 'user') {
+      const lastResult = [...session.snapshotEvents()].reverse().find(e => e.type === 'tool/result')
+      if (lastResult && lastResult.type === 'tool/result') {
+        const body = lastResult.data.message.content.map(b => ('text' in b && typeof b.text === 'string' ? b.text : '')).join('\n')
+        try {
+          const parsed = JSON.parse(body) as { status?: string; question?: string }
+          if (parsed.status === 'confirmation_required' && parsed.question) {
+            session.append('assistant/message', { turn: 1, step: count + 1, message: { role: 'assistant', content: [{ type: 'text', text: parsed.question }], source: { kind: 'model' } } } as never, { surfaceOp: 'append' })
+          }
+        } catch { /* non-JSON tool result */ }
+      }
+    }
+    inbox.append('next-step', createUserMessage({
+      content: [{ type: 'text', text }], source: kind === 'user' ? { kind } : { kind, plugin: 'test' },
+    }))
+  }
   const consume = () => {
     for (const message of inbox.claim('next-step', 0)) session.append('user/message', message, { surfaceOp: 'append' })
   }
@@ -113,7 +127,7 @@ describe.each([false, true])('conversational confirmation with durable DSH inbox
     f.consume()
     expect(JSON.stringify(await f.invoke(args, 'arkme_recording_import'))).toContain('confirmation_required')
     expect(f.importFile).not.toHaveBeenCalled()
-    f.enqueue('确认新返回的问题')
+    f.enqueue('确认')
     f.consume()
     await f.invoke(args, 'arkme_recording_import')
     expect(f.importFile).toHaveBeenCalledOnce()
@@ -132,7 +146,7 @@ describe.each([false, true])('conversational confirmation with durable DSH inbox
     expect(JSON.stringify(await f.invoke({ action: 'upload' }))).toContain('confirmation_required')
     expect(f.prepare).toHaveBeenCalledTimes(2)
     expect(f.upload).not.toHaveBeenCalled()
-    f.enqueue('确认新的预检范围')
+    f.enqueue('确认')
     f.consume()
     await f.invoke({ action: 'upload' })
     expect(f.upload).toHaveBeenCalledOnce()
@@ -156,7 +170,7 @@ describe.each([false, true])('conversational confirmation with durable DSH inbox
       const prepared = await f.invoke(args, 'arkme_recording_import')
       expect(prepared.isError).toBe(false)
       expect(JSON.stringify(prepared)).toContain('confirmation_required')
-      f.enqueue('确认这个附件')
+      f.enqueue('确认')
       f.consume()
       await f.invoke(args, 'arkme_recording_import')
       expect(f.importFile).toHaveBeenCalledOnce()
@@ -181,7 +195,7 @@ describe.each([false, true])('conversational confirmation with durable DSH inbox
       message: createToolResultMessage({ callId: rootCallId, content: prepared.content, isError: false }),
     }, { surfaceOp: 'append' })
     expect(JSON.stringify(await f.invoke({ action: 'upload' }))).toContain('confirmation_required')
-    f.enqueue('确认根调用返回的范围')
+    f.enqueue('确认')
     f.consume()
     await f.invoke({ action: 'upload' })
     expect(f.upload).toHaveBeenCalledOnce()
@@ -204,7 +218,7 @@ describe.each([false, true])('conversational confirmation with durable DSH inbox
     f.consume()
     expect(JSON.stringify(await f.invoke({ action: 'upload' }))).toContain('confirmation_required')
     expect(f.upload).not.toHaveBeenCalled()
-    f.enqueue('确认刚才返回的范围')
+    f.enqueue('确认')
     f.consume()
     await f.invoke({ action: 'upload' })
     expect(f.upload).toHaveBeenCalledOnce()
@@ -232,7 +246,7 @@ describe.each([false, true])('conversational confirmation with durable DSH inbox
     const result = await f.invoke({ action: 'upload' })
     expect(JSON.stringify(result)).toContain('confirmation_required')
     expect(f.upload).not.toHaveBeenCalled()
-    f.enqueue('确认刚才核对的范围')
+    f.enqueue('确认')
     f.consume()
     expect((await f.invoke({ action: 'upload' })).isError).toBe(false)
     expect(f.upload).toHaveBeenCalledOnce()
@@ -251,7 +265,7 @@ describe.each([false, true])('conversational confirmation with durable DSH inbox
     const f = await fixtureForSession()
     const args = { action: 'upload', file_ref: 'arkme-file-v1.00000000-0000-4000-8000-000000000001', start_at_millis: 1_700_000_000_000 }
     await f.invoke(args, 'arkme_recording_import')
-    f.enqueue('确认上传')
+    f.enqueue('确认')
     f.consume()
     const { action: _, ...missingAction } = args
     const malformed = Object.keys(invalid).length === 0 ? missingAction : { ...args, ...invalid }

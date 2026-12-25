@@ -262,6 +262,7 @@ export class LoginDevicesService {
 
     let response = await executeOnce(session.accessToken, session.userId)
     if (response.status === 401) {
+      await response.body?.cancel().catch(() => undefined)
       session = await this.runtime.refreshAccessToken(session, signal)
       if (request.expectedUserId !== undefined && request.expectedUserId > 0 && session.userId !== request.expectedUserId) {
         throw new ArkmePluginError('login-devices-account-changed', '账号已切换，请重新打开设备管理', false, 409)
@@ -274,6 +275,7 @@ export class LoginDevicesService {
       (activeAfter !== undefined && activeAfter.userId !== session.userId) ||
       (request.expectedUserId !== undefined && request.expectedUserId > 0 && activeAfter === undefined)
     ) {
+      await response.body?.cancel().catch(() => undefined)
       throw new ArkmePluginError('login-devices-account-changed', '账号已切换，请重新打开设备管理', false, 409)
     }
 

@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react'
 import type { ArkmeTimelineExtensionParent } from '../types.js'
 import { useArkmeMediaUrl } from './media-access.js'
+import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import { createArkmeSdk } from '../sdk/index.js'
 import { ArkmeQuotePreview } from './ArkmeQuotePreview.js'
 import { ArkmeRichText } from './ArkmeRichText.js'
@@ -56,14 +57,14 @@ export function ArkmeExtensionParentPreview({ parent, isMe, onSelect, inline = f
     {visuals.length > 0 && <span style={styles.extensionParentMedia} aria-label={tr("原消息附件")}>
       {visuals.map(block => block.kind === 'image'
         ? <span key={block.mediaRef} style={{ position: 'relative', display: 'flex', alignSelf: 'center', flex: 'none' }}>
-          <img
-            src={mediaUrl(block) ?? (block.localFileRef === undefined
+          {renderAdmittedMediaImage({
+            src: mediaUrl(block) ?? (block.localFileRef === undefined
               ? `/arkme-self/api/media?ref=${encodeURIComponent(block.mediaRef)}`
-              : createArkmeSdk().localFileUrl(block.localFileRef))}
-            alt={block.fileName}
-            draggable={false}
-            style={styles.extensionParentImage}
-          />
+              : createArkmeSdk().localFileUrl(block.localFileRef)),
+            alt: block.fileName,
+            draggable: false,
+            style: styles.extensionParentImage,
+          })}
           {block.dynamicPhoto !== undefined && <span aria-label={tr("实况照片")} style={{ position: 'absolute', display: 'flex', left: 2, bottom: 2, pointerEvents: 'none' }}>
             <ArkmeLivePhotoBadge variant="extension" />
           </span>}

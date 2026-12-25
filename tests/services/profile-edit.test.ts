@@ -69,4 +69,42 @@ describe('profile editing preserves mobile contract', () => {
     await expect(f.service.invitationRewards('test:43')).rejects.toMatchObject({ code: 'profile-account-changed' })
     expect(f.read).toHaveBeenCalledTimes(1)
   })
+  it('suppresses stale publicAvatarUrl (including intermediate B) during A->B->C guard window until URL matches latest asset (R2-003)', async () => {
+    const urlA = 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/avatar/oldasset01234567.png?x-oss-signature=old'
+    const urlB = 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/avatar/newasset01234567.png?x-oss-signature=b'
+    const urlC = 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/avatar/thirdasset012345.png?x-oss-signature=c'
+    const f = fixture()
+    let publicUrl = urlA
+    f.setRaw({ head_img: 'file_asset://oldasset01234567' })
+    f.post.mockImplementation(async (url: string, body: Record<string, unknown>) => {
+      if (url.endsWith('update-user-info')) {
+        f.setRaw(body)
+        return {}
+      }
+      return { items: [{ user_id: 42, nick_name: '原昵称', head_img: publicUrl }] }
+    })
+    const initial = await f.service.refreshProfileForSession({ userId: 42, accessToken: 'test', refreshToken: 'test' })
+    expect(initial.profile?.avatarUrl).toBe(urlA)
+
+    // Update A -> B while public still lags on A -> suppress A.
+    const afterB = await f.service.updateProfile({
+      field: 'avatar', value: 'file_asset://newasset01234567', expectedAccountScope: 'test:42',
+    })
+    expect(afterB.profile?.avatarUrl).toBeUndefined()
+    expect(afterB.profile?.avatarAssetRef).toBe('file_asset://newasset01234567')
+
+    // Update nickname in between + update B -> C while public lags and returns intermediate B -> MUST suppress B too!
+    await f.service.updateProfile({ field: 'nickname', value: '新昵称', expectedAccountScope: 'test:42' })
+    publicUrl = urlB
+    const afterC = await f.service.updateProfile({
+      field: 'avatar', value: 'file_asset://thirdasset012345', expectedAccountScope: 'test:42',
+    })
+    expect(afterC.profile?.avatarUrl).toBeUndefined()
+    expect(afterC.profile?.avatarAssetRef).toBe('file_asset://thirdasset012345')
+
+    // Once public endpoint reflects latest C asset URL -> MUST accept C immediately and clear guard.
+    publicUrl = urlC
+    const refreshed = await f.service.refreshProfileForSession({ userId: 42, accessToken: 'test', refreshToken: 'test' })
+    expect(refreshed.profile?.avatarUrl).toBe(urlC)
+  })
 })

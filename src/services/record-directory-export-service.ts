@@ -3,7 +3,7 @@ import { lstat, realpath, readFile } from 'node:fs/promises';
 import { basename, win32 } from 'node:path';
 import { EncryptedReferenceCodec } from '../encrypted-reference.js';
 import type { ArkmeExportSelection, ArkmeRangeExportPreview, ArkmeRecordExport, ArkmeRecordExportOptions, ArkmeRecordExportProgress } from '../data-management.js';
-import { ArkmePluginError, type ServiceRuntime } from './service.js';
+import { ArkmePluginError, fetchWithRuntimePool, type ServiceRuntime } from './service.js';
 import { RecordExportRangeService, exportSelection, wireExportSelection } from './record-export-range-service.js';
 import { OriginalFileStore } from './original-file-store.js';
 import { BackupDirectoryStore, atomicWrite, backupFailure, object, hashFile } from './backup-directory-store.js';
@@ -352,7 +352,7 @@ export class RecordDirectoryExportService {
                                 const original = await this.files.obtain((await this.ranges.session(scope)).userId, new URL(String(signature.url)), Number(signature.size), async () => {
                                     const headers = object(signature.headers ?? {});
                                     if (Object.keys(headers).some(k => !/^x-oss-/i.test(k) || typeof headers[k] !== 'string')) throw backupFailure('原文件请求无效');
-                                    return this.runtime.fetchImpl(String(signature.url), { method: 'GET', redirect: 'error', headers: headers as Record<string, string>, signal: fileSignal });
+                                    return fetchWithRuntimePool(this.runtime, 'background', String(signature.url), { method: 'GET', redirect: 'error', retryOnStaleSocket: true, backgroundPriority: 'bulk', headers: headers as Record<string, string>, signal: fileSignal });
                                 }, fileSignal);
                                 fileSignal.throwIfAborted();
                                 await store.putFile(relative, original);

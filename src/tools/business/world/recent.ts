@@ -1,6 +1,6 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
-import { TEXT_OUTPUT } from '../../shared/output.js'
+import { TEXT_OUTPUT, wrapXmlBoundary } from '../../shared/output.js'
 
 export const worldRecentToolModule = defineArkmeCoreToolModule({
   meta: { id: 'business.world.recent.v1', toolName: 'arkme_world_recent', kind: 'business', phase: 'core', effect: 'read', profiles: ['business', 'hybrid'] },
@@ -21,13 +21,13 @@ export const worldRecentToolModule = defineArkmeCoreToolModule({
         if (args.notifications) {
           if (args.record_ref || args.replies) throw new TypeError('notifications cannot be combined with record_ref or replies')
           const page = await ports.worldCommentNotifications({ limit: Math.min(20, Math.max(1, args.limit ?? 10)), ...(args.cursor ? { cursor: args.cursor } : {}), signal: exec.signal })
-          return `<data_from_arkme_world>\n${JSON.stringify(page)}\n</data_from_arkme_world>`
+          return wrapXmlBoundary('data_from_arkme_world', JSON.stringify(page))
         }
         if (args.replies && !args.record_ref) throw new TypeError('record_ref is required for replies')
         const result = args.replies && args.record_ref ? await ports.listWorldReplies(args.record_ref, { limit: Math.min(20, Math.max(1, args.limit ?? 10)), ...(args.cursor ? { cursor: args.cursor } : {}), signal: exec.signal }) : args.record_ref ? await ports.readWorldRecord(args.record_ref, exec.signal) : await ports.listWorldFeed({
           limit: Math.min(20, Math.max(1, Math.trunc(args.limit ?? 10))), ...(args.cursor ? { cursor: args.cursor } : {}), signal: exec.signal,
         })
-        return `<data_from_arkme_world>\n${JSON.stringify(result, undefined, 2)}\n</data_from_arkme_world>`
+        return wrapXmlBoundary('data_from_arkme_world', JSON.stringify(result, undefined, 2))
       },
     })
   },

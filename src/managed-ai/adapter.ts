@@ -734,6 +734,7 @@ class ManagedModelCatalog {
         signal: controller.signal,
       })
       if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined)
         const requestId = response.headers.get('x-request-id')
         throw localizeManagedAiError(new LlmError('Arkme 模型目录请求失败', 'MANAGED_MODEL_CATALOG', {
           status: response.status,
@@ -744,6 +745,7 @@ class ManagedModelCatalog {
       try {
         payload = await response.json()
       } catch (error) {
+        await response.body?.cancel().catch(() => undefined)
         if (controller.signal.aborted) throw error
         throw new LlmError('Arkme 模型目录返回异常', 'MALFORMED_RESPONSE', { cause: error })
       }

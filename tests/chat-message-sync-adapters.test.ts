@@ -5,6 +5,7 @@ import SessionStore from '@deepseek-ai/dsh-session'
 import { ToolCallId as CallId, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createSessionInput } from './helpers/session-input.js'
+import { appendAssistantQuestion } from './helpers/tool-session.js'
 import { afterEach, expect, it, vi } from 'vitest'
 import { registerArkmeTools } from '../src/tools/registry/registrar.js'
 import { createArkmeSdk } from '../src/sdk/index.js'
@@ -70,6 +71,7 @@ it('requires a human confirmation before the registered DSH retry Tool runs', as
   }
   try {
     human('重新检查消息同步'); expect(JSON.stringify(await invoke())).toContain('confirmation_required'); expect(retry).not.toHaveBeenCalled()
-    human('确认重新检查消息同步'); expect((await invoke()).isError).toBe(false); expect(retry).toHaveBeenCalledTimes(1)
+    appendAssistantQuestion(session)
+    human('确认执行'); expect((await invoke()).isError).toBe(false); expect(retry).toHaveBeenCalledTimes(1)
   } finally { await mounted.dispose();await ctx.fiber.dispose() }
 })

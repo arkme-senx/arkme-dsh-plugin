@@ -16,7 +16,7 @@ const req=createRequire(join(runtime,'package.json')),dshReq=createRequire(req.r
 const load=async name=>import(pathToFileURL(dshReq.resolve(name)).href)
 const {runProfile}=await load('@deepseek-ai/dsh/profile-boot')
 const {createLaunchEnvironmentSnapshot}=await load('@deepseek-ai/dsh-launch-environment')
-const {createToolResultMessage,createUserMessage}=await load('@deepseek-ai/dsh-llm')
+const {createAssistantMessage,createToolResultMessage,createUserMessage}=await load('@deepseek-ai/dsh-llm')
 const {chromium}=createRequire(process.env.ARKME_PLAYWRIGHT_ANCHOR)('playwright')
 for(const key of ['ARKME_DESKTOP_BRIDGE_URL','ARKME_DESKTOP_BRIDGE_TOKEN','ARKME_DESKTOP_BRIDGE_SESSION_ID'])delete process.env[key]
 const profile=join(home,'profiles/web'),manifest=JSON.parse(await readFile(join(profile,'package.json'),'utf8'))
@@ -134,8 +134,10 @@ try {
   await ctx.sessions.flush(agent.session)
   ;({agent}=await ctx.agents.create({sessionId:`workspace-leave-${randomUUID()}`,meta:{cwd:home}}));await agent.whenIdle()
   const leave={...command,action:'leave',expectedRevision:revision,requestUid:randomUUID()}
-  assert.match(JSON.stringify(await invoke('arkme_team_groups_change',{command:leave})),/confirmation_required/)
-  agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认让刚才选定的售后验收团队退出这个群'}],source:{kind:'user'}}),{surfaceOp:'append'})
+  const preparedLeave=await invoke('arkme_team_groups_change',{command:leave}),parsedLeave=JSON.parse(preparedLeave.content.filter(item=>item.type==='text').map(item=>item.text).join('\n'))
+  assert.equal(parsedLeave.status,'confirmation_required')
+  agent.session.append('assistant/message',{turn:1,step,message:createAssistantMessage({source:{kind:'model',provider:'fixture',model:'fixture'},content:[{type:'text',text:parsedLeave.question}]})},{surfaceOp:'append'})
+  agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认退出'}],source:{kind:'user'}}),{surfaceOp:'append'})
   assert.equal((await invoke('arkme_team_groups_change',{command:leave})).isError,false)
   assert.equal(joined,false)
   revoked=true

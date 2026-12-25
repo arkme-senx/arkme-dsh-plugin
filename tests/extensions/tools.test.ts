@@ -1,4 +1,4 @@
-import { recordDefinitionResults, sessionEvents } from '../helpers/tool-session.js'
+import { appendAssistantQuestion, recordDefinitionResults, sessionEvents } from '../helpers/tool-session.js'
 import { describe, expect, it, vi } from 'vitest'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -18,7 +18,8 @@ function confirmationAgent(id: string, intent: string) {
   }
 }
 
-function addNaturalConfirmation(agent: ReturnType<typeof confirmationAgent>, text = '可以，就这样做吧') {
+function addNaturalConfirmation(agent: ReturnType<typeof confirmationAgent>, text = '可以') {
+  appendAssistantQuestion(agent.session.events)
   agent.session.events.push({
     seq: agent.session.events.length + 1,
     type: 'user/message',
@@ -203,7 +204,7 @@ describe('Arkme extension tools', () => {
       toolExec(enabledAgent, 'call-enabled-prepare'),
     )).resolves.toContain('"status": "confirmation_required"')
     expect(setEnabled).not.toHaveBeenCalled()
-    addNaturalConfirmation(enabledAgent, '行，先关掉吧')
+    addNaturalConfirmation(enabledAgent, '确认关闭')
     const enabledResult = await enabledTool?.execute?.(
       { extension_id: 'ext-1', enabled: false },
       toolExec(enabledAgent, 'call-enabled-confirm'),
@@ -221,7 +222,7 @@ describe('Arkme extension tools', () => {
       toolExec(editAgent, 'call-edit-prepare'),
     )).resolves.toContain('"status": "confirmation_required"')
     expect(updateMetadata).not.toHaveBeenCalled()
-    addNaturalConfirmation(editAgent, '没问题，保存')
+    addNaturalConfirmation(editAgent, '确认更新')
     await expect(editTool?.execute?.(
       { extension_id: 'ext-1', name: '新名称', description: '', visibility: 'private' },
       toolExec(editAgent, 'call-edit-confirm'),
@@ -236,7 +237,7 @@ describe('Arkme extension tools', () => {
       { extension_id: 'ext-1' }, toolExec(shareAgent, 'call-share-prepare'),
     )).resolves.toContain('"status": "confirmation_required"')
     expect(rotateShareLink).not.toHaveBeenCalled()
-    addNaturalConfirmation(shareAgent, '确认轮换')
+    addNaturalConfirmation(shareAgent, '确认')
     await expect(shareTool?.execute?.(
       { extension_id: 'ext-1' }, toolExec(shareAgent, 'call-share-confirm'),
     )).resolves.toContain('extshare_0123456789abcdef0123456789abcdef')
@@ -273,7 +274,7 @@ describe('Arkme extension tools', () => {
     expect(iconPrepare).toContain('"status": "confirmation_required"')
     expect(setIcon).not.toHaveBeenCalled()
     expect(iconPrepare).not.toContain('expectedReply')
-    addNaturalConfirmation(iconAgent, '可以，用这张')
+    addNaturalConfirmation(iconAgent, '确认设置')
     await expect(iconTool?.execute?.(
       { action: 'confirm' }, { agent: iconAgent, callId: 'call-2' },
     )).resolves.toContain('"status": "applied"')
@@ -292,7 +293,7 @@ describe('Arkme extension tools', () => {
     ) as string
     expect(previewPrepare).toContain('"status": "confirmation_required"')
     expect(previewPrepare).not.toContain('expectedReply')
-    addNaturalConfirmation(previewAgent, '加进去吧')
+    addNaturalConfirmation(previewAgent, '确认添加')
     const addPreviewOutput = await addPreviewTool?.execute?.(
       { action: 'confirm' },
       { agent: previewAgent, callId: 'call-preview-confirm' },
@@ -312,7 +313,7 @@ describe('Arkme extension tools', () => {
       toolExec(deletePreviewAgent, 'call-preview-delete-prepare'),
     )).resolves.toContain('"status": "confirmation_required"')
     expect(deletePreview).not.toHaveBeenCalled()
-    addNaturalConfirmation(deletePreviewAgent, '删掉吧')
+    addNaturalConfirmation(deletePreviewAgent, '确认删除')
     await expect(deletePreviewTool?.execute?.(
       { extension_id: 'ext-1', preview_ref: previewRef, expected_revision: 1 },
       toolExec(deletePreviewAgent, 'call-preview-delete-confirm'),
@@ -327,7 +328,7 @@ describe('Arkme extension tools', () => {
       toolExec(reorderAgent, 'call-preview-reorder-prepare'),
     )).resolves.toContain('"status": "confirmation_required"')
     expect(reorderPreviews).not.toHaveBeenCalled()
-    addNaturalConfirmation(reorderAgent, '这个顺序可以')
+    addNaturalConfirmation(reorderAgent, '确认执行')
     await expect(reorderPreviewTool?.execute?.(
       { extension_id: 'ext-1', ordered_preview_refs: [previewRef], expected_revision: 2 },
       toolExec(reorderAgent, 'call-preview-reorder-confirm'),
@@ -340,7 +341,7 @@ describe('Arkme extension tools', () => {
       { extension_id: 'ext-1' }, toolExec(deleteAgent, 'call-delete-prepare'),
     )).resolves.toContain('"status": "confirmation_required"')
     expect(deleteExtension).not.toHaveBeenCalled()
-    addNaturalConfirmation(deleteAgent, '是的，删除它')
+    addNaturalConfirmation(deleteAgent, '确认删除')
     await expect(deleteTool?.execute?.(
       { extension_id: 'ext-1' }, toolExec(deleteAgent, 'call-delete-confirm'),
     )).resolves.toContain('"status": "deleted"')
@@ -354,7 +355,7 @@ describe('Arkme extension tools', () => {
       { extension_id: 'ext-native', version: '1.0.0' }, toolExec(applyAgent, 'call-apply-prepare'),
     )).resolves.toContain('"status": "confirmation_required"')
     expect(applyExtension).not.toHaveBeenCalled()
-    addNaturalConfirmation(applyAgent, '我了解风险，继续安装')
+    addNaturalConfirmation(applyAgent, '确认')
     await expect(applyTool?.execute?.(
       { extension_id: 'ext-native', version: '1.0.0' }, toolExec(applyAgent, 'call-apply-confirm'),
     )).resolves.toContain('"active": true')
@@ -442,8 +443,9 @@ describe('Arkme extension tools', () => {
     expect(attachmentPrepare).toContain('"status": "confirmation_required"')
     expect(attachmentPrepare).not.toContain('expectedReply')
     expect(addPreview).not.toHaveBeenCalled()
+    appendAssistantQuestion(previewAgent.session.events, attachmentPrepare)
     previewAgent.session.events.push({
-      seq: 4, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这些图可以，添加吧' }] },
+      seq: 4, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认添加' }] },
     } as never)
     const output = await tool?.execute?.({ action: 'confirm' }, {
       agent: previewAgent,
@@ -521,8 +523,9 @@ describe('Arkme extension tools', () => {
       expect(workspacePrepare).toContain('"status": "confirmation_required"')
       expect(workspacePrepare).not.toContain('expectedReply')
       expect(addPreview).not.toHaveBeenCalled()
+      appendAssistantQuestion(previewAgent.session.events, workspacePrepare)
       previewAgent.session.events.push({
-        seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '按这个顺序加进去' }] },
+        seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认添加' }] },
       } as never)
       const output = await tool?.execute?.({ action: 'confirm' }, {
         agent: previewAgent,
@@ -616,8 +619,9 @@ describe('Arkme extension tools', () => {
       expect(workspaceIconPrepare).toContain('"status": "confirmation_required"')
       expect(workspaceIconPrepare).not.toContain('expectedReply')
       expect(setIcon).not.toHaveBeenCalled()
+      appendAssistantQuestion(iconAgent.session.events, workspaceIconPrepare)
       iconAgent.session.events.push({
-        seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '就用这个图标' }] },
+        seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认设置' }] },
       } as never)
       await expect(iconTool?.execute?.(
         { action: 'confirm' }, { agent: iconAgent, callId: 'call-workspace-icon-confirm' },

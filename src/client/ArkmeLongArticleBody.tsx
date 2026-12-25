@@ -2,6 +2,7 @@ import { tr, useArkmeLocale } from './locale.js'
 import { useCallback, useMemo, useState, type CSSProperties } from 'react'
 import type { ArkmeContentBlock } from '../types.js'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
+import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import { ArkmeMediaPreview } from './ArkmeRichContent.js'
 
 export function articleImageUrl(block: ArkmeContentBlock): string {
@@ -14,7 +15,7 @@ function ArticleImage({ block, alt, onOpen }: { block: ArkmeContentBlock; alt: s
   return <span style={{ display: 'inline-block', maxWidth: '100%', verticalAlign: 'bottom' }}>
     {failed ? <button type="button" onClick={() => { setAttempt(value => value + 1); setFailed(false) }}>{alt || tr("图片")}{tr("加载失败，点击重试")}</button>
       : <button type="button" aria-label={tr("预览图片 {v0}", { v0: alt })} onClick={onOpen} style={{ display: 'block', border: 0, padding: 0, background: 'transparent', cursor: 'pointer', maxWidth: '100%' }}>
-        <img loading="lazy" src={`${articleImageUrl(block)}&retry=${attempt}`} alt={alt} onError={() => { setFailed(true) }} style={{ display: 'block', maxWidth: '100%', height: 'auto' }} />
+        {renderAdmittedMediaImage({ loading: 'lazy', src: `${articleImageUrl(block)}&retry=${attempt}`, alt, onError: () => { setFailed(true) }, style: { display: 'block', maxWidth: '100%', height: 'auto' } })}
       </button>}
   </span>
 }

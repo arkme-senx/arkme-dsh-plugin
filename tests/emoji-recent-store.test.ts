@@ -87,3 +87,18 @@ it('does not let a stalled preference queue block the native draft exit barrier'
  finish(['joy_face']);await write;expect(vi.getTimerCount()).toBe(0)
  vi.useRealTimers()
 })
+
+it('keeps snapshot purely read-only and never throws when 8 accounts are active', () => {
+ const stops = Array.from({ length: 8 }, (_, index) => arkmeRecentEmojiStore.subscribe(`prod:${index + 1}`, () => {}))
+ try {
+  expect(() => arkmeRecentEmojiStore.snapshot('prod:999')).not.toThrow()
+  expect(arkmeRecentEmojiStore.snapshot('prod:999')).toEqual({ ids: [], phase: 'idle' })
+  // Stable snapshot reference avoids useSyncExternalStore render loops (#185).
+  expect(arkmeRecentEmojiStore.snapshot('prod:999')).toBe(arkmeRecentEmojiStore.snapshot('prod:999'))
+  const stop9 = arkmeRecentEmojiStore.subscribe('prod:999', () => {})
+  expect(() => stop9()).not.toThrow()
+  expect(() => arkmeRecentEmojiStore.recordRecentEmoji('prod:999', 'joy_face')).toThrow('繁忙')
+ } finally {
+  for (const stop of stops) stop()
+ }
+})

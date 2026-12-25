@@ -1900,6 +1900,7 @@ export class ArkoService {
         signal: controller.signal,
       })
       if (response.status === 401 || response.status === 403) {
+        await response.body?.cancel().catch(() => undefined)
         throw new ArkmePluginError(
           `auth-http-${response.status}`,
           'Arkme 登录凭据已失效',
@@ -1908,16 +1909,22 @@ export class ArkoService {
         )
       }
       if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined)
         throw new ArkmePluginError('arkme-http-error', `Arko 流返回 HTTP ${response.status}`, true, 502)
       }
       if (response.body === null) {
         throw new ArkmePluginError('arko-stream-empty', 'Arko 流响应为空', true, 502)
       }
       const reader = response.body.getReader()
-      while (true) {
-        const next = await reader.read()
-        if (next.done) break
-        pushText(decoder.decode(next.value, { stream: true }))
+      try {
+        while (true) {
+          const next = await reader.read()
+          if (next.done) break
+          pushText(decoder.decode(next.value, { stream: true }))
+        }
+      } finally {
+        await reader.cancel().catch(() => undefined)
+        reader.releaseLock()
       }
       pushText(decoder.decode())
       flushEvent()

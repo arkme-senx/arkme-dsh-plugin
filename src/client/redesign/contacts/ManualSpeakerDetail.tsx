@@ -22,11 +22,11 @@ const dateLabel = (at: number) => formatArkmeDateTime(at, arkmeIntlLocale(), {
 export function ManualSpeakerDetail({ accountKey, speaker, load = loadMembers, onOpenRecording = openRecording }: {
   accountKey: string; speaker: Speaker; load?: ManualSpeakerMembersLoader; onOpenRecording?(at: number): void
 }) {
-  return <SpeakerDetail key={`${accountKey}:${speaker.speakerKey}`} speaker={speaker} load={load} onOpenRecording={onOpenRecording}/>
+  return <SpeakerDetail key={`${accountKey}:${speaker.speakerKey}`} accountKey={accountKey} speaker={speaker} load={load} onOpenRecording={onOpenRecording}/>
 }
 
-function SpeakerDetail({ speaker, load, onOpenRecording }: {
-  speaker: Speaker; load: ManualSpeakerMembersLoader; onOpenRecording(at: number): void
+function SpeakerDetail({ accountKey, speaker, load, onOpenRecording }: {
+  accountKey: string; speaker: Speaker; load: ManualSpeakerMembersLoader; onOpenRecording(at: number): void
 }) {
   useArkmeLocale()
   const [value, setValue] = useState<ArkmeRecordingSpeakerMembers>()
@@ -52,7 +52,7 @@ function SpeakerDetail({ speaker, load, onOpenRecording }: {
           <span className="arkme-manual-speaker-muted">{tr('手动说话人')}</span>
         </div>
       </header>
-      <ArkmeSpeakerDingTalkBoundSection speakerRef={speaker.speakerRef} speakerName={speaker.displayName} />
+      <ArkmeSpeakerDingTalkBoundSection accountKey={accountKey} speakerRef={speaker.speakerRef} speakerName={speaker.displayName} />
       <section className="arkme-contact-profile-section">
         <h2 className="arkme-contact-profile-section-title">{tr('录音出现记录')}</h2>
         {loading && <p role="status" className="arkme-manual-speaker-muted">{tr(value ? '正在更新…' : '正在读取录音出现记录…')}</p>}

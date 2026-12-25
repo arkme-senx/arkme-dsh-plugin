@@ -1,4 +1,4 @@
-import { recordToolResults, sessionEvents } from './helpers/tool-session.js'
+import { appendAssistantQuestion, recordToolResults, sessionEvents } from './helpers/tool-session.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -95,7 +95,8 @@ it('shares self-only nickname writes, cache and validation through Host, SDK and
     const pending = await ctx.tools.execute({ callId: CallId('ask'), name: 'arkme_group_self_nickname_set', agent, signal, arguments: args })
     expect(pending.isError).toBe(false)
     expect(writes).toHaveLength(before)
-    events.push({ seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '确认修改' }], source: { kind: 'user' } } })
+    appendAssistantQuestion(events)
+    events.push({ seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '确认' }], source: { kind: 'user' } } })
     const result = await ctx.tools.execute({ callId: CallId('save'), name: 'arkme_group_self_nickname_set', agent, signal, arguments: args })
     expect(result.isError).toBe(false)
     expect(writes).toHaveLength(before + 1)

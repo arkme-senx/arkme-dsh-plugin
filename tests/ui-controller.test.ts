@@ -774,3 +774,60 @@ it.each(['same', 'different', 'explicit-normal'])('keeps only a confirmed same-t
   expect(controller.getSnapshot().conversationTarget).toMatchObject({ itemUid: 'second-record', sendAtMillis: 2 })
   expect(controller.getSnapshot().conversationTarget!.revision).toBeGreaterThan(previousTarget.revision)
 })
+
+it('publishes view updates for composerFocusRevision, teamHub, exploreTarget, recordingFavorite, recordingReturnDateStamp, arkoOriginAnchor, and recordingTarget subfields', () => {
+  const controller = new ArkmeUiController()
+  const listener = vi.fn()
+  controller.subscribe(listener)
+
+  const source = { kind: 'private_chat' as const, sourceRef: 'chat-focus', displayName: 'A', activeAtMillis: 1, unreadCount: 0 }
+  controller.selectSource(source)
+  listener.mockClear()
+  controller.selectSource(source, true)
+  expect(listener).toHaveBeenCalledOnce()
+  expect(controller.getViewSnapshot().composerFocusRevision).toBe(1)
+
+  listener.mockClear()
+  controller.showTeamHub({ tab: 'space', teamJotmoId: 'team-a' })
+  listener.mockClear()
+  controller.showTeamHub({ tab: 'showcase', teamJotmoId: 'team-a' })
+  expect(listener).toHaveBeenCalledOnce()
+  expect(controller.getViewSnapshot().teamHub).toEqual({ tab: 'showcase', teamJotmoId: 'team-a' })
+
+  listener.mockClear()
+  controller.showExplore('anniversaries')
+  listener.mockClear()
+  controller.showExploreEntity({ module: 'anniversaries', entityRef: 'e1' } as never)
+  expect(listener).toHaveBeenCalledOnce()
+  const firstExploreRev = controller.getViewSnapshot().exploreTarget?.revision
+  listener.mockClear()
+  controller.showExploreEntity({ module: 'anniversaries', entityRef: 'e2' } as never)
+  expect(listener).toHaveBeenCalledOnce()
+  expect(controller.getViewSnapshot().exploreTarget?.revision).toBeGreaterThan(firstExploreRev!)
+
+  listener.mockClear()
+  controller.showRecordingFavorites('fav-1', false)
+  listener.mockClear()
+  controller.showRecordingFavorites('fav-2', true)
+  expect(listener).toHaveBeenCalledOnce()
+  expect(controller.getViewSnapshot().recordingFavorite).toEqual({ favoriteRef: 'fav-2', fromNotifications: true })
+
+  listener.mockClear()
+  controller.showRecordingTimelineTarget(100, 'v1')
+  listener.mockClear()
+  controller.showRecordingTimelineTarget(100, 'v2')
+  expect(listener).toHaveBeenCalledOnce()
+
+  listener.mockClear()
+  controller.showArkoOrigin({ surface: 'source', sourceRef: 's1' } as never)
+  const firstAnchorRev = controller.getViewSnapshot().arkoOriginAnchor?.revision
+  expect(firstAnchorRev).toBeGreaterThan(0)
+  listener.mockClear()
+  controller.showArkoOrigin({ surface: 'source', sourceRef: 's2' } as never)
+  expect(listener).toHaveBeenCalledOnce()
+  expect(controller.getViewSnapshot().arkoOriginAnchor?.revision).toBeGreaterThan(firstAnchorRev!)
+  listener.mockClear()
+  controller.consumeArkoOriginAnchor(controller.getViewSnapshot().arkoOriginAnchor!.revision)
+  expect(listener).toHaveBeenCalledOnce()
+  expect(controller.getViewSnapshot().arkoOriginAnchor).toBeUndefined()
+})

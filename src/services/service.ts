@@ -2,6 +2,7 @@ import { directoryTraceSignals, groupInteractionTrace } from '../group-interacti
 import { bindConversationRead, conversationReadTracing, countConversationHttpAttempt, measureConversationReadPhase, noteConversationRead, recordConversationReadPhase } from '../conversation-read-diagnostics.js'
 import {
   extractTransportErrorCode,
+  fetchOnArkmePool,
   isArkmePooledFetch,
   type ArkmeHttpPool,
   type ArkmePooledRequestInit,
@@ -370,6 +371,18 @@ export function objectValue(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {}
+}
+
+export async function fetchWithRuntimePool(
+  runtime: Pick<ServiceRuntime, 'fetchImpl'> & Partial<Pick<ServiceRuntime, 'fetchOnPool'>>,
+  pool: ArkmeHttpPool,
+  url: string | URL,
+  init: ArkmePooledRequestInit = {},
+): Promise<Response> {
+  if (typeof runtime.fetchOnPool === 'function') {
+    return await runtime.fetchOnPool(pool, url, init)
+  }
+  return await fetchOnArkmePool(runtime.fetchImpl, pool, url, init)
 }
 
 export function joinUrl(baseUrl: string, path: string): string {
@@ -943,16 +956,20 @@ export class ServiceRuntime {
     })
   }
 
+  async fetchOnPool(
+    pool: ArkmeHttpPool,
+    url: string | URL,
+    init: ArkmePooledRequestInit = {},
+  ): Promise<Response> {
+    return await fetchOnArkmePool(this.fetchImpl, pool, url, init)
+  }
+
   private async dispatchFetch(
     pool: ArkmeHttpPool,
     url: string,
     init: ArkmePooledRequestInit,
   ): Promise<Response> {
-    if (isArkmePooledFetch(this.fetchImpl)) {
-      return await this.fetchImpl.fetchPool(pool, url, init)
-    }
-    const { retryOnStaleSocket: _retry, ...standardInit } = init
-    return await this.fetchImpl(url, standardInit)
+    return await this.fetchOnPool(pool, url, init)
   }
 
   async postDirect<T>(
@@ -989,6 +1006,7 @@ export class ServiceRuntime {
     const requestBudget = imageIntake ? 150_000 : publishing ? 100_000 : 0
     const effectiveTimeoutMs = Math.max(requestBudget, requestTimeoutMs)
     const timeout = setTimeout(() => controller.abort(), effectiveTimeoutMs)
+    timeout.unref?.()
     try {
       const multipart = body instanceof FormData
       const response = responseOverride ?? await this.dispatchFetch(transportPool, joinUrl(baseUrl, path), {
@@ -1154,6 +1172,7 @@ export class ServiceRuntime {
     if (signal.aborted) abort()
     else signal.addEventListener('abort', abort, { once: true })
     const timeout = setTimeout(() => controller.abort(), this.config.requestTimeoutMs)
+    timeout.unref?.()
     try {
       const response = await this.dispatchFetch(transportPool, joinUrl(baseUrl, path), {
         method: 'GET',
@@ -1468,7 +1487,7 @@ export class ServiceRuntime {
       return await this.post<T>(origin, path, body, session.accessToken, [200], signal, false, options())
     } catch (error) {
       if (!(error instanceof ArkmePluginError) || !['auth-http-401', 'auth-http-403'].includes(error.code)) throw error
-      session = await this.refreshAccessToken(session)
+      session = await this.refreshAccessToken(session, signal)
       return await this.post<T>(origin, path, body, session.accessToken, [200], signal, false, options())
     }
   }
@@ -1518,7 +1537,24 @@ export class ServiceRuntime {
 
     const body = stringifyOwnerJson({ items: entries.map(entry => entry.body) })
     if (Buffer.byteLength(body) > 1024 * 1024) return await scalar()
-    const signal = AbortSignal.any(entries.flatMap(entry => entry.signal ? [entry.signal] : []))
+    const batchAbort = new AbortController()
+    const entrySignals = entries.map(entry => entry.signal)
+    const abortCleanups: Array<() => void> = []
+    if (entrySignals.every((item): item is AbortSignal => item !== undefined)) {
+      const checkAllAborted = () => {
+        if (entrySignals.every(item => item.aborted) && !batchAbort.signal.aborted) {
+          batchAbort.abort(entrySignals[0]?.reason)
+        }
+      }
+      checkAllAborted()
+      if (!batchAbort.signal.aborted) {
+        for (const item of entrySignals) {
+          item.addEventListener('abort', checkAllAborted, { once: true })
+          abortCleanups.push(() => item.removeEventListener('abort', checkAllAborted))
+        }
+      }
+    }
+    const signal = batchAbort.signal
     let sent = false, next = 0, halted = false
     try {
       await this.requestCoordinator.run({ scope: this.authenticatedRequestOptions(first.session, 'chat', 'write', {}).scope ?? 'public',
@@ -1612,6 +1648,8 @@ export class ServiceRuntime {
       const known = error instanceof ArkmePluginError ? error
         : new ArkmePluginError('arkme-network-error', '发送确认中断，请先核对消息', true, 502, { cause: error })
       for (; next < entries.length; next++) entries[next]!.reject(sent ? withUnknownWriteOutcome(known) : known)
+    } finally {
+      for (const cleanup of abortCleanups) cleanup()
     }
   }
 
@@ -1762,9 +1800,10 @@ export class ServiceRuntime {
 
     let session = await this.requireSession()
     const issueRequest = async (accessToken: string): Promise<Response> => {
-      return await this.fetchImpl(targetUrl.toString(), {
+      return await this.fetchOnPool('background', targetUrl.toString(), {
         method: 'POST',
         redirect: 'error',
+        backgroundPriority: 'bulk',
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
@@ -1941,6 +1980,7 @@ export class ServiceRuntime {
     const session = await this.requireSession()
     const opening = new AbortController()
     const timer = setTimeout(() => opening.abort(new DOMException('Media opening timed out', 'TimeoutError')), 35_000)
+    timer.unref?.()
     const signal = AbortSignal.any([opening.signal, ...(options.signal ? [options.signal] : [])])
     try {
       // Admission, token recovery and first headers are bounded independently
@@ -1982,11 +2022,14 @@ export class ServiceRuntime {
     }
     const send = async (): Promise<Response> => {
       await assertAccount()
-      return await this.fetchImpl(url, {
-        method: options.body === undefined ? options.method ?? 'GET' : 'POST',
-        headers: { Authorization: `Bearer ${session.accessToken}`, ...(options.validator ? { 'If-None-Match': options.validator } : {}), ...(options.range === undefined ? {} : { Range: options.range }), ...(options.body === undefined ? {} : { 'content-type': 'application/json' }) },
-        ...(options.body === undefined ? {} : { body: options.sourceAttachment ? stringifyOwnerJson(options.body) : JSON.stringify(options.body) }),
+      const isReadOnlyMethod = options.body === undefined
+      return await this.fetchOnPool('background', url, {
+        method: isReadOnlyMethod ? options.method ?? 'GET' : 'POST',
+        headers: { Authorization: `Bearer ${session.accessToken}`, ...(options.validator ? { 'If-None-Match': options.validator } : {}), ...(options.range === undefined ? {} : { Range: options.range }), ...(isReadOnlyMethod ? {} : { 'content-type': 'application/json' }) },
+        ...(isReadOnlyMethod ? {} : { body: options.sourceAttachment ? stringifyOwnerJson(options.body) : JSON.stringify(options.body) }),
         redirect: 'error', signal,
+        backgroundPriority: options.thumbnail === true ? 'short' : 'bulk',
+        ...(isReadOnlyMethod ? { retryOnStaleSocket: true } : {}),
       })
     }
     let response: Response | undefined
@@ -2266,8 +2309,13 @@ export class ServiceRuntime {
           controller.abort(new ArkmePluginError('arko-account-changed', '账号已切换，导出已取消', false, 409))
         })
         const total = setTimeout(() => controller.abort(new Error('导出超过时间限制')), 5 * 60_000)
+        total.unref?.()
         let idle: ReturnType<typeof setTimeout> | undefined
-        const resetIdle = () => { clearTimeout(idle); idle = setTimeout(() => controller.abort(new Error('导出读取超时')), 20_000) }
+        const resetIdle = () => {
+          clearTimeout(idle)
+          idle = setTimeout(() => controller.abort(new Error('导出读取超时')), 20_000)
+          idle.unref?.()
+        }
         let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
         try {
           let session = initialSession
@@ -2275,9 +2323,9 @@ export class ServiceRuntime {
           let response: Response | undefined
           for (let attempt = 0; attempt < 2; attempt++) {
             resetIdle()
-            response = await this.fetchImpl(joinUrl(this.config.intelligentBaseUrl, '/api/v1/arko/messages/export'), {
+            response = await this.fetchOnPool('background', joinUrl(this.config.intelligentBaseUrl, '/api/v1/arko/messages/export'), {
               method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept-Language': 'zh-CN', Usersource: '3', Authorization: `Bearer ${session.accessToken}` },
-              body: '{}', signal: controller.signal,
+              body: '{}', signal: controller.signal, backgroundPriority: 'bulk',
             })
             if ((response.status === 401 || response.status === 403) && attempt === 0) {
               await response.body?.cancel()
@@ -2427,22 +2475,32 @@ export class ServiceRuntime {
   ): Promise<{ ok: true; result: unknown } | { ok: false; code: string; message: string; retry_after_ms?: number }> {
     const baseUrl = this.config.authBaseUrl.replace(/\/+$/, '')
     let session = await this.requireSession()
-    const sendOnce = async (accessToken: string) => await fetch(`${baseUrl}/api/v1/extensions/runtime/openapi/invoke`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Authorization: `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify(body),
-      ...(signal === undefined ? {} : { signal }),
-    })
+    const sendOnce = async (accessToken: string) => {
+      const requestSignal = signal ?? AbortSignal.timeout(Math.max(this.config.requestTimeoutMs, 120_000))
+      return await fetch(`${baseUrl}/api/v1/extensions/runtime/openapi/invoke`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify(body),
+        signal: requestSignal,
+      })
+    }
     let response = await sendOnce(session.accessToken)
     if (response.status === 401) {
+      await response.body?.cancel().catch(() => undefined)
       session = await this.refreshAccessToken(session)
       response = await sendOnce(session.accessToken)
     }
-    const text = await response.text()
+    let text: string
+    try {
+      text = await response.text()
+    } catch (error) {
+      await response.body?.cancel().catch(() => undefined)
+      throw error
+    }
     let parsed: Record<string, unknown> | undefined
     try { parsed = text ? JSON.parse(text) as Record<string, unknown> : undefined } catch { parsed = undefined }
     if (response.ok) {

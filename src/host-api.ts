@@ -1081,6 +1081,139 @@ export interface ArkmeHostApiOptions {
   openDocsExternalUrl?: (url: string) => void | Promise<void>
 }
 
+const EXPLICIT_ORIGIN_REQUIRED_OPERATIONS = new Set([
+  'plugin.update.install',
+  'plugin.update.acknowledge',
+  'plugin.update.check',
+  'bots.manage.reveal-token',
+  'bots.manage.delete',
+  'bots.manage.update',
+  'auth.logout',
+  'auth.cancellation.submit',
+  'device.lock.setup',
+  'device.lock.change-passcode',
+  'device.lock.disable',
+  'link.metadata',
+  'share.preview',
+  'docs.open',
+  'docs.link.preview',
+  'docs.notifications.summary',
+  'docs.notifications.list',
+  'docs.notifications.mark-read',
+  'user-ban.ban',
+  'user-ban.unban',
+  'offline-context',
+  'remote.reportCurrentSession',
+  'source.message-preparing.report',
+  'source.message-preparing.cancel',
+  'data.export',
+  'data.export.saved',
+  'data.export.directory.pick',
+  'data.export.directory.open',
+  'arko.ask',
+  'arko.pending.prepare',
+  'arko.pending.acknowledge',
+  'arko.task.session',
+  'calendar.day-recap',
+  'calendar.day-review.create',
+  'calendar.day-review.resume',
+  'calendar.day-review.reconcile',
+  'calendar.day-review.confirmation',
+  'recordings.speech-statistics.create',
+  'chat.word-frequency.create',
+  'beans.topup.create',
+  'beans.aiPoints.purchase',
+  'arrangements.conversation.recognition.set',
+  'arrangements.occurrences.reviews.decide',
+  'arrangements.occurrences.history.preview',
+  'arrangements.occurrences.history.apply',
+  'arrangements.recognition.settings.set',
+  'arrangements.recognition.preview',
+  'arrangements.recognition.apply',
+  'recordings.voice-triggers.rules.set',
+  'recordings.voice-triggers.decide',
+  'recordings.import.file',
+  'recordings.strategies.start',
+  'recordings.strategies.preference.set',
+  'explore.mutate',
+  'explore.settings.save',
+  'source.record-delete',
+  'user.arkme-id.set',
+  'extensions.delete',
+  'extensions.reviews.create',
+  'extensions.audit.check',
+  'extensions.install.start',
+  'extensions.install.pause',
+  'extensions.install.resume',
+  'extensions.enabled.set',
+  'extensions.metadata.update',
+  'extensions.share.rotate',
+  'extensions.preview.delete',
+  'extensions.preview.reorder',
+  'extensions.uninstall',
+  'extensions.restart',
+  'extensions.client.failure',
+  'extensions.persistent.invoke',
+  'extensions.bundle.invoke',
+  'extensions.mine.publish',
+  'extensions.publish.resume',
+  'extensions.quarantine.dismiss',
+  'extensions.quarantine.reenable',
+  'music-works.publish',
+  'music-works.unpublish',
+  'remote.renameDesktop',
+  'remote.session.native',
+  'remote.session.command',
+  'message-actions.copy-link',
+  'message-actions.forward',
+  'native-chat.forward',
+  'native-chat.copy-link',
+  'world.forward',
+  'self-note.quote.send',
+  'selected-text.forward',
+  'recordings.analysis',
+  'recordings.summary-model-config.set',
+  'recordings.generate',
+  'recordings.compare.start',
+  'recordings.entities.start',
+  'recordings.entities.feedback',
+  'recordings.entities.feedback.undo',
+  'recordings.forward',
+  'recordings.copy-link',
+  'recordings.presence.capture',
+  'recordings.snapshot.save',
+  'recordings.import.retry',
+  'recordings.import.cancel',
+  'recordings.import.session.update-start',
+  'recordings.import.session.update-ownership',
+  'recordings.import.session.delete',
+  'recordings.import.transcription.retry',
+  'recordings.speaker.assign-item',
+  'recordings.speaker.unassign-item',
+  'recordings.speaker.correction.apply',
+  'recordings.speaker.correction.undo',
+  'speaker-directory.seen',
+  'openapi.mcp.retry',
+  'team.create',
+  'team.join-by-jotmo-id',
+  'models.connector.enroll',
+  'billing.order.create',
+  'miniapps.desktop.bridge',
+])
+
+const EXPLICIT_ORIGIN_REQUIRED_PREFIXES = [
+  'bots.manage.webhook.',
+  'auth.cancellation.',
+  'auth.qr.',
+  'auth.sms.',
+] as const
+
+function requiresOriginWithoutHeader(operation: string): boolean {
+  if (operation.startsWith('self-roles.')) return operation !== 'self-roles.list'
+  if (EXPLICIT_ORIGIN_REQUIRED_OPERATIONS.has(operation)) return true
+  return EXPLICIT_ORIGIN_REQUIRED_PREFIXES.some(prefix => operation.startsWith(prefix))
+}
+
 export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiOptions) {
   const dayReviewConfirmation = new DayReviewConfirmation(service)
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -1177,6 +1310,9 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         throw new ArkmePluginError('origin-required', '设备管理必须从当前本机页面或受信任 SDK 发起', false, 403)
       }
       if (request.operation.startsWith('device.lock.') && !isLoopback(req.socket.remoteAddress)) throw new ArkmePluginError('loopback-required', '电脑锁定仅允许本机访问', false, 403)
+      if (origin === undefined && requiresOriginWithoutHeader(request.operation)) {
+        throw new ArkmePluginError('origin-required', '该敏感操作必须从当前 DSH 页面或受信任来源发起', false, 403)
+      }
       if (request.operation.startsWith('app.migration.') && (origin === undefined || !isLoopback(req.socket.remoteAddress))) {
         throw new ArkmePluginError('local-desktop-required', '迁移下载仅允许本机桌面访问', false, 403)
       }
@@ -1191,36 +1327,9 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         const url = new URL(origin)
         if (!['http:', 'https:'].includes(url.protocol) || url.host !== req.headers.host) throw new ArkmePluginError('origin-rejected', '截屏必须从当前 DSH 页面发起', false, 403)
       }
-      if (['link.metadata', 'share.preview'].includes(request.operation) && origin === undefined) {
-        throw new ArkmePluginError('origin-required', '网址名称解析必须从当前 DSH 页面发起', false, 403)
-      }
-      if (['docs.open', 'docs.link.preview', 'docs.notifications.summary', 'docs.notifications.list', 'docs.notifications.mark-read'].includes(request.operation) && origin === undefined) {
-        throw new ArkmePluginError('origin-required', '文档操作必须从当前 DSH 页面发起', false, 403)
-      }
-      if (['user-ban.ban', 'user-ban.unban'].includes(request.operation) && origin === undefined) {
-        throw new ArkmePluginError('origin-required', '封禁操作必须从当前 DSH 页面发起', false, 403)
-      }
-      if (request.operation.startsWith('self-roles.') && request.operation !== 'self-roles.list' && origin === undefined) {
-        throw new ArkmePluginError('origin-required', '角色修改必须从当前 DSH 页面发起', false, 403)
-      }
-      if (['remote.reportCurrentSession', 'source.message-preparing.report', 'source.message-preparing.cancel'].includes(request.operation) && origin === undefined) {
-        throw new ArkmePluginError('origin-required', '正在输入状态必须从当前 DSH 页面发起', false, 403)
-      }
       if (request.operation === 'recordings.speaker.evidence.query' && params.action === 'build' && origin === undefined) throw new ArkmePluginError('origin-required', '该敏感变更必须从当前 DSH 页面发起', false, 403)
-      if (request.operation === 'offline-context' && origin === undefined) throw new ArkmePluginError('origin-required','上下文操作需要受信任来源',false,403)
       if (['recordings.import.strategies.register', 'recordings.import.source-tags.register', 'recordings.import.tasks.register', 'recordings.import.tasks.cancel', 'recordings.import.tasks.fail'].includes(request.operation) && (!isLoopback(req.socket.remoteAddress) || origin === undefined)) {
         throw new ArkmePluginError('origin-required', '录音导入策略登记必须从本机页面发起', false, 403)
-      }
-      if (['beans.topup.create', 'beans.aiPoints.purchase', 'arrangements.conversation.recognition.set','arrangements.occurrences.reviews.decide','arrangements.occurrences.history.preview','arrangements.occurrences.history.apply','arrangements.recognition.settings.set', 'arrangements.recognition.preview', 'arrangements.recognition.apply', 'recordings.voice-triggers.rules.set', 'recordings.voice-triggers.decide', 'recordings.import.file', 'recordings.strategies.start', 'recordings.strategies.preference.set', 'explore.mutate', 'explore.settings.save', 'source.record-delete', 'user.arkme-id.set', 'extensions.delete', 'extensions.reviews.create', 'extensions.audit.check', 'extensions.install.start', 'extensions.install.pause', 'extensions.install.resume', 'extensions.enabled.set', 'extensions.metadata.update', 'extensions.share.rotate', 'extensions.preview.delete', 'extensions.preview.reorder', 'extensions.uninstall', 'extensions.restart', 'extensions.client.failure', 'extensions.persistent.invoke', 'extensions.bundle.invoke', 'extensions.mine.publish', 'extensions.publish.resume', 'extensions.quarantine.dismiss', 'extensions.quarantine.reenable', 'music-works.publish', 'music-works.unpublish', 'remote.renameDesktop', 'remote.session.native', 'remote.session.command', 'message-actions.copy-link', 'message-actions.forward', 'native-chat.forward', 'native-chat.copy-link', 'world.forward', 'self-note.quote.send', 'selected-text.forward', 'recordings.analysis', 'recordings.summary-model-config.set', 'recordings.generate', 'recordings.compare.start', 'recordings.entities.start', 'recordings.entities.feedback', 'recordings.entities.feedback.undo', 'recordings.forward', 'recordings.copy-link', 'recordings.presence.capture', 'recordings.snapshot.save', 'recordings.import.retry', 'recordings.import.cancel', 'recordings.import.session.update-start', 'recordings.import.session.update-ownership', 'recordings.import.session.delete', 'recordings.import.transcription.retry', 'recordings.speaker.assign-item', 'recordings.speaker.unassign-item', 'recordings.speaker.correction.apply', 'recordings.speaker.correction.undo', 'speaker-directory.seen', 'openapi.mcp.retry', 'team.create', 'team.join-by-jotmo-id']
-        .includes(request.operation) && origin === undefined) {
-        throw new ArkmePluginError('origin-required', '该敏感变更必须从当前 DSH 页面发起', false, 403)
-      }
-      if (['data.export', 'data.export.saved', 'data.export.directory.pick', 'data.export.directory.open'].includes(request.operation) && origin === undefined) throw new ArkmePluginError('origin-required', '导出必须从当前页面确认后发起', false, 403)
-      if (['arko.ask', 'arko.pending.prepare', 'arko.pending.acknowledge', 'arko.task.session'].includes(request.operation) && origin === undefined) {
-        throw new ArkmePluginError('origin-required', 'Arko 输入必须由当前 DSH 页面发起', false, 403)
-      }
-      if (['calendar.day-recap', 'calendar.day-review.create', 'calendar.day-review.resume', 'calendar.day-review.reconcile', 'recordings.speech-statistics.create', 'chat.word-frequency.create'].includes(request.operation) && origin === undefined) {
-        throw new ArkmePluginError('origin-required', 'AI 小结必须从当前 DSH 页面确认后发起', false, 403)
       }
       // Content negotiation adds request-scoped progress to the same export
       // owner. No task/status registry, polling, replay or background job exists.

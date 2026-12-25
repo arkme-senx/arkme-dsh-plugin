@@ -20,7 +20,7 @@ if(!/^file:.*\.tgz$/.test(manifest.dependencies?.['@senguoyun/dsh-arkme']??''))t
 const {launchWebScaffold}=await load(join(dsh,'apps/web/tests/scaffold.ts'))
 const require=createRequire(join(profile,'package.json'))
 const {createArkmeSdk}=await load(require.resolve('@senguoyun/dsh-arkme/sdk'))
-const {createUserMessage,createToolResultMessage}=await load(require.resolve('@deepseek-ai/dsh-llm'))
+const {createAssistantMessage,createUserMessage,createToolResultMessage}=await load(require.resolve('@deepseek-ai/dsh-llm'))
 const {chromium}=createRequire(join(dsh,'apps/web/package.json'))('playwright')
 const token=actor=>{const body=[{alg:'HS256',typ:'JWT'},{user_id:actor,client_id:1,iss:'jotmo',exp:Math.floor(Date.now()/1000)+3600}].map(value=>Buffer.from(JSON.stringify(value)).toString('base64url')).join('.');return `${body}.${createHmac('sha256','team-interaction-isolated-stack').update(body).digest('base64url')}`}
 const ownerPost=async(owner,path,body,actor=2)=>{const result=await fetch(owners[owner]+path,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${token(actor)}`},body:JSON.stringify(body)});const envelope=await result.json();expect([0,200],JSON.stringify(envelope)).toContain(envelope.code);return envelope.data}
@@ -71,8 +71,10 @@ it('runs installed UI, SDK and confirmed official tools against real message own
   const handle=await scaffold.ctx.agents.create({sessionId:`team-stack-tools-${randomUUID()}`,meta:{cwd:scaffold.workspaceCwd},agentOptions:{provider:'deepseek-official',model:'deepseek-v4-flash'}})
   const invoke=async(name,args)=>{const callId=randomUUID(),call=handle.agent.session.append('tool/call',{turn:1,step:1,callId,name,arguments:JSON.stringify(args)});const result=await scaffold.ctx.tools.execute({callId,name,arguments:args,agent:handle.agent,signal:AbortSignal.timeout(15000)});handle.agent.session.append('tool/result',{turn:1,step:1,message:createToolResultMessage({callId,content:result.content,isError:result.isError})},{surfaceOp:'append',sourceEventSeqs:[call.seq]});return result}
   const args={conversation_ref:source.ref,text:'工具真实引用回复',reply_message_ref:selected.ref,reply_version:selected.version}
-  expect(JSON.stringify(await invoke('arkme_team_message_send',args))).toContain('confirmation_required')
-  handle.agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认发送刚才的引用回复'}],source:{kind:'user'}}),{surfaceOp:'append'})
+  const preparedSend=await invoke('arkme_team_message_send',args),parsedSend=JSON.parse(preparedSend.content.filter(item=>item.type==='text').map(item=>item.text).join('\n'))
+  expect(parsedSend.status).toBe('confirmation_required')
+  handle.agent.session.append('assistant/message',{turn:1,step:1,message:createAssistantMessage({source:{kind:'model',provider:'fixture',model:'fixture'},content:[{type:'text',text:parsedSend.question}]})},{surfaceOp:'append'})
+  handle.agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认发送'}],source:{kind:'user'}}),{surfaceOp:'append'})
   const tool=await invoke('arkme_team_message_send',args);expect(tool.isError,JSON.stringify(tool)).toBe(false)
   await expect.poll(()=>calls.filter(value=>value.path.endsWith('/messages/send')&&value.body.content?.text_content==='工具真实引用回复').length).toBe(1)
   browser=await chromium.launch({channel:process.env.DSH_WEB_TEST_BROWSER_CHANNEL||'chrome'})
