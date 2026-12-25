@@ -1,8 +1,10 @@
+import { spawn } from 'node:child_process'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   rmSync,
   statSync,
@@ -12,6 +14,7 @@ import {
 } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDesktopChatArchiveBridge } from '../../src/miniapps/chat-import-host-bridge.js'
 import { ArkmeDesktopMiniAppRuntime } from '../../src/miniapps/desktop-runtime.js'
@@ -1277,5 +1280,195 @@ describe('chat-import-host-bridge messages keyword scan paging', () => {
     await expect
       .poll(() => readdirSync(cacheDir).filter((n) => n.startsWith('mp-')).length, { timeout: 2_000 })
       .toBe(1)
+  })
+
+  it('R3-001: Dekker unique .live-* barrier prevents two concurrent processes from reclaiming a dead lease into the same canonical dir, and close() blocks delayed downloads from publishing after lease release', async () => {
+    const sharedCacheDir = makeTempDir('arkme-gc-r3-001-')
+    const buildDir = makeTempDir('arkme-gc-r3-001-esm-')
+    mkdirSync(path.join(buildDir, 'desktop-runtime'), { recursive: true })
+    writeFileSync(path.join(buildDir, 'package.json'), '{"type":"module"}')
+    for (const [srcRel, outRel] of [
+      ['src/miniapps/types.ts', 'types.js'],
+      ['src/miniapps/desktop-runtime/types.ts', 'desktop-runtime/types.js'],
+      ['src/miniapps/desktop-runtime/bundle-store.ts', 'desktop-runtime/bundle-store.js'],
+    ] as const) {
+      const srcPath = path.resolve(process.cwd(), srcRel)
+      const transpiled = ts.transpileModule(readFileSync(srcPath, 'utf8'), {
+        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+      }).outputText
+      writeFileSync(path.join(buildDir, outRel), transpiled, 'utf8')
+    }
+
+    const deadLease = path.join(sharedCacheDir, '.live-standalone-core-999999999-deadbeef00001111')
+    writeFileSync(deadLease, '{"pid":999999999,"token":"deadbeef00001111","startedAt":1}', 'utf8')
+
+    const workerScript = path.join(buildDir, 'worker.js')
+    writeFileSync(
+      workerScript,
+      `import { acquireBundleCacheOwner } from './desktop-runtime/bundle-store.js'
+const cacheDir = process.argv[2]
+process.stdout.write('READY\\n')
+process.stdin.once('data', () => {
+  const lease = acquireBundleCacheOwner(cacheDir, 'standalone-core')
+  process.stdout.write(JSON.stringify({ isEphemeral: lease.isEphemeral, dir: lease.bundleCacheDir }) + '\\n')
+  setTimeout(() => { lease.release(); process.exit(0) }, 120)
+})
+`,
+      'utf8',
+    )
+
+    const spawnWorker = () => new Promise<{ child: ReturnType<typeof spawn>; output: Promise<{ isEphemeral: boolean; dir: string }> }>((resolve, reject) => {
+      const child = spawn(process.execPath, [workerScript, sharedCacheDir], { stdio: ['pipe', 'pipe', 'pipe'] })
+      let buf = ''
+      let errBuf = ''
+      let resolvedReady = false
+      let resolveOut!: (v: { isEphemeral: boolean; dir: string }) => void
+      let rejectOut!: (e: Error) => void
+      const output = new Promise<{ isEphemeral: boolean; dir: string }>((res, rej) => { resolveOut = res; rejectOut = rej })
+      child.stderr!.on('data', (chunk: Buffer) => { errBuf += chunk.toString('utf8') })
+      child.stdout!.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        if (!resolvedReady && buf.includes('READY\n')) {
+          resolvedReady = true
+          buf = buf.slice(buf.indexOf('READY\n') + 6)
+          resolve({ child, output })
+        }
+        const nl = buf.indexOf('\n')
+        if (resolvedReady && nl >= 0) {
+          const line = buf.slice(0, nl).trim()
+          buf = buf.slice(nl + 1)
+          resolveOut(JSON.parse(line) as { isEphemeral: boolean; dir: string })
+        }
+      })
+      child.on('error', (err) => { if (!resolvedReady) reject(err); else rejectOut(err) })
+      child.on('exit', (code) => {
+        if (code !== 0) {
+          const err = new Error(`worker exited ${code}: ${errBuf.trim()}`)
+          if (!resolvedReady) reject(err)
+          else rejectOut(err)
+        }
+      })
+    })
+
+    const [w1, w2] = await Promise.all([spawnWorker(), spawnWorker()])
+    w1.child.stdin!.write('GO\n')
+    w2.child.stdin!.write('GO\n')
+    const [r1, r2] = await Promise.all([w1.output, w2.output])
+    await Promise.all([
+      new Promise<void>((res) => w1.child.once('exit', () => res())),
+      new Promise<void>((res) => w2.child.once('exit', () => res())),
+    ])
+
+    expect(existsSync(deadLease)).toBe(false)
+    const canonicalCount = [r1, r2].filter((r) => !r.isEphemeral).length
+    // Mathematically impossible for both concurrent live processes to win canonical bundles-standalone-core
+    expect(canonicalCount).toBeLessThanOrEqual(1)
+    expect(readdirSync(sharedCacheDir).filter((n) => n.startsWith('.live-standalone-core-'))).toEqual([])
+
+    // Delayed download in closing rtA must NOT overwrite rtB's bundle after rtA releases its lease
+    const key = makeSignedKeyPair()
+    const b1 = buildSignedBundle(makeExtId(91), '1.0.0', 256)
+    const resolvePayload = () => {
+      const publishedAt = 1735000000
+      const envelope = {
+        format_version: 4,
+        artifact_kind: 'arkme-miniapp',
+        extension_id: b1.extensionId,
+        version: b1.version,
+        execution_model: 'arkme-miniapp-webview',
+        artifact_sha256: b1.artifactSha256,
+        manifest_sha256: b1.manifestSha256,
+        published_at: publishedAt,
+        signing_key_id: key.keyId,
+      }
+      return {
+        extension_id: b1.extensionId,
+        version: b1.version,
+        artifact_kind: 'arkme-miniapp',
+        artifact_url: `https://example.invalid/${b1.extensionId}.zip`,
+        artifact_sha256: b1.artifactSha256,
+        manifest_sha256: b1.manifestSha256,
+        published_at: publishedAt,
+        signing_key_id: key.keyId,
+        signature: key.signEnvelope(envelope),
+      }
+    }
+    let releaseDelayedFetch!: () => void
+    const delayedFetchGate = new Promise<void>((res) => { releaseDelayedFetch = res })
+    let fetchStarted!: () => void
+    const fetchStartedPromise = new Promise<void>((res) => { fetchStarted = res })
+    const rtA = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => resolvePayload() as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 91,
+      webPort: 18999,
+      cacheDirectory: sharedCacheDir,
+      cacheOwner: 'standalone-core',
+      trustedSigningKeys: { [key.keyId]: key.pubPem },
+      fetchImpl: vi.fn(async () => {
+        fetchStarted()
+        await delayedFetchGate
+        // Ignore abort signal intentionally to prove post-fetch closed guard stops publishing
+        return new Response(new Uint8Array(b1.zipBuffer), { status: 200 })
+      }) as typeof fetch,
+    })
+    runtimes.push(rtA)
+    const openA = rtA.openCloud({ extensionId: b1.extensionId })
+    await fetchStartedPromise
+    await rtA.close()
+
+    const rtB = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => resolvePayload() as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 91,
+      webPort: 18999,
+      cacheDirectory: sharedCacheDir,
+      cacheOwner: 'standalone-core',
+      trustedSigningKeys: { [key.keyId]: key.pubPem },
+      fetchImpl: vi.fn(async () => new Response(new Uint8Array(b1.zipBuffer), { status: 200 })) as typeof fetch,
+    })
+    runtimes.push(rtB)
+    const sB = await rtB.openCloud({ extensionId: b1.extensionId })
+    const sentinelFile = path.join(sharedCacheDir, 'bundles-standalone-core', `${b1.extensionId}-${b1.version}-${b1.artifactSha256.slice(0, 12)}`, 'sentinel.txt')
+    writeFileSync(sentinelFile, 'owned-by-rtB', 'utf8')
+
+    // Now unblock rtA's late fetch response -> must abort cleanly and leave rtB's dir untouched!
+    releaseDelayedFetch()
+    await expect(openA).rejects.toThrow()
+    expect(readFileSync(sentinelFile, 'utf8')).toBe('owned-by-rtB')
+    expect((await fetch(new URL('./data.json', sB.previewUrl))).status).toBe(200)
+  })
+
+  it('R3-002: canonical owner GC sweeps dead ephemeral sibling dirs while preserving live peer ephemeral dirs', async () => {
+    const sharedCacheDir = makeTempDir('arkme-gc-r3-002-')
+    const canonicalDir = path.join(sharedCacheDir, 'bundles-standalone-core')
+    mkdirSync(canonicalDir, { recursive: true })
+
+    const deadEp = path.join(sharedCacheDir, 'bundles-standalone-core-ephemeral-999999999-aaaa111122223333')
+    mkdirSync(deadEp, { recursive: true })
+    writeFileSync(path.join(deadEp, 'stale.txt'), 'dead')
+
+    const liveChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+    try {
+      const liveEp = path.join(sharedCacheDir, `bundles-standalone-core-ephemeral-${liveChild.pid}-bbbb111122223333`)
+      mkdirSync(liveEp, { recursive: true })
+      writeFileSync(path.join(liveEp, 'active.txt'), 'alive')
+
+      await pruneCacheDirectories({
+        cacheDir: canonicalDir,
+        parentCacheDir: sharedCacheDir,
+        cacheOwner: 'standalone-core',
+        isCanonicalOwner: true,
+        maxEntries: 10,
+        maxBytes: 1024 * 1024,
+        getProtectedDirs: () => [],
+      })
+
+      expect(existsSync(deadEp)).toBe(false)
+      expect(existsSync(liveEp)).toBe(true)
+      expect(readFileSync(path.join(liveEp, 'active.txt'), 'utf8')).toBe('alive')
+    } finally {
+      liveChild.kill('SIGKILL')
+    }
   })
 })

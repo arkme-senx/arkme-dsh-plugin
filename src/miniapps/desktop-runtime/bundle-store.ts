@@ -1,5 +1,5 @@
 import { createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import path from 'node:path'
 import {
@@ -46,9 +46,16 @@ export function resolveBundleCacheDir(cacheDir: string, cacheOwner?: string): st
 }
 
 export interface BundleCacheOwnerLease {
+  cacheDir: string
+  owner?: string
   bundleCacheDir: string
   isEphemeral: boolean
+  liveLeasePath?: string
   release: () => void
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -61,16 +68,22 @@ function isProcessAlive(pid: number): boolean {
 }
 
 /**
- * Acquires a lightweight PID-lease lock for `<cacheDir>/bundles-<cacheOwner>` so two live
- * processes sharing the same `cacheOwner` never evict each other's unpacked bundles.
- * - Single live owner: uses the canonical `<cacheDir>/bundles-<cacheOwner>` directory.
- * - Stale lock (`ESRCH`): reclaims the dead lock once and inherits the canonical directory.
- * - Concurrent live owner: falls back to an isolated ephemeral directory cleaned up on `close()`.
+ * Acquires ownership of `<cacheDir>/bundles-<cacheOwner>` via a race-free Dekker
+ * filesystem barrier using globally unique per-instance `.live-<owner>-<pid>-<token>` lease files.
+ *
+ * Correctness proof:
+ * 1. Every instance exclusively creates (`wx`) its own unique `.live-<owner>-<pid>-<token>` BEFORE
+ *    listing `.live-<owner>-*` entries (write-before-scan barrier).
+ * 2. No instance ever unlinks another live instance's lease file; only `ESRCH`-confirmed dead
+ *    unique files are unlinked (concurrent dead-file unlinks safely race to `ENOENT`).
+ * 3. If ANY other live (or unparseable) `.live-<owner>-*` exists, this instance falls back to an
+ *    isolated `bundles-<owner>-ephemeral-<pid>-<token>` directory. Thus two live instances can
+ *    never simultaneously select the canonical `bundles-<owner>` directory.
  */
 export function acquireBundleCacheOwner(cacheDir: string, cacheOwner?: string): BundleCacheOwnerLease {
   const baseDir = path.resolve(cacheDir)
   if (cacheOwner === undefined) {
-    return { bundleCacheDir: baseDir, isEphemeral: false, release: () => {} }
+    return { cacheDir: baseDir, bundleCacheDir: baseDir, isEphemeral: false, release: () => {} }
   }
   const owner = cacheOwner.trim()
   if (!CACHE_OWNER_RE.test(owner)) {
@@ -80,82 +93,171 @@ export function acquireBundleCacheOwner(cacheDir: string, cacheOwner?: string): 
   if (path.dirname(canonicalDir) !== baseDir) {
     throw new Error(`小程序缓存宿主目录越界：${cacheOwner}`)
   }
-  const lockPath = path.join(baseDir, `.gc-owner-${owner}.lock`)
-  const token = randomBytes(8).toString('hex')
-  const payload = JSON.stringify({ pid: process.pid, startedAt: Date.now(), token })
 
-  const tryAcquireLock = (): boolean => {
+  const token = randomBytes(8).toString('hex')
+  const livePrefix = `.live-${owner}-`
+  const liveFileName = `${livePrefix}${process.pid}-${token}`
+  const liveLeasePath = path.join(baseDir, liveFileName)
+  const liveEntryRe = new RegExp(`^\\.live-${escapeRegExp(owner)}-([1-9][0-9]*)-([a-f0-9]+)$`)
+  const payload = JSON.stringify({ pid: process.pid, token, startedAt: Date.now() })
+
+  let leaseCreated = false
+  let hasOtherLive = false
+  try {
     mkdirSync(baseDir, { recursive: true })
     let fd: number | undefined
     try {
-      fd = openSync(lockPath, 'wx', 0o600)
+      fd = openSync(liveLeasePath, 'wx', 0o600)
       writeFileSync(fd, payload, 'utf8')
-      return true
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') return false
-      throw error
+      leaseCreated = true
     } finally {
       if (fd !== undefined) {
         try { closeSync(fd) } catch { /* ignore */ }
       }
     }
-  }
-
-  let acquired = false
-  try {
-    acquired = tryAcquireLock()
-    if (!acquired) {
-      let stale = false
-      try {
-        const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown }
-        if (typeof raw?.pid === 'number' && Number.isInteger(raw.pid) && raw.pid > 0 && !isProcessAlive(raw.pid)) {
-          stale = true
-        }
-      } catch {
-        // Lock may be mid-write by a concurrent creator; treat as contended rather than stealing it.
+    // Dekker barrier: strictly after publishing our own unique `.live-*` file, scan all peers.
+    const entries = readdirSync(baseDir)
+    for (const name of entries) {
+      if (!name.startsWith(livePrefix) || name === liveFileName) continue
+      const match = liveEntryRe.exec(name)
+      if (!match) {
+        hasOtherLive = true
+        continue
       }
-      if (stale) {
-        try { unlinkSync(lockPath) } catch { /* ignore */ }
-        acquired = tryAcquireLock()
+      const peerPid = Number(match[1])
+      if (Number.isSafeInteger(peerPid) && peerPid > 0 && !isProcessAlive(peerPid)) {
+        // Safe: unique `<pid>-<token>` filename guarantees we never unlink a newly created live peer.
+        try { unlinkSync(path.join(baseDir, name)) } catch { /* ENOENT from concurrent reaper is harmless */ }
+      } else {
+        hasOtherLive = true
       }
     }
   } catch {
-    acquired = false
+    hasOtherLive = true
   }
 
-  if (acquired) {
-    let released = false
-    const release = (): void => {
-      if (released) return
-      released = true
-      process.off('exit', release)
-      try {
-        const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: unknown }
-        if (raw?.token === token) {
-          unlinkSync(lockPath)
-        }
-      } catch {
-        // Already removed or replaced by a newer owner.
-      }
-    }
-    process.once('exit', release)
-    return { bundleCacheDir: canonicalDir, isEphemeral: false, release }
-  }
+  const isEphemeral = !leaseCreated || hasOtherLive
+  const bundleCacheDir = isEphemeral
+    ? path.resolve(baseDir, `bundles-${owner}-ephemeral-${process.pid}-${token}`)
+    : canonicalDir
 
-  const ephemeralDir = path.resolve(baseDir, `bundles-${owner}-ephemeral-${process.pid}-${randomBytes(6).toString('hex')}`)
   let released = false
   const release = (): void => {
     if (released) return
     released = true
     process.off('exit', release)
-    try {
-      rmSync(ephemeralDir, { recursive: true, force: true })
-    } catch {
-      // Best-effort cleanup of this instance's isolated directory.
+    if (isEphemeral) {
+      // Remove our own ephemeral dir BEFORE dropping our unique live lease file.
+      try { rmSync(bundleCacheDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+    if (leaseCreated) {
+      try { unlinkSync(liveLeasePath) } catch { /* ignore */ }
     }
   }
   process.once('exit', release)
-  return { bundleCacheDir: ephemeralDir, isEphemeral: true, release }
+  return {
+    cacheDir: baseDir,
+    owner,
+    bundleCacheDir,
+    isEphemeral,
+    ...(leaseCreated ? { liveLeasePath } : {}),
+    release,
+  }
+}
+
+async function sweepDeadEphemeralOwnerDirs(
+  parentCacheDir: string,
+  owner: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) return
+  let realParent: string
+  try {
+    realParent = await fsp.realpath(parentCacheDir)
+  } catch {
+    return
+  }
+  const parentPrefix = `${realParent}${path.sep}`
+  let entries: import('node:fs').Dirent[]
+  try {
+    entries = await fsp.readdir(realParent, { withFileTypes: true })
+  } catch {
+    return
+  }
+  const livePrefix = `.live-${owner}-`
+  const liveEntryRe = new RegExp(`^\\.live-${escapeRegExp(owner)}-([1-9][0-9]*)-([a-f0-9]+)$`)
+  const ephemeralRe = new RegExp(`^bundles-${escapeRegExp(owner)}-ephemeral-([1-9][0-9]*)-([a-f0-9]+)$`)
+  const activeKeys = new Set<string>()
+  const leftoverTrash: string[] = []
+  const deadEphemeral: string[] = []
+
+  for (const entry of entries) {
+    if (signal?.aborted) return
+    if (entry.name.startsWith(livePrefix)) {
+      const m = liveEntryRe.exec(entry.name)
+      if (m) activeKeys.add(`${m[1]}-${m[2]}`)
+      continue
+    }
+    if (entry.name.startsWith('.evict-')) {
+      const trashPath = path.resolve(realParent, entry.name)
+      if (trashPath.startsWith(parentPrefix) && path.dirname(trashPath) === realParent) {
+        try {
+          const st = await fsp.lstat(trashPath)
+          if (st.isDirectory() && !st.isSymbolicLink()) {
+            const realTrash = await fsp.realpath(trashPath)
+            if (realTrash.startsWith(parentPrefix) && path.dirname(realTrash) === realParent) {
+              leftoverTrash.push(realTrash)
+            }
+          }
+        } catch { /* ignore */ }
+      }
+      continue
+    }
+    const em = ephemeralRe.exec(entry.name)
+    if (!em) continue
+    const epPid = Number(em[1])
+    const epKey = `${em[1]}-${em[2]}`
+    if (activeKeys.has(epKey) || (Number.isSafeInteger(epPid) && epPid > 0 && isProcessAlive(epPid))) {
+      continue
+    }
+    const candidate = path.resolve(realParent, entry.name)
+    if (!candidate.startsWith(parentPrefix) || path.dirname(candidate) !== realParent) continue
+    deadEphemeral.push(candidate)
+  }
+
+  for (const candidate of deadEphemeral) {
+    if (signal?.aborted) return
+    // Re-check key after collecting all `.live-*` entries (order-independent across readdir).
+    const baseName = path.basename(candidate)
+    const em = ephemeralRe.exec(baseName)
+    if (!em) continue
+    const epPid = Number(em[1])
+    const epKey = `${em[1]}-${em[2]}`
+    if (activeKeys.has(epKey) || (Number.isSafeInteger(epPid) && epPid > 0 && isProcessAlive(epPid))) {
+      continue
+    }
+    try {
+      const st = await fsp.lstat(candidate)
+      if (!st.isDirectory() || st.isSymbolicLink()) continue
+      const realEp = await fsp.realpath(candidate)
+      if (!realEp.startsWith(parentPrefix) || path.dirname(realEp) !== realParent) continue
+      if (signal?.aborted) return
+      const trashPath = path.join(realParent, `.evict-${randomBytes(6).toString('hex')}`)
+      await fsp.rename(realEp, trashPath)
+      leftoverTrash.push(trashPath)
+    } catch {
+      // Best-effort cleanup of dead sibling ephemeral directory.
+    }
+  }
+
+  for (const trashPath of leftoverTrash) {
+    if (signal?.aborted) return
+    try {
+      await fsp.rm(trashPath, { recursive: true, force: true })
+    } catch {
+      // Leftover `.evict-*` dir will be swept on the next GC run.
+    }
+  }
 }
 
 export function resolveCacheExtractDir(cacheDir: string, dirName: string): string {
@@ -247,10 +349,14 @@ export interface PruneCacheDirectoriesResult {
  */
 export async function pruneCacheDirectories(options: {
   cacheDir: string
+  parentCacheDir?: string
+  cacheOwner?: string
+  isCanonicalOwner?: boolean
   maxEntries?: number
   maxBytes?: number
   getProtectedDirs: () => Iterable<string>
   withEntryLock?: <T>(entryPath: string, work: () => Promise<T>) => Promise<T>
+  trackDirMutation?: <T>(work: () => Promise<T>) => Promise<T>
   signal?: AbortSignal
 }): Promise<PruneCacheDirectoriesResult> {
   const maxEntries = Math.max(0, Math.trunc(options.maxEntries ?? DEFAULT_CACHE_MAX_ENTRIES))
@@ -258,6 +364,12 @@ export async function pruneCacheDirectories(options: {
   const signal = options.signal
   if (signal?.aborted) {
     return { removed: [], remainingEntries: 0, remainingBytes: 0, deferredDueToProtection: false, aborted: true }
+  }
+  if (options.isCanonicalOwner && options.parentCacheDir && options.cacheOwner) {
+    await sweepDeadEphemeralOwnerDirs(options.parentCacheDir, options.cacheOwner, signal)
+    if (signal?.aborted) {
+      return { removed: [], remainingEntries: 0, remainingBytes: 0, deferredDueToProtection: false, aborted: true }
+    }
   }
   let baseDir: string
   try {
@@ -368,6 +480,7 @@ export async function pruneCacheDirectories(options: {
   evictable.sort((a, b) => (a.mtimeMs !== b.mtimeMs ? a.mtimeMs - b.mtimeMs : a.name.localeCompare(b.name)))
 
   const runWithLock = options.withEntryLock ?? (async <T>(_p: string, work: () => Promise<T>) => await work())
+  const trackMutation = options.trackDirMutation ?? (async <T>(work: () => Promise<T>) => await work())
   const removed: string[] = []
   const pendingTrashPaths: string[] = []
   let aborted = false
@@ -379,7 +492,7 @@ export async function pruneCacheDirectories(options: {
     if (remainingEntries <= maxEntries && remainingBytes <= maxBytes) break
     let movedTrashPath: string | undefined
     try {
-      await runWithLock(candidate.resolvedPath, async () => {
+      await trackMutation(async () => await runWithLock(candidate.resolvedPath, async () => {
         if (signal?.aborted) {
           aborted = true
           return
@@ -405,7 +518,7 @@ export async function pruneCacheDirectories(options: {
         removed.push(candidate.name)
         remainingEntries -= 1
         remainingBytes = Math.max(0, remainingBytes - candidate.sizeBytes)
-      })
+      }))
     } catch {
       // Best-effort removal; keep quota accounting accurate and continue with older candidates.
     }

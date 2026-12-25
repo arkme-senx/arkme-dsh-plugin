@@ -219,6 +219,8 @@ export class ArkmeDesktopMiniAppRuntime {
   private cachePruneDeferred = false
   private initialCachePruneScheduled = false
   private cacheProtectionReleaseEpoch = 0
+  private closed = false
+  private readonly activeDirMutations = new Set<Promise<unknown>>()
   private readonly cacheGcAbortController = new AbortController()
   private readonly persistGrantsToDisk: boolean
   private readonly fetchImpl: typeof fetch
@@ -389,8 +391,19 @@ export class ArkmeDesktopMiniAppRuntime {
     }
   }
 
+  private trackDirMutation<T>(work: () => Promise<T>): Promise<T> {
+    if (this.closed || this.cacheGcAbortController.signal.aborted) {
+      return Promise.reject(new Error('运行时已关闭，已取消缓存目录变更'))
+    }
+    const promise = work()
+    this.activeDirMutations.add(promise)
+    const cleanup = () => { this.activeDirMutations.delete(promise) }
+    promise.then(cleanup, cleanup)
+    return promise
+  }
+
   private scheduleCachePrune(): void {
-    if (this.cacheGcAbortController.signal.aborted) return
+    if (this.closed || this.cacheGcAbortController.signal.aborted) return
     if (this.cachePrunePromise) {
       this.cachePruneDirty = true
       return
@@ -398,15 +411,19 @@ export class ArkmeDesktopMiniAppRuntime {
     const signal = this.cacheGcAbortController.signal
     const run = async (): Promise<void> => {
       try {
-        while (!signal.aborted) {
+        while (!this.closed && !signal.aborted) {
           this.cachePruneDirty = false
           const releaseEpoch = this.cacheProtectionReleaseEpoch
           const result = await pruneCacheDirectories({
             cacheDir: this.bundleCacheDir,
+            parentCacheDir: this.cacheDir,
+            ...(this.bundleCacheOwnerLease.owner ? { cacheOwner: this.bundleCacheOwnerLease.owner } : {}),
+            isCanonicalOwner: !this.bundleCacheOwnerLease.isEphemeral && Boolean(this.bundleCacheOwnerLease.owner),
             maxEntries: this.cacheMaxEntries,
             maxBytes: this.cacheMaxBytes,
             getProtectedDirs: () => this.collectProtectedCacheDirs(),
             withEntryLock: (entryPath, work) => this.withPullDestinationLock(entryPath, work),
+            trackDirMutation: (work) => this.trackDirMutation(work),
             signal,
           })
           if (result.aborted || signal.aborted) break
@@ -440,11 +457,17 @@ export class ArkmeDesktopMiniAppRuntime {
     shaErrorLabel: string
     signal?: AbortSignal
   }): Promise<{ extractDir: string; manifestPath: string; releaseExtractDir: () => void }> {
+    const mergedSignal = input.signal
+      ? AbortSignal.any([input.signal, this.cacheGcAbortController.signal])
+      : this.cacheGcAbortController.signal
     const extractDir = resolveCacheExtractDir(this.bundleCacheDir, input.dirName)
     const manifestPath = path.join(extractDir, 'manifest.json')
     const releaseExtractDir = this.retainActiveExtractDir(extractDir)
     try {
       await this.withPullDestinationLock(extractDir, async () => {
+        if (this.closed || mergedSignal.aborted) {
+          throw new Error('运行时已关闭或请求已取消')
+        }
         const exists = await fsp.access(manifestPath).then(() => true, () => false)
         if (exists) {
           void touchCacheDirectoryAsync(extractDir)
@@ -454,7 +477,7 @@ export class ArkmeDesktopMiniAppRuntime {
         const response = await this.fetchImpl(input.artifactUrl, {
           method: 'GET',
           headers: input.artifactHeaders ?? {},
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
+          signal: mergedSignal,
         })
         if (!response.ok) {
           throw new Error(`${input.downloadErrorLabel}（HTTP ${response.status}）`)
@@ -463,12 +486,26 @@ export class ArkmeDesktopMiniAppRuntime {
         if (sha256Hex(zipBuffer) !== input.artifactSha256) {
           throw new Error(input.shaErrorLabel)
         }
+        if (this.closed || mergedSignal.aborted) {
+          throw new Error('运行时已关闭或请求已取消，已放弃写入缓存')
+        }
         await fsp.mkdir(this.bundleCacheDir, { recursive: true })
         const stagingDir = path.join(this.bundleCacheDir, `.arkme-miniapp-cache-${randomBytes(6).toString('hex')}`)
         try {
           extractMiniAppZipSafely(zipBuffer, stagingDir)
-          await fsp.rm(extractDir, { recursive: true, force: true })
-          await fsp.rename(stagingDir, extractDir)
+          if (this.closed || mergedSignal.aborted) {
+            throw new Error('运行时已关闭或请求已取消，已放弃发布缓存')
+          }
+          await this.trackDirMutation(async () => {
+            if (this.closed || mergedSignal.aborted) {
+              throw new Error('运行时已关闭或请求已取消，已放弃发布缓存')
+            }
+            await fsp.rm(extractDir, { recursive: true, force: true })
+            if (this.closed || mergedSignal.aborted) {
+              throw new Error('运行时已关闭或请求已取消，已放弃发布缓存')
+            }
+            await fsp.rename(stagingDir, extractDir)
+          })
           // Schedule GC immediately on publish so cancels before registerSession still converge to quota.
           this.scheduleCachePruneAfterOpen(true)
         } catch (error) {
@@ -882,6 +919,7 @@ export class ArkmeDesktopMiniAppRuntime {
   }
 
   async close(): Promise<void> {
+    this.closed = true
     this.cachePruneDeferred = false
     this.cachePruneDirty = false
     this.cacheGcAbortController.abort()
@@ -931,6 +969,9 @@ export class ArkmeDesktopMiniAppRuntime {
     this.isolatedPort = 0
     if (s) {
       await new Promise<void>((resolve) => s.close(() => resolve()))
+    }
+    if (this.activeDirMutations.size > 0) {
+      await Promise.allSettled([...this.activeDirMutations])
     }
     this.bundleCacheOwnerLease.release()
   }
