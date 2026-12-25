@@ -11,7 +11,6 @@ import { ArkmeStateStore } from '../../src/state-store.js'
 import type { ArkmeSessionStore } from '../../src/keychain-store.js'
 import {
   ArkmeDesktopMiniAppRuntime,
-  MockMiniAppBridge,
   applyDeterministicManifestFixes,
   buildDesktopBridgeScript,
   buildServerContractManifest,
@@ -26,6 +25,7 @@ import {
   type DesktopMiniAppSessionSummary,
   type MiniAppManifest,
 } from '../../src/miniapps/index.js'
+import { MockMiniAppBridge } from '../helpers/miniapps-mock-bridge.js'
 import { runCli } from '../../src/miniapps/cli.js'
 import { MINIAPP_PLACEHOLDER_ICON_PNG_BASE64 } from '../../src/miniapps/template.js'
 import { ServiceRuntime, type ArkmeServiceConfig, type StateStore } from '../../src/services/service.js'

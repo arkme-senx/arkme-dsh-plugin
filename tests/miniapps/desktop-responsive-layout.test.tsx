@@ -9,7 +9,6 @@ import path from 'node:path'
 import vm from 'node:vm'
 import {
   ArkmeDesktopMiniAppRuntime,
-  MockMiniAppBridge,
   applyDeterministicManifestFixes,
   auditMiniAppDirectory,
   buildDesktopBridgeScript,
@@ -22,6 +21,7 @@ import {
   type MiniAppManifestV0,
 } from '../../src/miniapps/index.js'
 import { generateMiniAppBlueprintFiles, writeMiniAppBlueprint } from '../../src/miniapps/blueprints.js'
+import { MockMiniAppBridge } from '../helpers/miniapps-mock-bridge.js'
 import { ARKME_UI_CSS, ARKME_UI_SCRIPT } from '../../src/miniapps/native-ui.generated.js'
 import {
   buildResponsiveUpgradePrompt,
