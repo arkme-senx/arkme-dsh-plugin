@@ -2,8 +2,13 @@ import { createHash } from 'node:crypto'
 import {
   existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync,
 } from 'node:fs'
+import { lstat, readFile } from 'node:fs/promises'
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
-import { gunzipSync, gzipSync } from 'node:zlib'
+import { promisify } from 'node:util'
+import { gunzip, gunzipSync, gzip, gzipSync } from 'node:zlib'
+
+const gzipAsync = promisify(gzip)
+const gunzipAsync = promisify(gunzip)
 import { parseDocument } from 'yaml'
 import type { ArkmeNativeCapability } from './types.js'
 export type { ArkmeNativeCapability } from './types.js'
@@ -444,12 +449,7 @@ function inspectNativeManifest(
   return { patchPath, capabilities: [...capabilities].sort() }
 }
 
-export function inspectNativeBundleArtifactV3(bytes: Uint8Array): InspectedNativeBundleArtifact {
-  assertArchiveSize(bytes.byteLength, 'Bundle')
-  let tar: Buffer
-  try { tar = gunzipSync(bytes, { maxOutputLength: ARKME_BUNDLE_MAX_BYTES + MAX_TAR_OVERHEAD_BYTES }) } catch {
-    throw new ArkmeBundleArtifactError('bundle-gzip-invalid', 'Bundle 不是有效 gzip')
-  }
+function buildNativeBundleArtifactV3(bytes: Uint8Array, tar: Buffer): InspectedNativeBundleArtifact {
   const files = readTar(tar)
   const packageJSON = files.get('package/package.json')
   if (packageJSON === undefined) throw new ArkmeBundleArtifactError('bundle-package-json-missing', 'Bundle 缺少 package.json')
@@ -468,6 +468,26 @@ export function inspectNativeBundleArtifactV3(bytes: Uint8Array): InspectedNativ
     files,
     patchIds: patch.patchIds,
   }
+}
+
+export function inspectNativeBundleArtifactV3(bytes: Uint8Array): InspectedNativeBundleArtifact {
+  assertArchiveSize(bytes.byteLength, 'Bundle')
+  let tar: Buffer
+  try { tar = gunzipSync(bytes, { maxOutputLength: ARKME_BUNDLE_MAX_BYTES + MAX_TAR_OVERHEAD_BYTES }) } catch {
+    throw new ArkmeBundleArtifactError('bundle-gzip-invalid', 'Bundle 不是有效 gzip')
+  }
+  return buildNativeBundleArtifactV3(bytes, tar)
+}
+
+export async function inspectNativeBundleArtifactV3Async(bytes: Uint8Array): Promise<InspectedNativeBundleArtifact> {
+  assertArchiveSize(bytes.byteLength, 'Bundle')
+  let tar: Buffer
+  try {
+    tar = await gunzipAsync(bytes, { maxOutputLength: ARKME_BUNDLE_MAX_BYTES + MAX_TAR_OVERHEAD_BYTES })
+  } catch {
+    throw new ArkmeBundleArtifactError('bundle-gzip-invalid', 'Bundle 不是有效 gzip')
+  }
+  return buildNativeBundleArtifactV3(bytes, tar)
 }
 
 export function inspectBundleArtifact(bytes: Uint8Array): InspectedBundleArtifact {
@@ -657,16 +677,42 @@ function packNativeBundleFiles(files: ReadonlyMap<string, Buffer>): ArkmeNativeB
   }
 }
 
+async function packNativeBundleFilesAsync(files: ReadonlyMap<string, Buffer>): Promise<ArkmeNativeBundlePublishSource> {
+  const bytes = await gzipAsync(createTar(files), { level: 9 })
+  assertArchiveSize(bytes.byteLength, 'Bundle')
+  const inspected = await inspectNativeBundleArtifactV3Async(bytes)
+  return {
+    bundle: inspected,
+    source: { bytes: Buffer.from(bytes), sourceSha256: bundleSha256(bytes) },
+  }
+}
+
 export function packLocalNativeBundleDirectoryV3(directory: string): ArkmeNativeBundlePublishSource {
   const packageJSON = readFileSync(join(directory, 'package.json'))
   const manifest = readManifest(packageJSON)
   return packNativeBundleFiles(collectPackageFiles(directory, manifest, true))
 }
 
+export async function packLocalNativeBundleDirectoryV3Async(directory: string): Promise<ArkmeNativeBundlePublishSource> {
+  const packageJSON = await readFile(join(directory, 'package.json'))
+  const manifest = readManifest(packageJSON)
+  return await packNativeBundleFilesAsync(collectPackageFiles(directory, manifest, true))
+}
+
 export function readNativeBundleTarballV3(path: string): ArkmeNativeBundlePublishSource {
   if (!lstatSync(path).isFile()) throw new ArkmeBundleArtifactError('bundle-tarball-invalid', '本地 Bundle tgz 必须是普通文件')
   const bytes = readFileSync(path)
   const inspected = inspectNativeBundleArtifactV3(bytes)
+  return {
+    bundle: inspected,
+    source: { bytes: Buffer.from(bytes), sourceSha256: bundleSha256(bytes) },
+  }
+}
+
+export async function readNativeBundleTarballV3Async(path: string): Promise<ArkmeNativeBundlePublishSource> {
+  if (!(await lstat(path)).isFile()) throw new ArkmeBundleArtifactError('bundle-tarball-invalid', '本地 Bundle tgz 必须是普通文件')
+  const bytes = await readFile(path)
+  const inspected = await inspectNativeBundleArtifactV3Async(bytes)
   return {
     bundle: inspected,
     source: { bytes: Buffer.from(bytes), sourceSha256: bundleSha256(bytes) },

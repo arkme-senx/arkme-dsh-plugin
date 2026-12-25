@@ -559,27 +559,114 @@ export async function callArkme<T>(
   }
 }
 
+const SNAPSHOT_OUTBOX_POLL_INTERVAL_MS = 30_000
+const SNAPSHOT_OUTBOX_PREFIXES = ['arkme.recording-snapshot.v2:', 'arkme.recording-snapshot-attempt.v2:'] as const
+
 let snapshotOutbox: RecordingSnapshotOutbox | undefined
+let snapshotOutboxInterval: ReturnType<typeof setInterval> | undefined
+let snapshotOutboxBootTimer: ReturnType<typeof setTimeout> | undefined
+let snapshotOutboxAuthUnsubscribe: (() => void) | undefined
+
+function currentSnapshotAccountKey(): string | undefined {
+  const auth = arkmeAuthStore.getSnapshot().auth
+  return auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined
+}
+
+function hasStoredSnapshotOutboxEntries(storage: Storage): boolean {
+  for (let i = 0; i < storage.length; i += 1) {
+    const key = storage.key(i)
+    if (key !== null && SNAPSHOT_OUTBOX_PREFIXES.some(prefix => key.startsWith(prefix))) {
+      return true
+    }
+  }
+  return false
+}
+
+function stopSnapshotOutboxInterval(): void {
+  if (snapshotOutboxInterval !== undefined) {
+    clearInterval(snapshotOutboxInterval)
+    snapshotOutboxInterval = undefined
+  }
+}
+
+function syncSnapshotOutboxInterval(): void {
+  const accountKey = currentSnapshotAccountKey()
+  const shouldPoll = Boolean(snapshotOutbox && accountKey && snapshotOutbox.hasPendingWork(accountKey))
+  if (!shouldPoll) {
+    stopSnapshotOutboxInterval()
+    return
+  }
+  if (snapshotOutboxInterval === undefined) {
+    snapshotOutboxInterval = setInterval(() => {
+      void flushAndSyncSnapshotOutbox()
+    }, SNAPSHOT_OUTBOX_POLL_INTERVAL_MS)
+    ;(snapshotOutboxInterval as unknown as { unref?: () => void }).unref?.()
+  }
+}
+
+async function flushAndSyncSnapshotOutbox(): Promise<void> {
+  if (!snapshotOutbox) {
+    stopSnapshotOutboxInterval()
+    return
+  }
+  try {
+    await snapshotOutbox.flush()
+  } finally {
+    syncSnapshotOutboxInterval()
+  }
+}
+
 function recordingSnapshotOutbox(): RecordingSnapshotOutbox | undefined {
   if (snapshotOutbox) return snapshotOutbox
   try {
-    snapshotOutbox = new RecordingSnapshotOutbox({ storage: localStorage,
-      account: () => { const auth = arkmeAuthStore.getSnapshot().auth; return auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined },
+    snapshotOutbox = new RecordingSnapshotOutbox({
+      storage: localStorage,
+      account: currentSnapshotAccountKey,
       capture: async checkpoint => {
         const observed = await captureRecordingUploadLocation()
         await checkpoint(observed)
         return enrichRecordingUploadAddress(observed, arkmeAuthStore.getSnapshot().config?.baiduMapBrowserAk ?? '')
       },
       send: value => callArkme('recordings.snapshot.save', value, AbortSignal.timeout(15_000)),
+      onWorkChange: syncSnapshotOutboxInterval,
     })
-    arkmeAuthStore.subscribe(() => { void snapshotOutbox?.flush() })
-    setInterval(() => { void snapshotOutbox?.flush() }, 30_000)
-    void snapshotOutbox.flush()
+    snapshotOutboxAuthUnsubscribe = arkmeAuthStore.subscribe(() => {
+      syncSnapshotOutboxInterval()
+      if (currentSnapshotAccountKey() !== undefined && snapshotOutbox?.hasPendingWork(currentSnapshotAccountKey())) {
+        void flushAndSyncSnapshotOutbox()
+      }
+    })
+    syncSnapshotOutboxInterval()
+    if (currentSnapshotAccountKey() !== undefined && snapshotOutbox.hasPendingWork(currentSnapshotAccountKey())) {
+      void flushAndSyncSnapshotOutbox()
+    }
   } catch { return undefined }
   return snapshotOutbox
 }
-// Restore metadata independently of whether another recording is uploaded.
-if (typeof window !== 'undefined') setTimeout(() => { recordingSnapshotOutbox() }, 0)
+
+export function stopRecordingSnapshotOutbox(): void {
+  if (snapshotOutboxBootTimer !== undefined) {
+    clearTimeout(snapshotOutboxBootTimer)
+    snapshotOutboxBootTimer = undefined
+  }
+  stopSnapshotOutboxInterval()
+  snapshotOutboxAuthUnsubscribe?.()
+  snapshotOutboxAuthUnsubscribe = undefined
+  snapshotOutbox = undefined
+}
+
+// Restore pending metadata only when durable outbox entries already exist; avoid idle timers when signed out or empty.
+if (typeof window !== 'undefined') {
+  snapshotOutboxBootTimer = setTimeout(() => {
+    snapshotOutboxBootTimer = undefined
+    try {
+      if (hasStoredSnapshotOutboxEntries(localStorage)) {
+        recordingSnapshotOutbox()
+      }
+    } catch { /* Storage may be disabled. */ }
+  }, 0)
+  ;(snapshotOutboxBootTimer as unknown as { unref?: () => void }).unref?.()
+}
 
 export function localRecordingSnapshot(importRef: string, accountKey: string): import('../recording-snapshot.js').RecordingSnapshot | undefined {
   return recordingSnapshotOutbox()?.snapshot(importRef, accountKey)

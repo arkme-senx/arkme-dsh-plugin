@@ -36,13 +36,13 @@ interface ReconcileDeleteBudget {
 }
 
 export interface ExternalAiServiceDeps {
-  readTextFile?: (filePath: string) => string | null
-  writeTextFileAtomic?: (filePath: string, content: string) => void
+  readTextFile?: (filePath: string) => Promise<string | null> | string | null
+  writeTextFileAtomic?: (filePath: string, content: string) => Promise<void> | void
   resolveConfigPath?: (target: ExternalAiLocalConfigTarget) => string
   writeClipboardText?: (text: string, signal?: AbortSignal) => Promise<void> | void
   registryPath?: string
   todayRegistryPath?: string
-  acquireRegistryLock?: () => Promise<() => void>
+  acquireRegistryLock?: (signal?: AbortSignal) => Promise<() => Promise<void> | void>
   ownerPid?: number
   isPidAlive?: (pid: number) => boolean
   autoReconcileMaxDeletes?: number
@@ -51,13 +51,13 @@ export interface ExternalAiServiceDeps {
 }
 
 export class ExternalAiService {
-  private readonly readTextFile: (filePath: string) => string | null
-  private readonly writeTextFileAtomic: (filePath: string, content: string) => void
+  private readonly readTextFile: (filePath: string) => Promise<string | null> | string | null
+  private readonly writeTextFileAtomic: (filePath: string, content: string) => Promise<void> | void
   private readonly resolveConfigPath: (target: ExternalAiLocalConfigTarget) => string
   private readonly writeClipboardText: (text: string, signal?: AbortSignal) => Promise<void> | void
   private readonly registryPath: string
   private readonly todayRegistryPath: string
-  private readonly acquireRegistryLock: (() => Promise<() => void>) | undefined
+  private readonly acquireRegistryLock: ((signal?: AbortSignal) => Promise<() => Promise<void> | void>) | undefined
   private readonly ownerPid: number
   private readonly isPidAlive: (pid: number) => boolean
   private readonly autoReconcileMaxDeletes: number
@@ -86,24 +86,24 @@ export class ExternalAiService {
     // Use real cross-process lockfile whenever using real filesystem I/O (or when explicitly injected).
     const usesRealFs = deps.readTextFile === undefined && deps.writeTextFileAtomic === undefined
     this.acquireRegistryLock = deps.acquireRegistryLock
-      ?? (usesRealFs ? () => acquireOwnedKeyRegistryLock(this.registryPath, { isPidAlive: this.isPidAlive }) : undefined)
+      ?? (usesRealFs ? signal => acquireOwnedKeyRegistryLock(this.registryPath, { isPidAlive: this.isPidAlive, ...(signal ? { signal } : {}) }) : undefined)
   }
 
-  private async withScopeLock<T>(scopeKey: string, fn: () => Promise<T>): Promise<T> {
+  private async withScopeLock<T>(scopeKey: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const previous = this.scopeLocks.get(scopeKey) ?? Promise.resolve()
     let releaseLocal!: () => void
     const gate = new Promise<void>(resolve => { releaseLocal = resolve })
     const chained = previous.then(() => gate)
     this.scopeLocks.set(scopeKey, chained)
     await previous
-    let releaseCrossProcess: (() => void) | undefined
+    let releaseCrossProcess: (() => Promise<void> | void) | undefined
     try {
       if (this.acquireRegistryLock) {
-        releaseCrossProcess = await this.acquireRegistryLock()
+        releaseCrossProcess = await this.acquireRegistryLock(signal)
       }
       return await fn()
     } finally {
-      releaseCrossProcess?.()
+      await releaseCrossProcess?.()
       releaseLocal()
       if (this.scopeLocks.get(scopeKey) === chained) {
         this.scopeLocks.delete(scopeKey)
@@ -111,31 +111,31 @@ export class ExternalAiService {
     }
   }
 
-  private readRegistryStrict(): ExternalAiOwnedKeyRecord[] {
+  private async readRegistryStrict(): Promise<ExternalAiOwnedKeyRecord[]> {
     // Propagates non-ENOENT read errors and malformed JSON so we never overwrite or wipe existing ownership records.
-    return parseOwnedKeyRegistryStrict(this.readTextFile(this.registryPath))
+    return parseOwnedKeyRegistryStrict(await this.readTextFile(this.registryPath))
   }
 
-  private readRegistryForInspection(): { records: ExternalAiOwnedKeyRecord[]; degraded: boolean } {
+  private async readRegistryForInspection(): Promise<{ records: ExternalAiOwnedKeyRecord[]; degraded: boolean }> {
     try {
-      return { records: this.readRegistryStrict(), degraded: false }
+      return { records: await this.readRegistryStrict(), degraded: false }
     } catch {
       return { records: [], degraded: true }
     }
   }
 
-  private updateRegistryStrict(mutator: (current: ExternalAiOwnedKeyRecord[]) => ExternalAiOwnedKeyRecord[]): void {
-    const current = this.readRegistryStrict()
+  private async updateRegistryStrict(mutator: (current: ExternalAiOwnedKeyRecord[]) => ExternalAiOwnedKeyRecord[]): Promise<void> {
+    const current = await this.readRegistryStrict()
     const next = mutator(current)
-    this.writeTextFileAtomic(this.registryPath, serializeOwnedKeyRegistry(next))
+    await this.writeTextFileAtomic(this.registryPath, serializeOwnedKeyRegistry(next))
   }
 
-  private updateRegistryBestEffort(mutator: (current: ExternalAiOwnedKeyRecord[]) => ExternalAiOwnedKeyRecord[]): boolean {
+  private async updateRegistryBestEffort(mutator: (current: ExternalAiOwnedKeyRecord[]) => ExternalAiOwnedKeyRecord[]): Promise<boolean> {
     try {
       // Strictly read and parse before mutating; on read/parse failure skip writing so existing records remain intact.
-      const current = this.readRegistryStrict()
+      const current = await this.readRegistryStrict()
       const next = mutator(current)
-      this.writeTextFileAtomic(this.registryPath, serializeOwnedKeyRegistry(next))
+      await this.writeTextFileAtomic(this.registryPath, serializeOwnedKeyRegistry(next))
       return true
     } catch {
       // Registry persistence failure must not crash read/best-effort cleanup paths; critical commits use updateRegistryStrict.
@@ -143,29 +143,29 @@ export class ExternalAiService {
     }
   }
 
-  private readTodayRegistryStrict(): ExternalAiTodayOwnedKeyRecord[] {
-    return parseTodayOwnedKeyRegistryStrict(this.readTextFile(this.todayRegistryPath))
+  private async readTodayRegistryStrict(): Promise<ExternalAiTodayOwnedKeyRecord[]> {
+    return parseTodayOwnedKeyRegistryStrict(await this.readTextFile(this.todayRegistryPath))
   }
 
-  private readTodayRegistryForInspection(): { records: ExternalAiTodayOwnedKeyRecord[]; degraded: boolean } {
+  private async readTodayRegistryForInspection(): Promise<{ records: ExternalAiTodayOwnedKeyRecord[]; degraded: boolean }> {
     try {
-      return { records: this.readTodayRegistryStrict(), degraded: false }
+      return { records: await this.readTodayRegistryStrict(), degraded: false }
     } catch {
       return { records: [], degraded: true }
     }
   }
 
-  private updateTodayRegistryStrict(mutator: (current: ExternalAiTodayOwnedKeyRecord[]) => ExternalAiTodayOwnedKeyRecord[]): void {
-    const current = this.readTodayRegistryStrict()
+  private async updateTodayRegistryStrict(mutator: (current: ExternalAiTodayOwnedKeyRecord[]) => ExternalAiTodayOwnedKeyRecord[]): Promise<void> {
+    const current = await this.readTodayRegistryStrict()
     const next = mutator(current)
-    this.writeTextFileAtomic(this.todayRegistryPath, serializeTodayOwnedKeyRegistry(next))
+    await this.writeTextFileAtomic(this.todayRegistryPath, serializeTodayOwnedKeyRegistry(next))
   }
 
-  private updateTodayRegistryBestEffort(mutator: (current: ExternalAiTodayOwnedKeyRecord[]) => ExternalAiTodayOwnedKeyRecord[]): boolean {
+  private async updateTodayRegistryBestEffort(mutator: (current: ExternalAiTodayOwnedKeyRecord[]) => ExternalAiTodayOwnedKeyRecord[]): Promise<boolean> {
     try {
-      const current = this.readTodayRegistryStrict()
+      const current = await this.readTodayRegistryStrict()
       const next = mutator(current)
-      this.writeTextFileAtomic(this.todayRegistryPath, serializeTodayOwnedKeyRegistry(next))
+      await this.writeTextFileAtomic(this.todayRegistryPath, serializeTodayOwnedKeyRegistry(next))
       return true
     } catch {
       // Preserve existing file intact if unreadable or corrupt.
@@ -182,7 +182,7 @@ export class ExternalAiService {
     },
     budget?: ReconcileDeleteBudget,
   ): Promise<{ remaining: Array<{ id: string; target: ExternalAiLocalConfigTarget }>; registryDegraded: boolean }> {
-    const inspected = this.readRegistryForInspection()
+    const inspected = await this.readRegistryForInspection()
     if (inspected.degraded) return { remaining: [], registryDegraded: true }
     const pending = inspected.records.filter(rec =>
       rec.accountScope === bound.scope && rec.openApiOrigin === bound.origin && rec.status === 'pending-local-cleanup')
@@ -196,12 +196,12 @@ export class ExternalAiService {
       let configSnapshot: string | null | undefined
       try {
         const configPath = this.resolveConfigPath(rec.target)
-        const raw = this.readTextFile(configPath)
+        const raw = await this.readTextFile(configPath)
         configSnapshot = raw
         const updated = planLocalMcpConfigRemoval(raw, rec.target, mcpUrl, rec.keyId)
         if (updated !== null) {
           newKeyWasInLocalConfig = true
-          this.writeTextFileAtomic(configPath, updated)
+          await this.writeTextFileAtomic(configPath, updated)
         }
         cleaned.add(rec.keyId)
       } catch {
@@ -230,9 +230,9 @@ export class ExternalAiService {
     }
     let registryDegraded = false
     if (cleaned.size > 0 || displacedToDelete.size > 0) {
-      if (!this.updateRegistryBestEffort(current => current
+      if (!(await this.updateRegistryBestEffort(current => current
         .filter(rec => !cleaned.has(rec.keyId))
-        .map(rec => displacedToDelete.has(rec.keyId) ? { ...rec, status: 'pending-delete' as const } : rec))) {
+        .map(rec => displacedToDelete.has(rec.keyId) ? { ...rec, status: 'pending-delete' as const } : rec)))) {
         registryDegraded = true
       }
     }
@@ -421,7 +421,7 @@ export class ExternalAiService {
     },
     budget: ReconcileDeleteBudget,
   ): Promise<{ pendingCleanups: Array<{ id: string; target: ExternalAiLocalConfigTarget }>; registryDegraded: boolean }> {
-    const inspected = this.readRegistryForInspection()
+    const inspected = await this.readRegistryForInspection()
     if (inspected.degraded) return { pendingCleanups: [], registryDegraded: true }
     const pending = inspected.records.filter(rec =>
       rec.accountScope === bound.scope
@@ -450,12 +450,12 @@ export class ExternalAiService {
         let configSnapshot: string | null | undefined
         try {
           const configPath = this.resolveConfigPath(rec.target)
-          const raw = this.readTextFile(configPath)
+          const raw = await this.readTextFile(configPath)
           configSnapshot = raw
           const updated = planLocalMcpConfigRemoval(raw, rec.target, mcpUrl, rec.keyId)
           if (updated !== null) {
             newKeyWasInLocalConfig = true
-            this.writeTextFileAtomic(configPath, updated)
+            await this.writeTextFileAtomic(configPath, updated)
           }
           removed.add(rec.keyId)
         } catch {
@@ -492,7 +492,7 @@ export class ExternalAiService {
     let registryDegraded = false
     if (removed.size > 0 || needsLocalCleanup.size > 0 || displacedToDelete.size > 0 || markPendingDelete.size > 0) {
       // Re-read fresh registry strictly so concurrent writes or corrupt files are never clobbered.
-      const persisted = this.updateRegistryBestEffort(current => current
+      const persisted = await this.updateRegistryBestEffort(current => current
         .filter(rec => !removed.has(rec.keyId))
         .map(rec => {
           if (needsLocalCleanup.has(rec.keyId)) {
@@ -521,7 +521,7 @@ export class ExternalAiService {
     },
     budget: ReconcileDeleteBudget,
   ): Promise<{ registryDegraded: boolean }> {
-    const inspected = this.readTodayRegistryForInspection()
+    const inspected = await this.readTodayRegistryForInspection()
     if (inspected.degraded) return { registryDegraded: true }
     const pending = inspected.records.filter(rec =>
       rec.accountScope === bound.scope
@@ -547,7 +547,7 @@ export class ExternalAiService {
     }
     let registryDegraded = false
     if (removed.size > 0 || markPendingDelete.size > 0) {
-      const persisted = this.updateTodayRegistryBestEffort(current => current
+      const persisted = await this.updateTodayRegistryBestEffort(current => current
         .filter(rec => !removed.has(rec.keyId))
         .map(rec => markPendingDelete.has(rec.keyId) ? { ...rec, status: 'pending-delete' as const } : rec))
       if (!persisted) registryDegraded = true
@@ -606,8 +606,8 @@ export class ExternalAiService {
 
     // Passive status tools (e.g. Harness MCP tool in another process) read active keys without mutating registry or deleting keys.
     if (options.readOnly === true) {
-      const inspected = this.readRegistryForInspection()
-      const todayInspected = this.readTodayRegistryForInspection()
+      const inspected = await this.readRegistryForInspection()
+      const todayInspected = await this.readTodayRegistryForInspection()
       const anyDegraded = inspected.degraded || todayInspected.degraded
       const ownedActiveIds = new Set([
         ...inspected.records
@@ -666,8 +666,8 @@ export class ExternalAiService {
       if (signal?.aborted) {
         throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权列表请求已取消', true, 499)
       }
-      const inspected = this.readRegistryForInspection()
-      const todayInspected = this.readTodayRegistryForInspection()
+      const inspected = await this.readRegistryForInspection()
+      const todayInspected = await this.readTodayRegistryForInspection()
       const registryDegraded = deletedReconcile.registryDegraded
         || todayDeletedReconcile.registryDegraded
         || localReconcile.registryDegraded
@@ -706,7 +706,7 @@ export class ExternalAiService {
           // Keys deleted externally (e.g. from /console) must clean up their matching local config BEFORE
           // dropping ownership; if local cleanup fails, preserve pending-local-cleanup so reconnect/retry stays unblocked.
           const liveIds = new Set(apiKeyGrants.map(grant => grant.id.slice('apikey:'.length)))
-          const latest = this.readRegistryForInspection()
+          const latest = await this.readRegistryForInspection()
           if (latest.degraded) {
             apiKeyLoadFailed = true
           } else {
@@ -722,22 +722,22 @@ export class ExternalAiService {
               for (const rec of vanished) {
                 try {
                   const configPath = this.resolveConfigPath(rec.target)
-                  const updated = planLocalMcpConfigRemoval(this.readTextFile(configPath), rec.target, mcpUrl, rec.keyId)
-                  if (updated !== null) this.writeTextFileAtomic(configPath, updated)
+                  const updated = planLocalMcpConfigRemoval(await this.readTextFile(configPath), rec.target, mcpUrl, rec.keyId)
+                  if (updated !== null) await this.writeTextFileAtomic(configPath, updated)
                   cleanedIds.add(rec.keyId)
                 } catch {
                   failedCleanupIds.add(rec.keyId)
                   extraPendingCleanups.push({ id: `apikey:${rec.keyId}`, target: rec.target })
                 }
               }
-              if (!this.updateRegistryBestEffort(current => current
+              if (!(await this.updateRegistryBestEffort(current => current
                 .filter(rec => !cleanedIds.has(rec.keyId))
-                .map(rec => failedCleanupIds.has(rec.keyId) ? { ...rec, status: 'pending-local-cleanup' as const } : rec))) {
+                .map(rec => failedCleanupIds.has(rec.keyId) ? { ...rec, status: 'pending-local-cleanup' as const } : rec)))) {
                 apiKeyLoadFailed = true
               }
             }
           }
-          const latestToday = this.readTodayRegistryForInspection()
+          const latestToday = await this.readTodayRegistryForInspection()
           if (latestToday.degraded) {
             apiKeyLoadFailed = true
           } else {
@@ -751,7 +751,7 @@ export class ExternalAiService {
                 .map(rec => rec.keyId),
             )
             if (vanishedToday.size > 0) {
-              if (!this.updateTodayRegistryBestEffort(current => current.filter(rec => !vanishedToday.has(rec.keyId)))) {
+              if (!(await this.updateTodayRegistryBestEffort(current => current.filter(rec => !vanishedToday.has(rec.keyId))))) {
                 apiKeyLoadFailed = true
               }
             }
@@ -835,7 +835,7 @@ export class ExternalAiService {
       let matchedLocal: ExternalAiOwnedKeyRecord | undefined
       let matchedToday: ExternalAiTodayOwnedKeyRecord | undefined
       try {
-        matchedLocal = this.readRegistryStrict().find(rec =>
+        matchedLocal = (await this.readRegistryStrict()).find(rec =>
           rec.keyId === parsed.keyId
           && rec.accountScope === bound.scope
           && rec.openApiOrigin === bound.origin
@@ -848,7 +848,7 @@ export class ExternalAiService {
       }
       if (!matchedLocal) {
         try {
-          matchedToday = this.readTodayRegistryStrict().find(rec =>
+          matchedToday = (await this.readTodayRegistryStrict()).find(rec =>
             rec.keyId === parsed.keyId
             && rec.accountScope === bound.scope
             && rec.openApiOrigin === bound.origin
@@ -891,12 +891,12 @@ export class ExternalAiService {
         let configSnapshot: string | null | undefined
         try {
           const configPath = this.resolveConfigPath(matchedLocal.target)
-          const raw = this.readTextFile(configPath)
+          const raw = await this.readTextFile(configPath)
           configSnapshot = raw
           const updated = planLocalMcpConfigRemoval(raw, matchedLocal.target, mcpUrl, parsed.keyId)
           if (updated !== null) {
             newKeyWasInLocalConfig = true
-            this.writeTextFileAtomic(configPath, updated)
+            await this.writeTextFileAtomic(configPath, updated)
           }
         } catch {
           localCleanupFailed = true
@@ -924,7 +924,7 @@ export class ExternalAiService {
           }
         }
 
-        const registryPersisted = this.updateRegistryBestEffort(current => {
+        const registryPersisted = await this.updateRegistryBestEffort(current => {
           let next = localCleanupFailed
             ? current.map(rec => {
                 if (rec.keyId !== parsed.keyId) return rec
@@ -952,7 +952,7 @@ export class ExternalAiService {
           ...(displacedPendingDelete ? { displacedRevokePending: true } : {}),
         }
       } else {
-        const registryPersisted = this.updateTodayRegistryBestEffort(current => current.filter(rec => rec.keyId !== parsed.keyId))
+        const registryPersisted = await this.updateTodayRegistryBestEffort(current => current.filter(rec => rec.keyId !== parsed.keyId))
         return {
           revoked: true,
           ...(!registryPersisted ? { registryPersistFailed: true } : {}),
@@ -985,8 +985,8 @@ export class ExternalAiService {
           throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权已取消，请重试', true, 499)
         }
         // Fail fast if Today ownership registry is corrupt OR not atomically writable BEFORE minting any server API key.
-        const initialTodayRecords = this.readTodayRegistryStrict()
-        this.writeTextFileAtomic(this.todayRegistryPath, serializeTodayOwnedKeyRegistry(initialTodayRecords))
+        const initialTodayRecords = await this.readTodayRegistryStrict()
+        await this.writeTextFileAtomic(this.todayRegistryPath, serializeTodayOwnedKeyRegistry(initialTodayRecords))
         // Clipboard-handoff vault targets (e.g. Today AI) mint a dedicated revocable key in Host and write it
         // directly to the OS clipboard over stdin so the raw API key never crosses into the browser renderer.
         const keyName = EXTERNAL_AI_API_KEY_NAMES[target]
@@ -1001,7 +1001,7 @@ export class ExternalAiService {
         const created = await parseExternalAiApiKeyCreateResult(response, keyName)
         this.inFlightKeyIds.add(created.keyId)
         try {
-          this.updateTodayRegistryStrict(current => [
+          await this.updateTodayRegistryStrict(current => [
             ...current.filter(rec => rec.keyId !== created.keyId),
             {
               keyId: created.keyId,
@@ -1030,7 +1030,7 @@ export class ExternalAiService {
             throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权已取消，请重试', true, 499)
           }
           await this.assertSessionUnchanged(bound.initialUserId, bound.initialRefreshToken, signal)
-          this.updateTodayRegistryStrict(current => [
+          await this.updateTodayRegistryStrict(current => [
             ...current.filter(rec => rec.keyId !== created.keyId),
             {
               keyId: created.keyId,
@@ -1044,8 +1044,8 @@ export class ExternalAiService {
         } catch (error) {
           const deleted = await this.compensateDeleteKey(created.keyId, bound)
           const pendingPersisted = deleted
-            ? this.updateTodayRegistryBestEffort(current => current.filter(rec => rec.keyId !== created.keyId))
-            : this.updateTodayRegistryBestEffort(current => [
+            ? await this.updateTodayRegistryBestEffort(current => current.filter(rec => rec.keyId !== created.keyId))
+            : await this.updateTodayRegistryBestEffort(current => [
                 ...current.filter(rec => rec.keyId !== created.keyId),
                 {
                   keyId: created.keyId,
@@ -1090,7 +1090,7 @@ export class ExternalAiService {
 
       // Reconcile any previously failed local cleanups and read registry strictly before creating any server key.
       await this.reconcilePendingLocalCleanups(bound)
-      const initialRegistry = this.readRegistryStrict()
+      const initialRegistry = await this.readRegistryStrict()
 
       const mcpUrl = new URL('/mcp', bound.origin).href
       const configPath = this.resolveConfigPath(target)
@@ -1104,7 +1104,7 @@ export class ExternalAiService {
       )
 
       // Pre-validate local config before creating any server API key, and record any key being replaced.
-      const preCheck = assertLocalMcpConfigWritable(this.readTextFile(configPath), target, mcpUrl, ownedForTarget)
+      const preCheck = assertLocalMcpConfigWritable(await this.readTextFile(configPath), target, mcpUrl, ownedForTarget)
       if (signal?.aborted) {
         throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权已取消，请重试', true, 499)
       }
@@ -1129,7 +1129,7 @@ export class ExternalAiService {
         if (displacedPreviousKeyId && displacedPreviousKeyId !== created.keyId) {
           deletedDisplaced = await this.compensateDeleteKey(displacedPreviousKeyId, bound)
         }
-        this.updateRegistryBestEffort(current => {
+        await this.updateRegistryBestEffort(current => {
           let next = current.filter(rec => rec.keyId !== created.keyId)
           if (displacedPreviousKeyId && displacedPreviousKeyId !== created.keyId) {
             next = deletedDisplaced
@@ -1168,7 +1168,7 @@ export class ExternalAiService {
       try {
         // Journal the minted key as 'creating' with ownerPid & replacesKeyId BEFORE touching the client config
         // so cross-process readers recognize live ownership and crash recovery keeps replacement state consistent.
-        this.updateRegistryStrict(current => [
+        await this.updateRegistryStrict(current => [
           ...current.filter(rec => rec.keyId !== created.keyId),
           {
             keyId: created.keyId,
@@ -1187,16 +1187,16 @@ export class ExternalAiService {
         }
         // Re-verify active session, refreshToken, and caller cancellation right before touching disk.
         await this.assertSessionUnchanged(bound.initialUserId, bound.initialRefreshToken, signal)
-        previousRawConfig = this.readTextFile(configPath)
+        previousRawConfig = await this.readTextFile(configPath)
         const planned = planLocalMcpConfigWrite(previousRawConfig, target, mcpUrl, created.apiKey, ownedForTarget)
         previousKeyId = planned.previousKeyId
-        this.writeTextFileAtomic(configPath, planned.content)
+        await this.writeTextFileAtomic(configPath, planned.content)
         wroteLocalConfig = true
 
         // Atomically commit new key as 'active' AND transition any replaced previousKeyId to 'pending-delete'
         // (or drop it if it was already revoked locally as 'pending-local-cleanup'), eliminating any post-commit
         // crash window where both old and new keys remain 'active'.
-        this.updateRegistryStrict(current => {
+        await this.updateRegistryStrict(current => {
           const prevRec = previousKeyId && previousKeyId !== created.keyId
             ? current.find(rec => rec.keyId === previousKeyId)
             : undefined
@@ -1223,10 +1223,10 @@ export class ExternalAiService {
         if (wroteLocalConfig) {
           try {
             if (previousRawConfig !== null) {
-              this.writeTextFileAtomic(configPath, previousRawConfig)
+              await this.writeTextFileAtomic(configPath, previousRawConfig)
             } else {
-              const reverted = planLocalMcpConfigRemoval(this.readTextFile(configPath), target, mcpUrl, created.keyId)
-              if (reverted !== null) this.writeTextFileAtomic(configPath, reverted)
+              const reverted = planLocalMcpConfigRemoval(await this.readTextFile(configPath), target, mcpUrl, created.keyId)
+              if (reverted !== null) await this.writeTextFileAtomic(configPath, reverted)
             }
           } catch {
             localConfigStillContainsKey = true
@@ -1243,7 +1243,7 @@ export class ExternalAiService {
       if (previousKeyId && previousKeyId !== created.keyId && previousNeedsServerDelete) {
         const deletedOld = await this.compensateDeleteKey(previousKeyId, bound)
         if (deletedOld) {
-          this.updateRegistryBestEffort(current => current.filter(rec => rec.keyId !== previousKeyId))
+          await this.updateRegistryBestEffort(current => current.filter(rec => rec.keyId !== previousKeyId))
         }
       }
 

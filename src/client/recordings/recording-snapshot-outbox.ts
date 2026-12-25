@@ -11,6 +11,7 @@ export interface SnapshotOutboxDependencies {
   send(entry: { accountKey: string; importRef: string; recording_device?: RecordingDevice; upload_location?: RecordingUploadLocation }): Promise<unknown>
   locks?: SnapshotLocks | null
   now?: () => number
+  onWorkChange?: () => void
 }
 const storagePrefix = 'arkme.recording-snapshot.v2:'
 const attemptPrefix = 'arkme.recording-snapshot-attempt.v2:'
@@ -49,7 +50,17 @@ export class RecordingSnapshotOutbox {
     this.memory.set(id, entry)
     try { this.deps.storage.setItem(id, JSON.stringify(entry)) } catch { /* Audio remains independent. */ }
   }
-  private save(entry: Entry): void { this.persist(this.id(entry.key, entry.accountKey), entry) }
+  private save(entry: Entry): void {
+    this.persist(this.id(entry.key, entry.accountKey), entry)
+    this.deps.onWorkChange?.()
+  }
+  hasPendingWork(accountKey?: string): boolean {
+    return this.entries().some(entry =>
+      !entry.sent
+      && (accountKey === undefined || entry.accountKey === accountKey)
+      && (entry.pending || Boolean(entry.importRef)),
+    )
+  }
   private async locked(entry: Entry, ifAvailable: boolean, operation: () => Promise<void>): Promise<void> {
     if (this.locks) { await this.locks.request(this.id(entry.key, entry.accountKey), { ifAvailable }, async lock => { if (lock) await operation() }); return }
     // Without a cross-window owner, never recover or mutate another window's entry.

@@ -13,9 +13,9 @@ import type { ArkmeExtensionPublishArtifactKind, ArkmeExtensionPublishRoute,
 } from './owned-types.js'
 import type { ArkmeOwnedExtensionRefs } from './owned-refs.js'
 import type { ArkmeOwnedExtensionStore } from './owned-store.js'
-import { scanOwnedProfileExtensions } from './profile-owned-inventory.js'
+import { scanOwnedProfileExtensionsAsync } from './profile-owned-inventory.js'
 import {
-  packLocalNativeBundleDirectoryV3, readNativeBundleTarballV3, type ArkmeNativeBundlePublishSource,
+  packLocalNativeBundleDirectoryV3Async, readNativeBundleTarballV3Async, type ArkmeNativeBundlePublishSource,
 } from './bundle-artifact.js'
 import type { ArkmeOwnedExtensionTarget } from './owned-refs.js'
 
@@ -117,7 +117,7 @@ export class ArkmeOwnedExtensionInventory {
     })
     const cloudItems = cloudCatalog.items
     const cloudIds = new Set(cloudItems.map(item => item.extension_id))
-    const profile = scanOwnedProfileExtensions({
+    const profile = await scanOwnedProfileExtensionsAsync({
       profileDirectory: this.options.profileDirectory,
       profileName: this.options.profileName,
       userId,
@@ -316,8 +316,8 @@ export class ArkmeOwnedExtensionInventory {
       throw new ArkmePluginError('extension-owner-mismatch', '该本地扩展不属于当前 Arkme 账号', false, 403)
     }
     const source = target.kind === 'profile-tarball'
-      ? readNativeBundleTarballV3(target.sourcePath)
-      : packLocalNativeBundleDirectoryV3(target.sourcePath)
+      ? await readNativeBundleTarballV3Async(target.sourcePath)
+      : await packLocalNativeBundleDirectoryV3Async(target.sourcePath)
     if (source.bundle.packageName !== target.packageName) {
       throw new ArkmePluginError('extension-profile-stale', '本地 Bundle package identity 已变化，请刷新列表', false, 409)
     }
@@ -409,8 +409,8 @@ export class ArkmeOwnedExtensionInventory {
       throw new ArkmePluginError('extension-owner-mismatch', '该本地扩展不属于当前 Arkme 账号', false, 403)
     }
     const source = target.kind === 'profile-tarball'
-      ? readNativeBundleTarballV3(target.sourcePath)
-      : packLocalNativeBundleDirectoryV3(target.sourcePath)
+      ? await readNativeBundleTarballV3Async(target.sourcePath)
+      : await packLocalNativeBundleDirectoryV3Async(target.sourcePath)
     if (source.bundle.packageName !== target.packageName) {
       throw new ArkmePluginError('extension-profile-stale', '本地 Bundle package identity 已变化，请刷新列表', false, 409)
     }

@@ -886,10 +886,10 @@ describe('external AI authorization surfaces', () => {
         isPidAlive: pid => pid === 55552,
       })
       const holder2Token = (JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { token: string }).token
-      releaseHolder1()
+      await releaseHolder1()
       expect(fs.existsSync(lockPath)).toBe(true)
       expect((JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { token: string }).token).toBe(holder2Token)
-      releaseHolder2()
+      await releaseHolder2()
       expect(fs.existsSync(lockPath)).toBe(false)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })

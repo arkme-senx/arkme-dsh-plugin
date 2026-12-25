@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ArkmeRecordingPlayback, ArkmeRecordingWorkbenchItem } from '../../types.js'
 import { callArkme } from '../api.js'
 import { requiresPendantPlaybackLoudnessBoost } from './pendant-playback-dsp.js'
@@ -8,10 +8,22 @@ export function recordingItemPlaybackRef(item: ArkmeRecordingWorkbenchItem): str
   return item.playable === false ? '' : item.retainedPlaybackRef || item.itemRef
 }
 
+export interface RecordingPlaybackPositionStore {
+  getSnapshot(): number | undefined
+  subscribe(listener: () => void): () => void
+}
+
+export interface RecordingPlaybackOptions {
+  /** Keep 4Hz `timeupdate` playhead updates inside `positionStore` instead of re-rendering the hook owner. */
+  isolatePositionState?: boolean
+}
+
 export interface RecordingPlaybackController {
   activeItemRef: string
   /** Timeline cursor: user selection while idle, owner-offset-mapped media position during playback. */
   positionAtMillis: number | undefined
+  /** Fine-grained external store for 4Hz playhead updates so host surfaces avoid full-tree re-renders. */
+  positionStore: RecordingPlaybackPositionStore
   isPlaying: boolean
   isLoading: boolean
   error: string
@@ -52,7 +64,9 @@ export function useRecordingPlayback(
   loadFollowing?: (last: ArkmeRecordingWorkbenchItem, signal: AbortSignal) => Promise<readonly ArkmeRecordingWorkbenchItem[]>,
   currentItems?: readonly ArkmeRecordingWorkbenchItem[],
   preserveDetachedWindow: boolean | RecordingPlaybackDetachedWindowPolicy = false,
+  options?: RecordingPlaybackOptions,
 ): RecordingPlaybackController {
+  const isolatePositionState = options?.isolatePositionState === true
   const audioRef = useRef<{ audio: HTMLAudioElement; item: ArkmeRecordingWorkbenchItem; playback: ArkmeRecordingPlayback }>()
   const cleanupRef = useRef<() => void>()
   const requestAbortRef = useRef<AbortController>()
@@ -67,7 +81,28 @@ export function useRecordingPlayback(
   const removedSessionKeysRef = useRef<ReadonlySet<string> | undefined>(removedSessionKeys)
   removedSessionKeysRef.current = removedSessionKeys
   const [activeItemRef, setActiveItemRef] = useState('')
-  const [positionAtMillis, setPositionAtMillis] = useState<number>()
+  const [positionState, setPositionState] = useState<number>()
+  const positionRef = useRef<number | undefined>(undefined)
+  const positionListenersRef = useRef(new Set<() => void>())
+  const isolatePositionRef = useRef(isolatePositionState)
+  isolatePositionRef.current = isolatePositionState
+  const positionStore = useMemo<RecordingPlaybackPositionStore>(() => ({
+    getSnapshot: () => positionRef.current,
+    subscribe: listener => {
+      positionListenersRef.current.add(listener)
+      return () => {
+        positionListenersRef.current.delete(listener)
+      }
+    },
+  }), [])
+  const setPositionAtMillis = useCallback((next: number | undefined) => {
+    const changed = !Object.is(positionRef.current, next)
+    if (changed) {
+      positionRef.current = next
+      for (const listener of [...positionListenersRef.current]) listener()
+    }
+    if (!isolatePositionRef.current) setPositionState(next)
+  }, [])
   const [isPlaying, setIsPlaying] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState('')
@@ -293,7 +328,7 @@ export function useRecordingPlayback(
       activeSessionKeyRef.current = item.sessionKey ?? ''
       setActiveItemRef(recordingItemPlaybackRef(item))
     } else if (requestAbortRef.current !== undefined && (previous && recordingItemPlaybackRef(previous)) !== recordingItemPlaybackRef(item)) {
-      void openItem(item, positionAtMillis ?? item.startAtMillis)
+      void openItem(item, positionRef.current ?? item.startAtMillis)
     }
   }, [currentItems, stop, preserveBefore, preserveAfter, removedSessionKeys])
 
@@ -457,5 +492,6 @@ export function useRecordingPlayback(
     }
   }
 
-  return { activeItemRef, positionAtMillis, isPlaying, isLoading, error, playItem, playClip, playAt, selectAt, pause, toggleAt, toggle, stop }
+  const positionAtMillis = isolatePositionState ? positionRef.current : positionState
+  return { activeItemRef, positionAtMillis, positionStore, isPlaying, isLoading, error, playItem, playClip, playAt, selectAt, pause, toggleAt, toggle, stop }
 }

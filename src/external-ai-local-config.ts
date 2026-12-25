@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import fs from 'node:fs'
+import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { ArkmePluginError } from './services/service-error.js'
@@ -326,9 +326,9 @@ export function serializeTodayOwnedKeyRegistry(records: readonly ExternalAiToday
   return `${JSON.stringify({ schemaVersion: 1, records }, null, 2)}\n`
 }
 
-export function readLocalTextFile(filePath: string): string | null {
+export async function readLocalTextFile(filePath: string): Promise<string | null> {
   try {
-    return fs.readFileSync(filePath, 'utf8')
+    return await fs.readFile(filePath, 'utf8')
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'ENOENT') {
       return null
@@ -348,41 +348,68 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
+function throwIfLockAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权已取消，请重试', true, 499)
+  }
+}
+
+async function waitForLockRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
+  throwIfLockAborted(signal)
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new ArkmePluginError('external-ai-unavailable', '外部 AI 授权已取消，请重试', true, 499))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, delayMs)
+    ;(timer as unknown as { unref?: () => void }).unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export async function acquireOwnedKeyRegistryLock(
   registryPath: string,
-  options: { timeoutMs?: number; staleMs?: number; ownerPid?: number; isPidAlive?: (pid: number) => boolean } = {},
-): Promise<() => void> {
+  options: { timeoutMs?: number; staleMs?: number; ownerPid?: number; isPidAlive?: (pid: number) => boolean; signal?: AbortSignal } = {},
+): Promise<() => Promise<void>> {
   const lockPath = `${registryPath}.lock`
   const timeoutMs = options.timeoutMs ?? 10_000
   const staleMs = options.staleMs ?? 60_000
   const myPid = options.ownerPid ?? process.pid
   const checkAlive = options.isPidAlive ?? isProcessAlive
+  const signal = options.signal
   const deadline = Date.now() + timeoutMs
   const dir = path.dirname(lockPath)
-  fs.mkdirSync(dir, { recursive: true })
+  throwIfLockAborted(signal)
+  await fs.mkdir(dir, { recursive: true })
 
   while (true) {
+    throwIfLockAborted(signal)
     const token = randomUUID()
     try {
-      const fd = fs.openSync(lockPath, 'wx', 0o600)
+      const handle = await fs.open(lockPath, 'wx', 0o600)
       try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: myPid, token, at: Date.now() }), 'utf8')
+        await handle.writeFile(JSON.stringify({ pid: myPid, token, at: Date.now() }), 'utf8')
       } finally {
-        fs.closeSync(fd)
+        await handle.close()
       }
-      let released = false
+      let releasePromise: Promise<void> | undefined
       return () => {
-        if (released) return
-        released = true
-        try {
-          // Verify lock token ownership before unlinking so a delayed release can never delete another holder's lock.
-          const current = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { token?: unknown }
-          if (current.token === token) {
-            fs.unlinkSync(lockPath)
+        if (releasePromise !== undefined) return releasePromise
+        releasePromise = (async () => {
+          try {
+            // Verify lock token ownership before unlinking so a delayed release can never delete another holder's lock.
+            const current = JSON.parse(await fs.readFile(lockPath, 'utf8')) as { token?: unknown }
+            if (current.token === token) {
+              await fs.unlink(lockPath)
+            }
+          } catch {
+            // Lock already gone or unreadable.
           }
-        } catch {
-          // Lock already gone or unreadable.
-        }
+        })()
+        return releasePromise
       }
     } catch (error) {
       const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: unknown }).code : undefined
@@ -390,7 +417,7 @@ export async function acquireOwnedKeyRegistryLock(
         throw new ArkmePluginError('external-ai-config-io', '无法获取本机外部 AI 登记文件锁，请稍后重试', true, 503)
       }
       try {
-        const raw = fs.readFileSync(lockPath, 'utf8')
+        const raw = await fs.readFile(lockPath, 'utf8')
         const parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown }
         const ownerPid = typeof parsed.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid > 0
           ? parsed.pid : undefined
@@ -400,15 +427,15 @@ export async function acquireOwnedKeyRegistryLock(
         const deadOwner = ownerPid !== undefined && !checkAlive(ownerPid)
         const corruptExpired = ownerPid === undefined && (lockedAt === undefined || Date.now() - lockedAt > staleMs)
         if (deadOwner || corruptExpired) {
-          try { fs.unlinkSync(lockPath) } catch { /* lost race to another waiter */ }
+          await fs.unlink(lockPath).catch(() => undefined)
           continue
         }
       } catch {
         // Lock file may be mid-write or corrupted; only reclaim unparseable lock files older than staleMs.
         try {
-          const stat = fs.statSync(lockPath)
+          const stat = await fs.stat(lockPath)
           if (Date.now() - stat.mtimeMs > staleMs) {
-            try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
+            await fs.unlink(lockPath).catch(() => undefined)
             continue
           }
         } catch {
@@ -418,23 +445,23 @@ export async function acquireOwnedKeyRegistryLock(
       if (Date.now() >= deadline) {
         throw new ArkmePluginError('external-ai-busy', '另一个外部 AI 连接或对账任务正在进行中，请稍后重试', true, 409)
       }
-      await new Promise(resolve => setTimeout(resolve, 25))
+      await waitForLockRetry(Math.min(25, Math.max(1, deadline - Date.now())), signal)
     }
   }
 }
 
-export function writeLocalTextFileAtomic(filePath: string, content: string): void {
+export async function writeLocalTextFileAtomic(filePath: string, content: string): Promise<void> {
   const dir = path.dirname(filePath)
-  const tempPath = path.join(dir, `.${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}`)
+  const tempPath = path.join(dir, `.${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}.${randomUUID()}`)
   try {
-    fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(tempPath, content, { encoding: 'utf8', mode: 0o600 })
+    await fs.mkdir(dir, { recursive: true })
+    await fs.writeFile(tempPath, content, { encoding: 'utf8', mode: 0o600 })
     if (process.platform !== 'win32') {
-      fs.chmodSync(tempPath, 0o600)
+      await fs.chmod(tempPath, 0o600)
     }
-    fs.renameSync(tempPath, filePath)
+    await fs.rename(tempPath, filePath)
   } catch {
-    try { fs.unlinkSync(tempPath) } catch { /* ignore cleanup failure */ }
+    await fs.unlink(tempPath).catch(() => undefined)
     throw new ArkmePluginError('external-ai-config-io', '无法写入本地 MCP 配置文件，请检查文件权限后重试', false, 500)
   }
 }
