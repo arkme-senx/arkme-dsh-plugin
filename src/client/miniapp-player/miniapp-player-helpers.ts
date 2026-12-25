@@ -91,6 +91,7 @@ export const TRUSTED_TASK_FORM_URL_RE = /^https:\/\/(?:app\.jotmo\.cc|jotmo-app\
 export const COLLECTION_WAIT_TIMEOUT_MS = 20_000
 // Mirrors MINIAPP_AUDIT_DARK_THEME.page in desktop-runtime.ts so wrapper and iframe never flash/seam in dark mode.
 export const MINIAPP_DARK_PAGE_BG = '#111317'
+export const MINIAPP_LIGHT_PAGE_BG = '#FFFFFF'
 
 export const VALID_CHAT_GRANT_RANGES = new Set<SelectedGrantRange>([
   'all',
@@ -840,7 +841,7 @@ export const miniAppPlayerStyles: Record<string, CSSProperties> = {
     padding: '8px 14px',
     borderRadius: 10,
     background: 'rgba(24, 26, 31, 0.88)',
-    color: arkmeTheme.onPrimaryAction,
+    color: '#FFFFFF',
     fontSize: 12,
     lineHeight: '18px',
     textAlign: 'center',

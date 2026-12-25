@@ -10,7 +10,6 @@ import { createPortal } from 'react-dom'
 import { ArkmeFloatingArkoCompanion, trackDesktopMiniAppOverlayMount } from './ArkmeFloatingArkoCompanion.js'
 import { ArkmeMiniAppWindowHeader } from './ArkmeMiniAppWindowHeader.js'
 import { withArkmeReadDeadline } from './read-deadline.js'
-import { arkmeTheme } from './arkme-theme.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-draft-store.js'
@@ -57,6 +56,7 @@ import {
 import { useMiniAppBridgeAndInput } from './miniapp-player/miniapp-player-bridge.js'
 import {
   MINIAPP_DARK_PAGE_BG,
+  MINIAPP_LIGHT_PAGE_BG,
   TRUSTED_TASK_FORM_URL_RE,
   buildInitialSelectedGrants,
   buildLivePlayerAuditSummary,
@@ -922,6 +922,7 @@ export function ArkmeMiniAppPlayerModal({
 
   const hasSublayerOpen = Boolean(evidenceDrawer || evidenceLocationDate || pendingAskArko || pendingConfirm || settingsOpen || diagOpen)
   const strictIsolated = activeSession.privacyTier === 'strict_isolated'
+  const playerSurfaceBg = previewTheme === 'dark' ? MINIAPP_DARK_PAGE_BG : MINIAPP_LIGHT_PAGE_BG
 
   const shellSection = (
     <section
@@ -1062,8 +1063,8 @@ export function ArkmeMiniAppPlayerModal({
           <div
             {...(strictIsolated ? { 'data-sensitive': 'true', 'data-sentry-block': 'true' } : {})}
             style={isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
-              ? { ...miniAppPlayerStyles.viewportWrap, display: 'flex', justifyContent: 'center', background: previewTheme === 'dark' ? MINIAPP_DARK_PAGE_BG : arkmeTheme.base }
-              : { ...miniAppPlayerStyles.viewportWrap, background: previewTheme === 'dark' ? MINIAPP_DARK_PAGE_BG : arkmeTheme.base }}
+              ? { ...miniAppPlayerStyles.viewportWrap, display: 'flex', justifyContent: 'center', background: playerSurfaceBg }
+              : { ...miniAppPlayerStyles.viewportWrap, background: playerSurfaceBg }}
           >
             <iframe
               {...(strictIsolated ? { 'data-sensitive': 'true', 'data-sentry-block': 'true' } : {})}
@@ -1086,7 +1087,7 @@ export function ArkmeMiniAppPlayerModal({
                 ...(isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
                   ? { width: `min(100%, ${VIEWPORT_PRESET_WIDTH[viewportPreset]}px)`, boxShadow: '0 0 0 1px rgba(15, 23, 42, 0.08)' }
                   : {}),
-                background: previewTheme === 'dark' ? MINIAPP_DARK_PAGE_BG : arkmeTheme.base,
+                background: playerSurfaceBg,
               }}
               sandbox="allow-scripts allow-forms allow-downloads"
             />

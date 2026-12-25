@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ArkmeContactsMiniAppWorkspace } from '../../src/client/ArkmeContactsMiniAppWorkspace.js'
+import { ArkmeConversationMiniAppStrip } from '../../src/client/ArkmeConversationMiniAppStrip.js'
 import { ArkmeMailMiniAppWorkspace, SUPPORTED_MAIL_HOST_ACTIONS } from '../../src/client/ArkmeMailMiniAppWorkspace.js'
 import { ArkmeMiniAppPlayerModal } from '../../src/client/ArkmeMiniAppPlayerModal.js'
 import {
@@ -10,7 +11,9 @@ import {
   COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID,
   commonGroupsMiniAppDismissedStorageKey,
   commonGroupsMiniAppEnvironment,
+  handleMiniAppInstalledOrGranted,
 } from '../../src/client/common-groups-miniapp-config.js'
+import { publishMiniAppHostEvent, subscribeMiniAppHostEvents } from '../../src/client/miniapp-window.js'
 import { calendarMiniAppEnvironment } from '../../src/client/calendar-miniapp-config.js'
 import { chatImportMiniAppEnvironment } from '../../src/client/chat-import-miniapp-config.js'
 import { resolveStatisticsMiniAppExtensionId, statisticsMiniAppEnvironment } from '../../src/client/statistics-miniapp-config.js'
@@ -23,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   openBotConversation: vi.fn(),
   selectSource: vi.fn(),
   clearContactsTab: vi.fn(),
+  openMiniAppInWindowOrFallback: vi.fn(),
 }))
 
 vi.mock('../../src/client/api.js', () => ({
@@ -63,6 +67,14 @@ vi.mock('../../src/client/redesign/contacts/contacts-tab-store.js', () => ({
     clear: mocks.clearContactsTab,
   },
 }))
+
+vi.mock('../../src/client/miniapp-window.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/client/miniapp-window.js')>()
+  return {
+    ...actual,
+    openMiniAppInWindowOrFallback: mocks.openMiniAppInWindowOrFallback,
+  }
+})
 
 vi.mock('../../src/client/ui-controller.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/client/ui-controller.js')>()
@@ -141,6 +153,8 @@ describe('W3-S2b MiniApp player governance & scoped workspace regressions', () =
     mocks.openBotConversation.mockReset()
     mocks.selectSource.mockReset()
     mocks.clearContactsTab.mockReset()
+    mocks.openMiniAppInWindowOrFallback.mockReset()
+    document.body.removeAttribute('data-ds-dark-theme')
     localStorage.clear()
     container = document.createElement('div')
     document.body.append(container)
@@ -500,7 +514,7 @@ describe('W3-S2b MiniApp player governance & scoped workspace regressions', () =
     await flush()
     expect(contactsWin.posted.some((m) => (m.data.reply as { event?: string })?.event === 'lifecycle.pause')).toBe(true)
 
-    for (const [idx, badBotId] of [undefined, null, '', '   ', 0, '0', '00', -3].entries()) {
+    for (const [idx, badBotId] of [undefined, null, '', '   ', 0, '0', '000', -3].entries()) {
       dispatchFromIframe(contactsWin.fakeWindow, {
         __arkme_miniapp_bridge_req__: true,
         sessionId: 'sid-contacts',
@@ -510,19 +524,23 @@ describe('W3-S2b MiniApp player governance & scoped workspace regressions', () =
         },
       })
     }
-    dispatchFromIframe(contactsWin.fakeWindow, {
-      __arkme_miniapp_bridge_req__: true,
-      sessionId: 'sid-contacts',
-      envelope: {
-        v: 1, type: 'request', id: 'good-bot', method: 'mp.host.dispatchAction',
-        params: { action: 'open_chat', payload: { chat_kind: 'bot', bot_id: 42 } },
-      },
-    })
+    for (const [idx, validBotId] of [42, '00042', '9007199254740993'].entries()) {
+      dispatchFromIframe(contactsWin.fakeWindow, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: 'sid-contacts',
+        envelope: {
+          v: 1, type: 'request', id: `good-bot-${idx}`, method: 'mp.host.dispatchAction',
+          params: { action: 'open_chat', payload: { chat_kind: 'bot', bot_id: validBotId } },
+        },
+      })
+    }
     await flush()
     expect(resolveCalls.slice(0, 8).every((c) => !('botId' in c))).toBe(true)
     expect(resolveCalls[8]?.botId).toBe('42')
+    expect(resolveCalls[9]?.botId).toBe('00042')
+    expect(resolveCalls[10]?.botId).toBe('9007199254740993')
 
-    // 2. Mail workspace: supported actions, bad bot_id omitted, destroy on unmount
+    // 2. Mail workspace: supported actions, bad bot_id omitted, exact string bot_id preserved, destroy on unmount
     resolveCalls.length = 0
     await act(async () => {
       root.render(
@@ -543,23 +561,218 @@ describe('W3-S2b MiniApp player governance & scoped workspace regressions', () =
       sessionId: 'sid-mail',
       envelope: { v: 1, type: 'request', id: 'actions-1', method: 'mp.host.getSupportedActions' },
     })
-    dispatchFromIframe(mailWin.fakeWindow, {
-      __arkme_miniapp_bridge_req__: true,
-      sessionId: 'sid-mail',
-      envelope: {
-        v: 1, type: 'request', id: 'mail-bad-bot', method: 'mp.host.dispatchAction',
-        params: { action: 'open_chat', payload: { chat_kind: 'bot', bot_id: '0' } },
-      },
-    })
+    for (const [idx, badBotId] of ['0', '000', 0].entries()) {
+      dispatchFromIframe(mailWin.fakeWindow, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: 'sid-mail',
+        envelope: {
+          v: 1, type: 'request', id: `mail-bad-bot-${idx}`, method: 'mp.host.dispatchAction',
+          params: { action: 'open_chat', payload: { chat_kind: 'bot', bot_id: badBotId } },
+        },
+      })
+    }
+    for (const [idx, validBotId] of ['00042', '9007199254740993', 42].entries()) {
+      dispatchFromIframe(mailWin.fakeWindow, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: 'sid-mail',
+        envelope: {
+          v: 1, type: 'request', id: `mail-good-bot-${idx}`, method: 'mp.host.dispatchAction',
+          params: { action: 'open_chat', payload: { chat_kind: 'bot', bot_id: validBotId } },
+        },
+      })
+    }
     await flush()
     expect(mailWin.posted.some((m) => {
       const reply = m.data.reply as { id?: string; result?: { data?: { actions?: string[] } } }
       return reply?.id === 'actions-1' && reply.result?.data?.actions?.length === SUPPORTED_MAIL_HOST_ACTIONS.length
     })).toBe(true)
-    expect('botId' in (resolveCalls[0] ?? {})).toBe(false)
+    expect(resolveCalls.slice(0, 3).every((c) => !('botId' in c))).toBe(true)
+    expect(resolveCalls[3]?.botId).toBe('00042')
+    expect(resolveCalls[4]?.botId).toBe('9007199254740993')
+    expect(resolveCalls[5]?.botId).toBe('42')
 
     await act(async () => { root.render(<div />) })
     expect(mocks.callArkme).toHaveBeenCalledWith('miniapps.desktop.destroy-session', { sessionId: 'sid-mail' })
+  })
+
+  it('broadcasts grant invalidation across windows with account filtering and keeps fallback player mounted during strip refresh', async () => {
+    const extId = 'mp-12121212121212121212121212121212'
+    const broadcastEvents: Array<Record<string, unknown>> = []
+    const unsub = subscribeMiniAppHostEvents((ev) => {
+      if (ev.type === 'conversation-miniapps-changed') broadcastEvents.push(ev)
+    })
+    try {
+      handleMiniAppInstalledOrGranted(extId, 'prod:101')
+      expect(broadcastEvents).toContainEqual({
+        type: 'conversation-miniapps-changed',
+        accountKey: 'prod:101',
+        extensionId: extId,
+        action: 'installed',
+      })
+    } finally {
+      unsub()
+    }
+
+    let resolveCalls = 0
+    let resolveMode: 'ok' | 'reject' | 'delay' = 'ok'
+    let releaseDelayed!: (v: unknown) => void
+    const destroyCalls: string[] = []
+    const socialFallbackSession = makeSession({
+      sessionId: 'sess-strip-social',
+      extensionId: extId,
+      grantsConfirmed: false,
+      isPublic: true,
+      openPlanMode: 'one_time_social',
+      singleCardBaseGrants: [{ scope: 'storage:private', range: 'created_by_app' }],
+    })
+    const singleFallbackSession = makeSession({
+      sessionId: 'sess-strip-single',
+      extensionId: extId,
+      grantsConfirmed: false,
+      isPublic: true,
+      openPlanMode: 'single_card',
+      singleCardBaseGrants: [{ scope: 'record:read', range: 'all' }],
+    })
+
+    mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
+      if (op === 'miniapps.conversation.resolve') {
+        resolveCalls += 1
+        if (resolveMode === 'reject') return Promise.reject(new Error('transient refresh error'))
+        if (resolveMode === 'delay') {
+          return new Promise((resolve) => { releaseDelayed = resolve })
+        }
+        return Promise.resolve({
+          items: [{
+            extensionId: extId,
+            name: '协同工具',
+            iconRef: '',
+            presentation: 'fullscreen',
+            sheetExpandable: false,
+            badgeCount: 0,
+          }],
+        })
+      }
+      if (op === 'miniapps.desktop.grant') {
+        const sid = String(params.sessionId)
+        const base = sid === 'sess-strip-social' ? socialFallbackSession : singleFallbackSession
+        return Promise.resolve({ ...base, grantsConfirmed: true, grantedPermissions: base.singleCardBaseGrants! })
+      }
+      if (op === 'miniapps.desktop.destroy-session') {
+        destroyCalls.push(String(params.sessionId))
+        return Promise.resolve({})
+      }
+      return Promise.resolve({})
+    })
+
+    // Render strip in a group conversation (no default official common_groups chip) so transient empty items truly test fallback persistence.
+    await act(async () => {
+      root.render(
+        <ArkmeConversationMiniAppStrip
+          accountKey="prod:101"
+          kind="group"
+          sourceRef="group-ref-1"
+          active
+          onOpenSidebar={() => {}}
+        />,
+      )
+    })
+    await flush()
+    expect(resolveCalls).toBe(1)
+
+    // Cross-window event for a different account must be ignored.
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'conversation-miniapps-changed', accountKey: 'prod:999', extensionId: extId, action: 'installed' })
+    })
+    await flush()
+    expect(resolveCalls).toBe(1)
+
+    // Cross-window event for the same account triggers refresh.
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'conversation-miniapps-changed', accountKey: 'prod:101', extensionId: extId, action: 'installed' })
+    })
+    await flush()
+    expect(resolveCalls).toBe(2)
+
+    // 1. One-time social consent inside fallback modal while strip re-fetch fails: modal MUST remain mounted.
+    mocks.openMiniAppInWindowOrFallback.mockResolvedValueOnce({ mode: 'modal', session: socialFallbackSession })
+    const chip1 = container.querySelector(`[data-arkme-conversation-miniapp-chip="${extId}"]`) as HTMLButtonElement
+    expect(chip1).not.toBeNull()
+    await act(async () => { chip1.click() })
+    await flush()
+    expect(document.body.querySelector('[data-miniapp-one-time-social="true"]')).not.toBeNull()
+
+    resolveMode = 'reject'
+    const socialBtn = document.body.querySelector('[data-miniapp-one-time-social-confirm="true"]') as HTMLButtonElement
+    await act(async () => { socialBtn.click() })
+    await flush()
+    expect(resolveCalls).toBe(3)
+    expect(document.body.querySelector('[data-miniapp-player="desktop"]')).not.toBeNull()
+    expect(document.body.querySelector('[data-miniapp-one-time-social="true"]')).toBeNull()
+    expect(document.body.querySelector('iframe')).not.toBeNull()
+    expect(destroyCalls).toHaveLength(0)
+
+    // Close fallback modal cleanly
+    const closeBtn1 = document.body.querySelector('button[aria-label="关闭小程序体验"]') as HTMLButtonElement
+    await act(async () => { closeBtn1.click() })
+    await flush()
+    expect(destroyCalls).toEqual(['sess-strip-social'])
+
+    // 2. Single-card consent inside fallback modal while strip re-fetch is delayed: modal MUST remain mounted.
+    resolveMode = 'ok'
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'conversation-miniapps-changed', accountKey: 'prod:101', extensionId: extId, action: 'installed' })
+    })
+    await flush()
+    mocks.openMiniAppInWindowOrFallback.mockResolvedValueOnce({ mode: 'modal', session: singleFallbackSession })
+    const chip2 = container.querySelector(`[data-arkme-conversation-miniapp-chip="${extId}"]`) as HTMLButtonElement
+    expect(chip2).not.toBeNull()
+    await act(async () => { chip2.click() })
+    await flush()
+    expect(document.body.querySelector('[data-miniapp-single-card-consent="true"]')).not.toBeNull()
+
+    resolveMode = 'delay'
+    const singleBtn = document.body.querySelector('[data-miniapp-single-card-approve="true"]') as HTMLButtonElement
+    await act(async () => { singleBtn.click() })
+    await flush()
+    expect(document.body.querySelector('[data-miniapp-player="desktop"]')).not.toBeNull()
+    expect(document.body.querySelector('[data-miniapp-single-card-consent="true"]')).toBeNull()
+    expect(document.body.querySelector('iframe')).not.toBeNull()
+    expect(destroyCalls).toEqual(['sess-strip-social'])
+
+    releaseDelayed({ items: [] })
+    await flush()
+    expect(document.body.querySelector('[data-miniapp-player="desktop"]')).not.toBeNull()
+    expect(document.body.querySelector('iframe')).not.toBeNull()
+    expect(destroyCalls).toEqual(['sess-strip-social'])
+  })
+
+  it('keeps explicit light surface background under dark host and fixed white text on dark toast', async () => {
+    document.body.setAttribute('data-ds-dark-theme', 'true')
+    mocks.callArkme.mockResolvedValue({})
+    const lightSession = makeSession({
+      sessionId: 'sess-light-under-dark',
+      display: { theme: 'light' },
+    })
+    await act(async () => {
+      root.render(<ArkmeMiniAppPlayerModal session={lightSession} onClose={() => {}} />)
+    })
+    const iframe = document.body.querySelector('iframe')!
+    const wrapper = iframe.parentElement as HTMLDivElement
+    expect(wrapper.style.background).toBe('rgb(255, 255, 255)')
+    expect(iframe.style.background).toBe('rgb(255, 255, 255)')
+
+    const win = attachMockIframeWindow(iframe)
+    await act(async () => {
+      dispatchFromIframe(win.fakeWindow, {
+        __arkme_miniapp_ui__: true,
+        sessionId: 'sess-light-under-dark',
+        method: 'mp.ui.toast',
+        params: { message: '已保存' },
+      })
+    })
+    const toast = document.body.querySelector('[role="status"]') as HTMLDivElement
+    expect(toast.textContent).toBe('已保存')
+    expect(toast.style.color).toBe('rgb(255, 255, 255)')
   })
 
   it('preserves exact default environment routing across refactored builtin miniapp configs', () => {

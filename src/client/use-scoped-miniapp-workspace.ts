@@ -45,16 +45,15 @@ export function asTrimmedString(v: unknown): string {
  * missing / zero / invalid values into `"0"`.
  */
 export function normalizeWorkspaceBotId(raw: unknown): string {
-  const str = asTrimmedString(raw)
-  if (str !== '') {
-    if (/^\d+$/.test(str)) {
-      const positive = asPositiveInt(str)
-      return positive > 0 ? String(positive) : ''
-    }
-    return str
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed === '' || /^0+$/.test(trimmed)) return ''
+    return trimmed
   }
-  const positive = asPositiveInt(raw)
-  return positive > 0 ? String(positive) : ''
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) {
+    return String(raw)
+  }
+  return ''
 }
 
 export interface CommonWorkspaceHostActionContext {

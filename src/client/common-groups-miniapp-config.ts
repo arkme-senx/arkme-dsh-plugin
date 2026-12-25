@@ -26,6 +26,7 @@ import {
   arkmeConversationStatisticsMiniAppPref,
   isOfficialConversationStatisticsMiniAppId,
 } from './conversation-statistics-miniapp-config.js'
+import { publishMiniAppHostEvent } from './miniapp-window.js'
 
 export {
   COMMON_GROUPS_MINIAPP_DISPLAY_NAME,
@@ -101,6 +102,15 @@ export interface CommonGroupsMiniAppChangedDetail {
 export function notifyCommonGroupsMiniAppChanged(detail?: CommonGroupsMiniAppChangedDetail): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent<CommonGroupsMiniAppChangedDetail>(COMMON_GROUPS_MINIAPP_CHANGED_EVENT, detail === undefined ? {} : { detail }))
+  }
+  const accountKey = detail?.accountKey?.trim()
+  if (accountKey) {
+    publishMiniAppHostEvent({
+      type: 'conversation-miniapps-changed',
+      accountKey,
+      ...(detail?.extensionId ? { extensionId: detail.extensionId } : {}),
+      ...(detail?.action ? { action: detail.action } : {}),
+    })
   }
 }
 
