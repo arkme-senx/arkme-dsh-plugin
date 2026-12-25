@@ -425,6 +425,7 @@ export {
 } from './ArkmePersistentShell.js'
 export { ArkmeConversationSurface } from './ArkmeConversationSurface.js'
 export { ArkmeCalendarSurface } from './ArkmeCalendarSurface.js'
+export { ArkmeCallHistorySurface } from './ArkmeCallHistorySurface.js'
 export { ArkmeRecordingSurface } from './ArkmeRecordingSurface.js'
 export { ArkmeWorldSurface } from './ArkmeWorldSurface.js'
 export { ArkmeSearchSurface } from './ArkmeSearchSurface.js'
