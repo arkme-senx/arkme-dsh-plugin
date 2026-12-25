@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -267,6 +268,79 @@ describe('persistent DSH cloud images', () => {
       }, expect.any(AbortSignal))
       expect(request.fetcher).toHaveBeenCalledTimes(1)
     } finally { restarted.close() }
+  })
+
+  it('sets busy_timeout=3000, migrates completed_at, prunes expired/excess completed jobs while preserving pending jobs, and keeps tick single-flight and cancellable', async () => {
+    const parent = root(), home = join(parent, 'dsh'), state = join(parent, 'queue')
+    mkdirSync(state, { recursive: true })
+    const dbPath = join(state, 'images.sqlite3')
+    // Seed a legacy schema without completed_at column.
+    const legacy = new DatabaseSync(dbPath)
+    legacy.exec(`
+      CREATE TABLE image_jobs (
+        id INTEGER PRIMARY KEY, account TEXT NOT NULL, runtime_ref TEXT NOT NULL,
+        session_ref TEXT NOT NULL, home TEXT NOT NULL, attachment_id TEXT NOT NULL,
+        image TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+        retry_at INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0, last_error_code TEXT,
+        UNIQUE(account, runtime_ref, session_ref, attachment_id, home)
+      );
+      INSERT INTO image_jobs(account, runtime_ref, session_ref, home, attachment_id, image, complete)
+      VALUES ('42', 'r', 's', '${home.replace(/'/g, "''")}', 'sha256:${'1'.repeat(64)}', '{}', 1);
+    `)
+    legacy.close()
+
+    let releaseCap!: () => void
+    let capCalls = 0
+    const request = {
+      post: vi.fn(async (path: string) => {
+        if (path.endsWith('/capabilities')) {
+          capCalls++
+          await new Promise<void>(resolve => { releaseCap = resolve })
+          return { available: false }
+        }
+        return { items: [], complete: true }
+      }),
+    }
+    const sync = new DshCloudImageSync(state, {
+      request, home, environment: 'test',
+      ownership: new DshRemoteSessionOwnershipStore(state, 'current'),
+      directory: {},
+    })
+    const db = new DatabaseSync(dbPath)
+    try {
+      expect(Number((sync as unknown as { db: DatabaseSync }).db.prepare('PRAGMA busy_timeout').get()?.timeout)).toBe(3000)
+      // Existing completed row is backfilled instead of dropped on upgrade.
+      expect(Number(db.prepare('SELECT COUNT(*) AS n FROM image_jobs WHERE complete=1').get()?.n)).toBe(1)
+      const now = Date.now()
+      db.exec('BEGIN IMMEDIATE')
+      const insert = db.prepare('INSERT INTO image_jobs(account, runtime_ref, session_ref, home, attachment_id, image, complete, completed_at) VALUES (?,?,?,?,?,?,?,?)')
+      // 1 expired completed row (8 days old) + 1 pending row (must never be pruned) + 2005 fresh completed rows.
+      insert.run('42', 'r', 's', home, `sha256:${'0'.repeat(64)}`, '{}', 1, now - 8 * 24 * 60 * 60_000)
+      insert.run('42', 'r', 's', home, `sha256:${'f'.repeat(64)}`, '{}', 0, null)
+      for (let i = 1; i <= 2005; i++) {
+        insert.run('42', 'r', 's', home, `sha256:${i.toString(16).padStart(64, '0')}`, '{}', 1, now + i)
+      }
+      db.exec('COMMIT')
+      sync.close()
+
+      const reopened = new DshCloudImageSync(state, {
+        request, home, environment: 'test',
+        ownership: new DshRemoteSessionOwnershipStore(state, 'current'),
+        directory: {},
+      })
+      try {
+        expect(Number(db.prepare('SELECT COUNT(*) AS n FROM image_jobs WHERE complete=1').get()?.n)).toBe(2000)
+        expect(Number(db.prepare('SELECT COUNT(*) AS n FROM image_jobs WHERE complete=0').get()?.n)).toBe(1)
+        expect(db.prepare('SELECT 1 FROM image_jobs WHERE attachment_id=?').get(`sha256:${'0'.repeat(64)}`)).toBeUndefined()
+        // Concurrent tick() calls share a single in-flight probe and close() aborts cleanly.
+        const firstTick = reopened.tick(status, signal())
+        const secondTick = reopened.tick(status, signal())
+        expect(capCalls).toBe(1)
+        reopened.close()
+        releaseCap()
+        await Promise.all([firstTick, secondTick])
+      } finally { reopened.close() }
+    } finally { db.close(); sync.close() }
   })
 
 })

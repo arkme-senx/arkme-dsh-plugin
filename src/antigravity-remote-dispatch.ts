@@ -10,6 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
+import { open as fsOpen, stat as fsStat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import WebSocket from 'ws'
@@ -78,6 +79,10 @@ interface AllowlistedConversationSyncCursor {
   lastSyncedLineCount: number
   nextSeq: number
   completed?: boolean
+  lastSyncedByteOffset?: number
+  lastSyncedInode?: string
+  lastSyncedMtimeMs?: number
+  lastSyncedFileSize?: number
 }
 
 interface ScopedIngestChannel {
@@ -198,6 +203,7 @@ export interface AntigravityRemoteDispatchOptions {
 
 const HEARTBEAT_INTERVAL_MS = 20_000
 const ALLOWLIST_SYNC_INTERVAL_MS = 6_000
+const MAX_TRANSCRIPT_DELTA_BYTES = 16 * 1024 * 1024
 const RECONNECT_BASE_MS = 2_000
 const RECONNECT_MAX_MS = 30_000
 const MAX_IDEMPOTENCY_ENTRIES = 128
@@ -688,14 +694,125 @@ export class AntigravityRemoteDispatchController {
     }
   }
 
+  private async readTranscriptIncrement(
+    transcriptPath: string,
+    cursor: AllowlistedConversationSyncCursor,
+  ): Promise<{
+    unchanged: boolean
+    lines: string[]
+    nextByteOffset: number
+    nextLineCount: number
+    fileSize: number
+    mtimeMs: number
+    inode: string
+  } | undefined> {
+    let info: Awaited<ReturnType<typeof fsStat>>
+    try {
+      info = await fsStat(transcriptPath)
+    } catch {
+      return undefined
+    }
+    if (!info.isFile()) return undefined
+    const inode = info.ino > 0 ? `${info.dev}:${info.ino}` : ''
+    const hasByteCursor = cursor.lastSyncedByteOffset !== undefined
+      && Number.isFinite(cursor.lastSyncedByteOffset)
+      && cursor.lastSyncedByteOffset >= 0
+    const inodeChanged = inode !== '' && cursor.lastSyncedInode !== undefined && cursor.lastSyncedInode !== '' && cursor.lastSyncedInode !== inode
+    const truncated = hasByteCursor && info.size < cursor.lastSyncedByteOffset!
+    const fileReplaced = !hasByteCursor || inodeChanged || truncated
+
+    if (
+      !fileReplaced
+      && cursor.lastSyncedFileSize === info.size
+      && cursor.lastSyncedMtimeMs === info.mtimeMs
+      && (!inode || cursor.lastSyncedInode === inode)
+    ) {
+      return {
+        unchanged: true,
+        lines: [],
+        nextByteOffset: cursor.lastSyncedByteOffset!,
+        nextLineCount: cursor.lastSyncedLineCount,
+        fileSize: info.size,
+        mtimeMs: info.mtimeMs,
+        inode,
+      }
+    }
+
+    const startOffset = fileReplaced ? 0 : cursor.lastSyncedByteOffset!
+    if (info.size === startOffset) {
+      return {
+        unchanged: !fileReplaced,
+        lines: [],
+        nextByteOffset: startOffset,
+        nextLineCount: fileReplaced ? 0 : cursor.lastSyncedLineCount,
+        fileSize: info.size,
+        mtimeMs: info.mtimeMs,
+        inode,
+      }
+    }
+
+    const fullDelta = info.size - startOffset
+    const readLength = Math.min(fullDelta, MAX_TRANSCRIPT_DELTA_BYTES)
+    const buffer = Buffer.allocUnsafe(readLength)
+    const handle = await fsOpen(transcriptPath, 'r')
+    let bytesReadTotal = 0
+    try {
+      while (bytesReadTotal < readLength) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          bytesReadTotal,
+          readLength - bytesReadTotal,
+          startOffset + bytesReadTotal,
+        )
+        if (bytesRead === 0) break
+        bytesReadTotal += bytesRead
+      }
+    } finally {
+      await handle.close()
+    }
+    const slice = bytesReadTotal === readLength ? buffer : buffer.subarray(0, bytesReadTotal)
+    const lastNewline = slice.lastIndexOf(0x0a)
+    let consumableEnd = lastNewline >= 0 ? lastNewline + 1 : 0
+    if (consumableEnd < slice.length && readLength === fullDelta) {
+      const trailingText = slice.subarray(consumableEnd).toString('utf8').trim()
+      if (trailingText.endsWith('}') && !trailingText.includes('\uFFFD')) {
+        try {
+          JSON.parse(trailingText)
+          consumableEnd = slice.length
+        } catch {
+          // Incomplete trailing JSON line; retry on the next poll once flushed.
+        }
+      }
+    }
+    const consumedLines = consumableEnd > 0
+      ? slice.subarray(0, consumableEnd).toString('utf8').split('\n').map(l => l.trim()).filter(Boolean)
+      : []
+    const legacySkip = !hasByteCursor && cursor.lastSyncedLineCount > 0 ? cursor.lastSyncedLineCount : 0
+    const lines = legacySkip > 0 ? consumedLines.slice(legacySkip) : consumedLines
+    const baseLineCount = !hasByteCursor
+      ? Math.max(0, consumedLines.length - lines.length)
+      : (fileReplaced ? 0 : cursor.lastSyncedLineCount)
+    const nextByteOffset = startOffset + consumableEnd
+    return {
+      unchanged: false,
+      lines,
+      nextByteOffset,
+      nextLineCount: baseLineCount + lines.length,
+      // When capped by MAX_TRANSCRIPT_DELTA_BYTES, record nextByteOffset so the next poll keeps reading.
+      fileSize: readLength < fullDelta ? nextByteOffset : info.size,
+      mtimeMs: info.mtimeMs,
+      inode,
+    }
+  }
+
   async syncAllowlistedConversations(scope: string, signal?: AbortSignal): Promise<void> {
-    if (this.disposed || this.yieldedToPeer || this.options.allowNonLoopback) return
+    if (this.disposed || this.yieldedToPeer || this.options.allowNonLoopback || signal?.aborted) return
     const existingFlight = this.syncInFlightByScope.get(scope)
     if (existingFlight) return await existingFlight
 
     const run = (async () => {
       const currentAccount = await this.options.service.currentAccountScope().catch(() => undefined)
-      if (!currentAccount || currentAccount.scope !== scope) return
+      if (!currentAccount || currentAccount.scope !== scope || this.disposed || signal?.aborted) return
       const saved = this.readAccountRecord(scope)
       const channel = this.extractVerifiedScopedIngest(saved, currentAccount.userId)
       if (!channel) return
@@ -709,31 +826,32 @@ export class AntigravityRemoteDispatchController {
       let anyChanged = false
 
       for (const cursor of allowlist) {
+        if (this.disposed || signal?.aborted) return
         const convDir = path.resolve(brainRoot, cursor.conversationId)
         if (!convDir.startsWith(`${brainRoot}${path.sep}`)) {
           continue
         }
         const transcriptPath = path.join(convDir, '.system_generated', 'logs', 'transcript.jsonl')
-        if (!existsSync(transcriptPath)) {
+        const increment = await this.readTranscriptIncrement(transcriptPath, cursor)
+        if (this.disposed || signal?.aborted) return
+        if (!increment || increment.unchanged) {
           updatedCursors.push(cursor)
           continue
         }
-        let rawLines: string[] = []
-        try {
-          rawLines = readFileSync(transcriptPath, 'utf8')
-            .split('\n')
-            .map(l => l.trim())
-            .filter(Boolean)
-        } catch {
-          updatedCursors.push(cursor)
-          continue
+        const nextCursorMeta = {
+          lastSyncedByteOffset: increment.nextByteOffset,
+          lastSyncedLineCount: increment.nextLineCount,
+          lastSyncedFileSize: increment.fileSize,
+          lastSyncedMtimeMs: increment.mtimeMs,
+          ...(increment.inode ? { lastSyncedInode: increment.inode } : {}),
         }
-        if (rawLines.length <= cursor.lastSyncedLineCount) {
-          updatedCursors.push(cursor)
+        if (increment.lines.length === 0) {
+          updatedCursors.push({ ...cursor, ...nextCursorMeta })
+          anyChanged = true
           continue
         }
 
-        const newLines = rawLines.slice(cursor.lastSyncedLineCount)
+        const newLines = increment.lines
         let seq = Math.max(2, cursor.nextSeq || 2)
         const events: Array<Record<string, unknown>> = []
         let toolCallCount = 0
@@ -790,16 +908,17 @@ export class AntigravityRemoteDispatchController {
         }
 
         if (events.length === 0) {
-          updatedCursors.push({ ...cursor, lastSyncedLineCount: rawLines.length, nextSeq: seq })
+          updatedCursors.push({ ...cursor, ...nextCursorMeta, nextSeq: seq })
           anyChanged = true
           continue
         }
 
         const posted = await this.postScopedIngestEvents(channel, events, signal)
+        if (this.disposed || signal?.aborted) return
         if (posted) {
           updatedCursors.push({
             ...cursor,
-            lastSyncedLineCount: rawLines.length,
+            ...nextCursorMeta,
             nextSeq: seq,
             completed: Boolean(latestReply),
           })
@@ -809,9 +928,9 @@ export class AntigravityRemoteDispatchController {
         }
       }
 
-      if (anyChanged) {
+      if (anyChanged && !this.disposed && !signal?.aborted) {
         const verifiedAfter = await this.options.service.currentAccountScope().catch(() => undefined)
-        if (verifiedAfter && verifiedAfter.scope === scope) {
+        if (verifiedAfter && verifiedAfter.scope === scope && !this.disposed && !signal?.aborted) {
           this.updateAccountRecord(scope, prev => ({
             ...prev,
             dispatchedConversations: updatedCursors.slice(-MAX_ALLOWLISTED_CONVERSATIONS),

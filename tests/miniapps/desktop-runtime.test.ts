@@ -1173,4 +1173,31 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
     expect(afterRestartB.grantsConfirmed).toBe(true)
     expect(afterRestartB.openPlanMode).not.toBe('one_time_social')
   })
+
+  it('serves static assets, HTML entry, HEAD, and 404 asynchronously via fs.promises without blocking on sync FS', async () => {
+    const distDir = makeTempDir('arkme-mp-async-assets-')
+    writeSampleMiniApp(distDir, 1)
+    writeFileSync(path.join(distDir, 'app.js'), 'console.log("ok")')
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1002,
+      webPort: 34572,
+    })
+    activeRuntimes.push(runtime)
+    const session = await runtime.openLocal({ distDir })
+    const baseUrl = session.previewUrl.replace(/index\.html.*$/, '')
+
+    const jsRes = await fetch(`${baseUrl}app.js`)
+    expect(jsRes.status).toBe(200)
+    expect(jsRes.headers.get('content-type')).toContain('javascript')
+    expect(await jsRes.text()).toBe('console.log("ok")')
+
+    const headRes = await fetch(`${baseUrl}app.js`, { method: 'HEAD' })
+    expect(headRes.status).toBe(200)
+    expect(await headRes.text()).toBe('')
+
+    const missingRes = await fetch(`${baseUrl}does-not-exist.js`)
+    expect(missingRes.status).toBe(404)
+  })
 })

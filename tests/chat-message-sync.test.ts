@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { UnifiedTimelineCache, TIMELINE_CACHE_FILE } from '../src/unified-timeline-cache.js'
+import { TimelineStorageAccounting } from '../src/chat-message-sync-store.js'
 import { parseChatSyncPage, type ChatSyncCommand, type ChatSyncPlan, type ChatSyncWork, type ChatSyncSession } from '../src/chat-message-sync.js'
 import { MessageSyncDisplay } from '../src/client/message-sync-store.js'
 const paths: string[] = []
@@ -421,4 +422,79 @@ it('probes the membership index only for cached directory candidates', () => {
     expect(plan).toMatch(/SEARCH d(?: EXISTS)? USING COVERING INDEX timeline_denials_by_account \(account=\? AND source_key=\?\)/)
     expect(plan).not.toMatch(/SCAN d\b|TEMP B-TREE/)
   } finally { statements.mockRestore(); db.close(); s.close() }
+})
+
+it('maintains exact cache_stats and message_sync_stats across inserts, updates, deletes (including accounts/acks/sessions) and shared work rows', () => {
+  const s = setup()
+  const db = new DatabaseSync(join(s.path, TIMELINE_CACHE_FILE))
+  const accounting = new TimelineStorageAccounting(db)
+  const assertExact = () => {
+    const actualContents = Number(db.prepare('SELECT COALESCE(SUM(length(CAST(payload AS BLOB))),0) AS n FROM contents').get()?.n)
+    const actualPages = Number(db.prepare('SELECT COALESCE(SUM(length(CAST(metadata AS BLOB))),0) AS n FROM pages').get()?.n)
+    const actualMeta = Number(db.prepare(`SELECT
+      COALESCE((SELECT SUM(length(CAST(checkpoint AS BLOB))+128) FROM message_sync_accounts),0)+
+      COALESCE((SELECT SUM(length(CAST(scope||id||event_id||item_key AS BLOB))+192) FROM message_sync_work),0)+
+      COALESCE((SELECT SUM(length(CAST(scope||source_key||position AS BLOB))+128) FROM message_sync_sessions),0)+
+      COALESCE((SELECT SUM(length(CAST(account||uid||source_key AS BLOB))+96) FROM message_sync_session_pts),0)+
+      COALESCE((SELECT SUM(length(CAST(account||source_key AS BLOB))+64) FROM message_sync_acks),0) AS n`).get()?.n)
+    const actualBodies = Number(db.prepare('SELECT COALESCE(SUM(length(CAST(payload AS BLOB))),0) AS n FROM contents c WHERE EXISTS(SELECT 1 FROM message_sync_work w WHERE w.scope=c.scope AND w.event_id=c.event_id)').get()?.n)
+    expect(Number(db.prepare('SELECT bytes FROM cache_stats WHERE id=1').get()?.bytes)).toBe(actualContents + actualPages + actualMeta)
+    expect(db.prepare('SELECT metadata,bodies FROM message_sync_stats WHERE id=1').get()).toEqual({ metadata: actualMeta, bodies: actualBodies })
+  }
+  try {
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='trigger'").all()).toEqual([])
+    s.begin()
+    const w1 = work('one', 1)
+    const w2 = work('two', 2)
+    s.page([session([w1, w2])])
+    s.action('freeze')
+    assertExact()
+    s.page([session([body(w1), body(w2)])], false)
+    s.action('finish')
+    assertExact()
+    s.execute({ action: 'ack', account: 'test:1', sourceKey: 'source:chat', through: 1 })
+    assertExact()
+    s.execute({ action: 'stage-account-anchor', account: 'test:1', epoch: s.plan.epoch, anchorHead: 10, rebuildBaseline: false })
+    s.execute({ action: 'commit-account-diff', account: 'test:1', epoch: s.plan.epoch, expectedAccountPts: 10, expectedAccountPtsReady: true,
+      page: { resetRequired: false, hasMore: false, nextAccountPts: 11, changes: [{ opType: 'membership_change', chatSessionUid: 'chat', relationUid: '', sequence: 0, action: '' }] },
+      resolved: { chat: { scope: 'test:1:chat', sourceKey: 'source:chat' } }, workIds: {}, ticket: s.cache.reserve() })
+    assertExact()
+
+    // Duplicate work row pointing to the same (scope, event_id) deducts body bytes only when the LAST work row is deleted.
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      db.prepare(`INSERT INTO message_sync_work(account,uid,id,scope,event_id,item_key,revision,version,stored_revision,stored_version,state,sequence,unread,cycle,counted,done,pending,attempts,retry_at)
+        VALUES ('test:1','chat','two-dup','test:1:chat','event:two','key:two',1,1,1,1,'available',2,1,1,1,1,0,0,0)`).run()
+      accounting.recordWorkInserted('test:1:chat', 'two-dup', 'event:two', 'key:two')
+      db.exec('COMMIT')
+    } catch (err) { db.exec('ROLLBACK'); throw err }
+    assertExact()
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      expect(accounting.deleteWorkItem('test:1', 'chat', 'two-dup')).toBe(1)
+      db.exec('COMMIT')
+    } catch (err) { db.exec('ROLLBACK'); throw err }
+    assertExact()
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      expect(accounting.deleteWorkItem('test:1', 'chat', 'two')).toBe(1)
+      db.exec('COMMIT')
+    } catch (err) { db.exec('ROLLBACK'); throw err }
+    assertExact()
+
+    // Explicitly verify DELETE deductions on the 3 tables that previously lacked AFTER DELETE triggers.
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      expect(accounting.deleteSessionPts('test:1', 'chat')).toBe(1)
+      expect(accounting.deleteAck('test:1', 'source:chat')).toBe(1)
+      expect(accounting.deleteSession('test:1', 'chat')).toBe(1)
+      expect(accounting.deleteAccount('test:1')).toBe(1)
+      db.exec('COMMIT')
+    } catch (err) { db.exec('ROLLBACK'); throw err }
+    assertExact()
+  } finally {
+    accounting.clearStatements()
+    db.close()
+    s.close()
+  }
 })

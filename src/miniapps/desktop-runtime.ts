@@ -24,6 +24,7 @@ import { createHash, createPublicKey, randomBytes, verify as verifySignature } f
 import type { LookupAddress } from 'node:dns'
 import { lookup as dnsLookup } from 'node:dns/promises'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import * as fsp from 'node:fs/promises'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import https from 'node:https'
 import { BlockList, isIP, type LookupFunction } from 'node:net'
@@ -5336,23 +5337,35 @@ export class ArkmeDesktopMiniAppRuntime {
     launchParams?: Record<string, unknown>
     conversationContext?: DesktopMiniAppConversationContext
   }): Promise<DesktopMiniAppSessionSummary> {
-    const resolvedDir = realpathSync(input.distDir)
+    const resolvedDir = await fsp.realpath(input.distDir)
     const manifestPath = path.join(resolvedDir, 'manifest.json')
-    if (!existsSync(manifestPath)) {
-      throw new Error(`本地小程序目录缺少 manifest.json：${resolvedDir}`)
+    let manifestRaw: string
+    try {
+      manifestRaw = await fsp.readFile(manifestPath, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        throw new Error(`本地小程序目录缺少 manifest.json：${resolvedDir}`)
+      }
+      throw error
     }
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<MiniAppManifestV0>
+    const manifest = JSON.parse(manifestRaw) as Partial<MiniAppManifestV0>
     const entry = sanitizeRelativeEntryPath(typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry : 'index.html')
     const entryFullPath = path.join(resolvedDir, entry)
-    if (!existsSync(entryFullPath)) {
-      throw new Error(`本地小程序缺少入口文件 ${entry}`)
+    let entryBytes: Buffer
+    try {
+      entryBytes = await fsp.readFile(entryFullPath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        throw new Error(`本地小程序缺少入口文件 ${entry}`)
+      }
+      throw error
     }
 
     const port = await this.ensureIsolatedServer()
     const userId = (await this.options.currentUserId()) ?? 0
     const extensionId = input.extensionId?.trim() ?? ''
     const version = input.version?.trim() || (typeof manifest.version === 'string' ? manifest.version : '0.1.0')
-    const webSha256 = sha256Hex(readFileSync(entryFullPath))
+    const webSha256 = sha256Hex(entryBytes)
     const installationId = extensionId ? `dsh-preview-${userId}-${extensionId}` : `dsh-local-${userId}-${randomBytes(4).toString('hex')}`
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
     const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
@@ -5467,14 +5480,16 @@ export class ArkmeDesktopMiniAppRuntime {
       throw new Error(`无效的小程序 ID：${extensionId}`)
     }
     const destDir = path.resolve(input.destDir)
-    if (existsSync(destDir)) {
-      const stat = statSync(destDir)
-      if (!stat.isDirectory()) {
+    try {
+      const destStat = await fsp.stat(destDir)
+      if (!destStat.isDirectory()) {
         throw new Error(`目标路径已存在且不是目录：${destDir}`)
       }
-      if (input.overwrite !== true && readdirSync(destDir).length > 0) {
+      if (input.overwrite !== true && (await fsp.readdir(destDir)).length > 0) {
         throw new Error(`目标目录非空（${destDir}）。请改用其它 dest_dir 或显式传 overwrite=true 后再拉取`)
       }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
     }
 
     interface ResolveInstallPayload {
@@ -5538,44 +5553,56 @@ export class ArkmeDesktopMiniAppRuntime {
     }
 
     const parentDir = path.dirname(destDir)
-    mkdirSync(parentDir, { recursive: true })
+    await fsp.mkdir(parentDir, { recursive: true })
     const stagingDir = path.join(parentDir, `.arkme-miniapp-pull-${randomBytes(6).toString('hex')}`)
     let extractedFiles: string[]
     try {
       extractedFiles = extractMiniAppZipSafely(zipBuffer, stagingDir)
       const stagedManifestPath = path.join(stagingDir, 'manifest.json')
-      if (!existsSync(stagedManifestPath)) {
-        throw new Error('小程序安装包缺少 manifest.json')
+      let stagedManifestBytes: Buffer
+      try {
+        stagedManifestBytes = await fsp.readFile(stagedManifestPath)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          throw new Error('小程序安装包缺少 manifest.json')
+        }
+        throw error
       }
-      if (sha256Hex(readFileSync(stagedManifestPath)) !== manifestSha256) {
+      if (sha256Hex(stagedManifestBytes) !== manifestSha256) {
         throw new Error('小程序 manifest.json SHA-256 校验失败')
       }
       let backupDir: string | undefined
-      if (existsSync(destDir)) {
-        if (input.overwrite === true || readdirSync(destDir).length === 0) {
+      let destExists = true
+      try {
+        await fsp.access(destDir)
+      } catch {
+        destExists = false
+      }
+      if (destExists) {
+        if (input.overwrite === true || (await fsp.readdir(destDir)).length === 0) {
           backupDir = path.join(parentDir, `.arkme-miniapp-prev-${randomBytes(6).toString('hex')}`)
-          renameSync(destDir, backupDir)
+          await fsp.rename(destDir, backupDir)
         } else {
           throw new Error(`目标目录非空（${destDir}）。请改用其它 dest_dir 或显式传 overwrite=true 后再拉取`)
         }
       }
       try {
-        renameSync(stagingDir, destDir)
+        await fsp.rename(stagingDir, destDir)
       } catch (swapErr) {
-        if (backupDir && existsSync(backupDir)) {
-          try { renameSync(backupDir, destDir) } catch { /* ignore */ }
+        if (backupDir) {
+          try { await fsp.rename(backupDir, destDir) } catch { /* ignore */ }
         }
         throw swapErr
       }
-      if (backupDir && existsSync(backupDir)) {
-        try { rmSync(backupDir, { recursive: true, force: true }) } catch { /* ignore */ }
+      if (backupDir) {
+        try { await fsp.rm(backupDir, { recursive: true, force: true }) } catch { /* ignore */ }
       }
     } catch (err) {
-      try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* ignore */ }
+      try { await fsp.rm(stagingDir, { recursive: true, force: true }) } catch { /* ignore */ }
       throw err
     }
 
-    const manifest = JSON.parse(readFileSync(path.join(destDir, 'manifest.json'), 'utf8')) as Partial<MiniAppManifestV0>
+    const manifest = JSON.parse(await fsp.readFile(path.join(destDir, 'manifest.json'), 'utf8')) as Partial<MiniAppManifestV0>
     const permissions = Array.isArray(manifest.permissions)
       ? manifest.permissions.map(p => String(p?.scope ?? '').trim()).filter(s => s !== '')
       : []
@@ -5697,7 +5724,8 @@ export class ArkmeDesktopMiniAppRuntime {
     const shaPrefix = resolved.artifact_sha256!.slice(0, 12)
     const extractDir = path.join(this.cacheDir, `${extensionId}-${version}-${shaPrefix}`)
 
-    if (!existsSync(path.join(extractDir, 'manifest.json'))) {
+    const manifestPath = path.join(extractDir, 'manifest.json')
+    if (!await fsp.access(manifestPath).then(() => true, () => false)) {
       const response = await this.fetchImpl(resolved.artifact_url, {
         method: 'GET',
         headers: resolved.artifact_headers ?? {},
@@ -5713,11 +5741,15 @@ export class ArkmeDesktopMiniAppRuntime {
       extractMiniAppZipSafely(zipBuffer, extractDir)
     }
 
-    const manifestPath = path.join(extractDir, 'manifest.json')
-    if (!existsSync(manifestPath)) {
-      throw new Error('小程序安装包缺少 manifest.json')
+    let manifestRawBytes: Buffer
+    try {
+      manifestRawBytes = await fsp.readFile(manifestPath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        throw new Error('小程序安装包缺少 manifest.json')
+      }
+      throw error
     }
-    const manifestRawBytes = readFileSync(manifestPath)
     if (sha256Hex(manifestRawBytes) !== resolved.manifest_sha256!.toLowerCase()) {
       throw new Error('小程序 manifest.json SHA-256 校验失败')
     }
@@ -6046,7 +6078,7 @@ export class ArkmeDesktopMiniAppRuntime {
       description: typeof manifest.description === 'string' ? manifest.description : '',
       version,
       entry,
-      rootDir: realpathSync(extractDir),
+      rootDir: await fsp.realpath(extractDir),
       webSha256,
       installationId,
       trustTier: verifiedIdentity.trustTier,
@@ -6164,7 +6196,8 @@ export class ArkmeDesktopMiniAppRuntime {
     const version = resolved.version!.trim()
     const shaPrefix = artifactSha256.slice(0, 12)
     const extractDir = path.join(this.cacheDir, `sys-${slug}-${extensionId}-${version}-${shaPrefix}`)
-    if (!existsSync(path.join(extractDir, 'manifest.json'))) {
+    const manifestPath = path.join(extractDir, 'manifest.json')
+    if (!await fsp.access(manifestPath).then(() => true, () => false)) {
       const response = await this.fetchImpl(resolved.artifact_url, {
         method: 'GET',
         headers: resolved.artifact_headers ?? {},
@@ -6180,14 +6213,19 @@ export class ArkmeDesktopMiniAppRuntime {
       extractMiniAppZipSafely(zipBuffer, extractDir)
     }
 
-    const manifestPath = path.join(extractDir, 'manifest.json')
-    if (!existsSync(manifestPath)) {
-      throw new Error('系统组件安装包缺少 manifest.json')
+    let manifestRawBytes: Buffer
+    try {
+      manifestRawBytes = await fsp.readFile(manifestPath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        throw new Error('系统组件安装包缺少 manifest.json')
+      }
+      throw error
     }
-    if (sha256Hex(readFileSync(manifestPath)) !== manifestSha256) {
+    if (sha256Hex(manifestRawBytes) !== manifestSha256) {
       throw new Error('系统组件 manifest.json SHA-256 校验失败')
     }
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<MiniAppManifestV0>
+    const manifest = JSON.parse(manifestRawBytes.toString('utf8')) as Partial<MiniAppManifestV0>
     const entry = sanitizeRelativeEntryPath(typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry : 'index.html')
     const port = await this.ensureIsolatedServer()
     const userId = (await this.options.currentUserId()) ?? 0
@@ -6226,7 +6264,7 @@ export class ArkmeDesktopMiniAppRuntime {
       description: typeof manifest.description === 'string' ? manifest.description : '',
       version,
       entry,
-      rootDir: realpathSync(extractDir),
+      rootDir: await fsp.realpath(extractDir),
       webSha256: artifactSha256,
       installationId,
       ...(manifest.display && typeof manifest.display === 'object' ? { display: manifest.display as MiniAppDisplayDeclaration } : {}),
@@ -9922,18 +9960,25 @@ export class ArkmeDesktopMiniAppRuntime {
 
     const fullPath = path.resolve(session.rootDir, safeRel)
     const relative = path.relative(session.rootDir, fullPath)
-    if (relative.startsWith('..') || path.isAbsolute(relative) || !existsSync(fullPath)) {
+    if (relative.startsWith('..') || path.isAbsolute(relative)) {
       res.writeHead(404)
       res.end('Not Found')
       return
     }
-    const stat = statSync(fullPath)
-    if (!stat.isFile()) {
+    let realAsset: string
+    try {
+      const fileStat = await fsp.stat(fullPath)
+      if (!fileStat.isFile()) {
+        res.writeHead(404)
+        res.end('Not Found')
+        return
+      }
+      realAsset = await fsp.realpath(fullPath)
+    } catch {
       res.writeHead(404)
       res.end('Not Found')
       return
     }
-    const realAsset = realpathSync(fullPath)
     const realRel = path.relative(session.rootDir, realAsset)
     if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
       res.writeHead(403)
@@ -9971,7 +10016,15 @@ export class ArkmeDesktopMiniAppRuntime {
             : session.display?.theme === 'dark'
               ? 'dark'
               : 'light'
-      const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'), session.display, themeMode, session.privacyTier)
+      let rawHtml: string
+      try {
+        rawHtml = await fsp.readFile(realAsset, 'utf8')
+      } catch {
+        res.writeHead(404)
+        res.end('Not Found')
+        return
+      }
+      const html = injectDesktopPreviewHead(rawHtml, session.display, themeMode, session.privacyTier)
       res.writeHead(200, {
         'Content-Type': contentType,
         'Content-Security-Policy': csp,
@@ -9982,7 +10035,14 @@ export class ArkmeDesktopMiniAppRuntime {
       return
     }
 
-    const body = readFileSync(realAsset)
+    let body: Buffer
+    try {
+      body = await fsp.readFile(realAsset)
+    } catch {
+      res.writeHead(404)
+      res.end('Not Found')
+      return
+    }
     res.writeHead(200, {
       'Content-Type': contentType,
       'Content-Security-Policy': csp,

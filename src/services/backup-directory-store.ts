@@ -163,7 +163,7 @@ export class BackupDirectoryStore {
         const db = new DatabaseSync(file);
         try {
             await chmod(file, 0o600);
-            db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS metadata(id INTEGER PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS records(uid TEXT PRIMARY KEY,send_at INTEGER NOT NULL,payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS record_date ON records(send_at,uid); CREATE TABLE IF NOT EXISTS staged(job TEXT NOT NULL,uid TEXT NOT NULL,send_at INTEGER NOT NULL,payload TEXT,PRIMARY KEY(job,uid)); CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,size INTEGER NOT NULL,sha256 TEXT NOT NULL);');
+            db.exec('PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS metadata(id INTEGER PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS records(uid TEXT PRIMARY KEY,send_at INTEGER NOT NULL,payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS record_date ON records(send_at,uid); CREATE TABLE IF NOT EXISTS staged(job TEXT NOT NULL,uid TEXT NOT NULL,send_at INTEGER NOT NULL,payload TEXT,PRIMARY KEY(job,uid)); CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,size INTEGER NOT NULL,sha256 TEXT NOT NULL);');
         }
         catch (error) {
             db.close();
@@ -274,23 +274,44 @@ export class BackupDirectoryStore {
         end: string;
         timeZone: string;
     }) {
-        const formatter = dates ? new Intl.DateTimeFormat('en-CA', { timeZone: dates.timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }) : undefined;
+        const imageCountExpr = "CASE WHEN json_type(payload,'$.file_refs')='array' THEN (SELECT COALESCE(SUM(CASE WHEN type='object' THEN (CASE WHEN json_type(value,'$.file_kind') IN ('integer','real') AND json_extract(value,'$.file_kind')=1 THEN 1 ELSE 0 END) ELSE 0 END),0) FROM json_each(payload,'$.file_refs')) ELSE 0 END";
+        const voiceCountExpr = "CASE WHEN json_type(payload,'$.file_refs')='array' THEN (SELECT COALESCE(SUM(CASE WHEN type='object' THEN (CASE WHEN json_type(value,'$.file_kind') IN ('integer','real') AND json_extract(value,'$.file_kind')=2 THEN 1 ELSE 0 END) ELSE 0 END),0) FROM json_each(payload,'$.file_refs')) ELSE 0 END";
+        const invalidRefsExpr = "CASE WHEN json_type(payload,'$.file_refs') IS NULL OR json_type(payload,'$.file_refs')='null' THEN 0 WHEN json_type(payload,'$.file_refs')<>'array' THEN 1 ELSE EXISTS(SELECT 1 FROM json_each(payload,'$.file_refs') WHERE type<>'object') END";
+        if (!dates) {
+            const row = this.db!.prepare(`SELECT COUNT(*) AS record_count, COALESCE(SUM(${imageCountExpr}),0) AS image_count, COALESCE(SUM(${voiceCountExpr}),0) AS voice_count, COALESCE(SUM(${invalidRefsExpr}),0) AS invalid_refs FROM records`).get() as {
+                record_count: number;
+                image_count: number;
+                voice_count: number;
+                invalid_refs: number;
+            };
+            if (Number(row.invalid_refs) > 0)
+                throw backupFailure('备份数据无效');
+            return {
+                recordCount: Number(row.record_count),
+                imageCount: Number(row.image_count),
+                voiceCount: Number(row.voice_count),
+            };
+        }
+        const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: dates.timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+        const startAnchor = /^\d{4}-\d{2}-\d{2}$/.test(dates.start) ? Date.parse(`${dates.start}T00:00:00Z`) : NaN;
+        const endAnchor = /^\d{4}-\d{2}-\d{2}$/.test(dates.end) ? Date.parse(`${dates.end}T23:59:59.999Z`) : NaN;
+        const padMs = 26 * 60 * 60 * 1000;
+        const hasRange = Number.isFinite(startAnchor) && Number.isFinite(endAnchor);
+        const stmt = hasRange
+            ? this.db!.prepare(`SELECT send_at, ${imageCountExpr} AS image_count, ${voiceCountExpr} AS voice_count, ${invalidRefsExpr} AS invalid_refs FROM records WHERE send_at>=? AND send_at<=?`)
+            : this.db!.prepare(`SELECT send_at, ${imageCountExpr} AS image_count, ${voiceCountExpr} AS voice_count, ${invalidRefsExpr} AS invalid_refs FROM records`);
+        const rows = hasRange ? stmt.iterate(startAnchor - padMs, endAnchor + padMs) : stmt.iterate();
         let recordCount = 0, imageCount = 0, voiceCount = 0;
-        for (const item of this.records(1)) {
-            if (formatter && dates) {
-                const parts = formatter.formatToParts(Number(item.send_at));
-                const date = ['year', 'month', 'day'].map(k => parts.find(p => p.type === k)?.value).join('-');
-                if (date < dates.start || date > dates.end)
-                    continue;
-            }
+        for (const row of rows) {
+            const parts = formatter.formatToParts(Number(row.send_at));
+            const date = ['year', 'month', 'day'].map(k => parts.find(p => p.type === k)?.value).join('-');
+            if (date < dates.start || date > dates.end)
+                continue;
+            if (Number(row.invalid_refs) > 0)
+                throw backupFailure('备份数据无效');
             recordCount++;
-            for (const raw of item.file_refs ?? []) {
-                const file = object(raw);
-                if (file.file_kind === 1)
-                    imageCount++;
-                if (file.file_kind === 2)
-                    voiceCount++;
-            }
+            imageCount += Number(row.image_count);
+            voiceCount += Number(row.voice_count);
         }
         return { recordCount, imageCount, voiceCount };
     }

@@ -1,6 +1,7 @@
 // PARITY_SPEC: docs/feature-parity/dsh-cloud-images.md
 import { createHash } from 'node:crypto'
-import { mkdirSync, readdirSync, realpathSync } from 'node:fs'
+import { mkdirSync } from 'node:fs'
+import { readdir, realpath } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
@@ -16,6 +17,8 @@ const prefix = '/api/v1/dsh-remote/images'
 const maxBytes = 40 * 1024 * 1024
 const digestPattern = /^sha256:[0-9a-f]{64}$/
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const COMPLETED_JOB_RETENTION_MS = 7 * 24 * 60 * 60_000
+const MAX_COMPLETED_JOBS = 2_000
 
 type Source = { home: string; runtime: string; session: string }
 type Owner = { account: string; runtimeRef: string; generation: number; desktopRef: string | undefined }
@@ -130,6 +133,9 @@ export class DshCloudImageSync {
   private capability = { account: '', available: false, nextProbe: 0 }
   private nextScanGroup = 0
   private sharedPage: { account: string; items: DshAccountSessionPage['items']; cursor?: DshAccountSessionPage['nextCursor'] } | undefined
+  private closed = false
+  private readonly closeController = new AbortController()
+  private tickFlight: Promise<void> | undefined
 
   constructor(directory: string, private readonly options: {
     request: DshRemoteHttpRequester
@@ -148,6 +154,7 @@ export class DshCloudImageSync {
     this.db = new DatabaseSync(path)
     securePrivateFileSync(path)
     this.db.exec(`
+      PRAGMA busy_timeout=3000;
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS image_jobs (
@@ -155,6 +162,7 @@ export class DshCloudImageSync {
         session_ref TEXT NOT NULL, home TEXT NOT NULL, attachment_id TEXT NOT NULL,
         image TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
         retry_at INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0, last_error_code TEXT,
+        completed_at INTEGER,
         UNIQUE(account, runtime_ref, session_ref, attachment_id, home)
       );
       CREATE INDEX IF NOT EXISTS ix_image_jobs_pending ON image_jobs(account, complete, retry_at, id);
@@ -163,9 +171,33 @@ export class DshCloudImageSync {
         marker TEXT NOT NULL, cursor TEXT, PRIMARY KEY(account, home, runtime_ref, session_ref)
       );
     `)
+    const jobColumns = new Set((this.db.prepare('PRAGMA table_info(image_jobs)').all() as Array<{ name: string }>).map(column => String(column.name)))
+    if (!jobColumns.has('completed_at')) {
+      this.db.exec('ALTER TABLE image_jobs ADD COLUMN completed_at INTEGER')
+      this.db.prepare('UPDATE image_jobs SET completed_at=? WHERE complete=1 AND completed_at IS NULL').run(Date.now())
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS ix_image_jobs_completed ON image_jobs(completed_at, id) WHERE complete=1')
+    this.pruneCompletedJobs()
   }
 
-  close(): void { this.db.close() }
+  close(): void {
+    if (this.closed) return
+    this.closed = true
+    this.closeController.abort()
+    this.db.close()
+  }
+
+  private pruneCompletedJobs(now = Date.now()): void {
+    if (this.closed) return
+    this.db.prepare('DELETE FROM image_jobs WHERE complete=1 AND completed_at IS NOT NULL AND completed_at<?')
+      .run(now - COMPLETED_JOB_RETENTION_MS)
+    const cutoff = this.db.prepare('SELECT id, completed_at FROM image_jobs WHERE complete=1 ORDER BY completed_at DESC, id DESC LIMIT 1 OFFSET ?')
+      .get(MAX_COMPLETED_JOBS) as { id: number; completed_at: number | null } | undefined
+    if (cutoff) {
+      this.db.prepare('DELETE FROM image_jobs WHERE complete=1 AND (COALESCE(completed_at, 0)<? OR (COALESCE(completed_at, 0)=? AND id<=?))')
+        .run(cutoff.completed_at ?? 0, cutoff.completed_at ?? 0, cutoff.id)
+    }
+  }
 
   capture(account: string, runtime: string, session: string, events: unknown): void {
     this.enqueue(account, { home: this.options.home, runtime, session }, imageReferences(events), 1)
@@ -207,6 +239,7 @@ export class DshCloudImageSync {
     }
     for (let item = this.sharedPage.items.shift(); item; item = this.sharedPage.items.shift()) {
       signal.throwIfAborted()
+      if (this.closed) return false
       if (!item.sameDesktop || item.deleted) continue
       const source = { home: this.options.home, runtime: item.runtimeRef, session: item.sessionRef }
       const previous = this.checkpoint(owner.account, source, true)
@@ -215,6 +248,7 @@ export class DshCloudImageSync {
         const accessible = source.runtime === owner.runtimeRef
           ? (await this.options.ownership.listOwned(owner.account, [source.session])).has(source.session)
           : await discoverRetired?.(source.runtime, source.session, signal)
+        if (this.closed || signal.aborted) { signal.throwIfAborted(); return false }
         if (accessible) {
           if (await this.scanCloudSource(owner, source, signal)) this.sharedPage.items.push(item)
         } else {
@@ -222,6 +256,7 @@ export class DshCloudImageSync {
         }
       } catch (error) {
         signal.throwIfAborted()
+        if (this.closed) return false
         this.advance(owner.account, source, String(Date.now() + 60_000), previous?.cursor ?? null, true)
         this.options.onError?.(error)
       }
@@ -239,6 +274,7 @@ export class DshCloudImageSync {
         ...(typeof cursor?.completed_revision === 'string' ? { known_revision: cursor.completed_revision } : {}),
       }, signal)
       signal.throwIfAborted()
+      if (this.closed) return false
       if (!Array.isArray(page.items) || page.items.length > 64) throw new Error('DSH 云图片引用分页无效')
       const images = page.items.flatMap(row => {
         const item = record(row)
@@ -262,6 +298,7 @@ export class DshCloudImageSync {
       return false
     } catch (error) {
       signal.throwIfAborted()
+      if (this.closed) return false
       const code = error instanceof Error && 'code' in error ? error.code : undefined
       if (code === 'REMOTE_IMAGE_REFERENCE_PENDING') {
         this.advance(owner.account, source, String(Date.now() + 10_000), previous?.cursor ?? null, true)
@@ -279,21 +316,47 @@ export class DshCloudImageSync {
     const home = this.options.home
     const containers = dirname(dirname(home))
     if (!owner.desktopRef || basename(home) !== 'dsh' || basename(containers) !== 'dsh-containers') return false
-    const realContainers = realpathSync(containers)
-    let candidate: { source: Source; due: number; cursor: string | null } | undefined
-    for (const scope of readdirSync(containers, { withFileTypes: true })) {
+    let realContainers: string
+    let entries: import('node:fs').Dirent[]
+    try {
+      realContainers = await realpath(containers)
       signal.throwIfAborted()
+      if (this.closed) return false
+      entries = await readdir(containers, { withFileTypes: true })
+    } catch (error) {
+      signal.throwIfAborted()
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (code === 'ENOENT' || code === 'ENOTDIR') return false
+      throw error
+    }
+    let candidate: { source: Source; due: number; cursor: string | null } | undefined
+    for (const scope of entries) {
+      signal.throwIfAborted()
+      if (this.closed) return false
       if (!scope.isDirectory() || !/^scope_[a-f0-9]{32}$/.test(scope.name)) continue
       const retiredHome = join(containers, scope.name, 'dsh')
       if (retiredHome === home) continue
-      try { if (realpathSync(retiredHome) !== join(realContainers, scope.name, 'dsh')) continue } catch { continue }
+      try {
+        const realRetired = await realpath(retiredHome)
+        signal.throwIfAborted()
+        if (this.closed) return false
+        if (realRetired !== join(realContainers, scope.name, 'dsh')) continue
+      } catch {
+        signal.throwIfAborted()
+        if (this.closed) return false
+        continue
+      }
       const state = join(retiredHome, 'arkme-self', this.options.environment)
       const runtimeStore = new DshRemoteRuntimeStore(state, true)
       const account = await runtimeStore.account(owner.account).catch(() => undefined)
+      signal.throwIfAborted()
+      if (this.closed) return false
       if (account?.desktopRef !== owner.desktopRef) continue
       for (const runtime of account.runtimes) {
         const ownership = new DshRemoteSessionOwnershipStore(state, runtime.profileRef)
         const sessions = await ownership.ownedRefs(owner.account).catch(() => [])
+        signal.throwIfAborted()
+        if (this.closed) return false
         for (const session of sessions) {
           const source = { home: retiredHome, runtime: runtime.runtimeRef, session }
           const previous = this.checkpoint(owner.account, source, true)
@@ -308,6 +371,7 @@ export class DshCloudImageSync {
       await this.scanCloudSource(owner, candidate.source, signal)
     } catch (error) {
       signal.throwIfAborted()
+      if (this.closed) return false
       this.advance(owner.account, candidate.source, String(Date.now() + 60_000), candidate.cursor, true)
       this.options.onError?.(error)
     }
@@ -315,26 +379,42 @@ export class DshCloudImageSync {
   }
 
   async tick(status: DshRemoteStatus, signal: AbortSignal): Promise<void> {
-    if (!status.connected || !status.accountId || !status.runtimeRef || status.hostGeneration <= 0) return
+    if (this.closed || !status.connected || !status.accountId || !status.runtimeRef || status.hostGeneration <= 0) return
+    if (this.tickFlight) return await this.tickFlight
+    const combinedSignal = AbortSignal.any([signal, this.closeController.signal])
+    const flight = this.runTick(status, combinedSignal).catch(error => {
+      if (this.closed && this.closeController.signal.aborted && !signal.aborted) return
+      throw error
+    })
+    this.tickFlight = flight
+    try { await flight }
+    finally { if (this.tickFlight === flight) this.tickFlight = undefined }
+  }
+
+  private async runTick(status: DshRemoteStatus, signal: AbortSignal): Promise<void> {
+    if (this.closed || signal.aborted || !status.connected || !status.accountId || !status.runtimeRef || status.hostGeneration <= 0) return
     const owner = { account: status.accountId, runtimeRef: status.runtimeRef, desktopRef: status.desktopRef, generation: status.hostGeneration }
     if (this.capability.account !== owner.account || Date.now() >= this.capability.nextProbe) {
       this.capability = { account: owner.account, available: false, nextProbe: Date.now() + 60_000 }
       try {
         const capability = await this.options.request.post(`${prefix}/capabilities`, {}, signal)
         signal.throwIfAborted()
+        if (this.closed) return
         this.capability.available = capability.available === true
       } catch {
         signal.throwIfAborted()
+        if (this.closed) return
       }
     }
-    if (!this.capability.available) return
+    if (!this.capability.available || this.closed) return
     await this.drain(owner, signal)
-    if (Date.now() < this.nextScan) return
+    if (this.closed || signal.aborted || Date.now() < this.nextScan) return
     this.nextScan = Date.now() + 12_000
     const scans = [this.scanCatalog, this.scanRetired]
     const first = this.nextScanGroup
     this.nextScanGroup = (first + 1) % scans.length
     for (let offset = 0; offset < scans.length; offset++) {
+      if (this.closed || signal.aborted) return
       if (await scans[(first + offset) % scans.length]!.call(this, owner, signal)) return
     }
   }
@@ -391,10 +471,13 @@ export class DshCloudImageSync {
         }
       }
       signal.throwIfAborted()
-      this.db.prepare('UPDATE image_jobs SET complete=1,last_error_code=NULL WHERE account=? AND runtime_ref=? AND session_ref=? AND attachment_id=?')
-        .run(owner.account, row.runtime_ref, row.session_ref, row.attachment_id)
+      if (this.closed) return
+      const now = Date.now()
+      this.db.prepare('UPDATE image_jobs SET complete=1,completed_at=?,last_error_code=NULL WHERE account=? AND runtime_ref=? AND session_ref=? AND attachment_id=?')
+        .run(now, owner.account, row.runtime_ref, row.session_ref, row.attachment_id)
+      this.pruneCompletedJobs(now)
     } catch (error) {
-      if (signal.aborted) throw error
+      if (signal.aborted || this.closed) throw error
       const pendingReference = error instanceof Error && 'code' in error && error.code === 'REMOTE_IMAGE_REFERENCE_PENDING'
       if (pendingReference) {
         this.db.prepare('UPDATE image_jobs SET retry_at=?,last_error_code=? WHERE id=?')

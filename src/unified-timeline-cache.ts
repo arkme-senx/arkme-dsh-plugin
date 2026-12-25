@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { securePrivateDirectorySync, securePrivateFileSync } from './private-filesystem.js'
 import type { ArkmeTimelinePage } from './types.js'
-import { ChatMessageSyncStore } from './chat-message-sync-store.js'
+import { ChatMessageSyncStore, LEGACY_MESSAGE_SYNC_TRIGGERS, TimelineStorageAccounting } from './chat-message-sync-store.js'
 import type { ChatSyncCommand } from './chat-message-sync.js'
 import { compareUnifiedTimelineEvents, type ArkmeUnifiedTimelineEvent } from './unified-chat-timeline.js'
 
@@ -22,11 +22,25 @@ const MAX_OCCUPIED_BYTES = 96 * 1024 * 1024
 export interface TimelineCacheCommit { ticket?: number; confirmAccess?: boolean; latest?: boolean; refreshTokens?: string[]; generation?: string; onlyIfMissing?: boolean }
 type PageRow = { request: string; metadata: string; ticket: number }
 
+const LEGACY_TIMELINE_CACHE_TRIGGERS = [
+  'entry_added',
+  'entry_removed',
+  'content_added',
+  'content_changed',
+  'content_removed',
+  'page_added',
+  'page_removed',
+  'page_generation_removed',
+] as const
+
+const ALL_LEGACY_TRIGGERS = [...LEGACY_TIMELINE_CACHE_TRIGGERS, ...LEGACY_MESSAGE_SYNC_TRIGGERS] as const
+
 /** Single-writer store. In production every call runs on the dedicated storage worker. */
 export class UnifiedTimelineCache {
   private readonly db: DatabaseSync
   private readonly statements = new Map<string, StatementSync>()
   private readonly deferredTouches = new Map<string, { scope: string; request: string }>()
+  private readonly accounting: TimelineStorageAccounting
   private readonly messageSync: ChatMessageSyncStore
   constructor(directory: string) {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -61,18 +75,17 @@ export class UnifiedTimelineCache {
       CREATE TABLE IF NOT EXISTS entries (scope TEXT NOT NULL, request TEXT NOT NULL, ordinal INTEGER NOT NULL, event_id TEXT NOT NULL, token TEXT NOT NULL, PRIMARY KEY(scope,request,ordinal));
       CREATE INDEX IF NOT EXISTS entries_content ON entries(scope,event_id);
       CREATE INDEX IF NOT EXISTS entries_token ON entries(scope,token);
-      CREATE TRIGGER IF NOT EXISTS entry_added AFTER INSERT ON entries BEGIN UPDATE contents SET refs=refs+1 WHERE scope=NEW.scope AND event_id=NEW.event_id; END;
-      CREATE TRIGGER IF NOT EXISTS entry_removed AFTER DELETE ON entries BEGIN UPDATE contents SET refs=refs-1 WHERE scope=OLD.scope AND event_id=OLD.event_id; END;
       CREATE TABLE IF NOT EXISTS sources (scope TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL, ticket INTEGER NOT NULL, retired_ticket INTEGER NOT NULL, PRIMARY KEY(scope,source));
-      CREATE TABLE IF NOT EXISTS cache_stats (id INTEGER PRIMARY KEY, bytes INTEGER NOT NULL);
-      INSERT OR IGNORE INTO cache_stats VALUES (1,0);
-      CREATE TRIGGER IF NOT EXISTS content_added AFTER INSERT ON contents BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.payload AS BLOB)) WHERE id=1; END;
-      CREATE TRIGGER IF NOT EXISTS content_changed AFTER UPDATE OF payload ON contents WHEN NEW.payload<>OLD.payload BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.payload AS BLOB))-length(CAST(OLD.payload AS BLOB)) WHERE id=1; END;
-      CREATE TRIGGER IF NOT EXISTS content_removed AFTER DELETE ON contents BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.payload AS BLOB)) WHERE id=1; END;
-      CREATE TRIGGER IF NOT EXISTS page_added AFTER INSERT ON pages BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.metadata AS BLOB)) WHERE id=1; END;
-      CREATE TRIGGER IF NOT EXISTS page_removed AFTER DELETE ON pages BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.metadata AS BLOB)) WHERE id=1; END;
-      CREATE TRIGGER IF NOT EXISTS page_generation_removed AFTER DELETE ON pages BEGIN DELETE FROM page_generations WHERE scope=OLD.scope AND request=OLD.request; END;`)
-    this.messageSync = new ChatMessageSyncStore(this.db, () => this.reserve(), () => this.enforceSyncBudget())
+      CREATE TABLE IF NOT EXISTS cache_stats (id INTEGER PRIMARY KEY, bytes INTEGER NOT NULL);`)
+    const hadCacheStatsRow = this.prepare('SELECT id FROM cache_stats WHERE id=1').get() !== undefined
+    if (!hadCacheStatsRow) this.db.exec('INSERT OR IGNORE INTO cache_stats VALUES (1,0);')
+    const placeholders = ALL_LEGACY_TRIGGERS.map(() => '?').join(',')
+    const hadLegacyTriggers = this.prepare(`SELECT 1 FROM sqlite_master WHERE type='trigger' AND name IN (${placeholders}) LIMIT 1`).get(...ALL_LEGACY_TRIGGERS) !== undefined
+    for (const trigger of ALL_LEGACY_TRIGGERS) {
+      this.db.exec(`DROP TRIGGER IF EXISTS ${trigger};`)
+    }
+    this.accounting = new TimelineStorageAccounting(this.db)
+    this.messageSync = new ChatMessageSyncStore(this.db, () => this.reserve(), () => this.enforceSyncBudget(), this.accounting)
     // Older caches can already be at the file cap. Reclaim their least-recent
     // windows before the first write; no VACUUM or loss of authority fences.
     this.db.exec('BEGIN IMMEDIATE')
@@ -109,11 +122,13 @@ export class UnifiedTimelineCache {
               SELECT 1 FROM contents c
               WHERE c.scope=message_sync_work.scope AND c.event_id=message_sync_work.event_id AND ${staleCondition('c.')}
             );
-          DELETE FROM contents WHERE ${staleCondition('')};
-          DELETE FROM contents WHERE refs=0 AND NOT EXISTS (
-            SELECT 1 FROM message_sync_work w WHERE w.scope=contents.scope AND w.event_id=contents.event_id
-          );
-          PRAGMA user_version=3;`)
+          `);
+        this.accounting.deleteContentsWhere(staleCondition(''))
+        this.accounting.deleteOrphanContents()
+        this.db.exec('PRAGMA user_version=3;')
+      }
+      if (hadLegacyTriggers || !hadCacheStatsRow) {
+        this.accounting.recalibrateStats()
       }
       this.trimPhysicalPages(); this.db.exec('COMMIT')
     }
@@ -309,7 +324,7 @@ export class UnifiedTimelineCache {
         if (Number(old?.ticket ?? 0) > ticket) continue
         if (source.status === 'not_applicable' && old?.status !== 'not_applicable') {
           if (source.source === 'messages') this.messageSync.invalidate(scope)
-          removed = Number(this.prepare('DELETE FROM entries WHERE scope=? AND event_id IN (SELECT event_id FROM contents WHERE scope=? AND source=? AND ticket<=?)').run(scope, scope, source.source, ticket).changes) > 0 || removed
+          removed = this.accounting.deleteEntriesForRetiredSource(scope, source.source, ticket) > 0 || removed
         }
         this.prepare('INSERT OR REPLACE INTO sources VALUES (?,?,?,?,?)').run(scope, source.source, source.status, ticket,
           source.status === 'not_applicable' ? ticket : Number(old?.retired_ticket ?? 0))
@@ -320,10 +335,9 @@ export class UnifiedTimelineCache {
         const incoming = new Set(window.events.map(event => event.eventId))
         const ready = new Set(window.sources.filter(source => source.status !== 'gap').map(source => source.source))
         const select = this.prepare('SELECT DISTINCT c.event_id,c.source,c.ticket FROM entries e JOIN contents c ON c.scope=e.scope AND c.event_id=e.event_id WHERE e.scope=? AND e.token=?')
-        const remove = this.prepare('DELETE FROM entries WHERE scope=? AND event_id=?')
         for (const token of options.refreshTokens) for (const row of select.all(scope, token)) {
           if (Number(row.ticket) <= ticket && ready.has(String(row.source) as never) && !incoming.has(String(row.event_id))) {
-            removed = Number(remove.run(scope, String(row.event_id)).changes) > 0 || removed
+            removed = this.accounting.deleteEntriesByEvent(scope, String(row.event_id)) > 0 || removed
             if (row.source === 'messages') this.messageSync.retire(scope, String(row.event_id))
           }
         }
@@ -349,19 +363,15 @@ export class UnifiedTimelineCache {
       const flushed = this.applyDeferredTouches()
       const writeTouched = flushed.length ? this.reserve() : ticket
       this.remove(scope, request)
-      this.prepare('INSERT INTO pages VALUES (?,?,?,?,?,?)').run(scope, request, metadata, writeTouched, ticket, options.latest ? 1 : 0)
+      this.accounting.insertPage(scope, request, metadata, writeTouched, ticket, options.latest ? 1 : 0)
       if (options.generation) this.prepare('INSERT OR REPLACE INTO page_generations VALUES (?,?,?)').run(scope, request, options.generation)
-      const content = this.prepare(`INSERT INTO contents(scope,event_id,source,payload,version,ticket) VALUES (?,?,?,?,?,?) ON CONFLICT(scope,event_id) DO UPDATE SET payload=excluded.payload,version=excluded.version,ticket=max(contents.ticket,excluded.ticket)
-        WHERE (excluded.ticket>=contents.ticket OR json_extract(contents.payload,'$.contentStatus')<>'unavailable')
-          AND (excluded.version>contents.version OR excluded.ticket>=contents.ticket AND (excluded.version>=contents.version OR excluded.version=0 AND json_extract(excluded.payload,'$.contentStatus')='unavailable'))`)
-      const entry = this.prepare('INSERT INTO entries VALUES (?,?,?,?,?)')
       const sourceStates = new Map(this.prepare('SELECT source,retired_ticket,status FROM sources WHERE scope=?').all(scope).map(row => [String(row.source), row]))
       window.events.forEach((event, ordinal) => {
         const retired = sourceStates.get(event.source)
         if (retired?.status === 'not_applicable' || Number(retired?.retired_ticket ?? 0) > ticket) return
         const version = event.kind === 'message' ? event.item.recordVersion ?? event.item.version ?? 0 : 0
-        content.run(scope, event.eventId, event.source, payloads[ordinal]!, version, ticket)
-        entry.run(scope, request, ordinal, event.eventId, event.windowToken ?? '')
+        this.accounting.upsertContent(scope, event.eventId, event.source, payloads[ordinal]!, version, ticket, true)
+        this.accounting.insertEntry(scope, request, ordinal, event.eventId, event.windowToken ?? '')
       })
       this.collect(scope)
       const oldest = this.prepare('SELECT scope,request FROM pages ORDER BY touched DESC LIMIT -1 OFFSET 256').all()
@@ -448,10 +458,9 @@ export class UnifiedTimelineCache {
   private clearDeniedScope(scope: string, ticket = this.reserve(), identity?: { account: string; sourceKey: string }): void {
     for (const [key, entry] of this.deferredTouches) if (entry.scope === scope) this.deferredTouches.delete(key)
     this.prepare('INSERT INTO scopes VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET fence=max(scopes.fence,excluded.fence)').run(scope, ticket)
-    this.prepare('DELETE FROM entries WHERE scope=?').run(scope)
-    this.prepare('DELETE FROM pages WHERE scope=?').run(scope)
-    this.prepare('DELETE FROM page_generations WHERE scope=?').run(scope)
-    this.prepare('DELETE FROM contents WHERE scope=?').run(scope)
+    this.accounting.deleteEntriesByScope(scope)
+    this.accounting.deletePagesByScope(scope)
+    this.accounting.deleteContentsByScope(scope)
     this.prepare('DELETE FROM sources WHERE scope=?').run(scope)
     this.prepare('DELETE FROM refresh_hints WHERE scope=?').run(scope)
     this.prepare('DELETE FROM retired_generations WHERE scope=?').run(scope)
@@ -466,7 +475,10 @@ export class UnifiedTimelineCache {
       this.prepare('UPDATE cache_recovery SET fence=? WHERE id=1').run(ticket)
       this.prepare('INSERT OR REPLACE INTO scopes SELECT scope,? FROM contents GROUP BY scope').run(ticket)
       this.prepare('UPDATE scopes SET fence=?').run(ticket)
-      this.db.exec(`DELETE FROM entries; DELETE FROM pages; DELETE FROM page_generations; DELETE FROM contents; DELETE FROM retired_generations;
+      this.accounting.deleteAllEntries()
+      this.accounting.deleteAllPages()
+      this.accounting.deleteAllContents()
+      this.db.exec(`DELETE FROM retired_generations;
         UPDATE message_sync_work SET pending=1,stored_revision=-1,retry_at=0
         WHERE scope IN (SELECT scope FROM message_sync_sessions WHERE accessible=1);`)
       this.db.exec('COMMIT')
@@ -497,14 +509,14 @@ export class UnifiedTimelineCache {
           const event = JSON.parse(String(row.payload)) as ArkmeUnifiedTimelineEvent
           const hidden = { eventId: event.eventId, source: event.source, occurredAtMillis: event.occurredAtMillis, orderTie: event.orderTie,
             ...(event.windowToken ? { windowToken: event.windowToken } : {}), contentStatus: 'unavailable', kind: 'notice', text: '此消息已无法查看', hidden: true }
-          this.prepare('UPDATE contents SET payload=?,ticket=? WHERE scope=? AND event_id=?').run(JSON.stringify(hidden), ticket, scope, String(row.event_id))
+          this.accounting.updateContentPayload(scope, String(row.event_id), JSON.stringify(hidden), ticket)
         }
       }
       this.db.exec('COMMIT')
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
   private collect(scope: string): void {
-    this.prepare('DELETE FROM contents WHERE scope=? AND refs=0 AND NOT EXISTS (SELECT 1 FROM message_sync_work w WHERE w.scope=contents.scope AND w.event_id=contents.event_id)').run(scope)
+    this.accounting.deleteOrphanContents(scope)
   }
   private trimPhysicalPages(scope?: string, request?: string): void {
     const size = Number(this.prepare('PRAGMA page_size').get()!.page_size)
@@ -521,9 +533,8 @@ export class UnifiedTimelineCache {
   }
   private remove(scope: string, request: string): void {
     this.deferredTouches.delete(`${scope}\0${request}`)
-    this.prepare('DELETE FROM entries WHERE scope=? AND request=?').run(scope, request)
-    this.prepare('DELETE FROM pages WHERE scope=? AND request=?').run(scope, request)
-    this.prepare('DELETE FROM page_generations WHERE scope=? AND request=?').run(scope, request)
+    this.accounting.deleteEntriesByRequest(scope, request)
+    this.accounting.deletePage(scope, request)
   }
   close(): void {
     if (this.deferredTouches.size) {
@@ -536,6 +547,6 @@ export class UnifiedTimelineCache {
         } catch { this.db.exec('ROLLBACK') }
       } catch { /* Closing must not fail on optional LRU flush. */ }
     }
-    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); this.statements.clear(); this.db.close()
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); this.messageSync.clearStatements(); this.accounting.clearStatements(); this.statements.clear(); this.db.close()
   }
 }

@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { DshNativeHistoryCache } from '../src/dsh-remote/native-history-cache.js'
 import { readFiveTurns, type NativeHistoryRecord } from '../src/dsh-remote/native-history.js'
 
@@ -79,4 +80,36 @@ it('evicts whole sessions at the capacity bound and never invents an empty forei
   for (let i = 0; i < 257; i++) if (cache.snapshot(`key-${String(i).padStart(3, '0')}`)) retained++
   expect(retained).toBe(256)
   expect(cache.page('foreign', -1)).toBeUndefined()
+})
+
+it('uses busy_timeout=3000 and batches write lookups without N+1 queries or spurious updates', () => {
+  const { cache, directory } = fixture()
+  const db = new DatabaseSync(join(directory, 'native-history.sqlite3'))
+  try {
+    expect(Number((cache as unknown as { db: DatabaseSync }).db.prepare('PRAGMA busy_timeout').get()?.timeout)).toBe(3000)
+    db.exec(`CREATE TABLE event_updates (n INTEGER NOT NULL); INSERT INTO event_updates VALUES (0);
+      CREATE TRIGGER track_updates AFTER UPDATE ON events BEGIN UPDATE event_updates SET n=n+1; END;`)
+    const key = 'batch-key'
+    const base: NativeHistoryRecord[] = [
+      { type: 'event', event: { seq: 0, time: 1, type: 'turn/start', data: { a: 1, b: 2 } } },
+      { type: 'event', event: { seq: 1, time: 2, type: 'user/message', data: { text: 'one' } } },
+    ]
+    const prepareSpy = vi.spyOn(DatabaseSync.prototype, 'prepare')
+    try {
+      cache.write(key, base, { cursor: 1, hasMore: false })
+      const lookupCalls = prepareSpy.mock.calls.filter(([sql]) => sql.includes('SELECT seq,bytes,payload FROM events')).length
+      expect(lookupCalls).toBe(1)
+    } finally { prepareSpy.mockRestore() }
+
+    // Same content with reversed JSON key order must not trigger UPDATE; duplicate seq in same batch keeps last value and exact bytes.
+    const reordered: NativeHistoryRecord = { type: 'event', event: { seq: 0, time: 1, type: 'turn/start', data: { b: 2, a: 1 } } }
+    const updated1: NativeHistoryRecord = { type: 'event', event: { seq: 1, time: 2, type: 'user/message', data: { text: 'two' } } }
+    const updated1Final: NativeHistoryRecord = { type: 'event', event: { seq: 1, time: 2, type: 'user/message', data: { text: 'final-long-text' } } }
+    cache.write(key, [reordered, updated1, updated1Final])
+    expect(Number(db.prepare('SELECT n FROM event_updates').get()?.n)).toBe(2)
+    expect(cache.page(key, 1)?.records).toEqual([reordered, updated1Final])
+    const storedEventBytes = Number(db.prepare('SELECT SUM(bytes) AS n FROM events WHERE session=?').get(key)?.n)
+    const snapBytes = Number(db.prepare('SELECT length(CAST(snapshot AS BLOB)) AS n FROM sessions WHERE key=?').get(key)?.n)
+    expect(Number(db.prepare('SELECT bytes FROM sessions WHERE key=?').get(key)?.bytes)).toBe(storedEventBytes + snapBytes)
+  } finally { db.close() }
 })

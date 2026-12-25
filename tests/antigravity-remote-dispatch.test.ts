@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import * as fsp from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -1065,6 +1066,118 @@ describe('AntigravityRemoteDispatchController', () => {
     } finally {
       await standalone.close()
       mockDshServer.close()
+      controller.dispose()
+    }
+  })
+
+  it('syncs transcripts asynchronously and incrementally, handles incomplete lines/UTF-8, and resets on truncation or inode replacement', async () => {
+    const { homeDir, stateDir } = createSandbox()
+    const convId = 'conv-inc-1'
+    const logDir = path.join(homeDir, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs')
+    mkdirSync(logDir, { recursive: true })
+    const transcriptPath = path.join(logDir, 'transcript.jsonl')
+    const line1 = JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-25T01:00:00Z', content: '<USER_REQUEST>增量首行</USER_REQUEST>' }) + '\n'
+    const line2Prefix = '{"step_index":1,"type":"PLANNER_RESPONSE","content":"你好'
+    const line2Suffix = '世界"}\n'
+    const line3 = JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: '截断后重读' }) + '\n'
+    const line4 = JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', content: '换inode后重读完整内容用于覆盖大小' }) + '\n'
+    writeFileSync(transcriptPath, line1)
+
+    const batches: Array<Array<Record<string, unknown>>> = []
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url === 'https://team.jotmo.cc/api/public/v1/team-agent/ingest/events') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { events: Array<Record<string, unknown>> }
+        batches.push(body.events)
+        return new Response(JSON.stringify({ code: 200, data: { accepted: body.events.length } }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }) as unknown as typeof fetch
+
+    writeFileSync(path.join(stateDir, 'antigravity-remote-dispatch.json'), JSON.stringify({
+      version: 1,
+      accounts: {
+        'prod:91': {
+          enabled: true,
+          workspaceTeamId: 91,
+          sourceId: 'src_91',
+          ingestToken: 'agt_91',
+          ingestOwnerUserId: 91,
+          ingestEnvironment: 'prod',
+          ingestApiOrigin: 'https://team.jotmo.cc',
+          dispatchedConversations: [
+            { conversationId: convId, title: '增量测试', createdAt: 1, lastSyncedLineCount: 0, nextSeq: 2 },
+          ],
+        },
+      },
+    }))
+
+    const controller = new AntigravityRemoteDispatchController({
+      environment: 'prod',
+      stateDirectory: stateDir,
+      teamBaseUrl: 'https://team.jotmo.cc',
+      homeDir,
+      platform: 'darwin',
+      service: {
+        currentAccountScope: async () => ({ scope: 'prod:91', userId: 91 }),
+        resolveAccessToken: async () => 'jwt_91',
+        listBots: async () => ({ items: [] }),
+        createBot: async () => { throw new Error('unused') },
+        manageBotProfile: async () => { throw new Error('unused') },
+        revealManagedBotToken: async () => { throw new Error('unused') },
+      },
+      fetchImpl,
+      isPidAlive: () => false,
+      createWebSocket: () => new FakeBotSocket(),
+    })
+
+    try {
+      // 1. Initial sync reads line1 and persists byte offset / file metadata.
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(1)
+      expect(batches[0]?.[0]).toMatchObject({ kind: 'turn_start', prompt_text: '增量首行' })
+      const stateAfter1 = JSON.parse(readFileSync(path.join(stateDir, 'antigravity-remote-dispatch.json'), 'utf8'))
+      expect(stateAfter1.accounts['prod:91'].dispatchedConversations[0].lastSyncedByteOffset).toBe(Buffer.byteLength(line1))
+
+      // 2. Unchanged file skips re-emitting and keeps byte offset unchanged.
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(1)
+
+      // 3. Append an incomplete multi-byte UTF-8 line (no trailing newline / closing brace) -> held back.
+      appendFileSync(transcriptPath, line2Prefix)
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(1)
+
+      // 4. Complete the line -> read cleanly as UTF-8.
+      appendFileSync(transcriptPath, line2Suffix)
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(2)
+      expect(batches[1]?.[0]).toMatchObject({ kind: 'turn_end', reply_text: '你好世界' })
+
+      // 5. Truncate to smaller content -> offset resets to 0 and re-reads.
+      truncateSync(transcriptPath, 0)
+      writeFileSync(transcriptPath, line3)
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(3)
+      expect(batches[2]?.[0]).toMatchObject({ kind: 'turn_end', reply_text: '截断后重读' })
+
+      // 6. Atomic replacement with a new inode (even larger than previous size) -> resets to 0 and re-reads.
+      const replacementPath = path.join(logDir, 'transcript.jsonl.new')
+      writeFileSync(replacementPath, line4)
+      await fsp.rename(replacementPath, transcriptPath)
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(4)
+      expect(batches[3]?.[0]).toMatchObject({ kind: 'turn_end', reply_text: '换inode后重读完整内容用于覆盖大小' })
+
+      // 7. Legacy cursor (only lastSyncedLineCount, no lastSyncedByteOffset) skips already-synced lines.
+      const savedState = JSON.parse(readFileSync(path.join(stateDir, 'antigravity-remote-dispatch.json'), 'utf8'))
+      savedState.accounts['prod:91'].dispatchedConversations = [
+        { conversationId: convId, title: '增量测试', createdAt: 1, lastSyncedLineCount: 1, nextSeq: 10 },
+      ]
+      writeFileSync(path.join(stateDir, 'antigravity-remote-dispatch.json'), JSON.stringify(savedState))
+      await controller.syncAllowlistedConversations('prod:91')
+      expect(batches).toHaveLength(4)
+    } finally {
       controller.dispose()
     }
   })

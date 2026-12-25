@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { expect, it } from 'vitest'
+import type { DatabaseSync } from 'node:sqlite'
+import { expect, it, vi } from 'vitest'
 import {
  BackupDirectoryStore,
  backupDirectoryName,
@@ -121,4 +122,36 @@ it('fails closed when a legacy backup path is a symlink or when a pre-existing t
   foreignStore.close();
   await rm(parent,{recursive:true,force:true});
  }
+});
+
+it('sets busy_timeout=3000 and computes statistics in SQL without parsing full record payloads',async()=>{
+ const parent=await mkdtemp(join(tmpdir(),'backup stats ')),store=new BackupDirectoryStore(await realpath(parent),'test:11');
+ try{
+  await store.open(true);
+  expect(Number((store as unknown as {db:DatabaseSync}).db.prepare('PRAGMA busy_timeout').get()?.timeout)).toBe(3000);
+  // 2026-12-24T16:30:00Z is 2026-12-25 00:30 in Asia/Shanghai, 2026-12-24 in UTC.
+  const boundary=Date.parse('2026-12-24T16:30:00.000Z');
+  const nextDay=Date.parse('2026-12-25T18:00:00.000Z'); // 2026-12-26 02:00 in Asia/Shanghai
+  store.stagePage('job',[
+   {record_uid:'r1',send_at:boundary,title:'t1',text:'x'.repeat(2000),file_refs:[{file_kind:1},{file_kind:2},{file_kind:true}]},
+   {record_uid:'r2',send_at:boundary+3600_000,title:'t2',text:'y'.repeat(2000),file_refs:null},
+   {record_uid:'r3',send_at:nextDay,title:'t3',text:'out-of-range',file_refs:[{file_kind:1}]},
+  ],[]);
+  store.commit('job','all',{scope:'test:11',version:1,attachments:false,savedAtMillis:1});
+  const parseSpy=vi.spyOn(JSON,'parse');
+  try{
+   expect(store.statistics()).toEqual({recordCount:3,imageCount:2,voiceCount:1});
+   expect(store.statistics({start:'2026-12-25',end:'2026-12-25',timeZone:'Asia/Shanghai'})).toEqual({recordCount:2,imageCount:1,voiceCount:1});
+   expect(store.statistics({start:'2026-12-24',end:'2026-12-24',timeZone:'UTC'})).toEqual({recordCount:2,imageCount:1,voiceCount:1});
+   expect(parseSpy).not.toHaveBeenCalled();
+  }finally{parseSpy.mockRestore();}
+  // Non-object entry in file_refs fails closed only when the row is inside the selected range.
+  store.stagePage('bad',[
+   {record_uid:'r4',send_at:nextDay,title:'bad',text:'bad',file_refs:['not-an-object']},
+  ],[]);
+  store.commit('bad','incremental',{scope:'test:11',version:2,attachments:false,savedAtMillis:2});
+  expect(store.statistics({start:'2026-12-25',end:'2026-12-25',timeZone:'Asia/Shanghai'})).toEqual({recordCount:2,imageCount:1,voiceCount:1});
+  expect(()=>store.statistics()).toThrow('备份数据无效');
+  expect(()=>store.statistics({start:'2026-12-26',end:'2026-12-26',timeZone:'Asia/Shanghai'})).toThrow('备份数据无效');
+ }finally{store.close();await rm(parent,{recursive:true,force:true});}
 });
