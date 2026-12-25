@@ -120,6 +120,10 @@ import {
   ArkmeThemeShareDialog,
   handleArkoAppearanceClientAction,
 } from './ArkmeThemePreviewCard.js'
+import {
+  ARKO_CALL_START_CLIENT_ACTION_KIND,
+  handleArkoCallStartClientAction,
+} from './arko-call-start-action.js'
 import { arkmeAppearanceThemeStore, useArkmeAppearanceTheme } from './appearance-theme-store.js'
 import { useProfileRevision } from './profile-change-store.js'
 import type { AppearanceTheme, MessageCardLayout } from '../appearance-theme.js'
@@ -1477,6 +1481,17 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
                 clientAction: status.clientAction,
               }).then(ok => {
                 if (!controller.signal.aborted && ok) setNotice('')
+              })
+            } else if (status.clientAction && status.clientAction.kind === ARKO_CALL_START_CLIENT_ACTION_KIND) {
+              setNotice(tr('Arko 正在为你发起通话…'))
+              void handleArkoCallStartClientAction({
+                sessionId: activeRun.sessionId,
+                assistantMsgId: assistantId,
+                runUid: activeRun.runUid,
+                clientAction: status.clientAction,
+              }).then(ok => {
+                if (controller.signal.aborted) return
+                setNotice(ok ? '' : tr('发起通话未完成，请查看 Arko 回复或稍后重试'))
               })
             } else {
               setNotice('当前任务需要 DSH 尚未支持的客户端操作，可以停止任务后换一种方式重试')

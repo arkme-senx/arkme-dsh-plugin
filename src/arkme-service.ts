@@ -1,5 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/arko-activity-ledger.md (跨端对齐必读：个人行为账本持久化、账号隔离与退出恢复)
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { AccountResetRegistry } from './account-reset-registry.js'
 import { withNotWrittenOutcome } from './services/service-error.js'
 import { ARKME_PROTECTED_MESSAGE_PREVIEW, arkmeTimelineConversationPreview } from './message-preview.js'
@@ -1543,6 +1543,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.accountResetRegistry.register('native-annotations', () => { this.nativeAnnotationService.clearAccountState() })
     this.accountResetRegistry.register('search', () => { this.search.clearAccountState() })
     this.accountResetRegistry.register('recording', () => { this.recording.clearAccountState() })
+    this.accountResetRegistry.register('arko-call-start', () => { this.outgoingCall.clearArkoCallStartState() })
   }
   private filesOwner(): FileTransfers {
     if (!this.fileTransfers) throw new ArkmePluginError('file-flow-unavailable', '当前宿主不支持本地文件流程，请升级插件', false, 501)
@@ -2279,6 +2280,7 @@ recordingAnalysisV1: true,
   }
 
   async listCallHistory(options: ArkmeCallHistoryOptions = {}, signal?: AbortSignal): Promise<ArkmeCallHistoryPage> { return await this.callHistory.listCallHistory(options, signal) }
+  async callsPresenceBatch(presenceRefs: readonly string[], signal?: AbortSignal): Promise<import('./types.js').ArkmeCallPresenceBatch> { return await this.callHistory.callsPresenceBatch(presenceRefs, signal) }
   async callDetail(callRef: string, signal?: AbortSignal): Promise<ArkmeCallDetail> { return await this.callHistory.callDetail(callRef, signal) }
   async callShareLink(callRef: string, signal?: AbortSignal) { return await this.callHistory.shareLink(callRef, signal) }
   async callShareViewers(callRef: string, cursor = '', signal?: AbortSignal) { return await this.callHistory.shareViewers(callRef, cursor, signal) }
@@ -2917,6 +2919,23 @@ recordingAnalysisV1: true,
     clientResult: Record<string, unknown>
   }, signal?: AbortSignal): Promise<{ ok: true }> {
     return await this.arko.arkoSubmitClientAction(input, signal)
+  }
+
+  async arkoStartCallAction(input: {
+    sessionId: number
+    assistantMsgId: number
+    runUid: string
+    actionUid: string
+    toolCallId: string
+    toolName: string
+    clientActionKind: string
+    policy: Record<string, unknown>
+  }, signal?: AbortSignal): Promise<{ ok: boolean; status: string }> {
+    return await this.outgoingCall.runArkoCallStartAction(
+      input,
+      (payload, submitSignal) => this.arko.arkoSubmitClientAction(payload, submitSignal),
+      signal,
+    )
   }
 
   async createAppearanceThemeShare(
