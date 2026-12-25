@@ -196,7 +196,7 @@ function findPrimaryWebTarget(): {
         rect: { x: 0, y: 0, width: vw, height: vh },
         scrollHeight: docEl.scrollHeight,
         score: vw * vh * Math.log(1 + ov),
-        isInfiniteStream: Boolean(docEl.querySelector('[data-arkme-windowed-timeline], [role="feed"]')),
+        isInfiniteStream: Boolean(docEl.querySelector('[data-arkme-windowed-timeline], [data-arkme-windowed-list], [role="feed"]')),
       })
     }
   }
@@ -220,8 +220,8 @@ function findPrimaryWebTarget(): {
       const w = x2 - x1, h = y2 - y1
       if (w < 180 || h < 160) continue
       const isStream = Boolean(
-        node.closest('[data-arkme-windowed-timeline], [role="feed"], [data-virtual-list]')
-        || node.querySelector('[data-arkme-windowed-timeline], [role="feed"]'),
+        node.closest('[data-arkme-windowed-timeline], [data-arkme-windowed-list], [role="feed"], [data-virtual-list]')
+        || node.querySelector('[data-arkme-windowed-timeline], [data-arkme-windowed-list], [role="feed"]'),
       )
       candidates.push({
         el: node,

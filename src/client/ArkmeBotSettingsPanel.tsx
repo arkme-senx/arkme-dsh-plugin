@@ -296,6 +296,7 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
       </div>
     </aside>
     {revealConfirmOpen && <ArkmeConfirmDialog
+      sensitive
       titleId="arkme-bot-reveal-token-title"
       title={tr('显示完整凭据')}
       description={tr('完整凭据仅应在安全环境中查看。确认显示吗？')}

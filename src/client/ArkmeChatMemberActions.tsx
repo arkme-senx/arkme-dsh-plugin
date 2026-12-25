@@ -29,7 +29,6 @@ import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { ArkmeConfirmDialog } from './ArkmeConfirmDialog.js'
 import { ArkmeMessageContent } from './ArkmeRichContent.js'
 import { arkmeTheme } from './arkme-theme.js'
-import { useWindowedList } from './use-windowed-list.js'
 
 const MENU_WIDTH = 188
 const MENU_ROW_HEIGHT = 44
@@ -590,14 +589,6 @@ function MemberRecordsWindow(props: MemberRecordsPanelProps & { onlyCurrent: boo
   const originName = (item: PersonRecordItem) => item.personSource?.kind === 'private_chat' ? tr('与TA的私聊') : item.personSource?.displayName ?? props.sourceName ?? ''
   const [anchorNowMillis] = useState(() => Date.now())
   const timeline = useMemo(() => arkmeMemberRecordTimeline(visibleItems.map(item => props.mode === 'owner' && (!props.onlyCurrent || item.memberRef === props.member.memberRef) ? { ...item, senderName: props.member.displayName, ...(props.member.avatarRef ? { avatarRef: props.member.avatarRef } : {}) } : item), anchorNowMillis, compactPerson), [visibleItems, props.mode, props.member, props.onlyCurrent, anchorNowMillis, compactPerson])
-  const recordWindow = useWindowedList({
-    scrollRef: bodyRef,
-    count: timeline.length,
-    estimateRowHeight: 88,
-    overscan: 8,
-    threshold: 40,
-    align: 'end',
-  })
   const effectiveWidth = availableWidth === undefined
     ? preferredWidth
     : clampArkmeMemberRecordsWidth(preferredWidth, availableWidth)
@@ -699,9 +690,7 @@ function MemberRecordsWindow(props: MemberRecordsPanelProps & { onlyCurrent: boo
         <span>{tr("加载快记失败")}</span>
         <button data-arkme-feedback="neutral" type="button" style={styles.loadMoreRetry} onClick={() => { load(lastLoadRef.current.beforeSequence, lastLoadRef.current.refresh) }}>{tr("重试")}</button>
       </div>}
-      <div ref={recordWindow.containerRef} data-arkme-windowed-list={recordWindow.enabled ? 'member-records' : undefined}>
-      {recordWindow.topSpacer > 0 && <div aria-hidden style={{ height: recordWindow.topSpacer }} />}
-      {(recordWindow.enabled ? timeline.slice(recordWindow.startIndex, recordWindow.endIndex) : timeline).map(entry => entry.kind === 'time'
+      {timeline.map(entry => entry.kind === 'time'
         ? <div key={entry.key} style={styles.recordTime} data-arkme-record-time={entry.timestamp}>{entry.label}</div>
         : <Fragment key={entry.key}>
           <article
@@ -735,8 +724,6 @@ function MemberRecordsWindow(props: MemberRecordsPanelProps & { onlyCurrent: boo
             />}
           </article>
         </Fragment>)}
-      {recordWindow.bottomSpacer > 0 && <div aria-hidden style={{ height: recordWindow.bottomSpacer }} />}
-      </div>
     </div>
   </aside>
   </>

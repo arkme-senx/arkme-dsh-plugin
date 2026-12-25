@@ -108,36 +108,47 @@ function MessageQuoteUnderlines({ store, sourceRef }: { store: MessageQuoteThrea
     if (!sourceRef || !api.Highlight || !api.CSS?.highlights || typeof MutationObserver === 'undefined') return
     const Highlight = api.Highlight, highlights = api.CSS.highlights
     let disposed = false, generation = 0, frame = 0
-    const collectRoots = () => {
+    const collectRootsFromTargets = (targets: ReadonlyArray<{ element: HTMLElement }>) => {
       const roots = new Set<Element>()
       const providerParent = anchorRef.current?.parentElement
-      if (providerParent && providerParent !== document.body && providerParent !== document.documentElement) {
+      if (providerParent && providerParent.isConnected && providerParent !== document.body && providerParent !== document.documentElement) {
         roots.add(providerParent)
       }
-      for (const { element } of registeredMessageTargets(sourceRef)) {
+      for (const { element } of targets) {
+        if (!element.isConnected) continue
         const scoped = element.closest('[data-arkme-note-detail], [data-arkme-message-selection-scope], [role="list"], [role="log"], main')
         const candidate = scoped && scoped !== document.body && scoped !== document.documentElement
           ? scoped
           : element.parentElement && element.parentElement !== document.body && element.parentElement !== document.documentElement
             ? element.parentElement
             : element
-        if (candidate !== document.body && candidate !== document.documentElement) roots.add(candidate)
+        if (candidate.isConnected && candidate !== document.body && candidate !== document.documentElement) roots.add(candidate)
       }
       return roots
     }
-    const observed = new Set<Element>()
-    const observeRoots = (mutation: MutationObserver, resize: ResizeObserver | undefined) => {
-      for (const root of collectRoots()) {
-        if (observed.has(root)) continue
-        observed.add(root)
+    let observedRoots = new Set<Element>()
+    const syncObservedRoots = (nextRoots: Set<Element>, mutation: MutationObserver, resize: ResizeObserver | undefined) => {
+      let changed = nextRoots.size !== observedRoots.size
+      if (!changed) {
+        for (const root of observedRoots) {
+          if (!root.isConnected || !nextRoots.has(root)) { changed = true; break }
+        }
+      }
+      if (!changed) return
+      mutation.disconnect()
+      resize?.disconnect()
+      observedRoots = nextRoots
+      for (const root of observedRoots) {
+        if (!root.isConnected) continue
         mutation.observe(root, { childList: true, subtree: true, characterData: true })
         resize?.observe(root)
       }
     }
     const paint = async () => {
-      observeRoots(observer, resize)
+      const targets = registeredMessageTargets(sourceRef)
+      syncObservedRoots(collectRootsFromTargets(targets), observer, resize)
       const current = ++generation, ranges: Range[] = []
-      for (const { element, target } of registeredMessageTargets(sourceRef)) {
+      for (const { element, target } of targets) {
         const box = element.getBoundingClientRect()
         if (box.width <= 0 || box.height <= 0 || box.bottom < 0 || box.top > innerHeight) continue
         const quotes = store.quotes(target.item)
@@ -153,14 +164,14 @@ function MessageQuoteUnderlines({ store, sourceRef }: { store: MessageQuoteThrea
     const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => { void paint().catch(() => highlights.delete(name)) }) }
     const observer = new MutationObserver(schedule)
     const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(schedule)
-    observeRoots(observer, resize)
+    syncObservedRoots(collectRootsFromTargets([]), observer, resize)
     scheduleRef.current = schedule
     document.addEventListener('scroll', schedule, true); window.addEventListener('resize', schedule)
     schedule()
     return () => {
       disposed = true; generation++; cancelAnimationFrame(frame)
       if (scheduleRef.current === schedule) scheduleRef.current = undefined
-      observer.disconnect(); resize?.disconnect()
+      observer.disconnect(); resize?.disconnect(); observedRoots.clear()
       document.removeEventListener('scroll', schedule, true); window.removeEventListener('resize', schedule)
       highlights.delete(name)
     }

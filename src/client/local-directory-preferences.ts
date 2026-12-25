@@ -14,10 +14,10 @@ type State = {
   saved: LocalDirectoryPreferences
   view: LocalDirectoryPreferences
   pending: Map<string, { version: number; value: LocalDirectoryPreference }>
-  queue: Promise<unknown>
   loading?: Promise<void> | undefined
   loaded: boolean
   readFailed?: boolean
+  invalidated?: boolean
   lastLoadedAtMillis: number
 }
 
@@ -35,6 +35,7 @@ function preferenceFailureDetails(error: unknown): { name: string; code?: string
 /** The Host owns persistence. Renderer memory is an optimistic projection, independent of window origin. */
 export class LocalDirectoryPreferenceStore {
   private states = new Map<string, State>()
+  private queues = new Map<string, Promise<unknown>>()
   private listeners = new Set<() => void>()
   private version = 0
   private errors = new Map<string, string>()
@@ -45,9 +46,25 @@ export class LocalDirectoryPreferenceStore {
     private now: () => number = () => Date.now(),
   ) {}
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
+  private isActive(account: string, state: State): boolean {
+    return !state.invalidated && this.states.get(account) === state
+  }
+  private enqueue(account: string, task: () => Promise<void>): Promise<void> {
+    const previous = this.queues.get(account) ?? Promise.resolve()
+    const run = previous.catch(() => {}).then(task)
+    const settled = run.catch(() => {}).finally(() => {
+      if (this.queues.get(account) === settled && !this.states.has(account)) {
+        this.queues.delete(account)
+      }
+    })
+    this.queues.set(account, settled)
+    return run
+  }
   clearAccount(account: string): void {
     const normalized = account.trim()
     if (!normalized) return
+    const existing = this.states.get(normalized)
+    if (existing) existing.invalidated = true
     const hadState = this.states.delete(normalized)
     const hadError = this.errors.delete(normalized)
     if (hadState || hadError) {
@@ -57,7 +74,7 @@ export class LocalDirectoryPreferenceStore {
   private state(account: string) {
     let value = this.states.get(account)
     if (!value) {
-      value = { saved: empty, view: empty, pending: new Map(), queue: Promise.resolve(), loaded: false, lastLoadedAtMillis: 0 }
+      value = { saved: empty, view: empty, pending: new Map(), loaded: false, lastLoadedAtMillis: 0 }
       this.states.set(account, value)
     }
     return value
@@ -76,20 +93,20 @@ export class LocalDirectoryPreferenceStore {
     if (state.loading) return state.loading
     if (state.loaded && !force) return Promise.resolve()
     let operation: 'directory.preferences.read' | 'directory.preferences.migrate' = 'directory.preferences.read'
-    const run = state.queue.catch(() => {}).then(async () => {
+    const loadingPromise = this.enqueue(account, async () => {
+      if (!this.isActive(account, state)) return
       const entries = normalizeLocalDirectoryPreferences(this.legacy(account))
       operation = Object.keys(entries).length ? 'directory.preferences.migrate' : 'directory.preferences.read'
       const result = await this.transport(operation, { accountKey: account, ...(Object.keys(entries).length ? { entries } : {}) })
-      if (this.states.get(account) !== state) return
+      if (!this.isActive(account, state)) return
       state.saved = normalizeLocalDirectoryPreferences(result)
       state.loaded = true
       state.readFailed = false
       state.lastLoadedAtMillis = this.now()
       this.errors.delete(account)
       this.publish(state)
-    })
-    state.loading = run.catch(error => {
-      if (this.states.get(account) !== state) return
+    }).catch(error => {
+      if (!this.isActive(account, state)) return
       console.warn('dsh-arkme: local_directory_preferences_failed', {
         operation, loaded: state.loaded, silent: options?.silent === true, ...preferenceFailureDetails(error),
       })
@@ -101,14 +118,16 @@ export class LocalDirectoryPreferenceStore {
         this.publish(state)
       }
       throw error
-    }).finally(() => { state.loading = undefined })
-    state.queue = state.loading
-    return state.loading
+    }).finally(() => {
+      if (state.loading === loadingPromise) state.loading = undefined
+    })
+    state.loading = loadingPromise
+    return loadingPromise
   }
   async recoverRead(account: string, signal: AbortSignal): Promise<void> {
     const state = this.state(account)
     await state.loading?.catch(() => {})
-    if (!signal.aborted && state.readFailed) await this.hydrate(account, true)
+    if (!signal.aborted && this.isActive(account, state) && state.readFailed) await this.hydrate(account, true)
   }
   set(account: string, key: string, value: LocalDirectoryPreference): Promise<void> {
     if (!account) return Promise.reject(new Error('请先登录'))
@@ -116,31 +135,30 @@ export class LocalDirectoryPreferenceStore {
     if (!entries[key]) return Promise.reject(new Error('本机设置内容无效'))
     const state = this.state(account), version = ++this.version
     state.pending.set(key, { version, value: entries[key] }); this.publish(state)
-    const run = state.queue.catch(() => {}).then(async () => {
+    return this.enqueue(account, async () => {
+      if (!this.isActive(account, state)) return
       try {
         const result = await this.transport('directory.preferences.set', { accountKey: account, entries })
-        if (this.states.get(account) !== state) return
+        if (!this.isActive(account, state)) return
         state.saved = normalizeLocalDirectoryPreferences(result)
         state.loaded = true
         state.readFailed = false
         state.lastLoadedAtMillis = this.now()
         this.errors.delete(account)
       } catch (error) {
-        if (this.states.get(account) !== state) return
+        if (!this.isActive(account, state)) return
         console.warn('dsh-arkme: local_directory_preferences_failed', {
           operation: 'directory.preferences.set', loaded: state.loaded, ...preferenceFailureDetails(error),
         })
         this.errors.set(account, '本机设置保存未确认，请重试')
         throw new Error('本机设置保存未确认，请重试')
       } finally {
-        if (this.states.get(account) === state) {
+        if (this.isActive(account, state)) {
           if (state.pending.get(key)?.version === version) state.pending.delete(key)
           this.publish(state)
         }
       }
     })
-    state.queue = run
-    return run
   }
 }
 

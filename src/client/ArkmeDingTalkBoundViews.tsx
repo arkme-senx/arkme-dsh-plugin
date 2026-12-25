@@ -423,6 +423,7 @@ export function ArkmeDingTalkBoundReaderModal({
       </div>
       {confirmState && (
         <ArkmeConfirmDialog
+          sensitive
           titleId="arkme-dingtalk-reader-confirm-title"
           title={confirmState === 'report_wrong_person' ? tr('不是我 / 立即撤销') : tr('取消关联')}
           description={confirmState === 'report_wrong_person'
@@ -587,6 +588,7 @@ export function ArkmeDingTalkBindNoticeCard({
       )}
       {confirmRevoke && (
         <ArkmeConfirmDialog
+          sensitive
           titleId="arkme-dingtalk-card-revoke-title"
           title={tr('不是我 / 撤销')}
           description={tr('确认不是我并立即撤销？撤销后双方将立即停止共享此钉钉历史记录，并通知对方。')}
@@ -867,6 +869,7 @@ export function ArkmeSpeakerDingTalkBoundSection({
       {error && <p style={{ fontSize: 12, color: arkmeTheme.danger, marginTop: 6 }}>{error}</p>}
       {confirmUpgradeItem && (
         <ArkmeConfirmDialog
+          sensitive
           titleId="arkme-dingtalk-upgrade-confirm-title"
           title={tr('同步给对方')}
           description={tr('确认将「{v0}」已确认批次的钉钉历史记录升级同步到私聊并通知对方？', { v0: confirmUpgradeItem.upgradeCounterpartName || speakerName })}

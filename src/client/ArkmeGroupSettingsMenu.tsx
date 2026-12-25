@@ -25,6 +25,7 @@ import { recallPolicyMenuItem } from './ArkmeConversationRecall.js'
 import { ArkmeDshMenu } from './ArkmeDshMenu.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { registerClientAccountReset } from './client-account-reset.js'
 import { useConversationRecognitionAction } from './ConversationRecognitionControl.js'
 import {
   ArkmeConversationHeaderIconButton,
@@ -41,6 +42,39 @@ import { tr, useArkmeLocale } from './locale.js'
 import { isArkmeRequestAbort, retryArkmeRead } from './read-retry.js'
 import { refreshTeamDirectory } from './team-conversation-directory.js'
 import { invalidateTeamWorkspace } from './team-messaging-events.js'
+
+function currentAuthAccountKey(): string | undefined {
+  const auth = arkmeAuthStore.getSnapshot().auth
+  return auth?.status === 'authenticated' && auth.userId !== undefined
+    ? `${auth.environment}:${String(auth.userId)}`
+    : undefined
+}
+
+const pendingGroupDndWrites = new Map<string, {
+  accountScope: string | undefined
+  authAccount: string | undefined
+  controller: AbortController
+}>()
+
+function abortGroupDndWritesForAccount(accountKey: string): void {
+  for (const [key, entry] of pendingGroupDndWrites) {
+    if (entry.accountScope === accountKey || entry.authAccount === accountKey) {
+      entry.controller.abort()
+      pendingGroupDndWrites.delete(key)
+    }
+  }
+}
+
+function abortOtherAccountGroupDndWrites(accountScope: string | undefined): void {
+  for (const [key, entry] of pendingGroupDndWrites) {
+    if (entry.accountScope !== accountScope) {
+      entry.controller.abort()
+      pendingGroupDndWrites.delete(key)
+    }
+  }
+}
+
+registerClientAccountReset(abortGroupDndWritesForAccount)
 
 export function GroupSettingsMenu(props: {
   accountScope: string | undefined
@@ -97,13 +131,18 @@ export function GroupSettingsMenu(props: {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      dndControllerRef.current?.abort()
+      // Do NOT abort an already-committed message DND write on menu unmount or group switch;
+      // only account switches/resets or a newer toggle for the same group may abort it.
+      dndControllerRef.current = undefined
       leaveControllerRef.current?.abort()
     }
   }, [])
 
   useEffect(() => {
-    dndControllerRef.current?.abort()
+    abortOtherAccountGroupDndWrites(props.accountScope)
+  }, [props.accountScope])
+
+  useEffect(() => {
     dndControllerRef.current = undefined
     leaveControllerRef.current?.abort()
     leaveControllerRef.current = undefined
@@ -287,22 +326,42 @@ export function GroupSettingsMenu(props: {
   }, [busy, leaveConfirm, props.onClose, props.onError, props.onMembershipChanged])
 
   const changeMessageDnd = (next: boolean) => {
-    dndControllerRef.current?.abort()
+    const target = { ...actionTarget }
+    const targetAccountScope = props.accountScope
+    const authAccountAtStart = currentAuthAccountKey()
+    const writeKey = `${targetAccountScope ?? ''}:${target.sourceKey ?? target.sourceRef}`
+    const onMessageDndUpdated = props.onMessageDndUpdated
+    const onError = props.onError
+    pendingGroupDndWrites.get(writeKey)?.controller.abort()
     const controller = new AbortController()
+    pendingGroupDndWrites.set(writeKey, {
+      accountScope: targetAccountScope,
+      authAccount: authAccountAtStart,
+      controller,
+    })
     dndControllerRef.current = controller
     setBusy(true)
     void callArkme<ArkmeGroupNotificationResult>('group.notification.set', {
-      sourceRef: actionTarget.sourceRef,
+      sourceRef: target.sourceRef,
       enabled: next,
     }, controller.signal).then(result => {
-      if (!mountedRef.current || controller.signal.aborted || dndControllerRef.current !== controller) return
-      const accepted = props.onMessageDndUpdated(actionTarget, result)
-      setNotification(current => current.chatNotificationPolicyUpdatedAtMillis > result.chatNotificationPolicyUpdatedAtMillis
-        ? current : { ...result, messageDnd: accepted })
+      if (controller.signal.aborted) return
+      if (authAccountAtStart !== undefined && currentAuthAccountKey() !== authAccountAtStart) return
+      const accepted = onMessageDndUpdated(target, result)
+      if (mountedRef.current && dndControllerRef.current === controller) {
+        setNotification(current => current.chatNotificationPolicyUpdatedAtMillis > result.chatNotificationPolicyUpdatedAtMillis
+          ? current : { ...result, messageDnd: accepted })
+      }
     }).catch(caught => {
-      if (!mountedRef.current || controller.signal.aborted || isArkmeRequestAbort(caught, controller.signal) || dndControllerRef.current !== controller) return
-      props.onError(errorMessage(caught))
+      if (controller.signal.aborted || isArkmeRequestAbort(caught, controller.signal)) return
+      if (authAccountAtStart !== undefined && currentAuthAccountKey() !== authAccountAtStart) return
+      if (mountedRef.current && dndControllerRef.current === controller) {
+        onError(errorMessage(caught))
+      }
     }).finally(() => {
+      if (pendingGroupDndWrites.get(writeKey)?.controller === controller) {
+        pendingGroupDndWrites.delete(writeKey)
+      }
       if (dndControllerRef.current === controller) {
         dndControllerRef.current = undefined
         if (mountedRef.current) setBusy(false)

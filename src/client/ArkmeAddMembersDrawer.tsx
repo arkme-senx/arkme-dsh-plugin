@@ -416,13 +416,13 @@ export function AddMembersDrawer(props: {
         {isSearchMode && !loading ? <>
           {searchingGroups && matchedMembers.length + matchedGroups.length + matchedBots.length === 0 ? <div style={styles.loading}>{tr("正在搜索群成员…")}</div> : null}
           {matchedMembers.length > 0 ? <>{(matchedGroups.length + matchedBots.length > 0) && sectionTitle('成员')}<WindowedCandidates scrollRef={listRef} items={matchedMembers} listName="matched-members" renderItem={item => candidateRow(item)} /></> : null}
-          {matchedGroups.length > 0 ? <>{(matchedMembers.length + matchedBots.length > 0) && sectionTitle('群聊')}<WindowedCandidates scrollRef={listRef} items={matchedGroups} listName="matched-groups" renderItem={groupRow} /></> : null}
+          {matchedGroups.length > 0 ? <>{(matchedMembers.length + matchedBots.length > 0) && sectionTitle('群聊')}{matchedGroups.map(groupRow)}</> : null}
           {matchedBots.length > 0 ? <>{(matchedMembers.length + matchedGroups.length > 0) && sectionTitle('Bot')}<WindowedCandidates scrollRef={listRef} items={matchedBots} listName="matched-bots" renderItem={botRow} /></> : null}
           {!searchingGroups && matchedMembers.length + matchedGroups.length + matchedBots.length === 0 ? <div style={styles.empty}>{tr("没有找到相关对象")}</div> : null}
         </> : null}
         {!isSearchMode && !loading && effectiveFocus === 'all' && visibleContacts.length > 0 ? <>{sectionTitle('联系人')}<WindowedCandidates scrollRef={listRef} items={visibleContacts} listName="candidate-contacts" renderItem={item => candidateRow(item)} /></> : null}
         {showStrangerSection ? <>{sectionTitle('陌生人')}{visiblePrivateChats.length === 0 ? <div style={{ padding: '10px 0', color: colors.secondary, fontSize: 13 }}>{tr("暂无陌生人")}</div> : <WindowedCandidates scrollRef={listRef} items={visiblePrivateChats} listName="candidate-strangers" renderItem={item => candidateRow(item)} />}</> : null}
-        {!isSearchMode && !loading && (effectiveFocus === 'all' || effectiveFocus === 'group') ? <>{sectionTitle('群聊')}{visibleGroups.length === 0 ? <div style={{ padding: '10px 0', color: colors.secondary, fontSize: 13 }}>{tr("暂无群聊")}</div> : <WindowedCandidates scrollRef={listRef} items={visibleGroups} listName="candidate-groups" renderItem={groupRow} />}</> : null}
+        {!isSearchMode && !loading && (effectiveFocus === 'all' || effectiveFocus === 'group') ? <>{sectionTitle('群聊')}{visibleGroups.length === 0 ? <div style={{ padding: '10px 0', color: colors.secondary, fontSize: 13 }}>{tr("暂无群聊")}</div> : visibleGroups.map(groupRow)}</> : null}
         {!isSearchMode && !loading && (effectiveFocus === 'all' || effectiveFocus === 'bot') ? <>{sectionTitle('Bot')}{visibleBots.length === 0 ? <div style={{ padding: '10px 0', color: colors.secondary, fontSize: 13 }}>{tr("当前没有可添加到本群的 Bot")}</div> : <WindowedCandidates scrollRef={listRef} items={visibleBots} listName="candidate-bots" renderItem={botRow} />}</> : null}
       </div>
       <div style={{ height: 58, flex: 'none', display: 'flex', alignItems: 'center', padding: '0 14px', borderTop: `1px solid ${colors.border}`, background: colors.panel }}>

@@ -169,11 +169,17 @@ export function AlphabeticalContactList({
     return { groups: grouped, entries: flat, letterIndex: offsets }
   }, [items])
 
+  const getItemHeight = useCallback(
+    (index: number) => (entries[index]?.kind === 'letter' ? 26 : 54),
+    [entries],
+  )
+
   const windowed = useWindowedList({
     scrollRef,
     count: entries.length,
-    estimateRowHeight: 50,
-    overscan: 8,
+    estimateRowHeight: 54,
+    getItemHeight,
+    overscan: 10,
     threshold: 40,
   })
 
@@ -205,23 +211,25 @@ export function AlphabeticalContactList({
   }
 
   const visibleEntries = entries.slice(windowed.startIndex, windowed.endIndex)
-  return <div ref={windowed.containerRef} className="arkme-contact-directory-alphabetical" role="list" data-arkme-windowed-list="contacts">
+  return <div className="arkme-contact-directory-alphabetical" role="list" data-arkme-windowed-list="contacts">
     {groups.length > 1 && <div className="arkme-contact-directory-letter-index" aria-label={tr('字母索引')}>
       {groups.map(group => <button key={group.letter} type="button" data-directory-letter-jump={group.letter}
         onClick={() => { jumpToLetter(group.letter) }}
       >{group.letter}</button>)}
     </div>}
-    {windowed.topSpacer > 0 && <div aria-hidden style={{ height: windowed.topSpacer }} />}
-    {visibleEntries.map(entry => entry.kind === 'letter'
-      ? <div key={entry.key} className="arkme-contact-directory-letter" data-directory-letter={entry.letter}>{entry.letter}</div>
-      : <DirectoryItemRow
-        key={entry.key}
-        item={entry.item}
-        selected={selection.kind === 'contact' && selection.contactRef === entry.item.contactRef}
-        onSelect={onSelect}
-        onOpenGroup={onOpenGroup}
-        onOpenBot={onOpenBot}
-      />)}
-    {windowed.bottomSpacer > 0 && <div aria-hidden style={{ height: windowed.bottomSpacer }} />}
+    <div ref={windowed.containerRef}>
+      {windowed.topSpacer > 0 && <div aria-hidden style={{ height: windowed.topSpacer }} />}
+      {visibleEntries.map(entry => entry.kind === 'letter'
+        ? <div key={entry.key} className="arkme-contact-directory-letter" data-directory-letter={entry.letter}>{entry.letter}</div>
+        : <DirectoryItemRow
+          key={entry.key}
+          item={entry.item}
+          selected={selection.kind === 'contact' && selection.contactRef === entry.item.contactRef}
+          onSelect={onSelect}
+          onOpenGroup={onOpenGroup}
+          onOpenBot={onOpenBot}
+        />)}
+      {windowed.bottomSpacer > 0 && <div aria-hidden style={{ height: windowed.bottomSpacer }} />}
+    </div>
   </div>
 }
