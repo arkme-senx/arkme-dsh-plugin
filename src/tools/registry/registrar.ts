@@ -49,10 +49,7 @@ const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_direct_message_refusal_set',
   'arkme_topic_home_visibility',
   'arkme_topic_create',
-  'arkme_topic_rename',
   'arkme_topic_move',
-  'arkme_topic_dissolve',
-  'arkme_dingtalk_bound_manage',
   'arkme_docs_notifications_read',
   'arkme_music_work_publish_change',
   'arkme_arrangement_edit',
@@ -245,18 +242,18 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
   if (name === 'arkme_topic_home_visibility') return args.show_in_home === true
     ? '是否确认将这个主题的快记展示在首页？'
     : '是否确认在首页隐藏这个主题的快记？主题与快记不会被删除。'
-  if (name === 'arkme_topic_create') return `是否确认创建主题“${cleanArgument(args.title, 80)}”？`
-  if (name === 'arkme_topic_rename') return `是否确认将该主题重命名为“${cleanArgument(args.title, 80)}”？`
-  if (name === 'arkme_topic_move') return '是否确认调整该主题在主题层级中的位置？'
-  if (name === 'arkme_topic_dissolve') return '是否确认解散该主题？子主题会保留并上移，主题内快记会按指定目标迁移或回到默认分类。'
-  if (name === 'arkme_dingtalk_bound_manage') {
-    const actionLabels: Record<string, string> = {
-      hide: '隐藏这条钉钉关联聊天记录',
-      unhide: '重新显示这条钉钉关联聊天记录',
-      report_wrong_person: '将这条钉钉关联记录标记为人物关联有误',
-      unbind: '解除这条钉钉聊天记录的关联',
-    }
-    return `是否确认${actionLabels[String(args.action)] ?? '执行钉钉关联管理操作'}？`
+  if (name === 'arkme_topic_create') {
+    const parentRef = cleanArgument(args.parent_source_ref, 128)
+    const location = parentRef === '' ? '根主题' : `父主题 ${parentRef}`
+    return `是否确认在${location}下创建主题“${cleanArgument(args.title, 80)}”？`
+  }
+  if (name === 'arkme_topic_move') {
+    const sourceRef = cleanArgument(args.source_ref, 128)
+    const nextParent = cleanArgument(args.next_parent_source_ref, 128)
+    const insertBefore = cleanArgument(args.insert_before_source_ref, 128)
+    const targetDesc = nextParent === '' ? '根层级' : `父主题 ${nextParent}`
+    const orderDesc = insertBefore === '' ? '' : `，并排在主题 ${insertBefore} 之前`
+    return `是否确认将主题 ${sourceRef} 移动到${targetDesc}${orderDesc}？`
   }
   if (name === 'arkme_docs_notifications_read') {
     return args.mark_all === true
@@ -264,22 +261,43 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
       : '是否确认将选定的即我文档通知标记为已读？'
   }
   if (name === 'arkme_music_work_publish_change') {
-    return args.action === 'publish'
-      ? `是否确认将音乐作品 ${cleanArgument(args.work_id, 64)} 提交公开审核并发布？`
-      : `是否确认下架音乐作品 ${cleanArgument(args.work_id, 64)} 并恢复为私有？`
+    const workId = cleanArgument(args.work_id, 64)
+    if (args.action !== 'publish') {
+      return `是否确认下架音乐作品 ${workId} 并转为仅自己可见？`
+    }
+    const publisher = args.publisher_type === 'team'
+      ? `以团队身份（team_id=${String(args.team_id ?? '未指定')}）`
+      : '以个人身份'
+    const changes: string[] = []
+    if (typeof args.title === 'string') changes.push(`标题=“${cleanArgument(args.title, 80)}”`)
+    if (typeof args.description === 'string') changes.push(`简介=“${cleanArgument(args.description, 100)}”`)
+    if (typeof args.cover_style === 'string') changes.push(`封面风格=${cleanArgument(args.cover_style, 40)}`)
+    if (typeof args.cover_url === 'string') changes.push('更新封面图')
+    if (Array.isArray(args.style_tags) && args.style_tags.length > 0) {
+      changes.push(`标签=${args.style_tags.map(tag => cleanArgument(tag, 24)).filter(Boolean).join('、')}`)
+    }
+    const summary = changes.length === 0 ? '' : `（变更字段：${changes.join('；')}）`
+    return `是否确认${publisher}将音乐作品 ${workId} 提交审核并公开发布${summary}？`
   }
   if (name === 'arkme_arrangement_edit') {
-    return `是否确认修改该安排${typeof args.title === 'string' ? `（标题：“${cleanArgument(args.title, 80)}”）` : ''}${typeof args.remind_at_millis === 'number' ? '的提醒时间' : ''}？`
+    const ref = cleanArgument(args.arrangement_ref, 128)
+    const parts: string[] = []
+    if (typeof args.title === 'string') parts.push(`标题改为“${cleanArgument(args.title, 80)}”`)
+    if (typeof args.remind_at_millis === 'number' && Number.isFinite(args.remind_at_millis)) {
+      parts.push(`提醒时间改为 ${new Date(args.remind_at_millis).toISOString()}`)
+    }
+    return `是否确认修改安排 ${ref}${parts.length === 0 ? '' : `：${parts.join('，')}`}？`
   }
   if (name === 'arkme_arrangement_mutate') {
+    const ref = cleanArgument(args.arrangement_ref, 128)
     const labels: Record<string, string> = {
-      'start-follow': '开始跟进该安排',
-      'cancel-follow': '取消跟进该安排',
-      complete: '将该安排标记为已完成',
-      'cancel-complete': '取消该安排的完成状态',
-      delete: '删除该安排',
+      'start-follow': `是否确认开始跟进安排 ${ref}？`,
+      'cancel-follow': `是否确认取消跟进安排 ${ref}？`,
+      complete: `是否确认将安排 ${ref} 标记为已完成？`,
+      'cancel-complete': `是否确认重开安排 ${ref}（取消完成状态）？`,
+      delete: `是否确认删除安排 ${ref}？`,
     }
-    return `是否确认${labels[String(args.intent)] ?? '变更该安排状态'}？`
+    return labels[String(args.intent)] ?? `是否确认变更安排 ${ref} 状态？`
   }
   if (name === 'arkme_arrangement_reminder_set') {
     return args.enabled === true ? '是否确认开启该安排的推送提醒？' : '是否确认关闭该安排的推送提醒？'
@@ -288,7 +306,16 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
     return args.all === true ? '是否确认将全部安排提醒标记为已读？' : '是否确认将选定的安排提醒标记为已读？'
   }
   if (name === 'arkme_bot_manage_update') {
-    return `是否确认将 Bot 配置更新为名称“${cleanArgument(args.name, 50)}”？`
+    const botRef = cleanArgument(args.bot_ref, 128)
+    const fields: string[] = [
+      `名称=“${cleanArgument(args.name, 50)}”`,
+      `简介=“${cleanArgument(args.description, 100)}”`,
+    ]
+    if (typeof args.avatar === 'string' && args.avatar.trim() !== '') fields.push('更新头像')
+    if (typeof args.mention_entry_enabled === 'boolean') {
+      fields.push(`@提及入口=${args.mention_entry_enabled ? '开启' : '关闭'}`)
+    }
+    return `是否确认更新 Bot ${botRef} 配置（${fields.join('；')}）？`
   }
   if (name === 'arkme_bot_manage_delete') {
     return `是否确认永久删除 Bot“${cleanArgument(args.confirmation_name, 50)}”？删除后将无法恢复。`
@@ -485,20 +512,8 @@ function coreConfirmationAllowedActions(name: string, args: Record<string, unkno
       return args.show_in_home === true ? ['展示'] : ['隐藏']
     case 'arkme_topic_create':
       return ['创建']
-    case 'arkme_topic_rename':
-      return ['重命名', '修改', '保存']
     case 'arkme_topic_move':
       return ['移动']
-    case 'arkme_topic_dissolve':
-      return ['解散']
-    case 'arkme_dingtalk_bound_manage':
-      switch (args.action) {
-        case 'hide': return ['隐藏']
-        case 'unhide': return ['取消隐藏', '显示']
-        case 'report_wrong_person': return ['报错', '标记', '反馈']
-        case 'unbind': return ['解绑', '解除绑定']
-        default: return []
-      }
     case 'arkme_docs_notifications_read':
     case 'arkme_arrangement_reminders_mark_read':
       return ['已读']
@@ -746,11 +761,6 @@ function withCoreConversationalConfirmation(
       if (definition.name === 'arkme_topic_home_visibility' && (args as Record<string, unknown>).show_in_home === undefined) {
         return await definition.execute(args, exec)
       }
-      if (definition.name === 'arkme_topic_dissolve'
-        && typeof args === 'object' && args !== null && 'action' in args
-        && (args.action === 'status' || args.action === 'active')) {
-        return await definition.execute(args, exec)
-      }
       if (definition.name === 'arkme_realtime_dictation') {
         const request = JSON.parse(String((args as Record<string, unknown>).request_json)) as { action?: string }
         // The confirmed start returns a short-lived account-bound capability; audio/control use it.
@@ -820,7 +830,20 @@ export function registerArkmeTools(
       text: () => ARKME_CONVERSATIONAL_CONFIRMATION_PROMPT,
     })
   }
-  const coreConversation = new ArkmeConversationalConfirmation()
+  const resolveAccountScope = async (): Promise<string | undefined> => {
+    if (typeof ports.providerState === 'function') {
+      const state = await ports.providerState()
+      return state.userId === undefined ? undefined : `${state.environment}:${String(state.userId)}`
+    }
+    if (presentation?.currentAccount !== undefined) {
+      const userId = await presentation.currentAccount()
+      if (userId === undefined) return undefined
+      const env = typeof ports.providerCapabilities === 'function' ? ports.providerCapabilities().environment : ''
+      return env === '' ? String(userId) : `${env}:${String(userId)}`
+    }
+    return undefined
+  }
+  const coreConversation = new ArkmeConversationalConfirmation({ currentAccountScope: resolveAccountScope })
   bindConversationalConfirmationLifecycle(ctx, coreConversation)
   registerGroupGovernanceConfirmation(ctx, coreConversation, presentation)
   const registerDefinition = (targetCtx: Context, definition: ToolDefinition) => {

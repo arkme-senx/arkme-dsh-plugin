@@ -13,6 +13,9 @@ import type {
 } from '../../extensions/owned-types.js'
 import {
   ArkmeConversationalConfirmation,
+  defaultVerifyConfirmationUserReply,
+  type ArkmeConfirmationReplyDecision,
+  type ArkmeDirectUserMessage,
   type ConversationalConfirmationLifecycleTarget,
 } from '../shared/conversational-confirmation.js'
 import { normalizeGitHubRepositoryURL } from '../../extensions/source.js'
@@ -22,6 +25,35 @@ const MAX_PUBLISH_BATCH_SIZE = 10
 const MAX_PENDING_CONVERSATIONS = 256
 const PUBLISH_OPERATION_KEY = 'arkme_extension_publish'
 const PUBLISH_ALLOWED_ACTIONS = ['发布', '上架', '更新'] as const
+const EXTENSION_REJECT_REPLY_RE = /(?:取消|放弃|停止|终止|撤回|拒绝|算了|不要(?!紧)|别(?:发|删|执行|改|调|做|创建|加|移|播|打|弄|继续|上传|导入|提交|换|替换|更新|发布)?|不用了|不同意|不行|不可以|不对|不需要|先别|暂不|先不|暂时不|不发|不删|不换|不更新|不发布|不确认|改发|换成|改成|改为|另发|替换成|转给|改到|改去|换个|换一张|另一张|改用|no(?!\s+problem\b)|nope|nah|cancel|cancelled|canceled|abort|stop|don'?t|do\s+not|never|reject|deny|decline|skip|hold\s+off|never\s*mind)/iu
+const EXTENSION_QUESTION_RE = /[?？]|(?:发给谁|发到哪|发什么|哪个|哪种|哪条|谁啊|是谁|是什么|什么意思|为什么|怎么|多少|是否|会不会|能不能|确认一下|等一下|等等|稍等|我想想|考虑一下|但是|不过|如果|要不|吗|呢|么)$/u
+const EXTENSION_QUESTION_CLAUSE_RE = /(?:发给谁|发到哪|发给哪|给谁看|谁能看|谁会收到|什么意思|为什么|多少钱|会不会|能不能|确认一下|等一下|等等|稍等|我想想|先等等|先别急)/u
+const AFFIRMATIVE_MARKER_RE = /(?:确认|同意|批准|允许|没问题|可以|好的|好[，,、\s!！]|行[，,、\s!！]|就按|就用|就这么)/u
+const PUBLISH_NATURAL_TARGET_RE = /(?:发布|发出去|上架|更新|继续|执行|原扩展|都)/u
+
+/**
+ * Shared verifier for extension publish and image mutations:
+ * keeps strict rejection/redirection/question blocking while allowing natural unambiguous
+ * approvals (including "替换" for icon replacement and multi-item phrasing).
+ */
+export function verifyExtensionNaturalConfirmationReply(
+  messages: readonly ArkmeDirectUserMessage[],
+  allowedActions: readonly string[],
+  targetPattern: RegExp,
+): ArkmeConfirmationReplyDecision {
+  for (const message of messages) {
+    const trimmed = message.text.trim()
+    if (trimmed !== '' && EXTENSION_REJECT_REPLY_RE.test(trimmed)) return 'rejected'
+  }
+  const baseDecision = defaultVerifyConfirmationUserReply(messages, allowedActions)
+  if (baseDecision === 'approved') return 'approved'
+  if (messages.length !== 1) return 'unrelated'
+  const single = messages[0]!.text.trim()
+  if (single === '' || single.length > 80 || /[\r\n]/u.test(single)) return 'unrelated'
+  if (EXTENSION_QUESTION_RE.test(single) || EXTENSION_QUESTION_CLAUSE_RE.test(single)) return 'unrelated'
+  if (AFFIRMATIVE_MARKER_RE.test(single) && targetPattern.test(single)) return 'approved'
+  return 'unrelated'
+}
 
 export type ArkmeExtensionPublishDraft = Omit<ArkmeMyExtensionPublishInput, 'clientMutationId'>
 
@@ -139,7 +171,7 @@ export class ArkmeExtensionPublishConversation implements ConversationalConfirma
     const callId = callContext?.callId ?? CallId(`ext-publish-prepare-${randomUUID()}`)
     const rootCallId = callContext?.rootCallId ?? callId
     let capturedItems: ArkmePreparedExtensionPublish[] = []
-    const required = await this.confirmation.prepareOrExecute<ArkmeExtensionPublishBatchPreview, ArkmePreparedExtensionPublish[]>({
+    const required = await this.confirmation.preparePending<ArkmePreparedExtensionPublish[]>({
       agent,
       callId,
       rootCallId,
@@ -156,6 +188,11 @@ export class ArkmeExtensionPublishConversation implements ConversationalConfirma
       })),
       forcePrepare: true,
       allowedActions: PUBLISH_ALLOWED_ACTIONS,
+      verifyUserReply: messages => verifyExtensionNaturalConfirmationReply(
+        messages, PUBLISH_ALLOWED_ACTIONS, PUBLISH_NATURAL_TARGET_RE,
+      ),
+      busyMessage: '扩展发布操作正在处理，请勿重复提交',
+      existingPendingMessage: '当前已有等待确认的扩展发布批次，请先在对话中处理该批次',
       prepare: async () => {
         const items: ArkmePreparedExtensionPublish[] = []
         for (const input of inputs) items.push(await this.options.preflight(input, signal))
@@ -167,11 +204,7 @@ export class ArkmeExtensionPublishConversation implements ConversationalConfirma
         return items
       },
       question: items => `${publishQuestion(items ?? [])}（请在 ${String(Math.ceil(this.confirmationTtlMillis / 60_000))} 分钟内确认；过期后可重新准备。）`,
-      execute: async () => {
-        throw new Error('准备发布阶段不应直接执行云端发布')
-      },
     })
-    if ('items' in required) return required
     return {
       status: 'confirmation_required',
       count: capturedItems.length,

@@ -1,6 +1,7 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ArkmeArrangementListStatus, ArkmeArrangementMutationIntent } from '../../../types.js'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
+import { withArkmeConfirmationContext } from '../../shared/conversational-confirmation.js'
 import { taggedJSON, TEXT_OUTPUT } from '../../shared/output.js'
 
 const listArrangementsToolModule = defineArkmeCoreToolModule({
@@ -141,7 +142,7 @@ const mutateArrangementToolModule = defineArkmeCoreToolModule({
     profiles: ['business', 'hybrid'],
   },
   create(ports) {
-    return defineTool({
+    const mutateDefinition = defineTool({
       name: 'arkme_arrangement_mutate',
       description: 'Transition or delete one Arkme arrangement (start-follow, cancel-follow, complete, cancel-complete, delete) after explicit user request and conversational confirmation.',
       parameters: {
@@ -163,6 +164,34 @@ const mutateArrangementToolModule = defineArkmeCoreToolModule({
         )
       },
     })
+    return withArkmeConfirmationContext<{ arrangementRef: string; title: string; intent: ArkmeArrangementMutationIntent }>(
+      mutateDefinition,
+      {
+        prepare: async (rawArgs, exec) => {
+          const args = rawArgs as { arrangement_ref: string; intent: ArkmeArrangementMutationIntent }
+          const ref = args.arrangement_ref.trim()
+          if (ref === '') throw new Error('arrangement_ref 不能为空')
+          const detail = await ports.arrangementDetail(ref, exec.signal)
+          const title = detail.title.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 120)
+          return { arrangementRef: ref, title, intent: args.intent }
+        },
+        question: (_rawArgs, prepared) => {
+          const display = prepared.title === '' ? prepared.arrangementRef : `“${prepared.title}”`
+          const labels: Record<ArkmeArrangementMutationIntent, string> = {
+            'start-follow': `是否确认开始跟进安排${display}？`,
+            'cancel-follow': `是否确认取消跟进安排${display}？`,
+            complete: `是否确认将安排${display}标记为已完成？`,
+            'cancel-complete': `是否确认重开安排${display}（取消完成状态）？`,
+            delete: `是否确认删除安排${display}？`,
+          }
+          return labels[prepared.intent]
+        },
+        execute: async (_rawArgs, exec, prepared) => taggedJSON(
+          'Arkme 安排状态变更结果',
+          await ports.mutateArrangement(prepared.arrangementRef, prepared.intent, exec.signal),
+        ),
+      },
+    )
   },
 })
 

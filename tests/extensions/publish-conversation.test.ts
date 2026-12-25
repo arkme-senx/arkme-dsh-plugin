@@ -458,4 +458,63 @@ describe('extension publish conversation confirmation', () => {
       .rejects.toMatchObject({ code: 'confirmation-rejected' })
     expect(publish).not.toHaveBeenCalled()
   })
+
+  it('allows natural approval after an unrelated follow-up question without deadlocking, and blocks resurrection after discardAgent/dispose', async () => {
+    const publish = vi.fn(async (input: ArkmeMyExtensionPublishInput) => ({
+      extension_id: `ext-${input.ownedRef}`, version: input.version, status: 'published' as const,
+    }))
+    let releasePreflight!: () => void
+    let markPreflightStarted!: () => void
+    const preflightGate = new Promise<void>(resolve => { releasePreflight = resolve })
+    const preflightStarted = new Promise<void>(resolve => { markPreflightStarted = resolve })
+    let delayNext = false
+
+    const conversation = new ArkmeExtensionPublishConversation({
+      preflight: async input => {
+        if (delayNext) {
+          markPreflightStarted()
+          await preflightGate
+        }
+        return preparedV2(input)
+      },
+      publish,
+      now: () => 1_000,
+    })
+
+    // 1. Unrelated follow-up -> re-present -> natural approval succeeds exactly once (R1-005)
+    const events: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '发布扩展' }] } },
+    ]
+    const agent = { id: 'session-followup', session: { get events() { return events } } }
+    const prepCall = CallId('followup-prep')
+    const prepared = await conversation.prepare(agent as never, [draft('owned-follow', '跟进扩展')], undefined, { callId: prepCall, rootCallId: prepCall })
+    recordPreparedAndPrompt(events, prepCall, prepared)
+    events.push({ seq: Number(events.at(-1)?.seq ?? -1) + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这个会公开吗？' }] } })
+    await expect(conversation.confirm(agent as never, undefined, { callId: CallId('followup-conf-1'), rootCallId: CallId('followup-conf-1') }))
+      .rejects.toThrow('需要用户在准备发布后的新消息中明确确认')
+    expect(publish).not.toHaveBeenCalled()
+
+    // Error tool/result from failed confirm + turn/end + assistant answers & re-presents full question
+    const baseSeq = Number(events.at(-1)?.seq ?? -1)
+    events.push(
+      { seq: baseSeq + 1, type: 'tool/result', surfaceOp: 'append', data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: CallId('followup-conf-1'), source: { kind: 'tool', callId: CallId('followup-conf-1') }, content: [{ type: 'text', text: '需要确认' }], isError: true } } },
+      { seq: baseSeq + 2, type: 'turn/end', data: { turn: 1, reason: 'completed' } },
+      { seq: baseSeq + 3, type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: `仅自己可见。${prepared.question}` }] } } },
+      { seq: baseSeq + 4, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这两个都可以发出去' }] } },
+    )
+    const ok = await conversation.confirm(agent as never, undefined, { callId: CallId('followup-conf-2'), rootCallId: CallId('followup-conf-2') })
+    expect(ok.status).toBe('published')
+    expect(publish).toHaveBeenCalledOnce()
+
+    // 2. discardAgent while preflight is in-flight prevents resurrecting pending entry (R1-007)
+    delayNext = true
+    const raceAgent = { id: 'session-race', session: { events: [] } }
+    const pendingPrep = conversation.prepare(raceAgent as never, [draft('owned-race', '竞态扩展')])
+    await preflightStarted
+    conversation.discardAgent('session-race')
+    releasePreflight()
+    await expect(pendingPrep).rejects.toThrow(/已变化/)
+    await expect(conversation.confirm(raceAgent as never)).rejects.toThrow('当前没有等待确认的扩展发布批次')
+    expect(publish).toHaveBeenCalledOnce()
+  })
 })

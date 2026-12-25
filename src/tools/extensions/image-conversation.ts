@@ -6,11 +6,15 @@ import {
   ArkmeConversationalConfirmation,
   type ConversationalConfirmationLifecycleTarget,
 } from '../shared/conversational-confirmation.js'
-import type { ExtensionConfirmationCallContext } from './publish-conversation.js'
+import {
+  verifyExtensionNaturalConfirmationReply,
+  type ExtensionConfirmationCallContext,
+} from './publish-conversation.js'
 
 const DEFAULT_CONFIRMATION_TTL_MILLIS = 10 * 60_000
 const MAX_PENDING_CONFIRMATIONS = 1024
 const IMAGE_MUTATION_OPERATION_KEY = 'arkme_image_mutation'
+const IMAGE_NATURAL_TARGET_RE = /(?:替换|头像|设置|添加|加上|加进去|追加|上传|执行|就用它|就这么做|这[几一二两三四五六七八九十\d]+张|都)/u
 
 interface PreparedImageMeta<Draft> {
   draft: Draft
@@ -37,9 +41,9 @@ export interface ArkmeImageMutationConversationOptions<Draft, Prepared, Result> 
 /**
  * Thin adapter over `ArkmeConversationalConfirmation` so icon and preview image mutations share
  * the single Host confirmation pipeline (PTC anti-swallow, prompt-presentation check, reply
- * semantics, rejection/supersede tracking, TTL, capacity cap, and lifecycle disposal).
- * Raw image bytes are never cloned into confirmation state; `confirm()` re-runs preflight and
- * verifies the content fingerprint before applying.
+ * semantics, rejection/supersede tracking, TTL, capacity cap, concurrent preflight mutex, and
+ * lifecycle disposal). Raw image bytes are never cloned into confirmation state; `confirm()`
+ * re-runs preflight and verifies the content fingerprint before applying.
  */
 export class ArkmeImageMutationConversation<Draft, Prepared, Result>
 implements ConversationalConfirmationLifecycleTarget {
@@ -78,39 +82,37 @@ implements ConversationalConfirmationLifecycleTarget {
     signal?: AbortSignal,
     callContext?: ExtensionConfirmationCallContext,
   ): Promise<ImageMutationConfirmation> {
-    if (this.confirmation.isRunning(agent, this.operationKey)) {
-      throw new Error('图片操作正在处理，请勿重复提交')
-    }
-    const checked = await this.options.preflight(agent, draft, signal)
-    if (checked.fingerprint.trim() === '') throw new Error('图片操作预检没有生成有效内容指纹')
     const callId = callContext?.callId ?? CallId(`img-prepare-${randomUUID()}`)
     const rootCallId = callContext?.rootCallId ?? callId
-    let result: ImageMutationConfirmation | undefined
-    try {
-      const prepared = await this.confirmation.prepareOrExecute<ImageMutationConfirmation, PreparedImageMeta<Draft>>({
-        agent,
-        callId,
-        rootCallId,
-        operationKey: this.operationKey,
-        arguments: { fingerprint: checked.fingerprint },
-        allowedActions: this.allowedActions,
-        prepare: () => ({ draft, fingerprint: checked.fingerprint }),
-        question: meta => this.options.question(meta?.draft ?? draft),
-        execute: async () => {
-          throw new Error('准备图片操作阶段不应直接执行写入')
-        },
-      })
-      result = prepared
-    } catch (error) {
-      if (error instanceof Error && error.message === '操作正在执行或准备，请勿重复提交') {
-        throw new Error('图片操作正在处理，请勿重复提交')
-      }
-      if (error instanceof Error && error.message === '当前已有等待用户确认的其他操作，请先在对话中处理该操作') {
-        throw new Error('当前已有等待确认的图片操作，请先在对话中处理该操作')
-      }
-      throw error
-    }
-    return result
+    // Pass draft as forcePrepare=true into preparePending so preflight runs strictly INSIDE the
+    // `running` mutex and generation/disposal fence — concurrent prepares never fan out duplicate
+    // reads or resurrect pending state after `discardAgent()` / `dispose()`.
+    return await this.confirmation.preparePending<PreparedImageMeta<Draft>>({
+      agent,
+      callId,
+      rootCallId,
+      operationKey: this.operationKey,
+      arguments: { kind: 'pending-image-draft' },
+      forcePrepare: true,
+      allowedActions: this.allowedActions,
+      verifyUserReply: messages => verifyExtensionNaturalConfirmationReply(
+        messages, this.allowedActions, IMAGE_NATURAL_TARGET_RE,
+      ),
+      busyMessage: '图片操作正在处理，请勿重复提交',
+      existingPendingMessage: '当前已有等待确认的图片操作，请先在对话中处理该操作',
+      reuseExistingWhen: (preparedContext, existingContext) => (
+        preparedContext?.fingerprint !== undefined
+        && existingContext !== null
+        && typeof existingContext === 'object'
+        && (existingContext as { fingerprint?: unknown }).fingerprint === preparedContext.fingerprint
+      ),
+      prepare: async () => {
+        const checked = await this.options.preflight(agent, draft, signal)
+        if (checked.fingerprint.trim() === '') throw new Error('图片操作预检没有生成有效内容指纹')
+        return { draft, fingerprint: checked.fingerprint }
+      },
+      question: meta => this.options.question(meta?.draft ?? draft),
+    })
   }
 
   async confirm(

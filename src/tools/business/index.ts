@@ -39,7 +39,6 @@ import { recordCalendarToolModules } from './calendar/index.js'
 import { arrangementToolModules } from './arrangements/create.js'
 import { arrangementManageToolModules } from './arrangements/manage.js'
 import { topicGovernanceToolModules } from './conversation/topic-governance.js'
-import { dingTalkBoundToolModules } from './conversation/dingtalk-bound.js'
 import { docsToolModules } from './conversation/docs.js'
 import { musicWorkToolModules } from './world/music-works.js'
 import type { ArkmeToolModule } from '../contract/module.js'
@@ -144,7 +143,6 @@ export const businessToolModules: readonly ArkmeToolModule[] = [
   pinBotDirectoryToolModule,
   topicHomeVisibilityToolModule,
   ...topicGovernanceToolModules,
-  ...dingTalkBoundToolModules,
   ...docsToolModules,
   ...archiveToolModules,
   unreadConversationsToolModule,

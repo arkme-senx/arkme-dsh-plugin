@@ -94,7 +94,7 @@ describe('Arkme extension tools in the DSH ToolRuntime', () => {
     events.push(
       { seq: 3, type: 'turn/end', data: { turn: 1, reason: 'completed' } },
       { seq: 4, type: 'turn/start', data: { turn: 2 } },
-      { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: '确认发布' }], source: { kind: 'user' } } },
+      { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: '这两个都可以发出去' }], source: { kind: 'user' } } },
     )
     const confirmed = await ctx.tools.execute({
       callId: CallId('confirm-later'), name: 'arkme_extension_publish', arguments: { action: 'confirm' }, agent,
@@ -149,7 +149,7 @@ describe('Arkme extension tools in the DSH ToolRuntime', () => {
     events.push(
       { seq: 2, type: 'turn/end', data: { turn: 1, reason: 'completed' } },
       { seq: 3, type: 'turn/start', data: { turn: 2 } },
-      { seq: 4, type: 'user/message', data: { content: [{ type: 'text', text: '确认更新' }], source: { kind: 'user' } } },
+      { seq: 4, type: 'user/message', data: { content: [{ type: 'text', text: '确认更新这个原扩展' }], source: { kind: 'user' } } },
     )
     const confirmed = await ctx.tools.execute({
       callId: CallId('confirm-update-existing'), name: 'arkme_extension_publish',

@@ -1034,7 +1034,7 @@ export class ArkmeSdkChat extends ArkmeSdkAuthAccount {
     await this.call('bots.manage.delete', { botRef: normalizedRef, confirmationName: normalizedName }, signal)
   }
 
-  // Topic governance
+  // Topic governance (safe subset; rename/dissolve withdrawn pending upstream contract fixes)
   async createTopic(
     title: string,
     options: { parentSourceRef?: string; contextSourceRef?: string; signal?: AbortSignal } = {},
@@ -1046,55 +1046,6 @@ export class ArkmeSdkChat extends ArkmeSdkAuthAccount {
       ...(options.parentSourceRef?.trim() ? { parentSourceRef: options.parentSourceRef.trim() } : {}),
       ...(options.contextSourceRef?.trim() ? { contextSourceRef: options.contextSourceRef.trim() } : {}),
     }, options.signal)
-  }
-
-  async renameTopic(
-    sourceRef: string,
-    title: string,
-    signal?: AbortSignal,
-  ): Promise<import('../../types.js').ArkmeTopicRenameResult> {
-    const normalizedRef = sourceRef.trim()
-    const normalizedTitle = title.trim()
-    if (normalizedRef === '' || normalizedTitle === '') {
-      throw new TypeError('Arkme topic sourceRef and title must not be empty')
-    }
-    return await this.call('topic.rename', { sourceRef: normalizedRef, title: normalizedTitle }, signal)
-  }
-
-  async dissolveTopic(
-    input: {
-      sourceRef: string
-      parentSourceRef?: string
-      childSourceRefs?: readonly string[]
-      requestId?: string
-      expectedRecordCount?: number
-    },
-    signal?: AbortSignal,
-  ): Promise<import('../../types.js').ArkmeTopicDissolveResult> {
-    const sourceRef = input.sourceRef.trim()
-    if (sourceRef === '') throw new TypeError('Arkme topic sourceRef must not be empty')
-    return await this.call('topic.dissolve', {
-      sourceRef,
-      ...(input.parentSourceRef?.trim() ? { parentSourceRef: input.parentSourceRef.trim() } : {}),
-      childSourceRefs: [...(input.childSourceRefs ?? [])],
-      ...(input.requestId?.trim() ? { requestId: input.requestId.trim() } : {}),
-      ...(input.expectedRecordCount === undefined ? {} : { expectedRecordCount: input.expectedRecordCount }),
-    }, signal)
-  }
-
-  async topicDissolveStatus(
-    requestId: string,
-    signal?: AbortSignal,
-  ): Promise<import('../../types.js').ArkmeTopicDissolveTask | null> {
-    const normalizedId = requestId.trim()
-    if (normalizedId === '') throw new TypeError('Arkme topic dissolve requestId must not be empty')
-    return await this.call('topic.dissolve.status', { requestId: normalizedId }, signal)
-  }
-
-  async activeTopicDissolve(
-    signal?: AbortSignal,
-  ): Promise<import('../../types.js').ArkmeTopicDissolveTask | null> {
-    return await this.call('topic.dissolve.active', undefined, signal)
   }
 
   async moveTopicHierarchy(
@@ -1133,72 +1084,6 @@ export class ArkmeSdkChat extends ArkmeSdkAuthAccount {
     const normalizedRef = sourceRef.trim()
     if (normalizedRef === '') throw new TypeError('Arkme topic sourceRef must not be empty')
     return await this.call('topic.hidden-source', { sourceRef: normalizedRef }, signal)
-  }
-
-  // DingTalk bound records (dingtalk.bound.upgrade is intentionally blocked: requires raw counterpartUserId)
-  async dingTalkBoundStatus(
-    bindingIds: readonly string[],
-    signal?: AbortSignal,
-  ): Promise<import('../../types.js').ArkmeDingTalkBoundStatusItem[]> {
-    const normalized = bindingIds.map(id => id.trim()).filter(Boolean)
-    if (normalized.length === 0) return []
-    return await this.call('dingtalk.bound.status', { bindingIds: normalized }, signal)
-  }
-
-  async dingTalkBoundListBySession(
-    sourceRef: string,
-    signal?: AbortSignal,
-  ): Promise<import('../../types.js').ArkmeDingTalkBoundStatusItem[]> {
-    const normalizedRef = sourceRef.trim()
-    if (normalizedRef === '') throw new TypeError('Arkme session sourceRef must not be empty')
-    return await this.call('dingtalk.bound.list-by-session', { sourceRef: normalizedRef }, signal)
-  }
-
-  async dingTalkBoundListBySpeaker(
-    speakerRef: string,
-    signal?: AbortSignal,
-  ): Promise<import('../../types.js').ArkmeDingTalkBoundStatusItem[]> {
-    const normalizedRef = speakerRef.trim()
-    if (normalizedRef === '') throw new TypeError('Arkme speakerRef must not be empty')
-    return await this.call('dingtalk.bound.list-by-speaker', { speakerRef: normalizedRef }, signal)
-  }
-
-  async dingTalkBoundMessages(
-    params: { bindingId: string; q?: string; from?: number; to?: number; cursor?: string; limit?: number },
-    signal?: AbortSignal,
-  ): Promise<import('../../types.js').ArkmeDingTalkBoundMessagesPage> {
-    const bindingId = params.bindingId.trim()
-    if (bindingId === '') throw new TypeError('Arkme DingTalk bindingId must not be empty')
-    return await this.call('dingtalk.bound.messages', {
-      bindingId,
-      ...(params.q?.trim() ? { q: params.q.trim() } : {}),
-      ...(params.from === undefined ? {} : { from: params.from }),
-      ...(params.to === undefined ? {} : { to: params.to }),
-      ...(params.cursor?.trim() ? { cursor: params.cursor.trim() } : {}),
-      ...(params.limit === undefined ? {} : { limit: params.limit }),
-    }, signal)
-  }
-
-  async dingTalkBoundPeerAction(
-    bindingId: string,
-    action: import('../../types.js').ArkmeDingTalkPeerAction,
-    signal?: AbortSignal,
-  ): Promise<import('../../types.js').ArkmeDingTalkBoundStatusItem> {
-    const normalizedId = bindingId.trim()
-    if (normalizedId === '') throw new TypeError('Arkme DingTalk bindingId must not be empty')
-    if (action !== 'hide' && action !== 'unhide' && action !== 'report_wrong_person') {
-      throw new TypeError('Arkme DingTalk peer action is invalid')
-    }
-    return await this.call('dingtalk.bound.peer-action', { bindingId: normalizedId, action }, signal)
-  }
-
-  async dingTalkBoundUnbind(
-    bindingId: string,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const normalizedId = bindingId.trim()
-    if (normalizedId === '') throw new TypeError('Arkme DingTalk bindingId must not be empty')
-    await this.call('dingtalk.bound.unbind', { bindingId: normalizedId }, signal)
   }
 
   // Docs safe link preview & notifications (docs.open SSO handoff is intentionally blocked)

@@ -658,7 +658,7 @@ describe('Arkme extension tools', () => {
       } as never, { setIcon } as never, {} as never, { readImage: vi.fn() }, 'business')
       const iconTool = definitions.find(item => item.name === 'arkme_extension_icon_set')
       const exec = {
-        agent: { id: 'session-1', session: { header: { cwd: workspace } } },
+        agent: { id: 'session-1', session: { header: { cwd: workspace }, events: [] } },
         callId: 'call-workspace-icon',
       }
 
@@ -708,7 +708,7 @@ describe('Arkme extension tools', () => {
       } as never, { setIcon } as never, {} as never, { readImage: vi.fn() }, 'business')
       const iconTool = definitions.find(item => item.name === 'arkme_extension_icon_set')
       const exec = {
-        agent: { id: 'session-1', session: { header: { cwd: workspace } } },
+        agent: { id: 'session-1', session: { header: { cwd: workspace }, events: [] } },
         callId: 'call-workspace-icon',
       }
 

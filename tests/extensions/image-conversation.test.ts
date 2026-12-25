@@ -216,10 +216,67 @@ describe('extension image conversational confirmation', () => {
       .rejects.toMatchObject({ code: 'confirmation-rejected' })
     expect(apply).not.toHaveBeenCalled()
 
-    // 3. dispose() clears pending state
+    // 3. Natural icon replacement phrases ("确认替换头像") work while target redirects fail
+    const iconEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '换头像' }] } },
+    ]
+    const iconAgent = { id: 'img-natural', session: { get events() { return iconEvents } } }
+    const iconPrep = CallId('img-natural-prepare')
+    const iconPrepared = await conversation.prepare(iconAgent as never, {}, undefined, { callId: iconPrep, rootCallId: iconPrep })
+    recordPreparedAndPrompt(iconEvents, iconPrep, iconPrepared)
+    iconEvents.push({ seq: Number(iconEvents.at(-1)?.seq ?? -1) + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认替换头像' }] } })
+    await expect(conversation.confirm(iconAgent as never, undefined, { callId: CallId('img-natural-confirm'), rootCallId: CallId('img-natural-confirm') }))
+      .resolves.toBe('applied')
+    expect(apply).toHaveBeenCalledOnce()
+
+    // 4. Target-change phrasing ("确认换成另一张") is rejected
+    const redirectEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '换头像' }] } },
+    ]
+    const redirectAgent = { id: 'img-redirect', session: { get events() { return redirectEvents } } }
+    const redirectPrep = CallId('img-redirect-prepare')
+    const redirectPrepared = await conversation.prepare(redirectAgent as never, {}, undefined, { callId: redirectPrep, rootCallId: redirectPrep })
+    recordPreparedAndPrompt(redirectEvents, redirectPrep, redirectPrepared)
+    redirectEvents.push({ seq: Number(redirectEvents.at(-1)?.seq ?? -1) + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认换成另一张' }] } })
+    await expect(conversation.confirm(redirectAgent as never, undefined, { callId: CallId('img-redirect-confirm'), rootCallId: CallId('img-redirect-confirm') }))
+      .rejects.toMatchObject({ code: 'confirmation-rejected' })
+    expect(apply).toHaveBeenCalledOnce()
+
+    // 5. dispose() clears pending state
     const dispAgent = { id: 'img-disp', session: { events: [] } }
     await conversation.prepare(dispAgent as never, {})
     conversation.dispose()
     await expect(conversation.confirm(dispAgent as never)).rejects.toThrow('当前没有等待确认的图片操作')
+  })
+
+  it('serializes concurrent image prepares (preflight called once) and blocks resurrection after discardAgent/dispose (R1-007/R1-012)', async () => {
+    let release!: () => void
+    let markStarted!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const started = new Promise<void>(resolve => { markStarted = resolve })
+    const preflight = vi.fn(async () => {
+      markStarted()
+      await gate
+      return { fingerprint: 'fp-slow', prepared: {} }
+    })
+    const apply = vi.fn(async () => 'applied')
+    const conversation = new ArkmeImageMutationConversation({
+      allowedActions: ['替换'],
+      question: () => '是否确认替换头像？',
+      preflight,
+      apply,
+    })
+
+    const raceAgent = { id: 'img-race', session: { events: [] } }
+    const first = conversation.prepare(raceAgent as never, {})
+    await started
+    await expect(conversation.prepare(raceAgent as never, {})).rejects.toThrow('正在处理')
+    expect(preflight).toHaveBeenCalledTimes(1)
+
+    conversation.discardAgent('img-race')
+    release()
+    await expect(first).rejects.toThrow(/已变化/)
+    await expect(conversation.confirm(raceAgent as never)).rejects.toThrow('当前没有等待确认的图片操作')
+    expect(apply).not.toHaveBeenCalled()
   })
 })
