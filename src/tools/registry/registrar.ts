@@ -416,7 +416,7 @@ function coreConfirmationAllowedActions(name: string, args: Record<string, unkno
     case 'arkme_archive_set':
       return args.self_archived === true ? ['归档'] : ['取消归档']
     case 'arkme_team_external_chat_share':
-      return args.operation === 'unshare' ? ['取消共享'] : ['共享']
+      return args.operation === 'unshare' ? ['取消共享'] : ['共享', '分享']
     case 'arkme_direct_message_refusal_set':
       return args.refused === true ? ['拒收'] : ['解除拒收', '取消拒收']
     case 'arkme_topic_home_visibility':
@@ -593,7 +593,7 @@ function coreConfirmationAllowedActions(name: string, args: Record<string, unkno
     case 'arkme_user_unban':
       return ['解封']
     case 'arkme_call_start':
-      return ['呼叫', '拨打']
+      return ['呼叫', '拨打', '通话', '发起通话']
     case 'arkme_group_rename':
     case 'arkme_group_self_nickname_set':
     case 'arkme_team_mark_change':

@@ -1621,6 +1621,7 @@ it('enforces exact branch-specific allowedActions across opposing branches and a
   }))
   const publicSocialWrite = vi.fn(async () => ({ operation: 'group', enabled: true }))
   const setArchiveState = vi.fn(async () => ({ selfArchived: false, revision: 2 }))
+  const requestOutgoingCall = vi.fn(async () => ({ callId: 'call-1' }))
   const mounted = await mountArkmeTools(ctx, 'business', {
     ...ports,
     recallTeamMessage,
@@ -1628,6 +1629,7 @@ it('enforces exact branch-specific allowedActions across opposing branches and a
     disableAccountModel,
     publicSocialWrite,
     setArchiveState,
+    requestOutgoingCall,
   } as unknown as ArkmeToolPorts)
 
   const cases = [
@@ -1637,6 +1639,13 @@ it('enforces exact branch-specific allowedActions across opposing branches and a
       blockedReply: '确认通话',
       matchingReply: '确认撤回',
       spy: recallTeamMessage,
+    },
+    {
+      name: 'arkme_call_start',
+      args: { source_ref: 'p-1', media_type: 'audio' },
+      blockedReply: '确认删除',
+      matchingReply: '确认通话',
+      spy: requestOutgoingCall,
     },
     {
       name: 'arkme_account_model_disable',

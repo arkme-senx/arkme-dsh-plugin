@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {expect,it} from 'vitest'
-import {createUserMessage,createToolResultMessage} from '@deepseek-ai/dsh-llm'
+import {createAssistantMessage,createUserMessage,createToolResultMessage} from '@deepseek-ai/dsh-llm'
 const dsh=process.env.ARKME_DSH_CHECKOUT,profile=process.env.ARKME_PACKED_PROFILE
 if(!dsh||!profile||!process.env.ARKME_E2E_TLS_KEY||!process.env.NODE_EXTRA_CA_CERTS)throw new Error('Isolated official DSH/profile/TLS fixture required')
 const manifest=JSON.parse(await readFile(join(profile,'package.json'),'utf8'))
@@ -65,8 +65,10 @@ it('edits owner profile, crops/uploads/resets, blocks members, and invokes the r
   expect(result.isError).toBe(false);expect(JSON.stringify(result.value)).toContain('canEditProfile');expect(JSON.stringify(result.value)).not.toContain('owner_user_id')
   const snapshot=await host.getTeamProfile('profile_test');revision=snapshot.profileRevision;const args={profile_ref:snapshot.profileRef,expected_revision:revision,name,avatar_action:'default'}
   const invoke=async()=>{const callId=randomUUID(),call=agent.session.append('tool/call',{turn:1,step:1,callId,name:'arkme_team_profile_update',arguments:JSON.stringify(args)});const result=await scaffold.ctx.tools.execute({agent,name:'arkme_team_profile_update',callId,arguments:args,signal:AbortSignal.timeout(10000)});agent.session.append('tool/result',{turn:1,step:1,message:createToolResultMessage({callId,content:result.content,isError:result.isError})},{surfaceOp:'append',sourceEventSeqs:[call.seq]});return result}
-  expect(JSON.stringify(await invoke())).toContain('confirmation_required')
-  agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认保存所选团队资料'}],source:{kind:'user'}}),{surfaceOp:'append'})
+  const preparedProfile=await invoke(),parsedProfile=JSON.parse(preparedProfile.content.filter(item=>item.type==='text').map(item=>item.text).join('\n'))
+  expect(parsedProfile.status).toBe('confirmation_required')
+  agent.session.append('assistant/message',{turn:1,step:1,message:createAssistantMessage({source:{kind:'model',provider:'fixture',model:'fixture'},content:[{type:'text',text:parsedProfile.question}]})},{surfaceOp:'append'})
+  agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认保存'}],source:{kind:'user'}}),{surfaceOp:'append'})
   const saved=await invoke();expect(saved.isError).toBe(false);expect(JSON.stringify(saved.value)).toContain('acceptedRevision');expect(revision).toBe(snapshot.profileRevision+1)
   await scaffold.ctx.sessions.flush(agent.session)
   browser=await chromium.launch({channel:'chrome'});page=await browser.newPage({viewport:{width:1200,height:900}});page.on('pageerror',e=>errors.push(e))

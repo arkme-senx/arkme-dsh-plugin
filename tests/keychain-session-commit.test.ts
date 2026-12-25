@@ -23,7 +23,45 @@ afterEach(() => {
 
 const session = { userId: 42, accessToken: 'test-access-secret', refreshToken: 'test-refresh-secret' }
 
-function fakeSpawnChild(onStdinFinish: (payload: string, child: EventEmitter & { stdout: PassThrough; stderr: PassThrough }) => void) {
+function parseInteractiveWrite(line: string): { account: string; service: string; payload: string } {
+  const tokens: string[] = []
+  let i = 0
+  const trimmed = line.trim()
+  while (i < trimmed.length) {
+    while (i < trimmed.length && /\s/.test(trimmed[i]!)) i += 1
+    if (i >= trimmed.length) break
+    if (trimmed[i] === '"') {
+      i += 1
+      let token = ''
+      while (i < trimmed.length && trimmed[i] !== '"') {
+        if (trimmed[i] === '\\' && i + 1 < trimmed.length) {
+          i += 1
+          token += trimmed[i]
+        } else {
+          token += trimmed[i]
+        }
+        i += 1
+      }
+      i += 1
+      tokens.push(token)
+    } else {
+      let token = ''
+      while (i < trimmed.length && !/\s/.test(trimmed[i]!)) {
+        token += trimmed[i]
+        i += 1
+      }
+      tokens.push(token)
+    }
+  }
+  expect(tokens[0]).toBe('add-generic-password')
+  return {
+    account: tokens[tokens.indexOf('-a') + 1]!,
+    service: tokens[tokens.indexOf('-s') + 1]!,
+    payload: tokens[tokens.indexOf('-w') + 1]!,
+  }
+}
+
+function fakeSpawnChild(onStdinFinish: (stdinText: string, child: EventEmitter & { stdout: PassThrough; stderr: PassThrough }) => void) {
   const child = Object.assign(new EventEmitter(), {
     pid: 12345,
     stdout: new PassThrough(),
@@ -37,36 +75,31 @@ function fakeSpawnChild(onStdinFinish: (payload: string, child: EventEmitter & {
   return child
 }
 
-it('commits a relaunching account scope only after Keychain JXA stdin write completes without leaking secrets in argv', async () => {
+it('commits a relaunching account scope only after Keychain interactive stdin write completes without leaking secrets in argv', async () => {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
   let disk: string | undefined
   let finish!: () => void
   const pending = new Promise<void>(resolve => { finish = resolve })
 
   execFileMock.mockImplementation(async (_file: string, args: string[]) => {
+    expect(args).toContain('session')
     if (args[0] === 'find-generic-password') {
-      throw Object.assign(new Error('missing'), { code: 44, stderr: 'could not be found' })
+      if (disk === undefined) throw Object.assign(new Error('missing'), { code: 44, stderr: 'could not be found' })
+      return { stdout: disk }
     }
-    throw new Error(`unexpected legacy execFile call: ${args.join(' ')}`)
+    throw new Error(`unexpected execFile call: ${args.join(' ')}`)
   })
   spawnMock.mockImplementation((cmd: string, args: string[]) => {
-    expect(cmd).toBe('/usr/bin/osascript')
-    const script = args[3] ?? ''
-    expect(args.slice(-2)).toEqual(['session-v2', 'test'])
+    expect(cmd).toBe('/usr/bin/security')
+    expect(args).toEqual(['-i'])
     expect(args.join(' ')).not.toContain(session.accessToken)
     expect(args.join(' ')).not.toContain(session.refreshToken)
-    return fakeSpawnChild((payload, child) => {
-      if (script.includes('SecItemCopyMatching')) {
-        child.stdout.write(disk === undefined
-          ? JSON.stringify({ found: false })
-          : JSON.stringify({ found: true, payload: Buffer.from(disk, 'utf8').toString('base64') }))
-        child.stdout.end()
-        child.stderr.end()
-        child.emit('close', 0)
-        return
-      }
+    return fakeSpawnChild((stdinText, child) => {
+      const parsed = parseInteractiveWrite(stdinText)
+      expect(parsed.account).toBe('session')
+      expect(parsed.service).toBe('test')
       void pending.then(() => {
-        disk = payload
+        disk = parsed.payload
         child.stdout.end()
         child.stderr.end()
         child.emit('close', 0)
@@ -80,37 +113,25 @@ it('commits a relaunching account scope only after Keychain JXA stdin write comp
     commit, abort: async () => ({ status: 'ready' }),
   })
   const writing = owner.write(session)
-  await vi.waitFor(() => expect(spawnMock.mock.calls.some(call => String(call[1]?.[3] ?? '').includes('SecItemUpdate'))).toBe(true))
+  await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledOnce())
   expect(commit).not.toHaveBeenCalled()
   finish()
   await writing
   expect(commit).toHaveBeenCalledOnce()
-  const legacyCallsBeforeColdRead = execFileMock.mock.calls.length
   await expect(new ArkmeKeychainStore('test').read()).resolves.toEqual(session)
-  // Cold read of the JXA-written session must stay inside the JXA ACL domain.
-  expect(execFileMock).toHaveBeenCalledTimes(legacyCallsBeforeColdRead)
 })
 
 it('keeps the previous session and aborts account switching when persistence fails without exposing credentials', async () => {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
   const stored = JSON.stringify(session)
   execFileMock.mockImplementation(async (_file: string, args: string[]) => {
-    if (args[0] === 'find-generic-password') {
-      throw Object.assign(new Error('missing'), { code: 44, stderr: 'could not be found' })
-    }
-    throw new Error(`unexpected legacy execFile call: ${args.join(' ')}`)
+    if (args[0] === 'find-generic-password') return { stdout: stored }
+    throw new Error(`unexpected execFile call: ${args.join(' ')}`)
   })
-  spawnMock.mockImplementation((_cmd: string, args: string[]) => {
-    const script = args[3] ?? ''
-    expect(args.slice(-2)).toEqual(['session-v2', 'test'])
-    return fakeSpawnChild((_payload, child) => {
-      if (script.includes('SecItemCopyMatching')) {
-        child.stdout.write(JSON.stringify({ found: true, payload: Buffer.from(stored, 'utf8').toString('base64') }))
-        child.stdout.end()
-        child.stderr.end()
-        child.emit('close', 0)
-        return
-      }
+  spawnMock.mockImplementation((cmd: string, args: string[]) => {
+    expect(cmd).toBe('/usr/bin/security')
+    expect(args).toEqual(['-i'])
+    return fakeSpawnChild((_stdinText, child) => {
       child.stderr.write('command contained secret-access-token')
       child.stderr.end()
       child.stdout.end()
@@ -130,5 +151,4 @@ it('keeps the previous session and aborts account switching when persistence fai
   expect(commit).not.toHaveBeenCalled()
   expect(abort).toHaveBeenCalledOnce()
   await expect(store.read()).resolves.toEqual(session)
-  expect(execFileMock).not.toHaveBeenCalled()
 })

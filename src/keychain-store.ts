@@ -4,7 +4,67 @@ import { ArkmeWindowsCredentialManagerBackend } from './windows-credential-helpe
 
 const execFileAsync = promisify(execFile)
 const WINDOWS_CREDENTIAL_BLOB_MAX_BYTES = 5 * 512
+// Apple's `/usr/bin/security -i` reads stdin via a 4096-byte line buffer (`fgets`).
+// Keep a strict safety margin below 4096 so interactive writes never truncate or split lines.
+const MACOS_SECURITY_INTERACTIVE_MAX_LINE_BYTES = 4000
 const macOSKeychainServiceQueues = new Map<string, Promise<void>>()
+
+function encodeAsciiJson(value: unknown): string {
+  return JSON.stringify(value).replace(/[^\x20-\x7e]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
+}
+
+function quoteSecurityInteractiveArg(value: string): string {
+  if (value === '' || /[\r\n\0]/.test(value)) {
+    throw new Error('macOS Keychain 参数无效')
+  }
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+}
+
+async function writeMacOSKeychainInteractive(account: string, service: string, payload: string): Promise<void> {
+  const line = `add-generic-password -a ${quoteSecurityInteractiveArg(account)} -s ${quoteSecurityInteractiveArg(service)} -U -w ${quoteSecurityInteractiveArg(payload)}\n`
+  if (Buffer.byteLength(line, 'utf8') > MACOS_SECURITY_INTERACTIVE_MAX_LINE_BYTES) {
+    throw new Error('Arkme 登录凭据超出 macOS Keychain 单行写入限制')
+  }
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn('/usr/bin/security', ['-i'], {
+      detached: true,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    let stderr = ''
+    let settled = false
+    const finish = (error?: Error): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (error === undefined) resolve()
+      else reject(error)
+    }
+    const terminate = (): void => {
+      if (child.pid !== undefined) {
+        try { process.kill(-child.pid, 'SIGKILL') }
+        catch { child.kill('SIGKILL') }
+      } else child.kill('SIGKILL')
+    }
+    const timer = setTimeout(() => {
+      terminate()
+      finish(new Error('写入 macOS Keychain 超时'))
+    }, 5_000)
+    timer.unref()
+    child.stdout.resume()
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', chunk => {
+      if (stderr.length < 64 * 1024) stderr += String(chunk).slice(0, 64 * 1024 - stderr.length)
+    })
+    child.once('error', error => finish(new Error('无法启动 macOS Keychain 写入命令', { cause: error })))
+    child.once('close', code => {
+      if (code === 0 && stderr.trim() === '') finish()
+      else finish(new Error(`macOS Keychain 写入失败（退出码 ${String(code)}）`))
+    })
+    child.stdin.once('error', error => finish(new Error('无法向 macOS Keychain 写入数据', { cause: error })))
+    child.stdin.end(line, 'utf8')
+  })
+}
 
 export interface ArkmeSessionCredentials {
   accessToken: string
@@ -35,13 +95,8 @@ function validSession(value: unknown): ArkmeSessionCredentials | undefined {
 
 export class ArkmeKeychainStore implements ArkmeSessionStore {
   private readonly account = 'session'
-  // Use a dedicated JXA account coordinate so `osascript` never hits ACL prompts
-  // or denials against legacy entries previously created by `/usr/bin/security`.
-  private readonly jxaAccount = `${this.account}-v2`
   private cached: ArkmeSessionCredentials | undefined
   private loaded = false
-  private legacyConfirmedAbsent = false
-  private persistence: Promise<void> = Promise.resolve()
 
   constructor(private readonly service: string) {}
 
@@ -58,73 +113,25 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
     return next
   }
 
-  private async deleteLegacyEntryStrict(): Promise<void> {
-    if (this.legacyConfirmedAbsent) return
-    try {
-      await execFileAsync('/usr/bin/security', [
-        'delete-generic-password',
-        '-a', this.account,
-        '-s', this.service,
-      ], { encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 5000 })
-      this.legacyConfirmedAbsent = true
-    } catch (error) {
-      const code = (error as { code?: unknown }).code
-      const stderr = String((error as { stderr?: unknown }).stderr ?? '')
-      if (code === 44 || code === 45 || stderr.includes('could not be found')) {
-        this.legacyConfirmedAbsent = true
-        return
-      }
-      throw error
-    }
-  }
-
   async read(): Promise<ArkmeSessionCredentials | undefined> {
     if (this.loaded) return this.cached === undefined ? undefined : { ...this.cached }
     this.requireMacOS()
     return await this.enqueue(async () => {
       if (this.loaded) return this.cached === undefined ? undefined : { ...this.cached }
       try {
-        const jxaPayload = await readArkmeMacOSSecureValue(this.jxaAccount, this.service)
-        if (jxaPayload !== undefined) {
-          this.cached = validSession(JSON.parse(jxaPayload.trim()))
-          this.loaded = true
-          return this.cached === undefined ? undefined : { ...this.cached }
-        }
-        // Fall back once to legacy `/usr/bin/security` entries written prior to JXA migration.
         const { stdout } = await execFileAsync('/usr/bin/security', [
           'find-generic-password',
           '-a', this.account,
           '-s', this.service,
           '-w',
         ], { encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 5000 })
-        const legacy = validSession(JSON.parse(stdout.trim()))
-        if (legacy !== undefined) {
-          // Migrate valid legacy credentials into the dedicated JXA ACL domain before removing the legacy item.
-          try {
-            await writeArkmeMacOSSecureValue([
-              'add-generic-password',
-              '-a', this.jxaAccount,
-              '-s', this.service,
-              '-U',
-              '-w',
-            ], JSON.stringify(legacy))
-            try {
-              await this.deleteLegacyEntryStrict()
-            } catch {
-              // Keep cold start available; residual legacy cleanup is enforced before v2 removal in delete().
-            }
-          } catch {
-            // Preserve cold-start login and leave legacy entry intact so the next cold read retries migration.
-          }
-        }
-        this.cached = legacy
+        this.cached = validSession(JSON.parse(stdout.trim()))
         this.loaded = true
         return this.cached === undefined ? undefined : { ...this.cached }
       } catch (error) {
         const code = (error as { code?: unknown }).code
         const stderr = String((error as { stderr?: unknown }).stderr ?? '')
         if (code === 44 || code === 45 || stderr.includes('could not be found')) {
-          this.legacyConfirmedAbsent = true
           this.loaded = true
           this.cached = undefined
           return undefined
@@ -136,21 +143,13 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
 
   async write(session: ArkmeSessionCredentials): Promise<void> {
     this.requireMacOS()
-    const payload = JSON.stringify(session)
+    // Keep the exact same `/usr/bin/security` binary and `session` Keychain slot as
+    // previous releases (preserving ACLs and rollback/re-upgrade continuity), while
+    // passing the ASCII-escaped JSON secret solely over `-i` stdin instead of argv.
+    const payload = encodeAsciiJson(session)
     try {
       await this.enqueue(async () => {
-        await writeArkmeMacOSSecureValue([
-          'add-generic-password',
-          '-a', this.jxaAccount,
-          '-s', this.service,
-          '-U',
-          '-w',
-        ], payload)
-        try {
-          await this.deleteLegacyEntryStrict()
-        } catch {
-          // Best-effort removal of stale pre-migration items; delete() enforces full legacy removal before v2.
-        }
+        await writeMacOSKeychainInteractive(this.account, this.service, payload)
         this.cached = { ...session }
         this.loaded = true
       })
@@ -162,18 +161,18 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
   async delete(): Promise<void> {
     this.requireMacOS()
     await this.enqueue(async () => {
-      // Remove legacy `/usr/bin/security` entry first so a failed logout can never
-      // leave a stale legacy item behind after removing `session-v2` (which would
-      // otherwise resurrect on the next cold read or skip retries via empty cache).
       try {
-        await this.deleteLegacyEntryStrict()
+        await execFileAsync('/usr/bin/security', [
+          'delete-generic-password',
+          '-a', this.account,
+          '-s', this.service,
+        ], { encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 5000 })
       } catch (error) {
-        throw new Error('无法删除 Arkme 登录凭据', { cause: error })
-      }
-      try {
-        await deleteArkmeMacOSSecureValue(this.jxaAccount, this.service)
-      } catch (error) {
-        throw new Error('无法删除 Arkme 登录凭据', { cause: error })
+        const code = (error as { code?: unknown }).code
+        const stderr = String((error as { stderr?: unknown }).stderr ?? '')
+        if (code !== 44 && code !== 45 && !stderr.includes('could not be found')) {
+          throw new Error('无法删除 Arkme 登录凭据', { cause: error })
+        }
       }
       this.cached = undefined
       this.loaded = true

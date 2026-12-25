@@ -13,7 +13,7 @@ const runtime=process.env.ARKME_DSH_RUNTIME,home=process.env.DSH_HOME,capture=pr
 if(!runtime||!home||!capture||!process.env.ARKME_PLAYWRIGHT_ANCHOR||!process.env.ARKME_E2E_TLS_KEY||!process.env.NODE_EXTRA_CA_CERTS)throw new Error('isolated runtime/home/TLS/Playwright/capture required')
 const req=createRequire(join(runtime,'package.json')),dshReq=createRequire(req.resolve('@deepseek-ai/dsh/package.json'))
 const load=async name=>import(pathToFileURL(dshReq.resolve(name)).href)
-const {runProfile}=await load('@deepseek-ai/dsh/profile-boot'),{createLaunchEnvironmentSnapshot}=await load('@deepseek-ai/dsh-launch-environment'),{createUserMessage,createToolResultMessage}=await load('@deepseek-ai/dsh-llm')
+const {runProfile}=await load('@deepseek-ai/dsh/profile-boot'),{createLaunchEnvironmentSnapshot}=await load('@deepseek-ai/dsh-launch-environment'),{createAssistantMessage,createUserMessage,createToolResultMessage}=await load('@deepseek-ai/dsh-llm')
 const {chromium}=createRequire(process.env.ARKME_PLAYWRIGHT_ANCHOR)('playwright')
 for(const key of ['ARKME_DESKTOP_BRIDGE_URL','ARKME_DESKTOP_BRIDGE_TOKEN','ARKME_DESKTOP_BRIDGE_SESSION_ID'])delete process.env[key]
 const profile=join(home,'profiles/web'),manifest=JSON.parse(await readFile(join(profile,'package.json'),'utf8'))
@@ -67,13 +67,17 @@ try{
  let step=0
  const invoke=async args=>{const callId=randomUUID(),name='arkme_team_outbound_open';const call=agent.session.append('tool/call',{turn:1,step:++step,callId,name,arguments:JSON.stringify(args)});const r=await ctx.tools.execute({agent,name,callId,arguments:args,signal:AbortSignal.timeout(10000)});agent.session.append('tool/result',{turn:1,step,message:createToolResultMessage({callId,content:r.content,isError:r.isError})},{surfaceOp:'append',sourceEventSeqs:[call.seq]});return r}
  const toolArgs={team_ref:teams[0].teamRef,recipient,request_uid:randomUUID()}
- assert.match(JSON.stringify(await invoke(toolArgs)),/confirmation_required/)
+ const preparedOpen=await invoke(toolArgs),parsedOpen=JSON.parse(preparedOpen.content.filter(item=>item.type==='text').map(item=>item.text).join('\n'))
+ assert.equal(parsedOpen.status,'confirmation_required')
  assert.equal(calls.filter(c=>c.path.endsWith('/open-by-member')).length,0)
- agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'请用已选团队打开这个客户的团队接待，不要发消息'}],source:{kind:'user'}}),{surfaceOp:'append'})
+ agent.session.append('assistant/message',{turn:1,step,message:createAssistantMessage({source:{kind:'model',provider:'fixture',model:'fixture'},content:[{type:'text',text:parsedOpen.question}]})},{surfaceOp:'append'})
+ agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认打开'}],source:{kind:'user'}}),{surfaceOp:'append'})
  const tool=await invoke(toolArgs);assert.equal(tool.isError,false);assert.match(JSON.stringify(tool),/ready/)
  const forged={...toolArgs,recipient:{kind:'contact-lookup',contactRef:'forged'},request_uid:randomUUID()}
- assert.match(JSON.stringify(await invoke(forged)),/confirmation_required/)
- agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认使用刚才选择继续打开，若引用无效请拒绝'}],source:{kind:'user'}}),{surfaceOp:'append'})
+ const preparedForged=await invoke(forged),parsedForged=JSON.parse(preparedForged.content.filter(item=>item.type==='text').map(item=>item.text).join('\n'))
+ assert.equal(parsedForged.status,'confirmation_required')
+ agent.session.append('assistant/message',{turn:1,step,message:createAssistantMessage({source:{kind:'model',provider:'fixture',model:'fixture'},content:[{type:'text',text:parsedForged.question}]})},{surfaceOp:'append'})
+ agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认打开'}],source:{kind:'user'}}),{surfaceOp:'append'})
  assert.equal((await invoke(forged)).isError,true)
  browser=await chromium.launch({channel:process.env.DSH_WEB_TEST_BROWSER_CHANNEL||'chrome'});page=await browser.newPage({viewport:{width:1200,height:850}});page.on('pageerror',e=>errors.push(e.message))
  const url=ctx.get('webServer').getOrigin();await page.goto(ctx.get('connection').authenticatedUrl(url))

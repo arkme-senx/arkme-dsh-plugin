@@ -131,10 +131,14 @@ describe('packed recording uploads on official DSH', () => {
       // approval events as the Agent loop; it does not bypass Arkme's grant.
       handle.agent.session.append('tool/result', { turn: 1, step: 1,
         message: createToolResultMessage({ callId: confirmationId, content: confirmation.content, isError: false }) }, { surfaceOp: 'append' })
+      const confirmationQuestion = JSON.parse(confirmation.content.filter(item => item.type === 'text').map(item => item.text).join('\n')).question
+      handle.agent.session.append('assistant/message', { turn: 1, step: 2,
+        message: createAssistantMessage({ source: { kind: 'model', provider: 'fixture', model: 'fixture' },
+          content: [{ type: 'text', text: confirmationQuestion }] }) }, { surfaceOp: 'append' })
       handle.agent.session.append('step/end', { turn: 1, step: 1 })
       handle.agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
       handle.agent.session.append('turn/start', { turn: 2 })
-      handle.agent.session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '确认上传这份录音' }] }), { surfaceOp: 'append' })
+      handle.agent.session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '确认上传' }] }), { surfaceOp: 'append' })
       handle.agent.session.append('step/start', { turn: 2, step: 1 })
       const executionId = randomUUID(); appendCall(2, executionId)
       const result = await scaffold.ctx.tools.execute({ ...invocation, callId: executionId })

@@ -45,7 +45,7 @@ const account=httpServer(handler),proxy=httpsServer({key:await readFile(env.ARKM
 const req=createRequire(join(runtime,'package.json')),dshReq=createRequire(req.resolve('@deepseek-ai/dsh/package.json'))
 const load=async n=>import(pathToFileURL(dshReq.resolve(n)).href)
 const {runProfile}=await load('@deepseek-ai/dsh/profile-boot'),{createLaunchEnvironmentSnapshot}=await load('@deepseek-ai/dsh-launch-environment')
-const {createUserMessage,createToolResultMessage}=await load('@deepseek-ai/dsh-llm')
+const {createAssistantMessage,createUserMessage,createToolResultMessage}=await load('@deepseek-ai/dsh-llm')
 const {chromium}=createRequire(env.ARKME_PLAYWRIGHT_ANCHOR)('playwright')
 let ctx,shutdown,browser,page
 try{
@@ -69,8 +69,10 @@ try{
  let step=0
  const invoke=async(args)=>{const name='arkme_team_entry_preference_change',callId=randomUUID(),entry=agent.session.append('tool/call',{turn:1,step:++step,callId,name,arguments:JSON.stringify(args)});const result=await ctx.tools.execute({agent,name,callId,arguments:args,signal:AbortSignal.timeout(10000)});agent.session.append('tool/result',{turn:1,step,message:createToolResultMessage({callId,content:result.content,isError:result.isError})},{surfaceOp:'append',sourceEventSeqs:[entry.seq]});return result}
  const args={kind:'folder',ref:target.ref,action:'pin',expected_version:0,operation_id:randomUUID()}
- assert.match(JSON.stringify(await invoke(args)),/confirmation_required/);assert.equal((await query()).pinned,false)
- agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'请把这个团队文件夹置顶，仅修改我本人的入口设置'}],source:{kind:'user'}}),{surfaceOp:'append'})
+ const preparedPin=await invoke(args),parsedPin=JSON.parse(preparedPin.content.filter(item=>item.type==='text').map(item=>item.text).join('\n'))
+ assert.equal(parsedPin.status,'confirmation_required');assert.equal((await query()).pinned,false)
+ agent.session.append('assistant/message',{turn:1,step,message:createAssistantMessage({source:{kind:'model',provider:'fixture',model:'fixture'},content:[{type:'text',text:parsedPin.question}]})},{surfaceOp:'append'})
+ agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认置顶'}],source:{kind:'user'}}),{surfaceOp:'append'})
  assert.equal((await invoke(args)).isError,false);assert.equal((await query()).pinned,true);assert.equal((await query(users.owner)).pinned,false)
  assert.equal((await invoke({...args,expected_version:'bad'})).isError,true)
  await host.changeTeamEntryPreferences({operationId:randomUUID(),changes:[{target,action:'unpin',expectedVersion:1}]})

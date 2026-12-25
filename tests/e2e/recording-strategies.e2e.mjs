@@ -132,9 +132,11 @@ describe('packed recording strategies on official DSH', () => {
       expect(JSON.stringify(confirmation.content)).toContain('confirmation_required')
       expect(requests.filter(req=>req.path.endsWith('/strategy-comparison/start'))).toHaveLength(1)
       session.append('tool/result',{turn:1,step:1,message:createToolResultMessage({callId:confirmationId,content:confirmation.content,isError:false})},{surfaceOp:'append'})
+      const confirmationQuestion=JSON.parse(confirmation.content.filter(item=>item.type==='text').map(item=>item.text).join('\n')).question
+      session.append('assistant/message',{stream:[],turn:1,step:2,message:createAssistantMessage({source:{kind:'model',provider:'fixture',model:'fixture'},content:[{type:'text',text:confirmationQuestion}]})},{surfaceOp:'append'})
       session.append('step/end',{turn:1,step:1});session.append('turn/end',{turn:1,reason:{kind:'completed'}})
       session.append('turn/start',{turn:2})
-      session.append('user/message',createUserMessage({source:{kind:'user'},content:[{type:'text',text:'确认使用基线策略处理这份录音'}]}),{surfaceOp:'append'})
+      session.append('user/message',createUserMessage({source:{kind:'user'},content:[{type:'text',text:'确认处理'}]}),{surfaceOp:'append'})
       session.append('step/start',{turn:2,step:1})
       const executionId=randomUUID();appendCall(2,executionId)
       const accepted=await scaffold.ctx.tools.execute({...invocation,callId:executionId})
