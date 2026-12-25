@@ -37,6 +37,11 @@ import { botToolModules } from './bots/index.js'
 import { callHistoryToolModules } from './calls/index.js'
 import { recordCalendarToolModules } from './calendar/index.js'
 import { arrangementToolModules } from './arrangements/create.js'
+import { arrangementManageToolModules } from './arrangements/manage.js'
+import { topicGovernanceToolModules } from './conversation/topic-governance.js'
+import { dingTalkBoundToolModules } from './conversation/dingtalk-bound.js'
+import { docsToolModules } from './conversation/docs.js'
+import { musicWorkToolModules } from './world/music-works.js'
 import type { ArkmeToolModule } from '../contract/module.js'
 import { accountBusinessToolModules } from './account/index.js'
 import { listSourcesToolModule, pinBotDirectoryToolModule } from './conversation/list-sources.js'
@@ -112,6 +117,7 @@ export const businessToolModules: readonly ArkmeToolModule[] = [
   ...recordCalendarToolModules,
   dayReviewReadTool, dayReviewWriteTool,
   ...arrangementToolModules,
+  ...arrangementManageToolModules,
   listImagesToolModule,
   createRecordToolModule,
   recordManifestImportToolModule,
@@ -129,6 +135,7 @@ export const businessToolModules: readonly ArkmeToolModule[] = [
   worldOpenPrivateChatToolModule,
   ...voiceprintToolModules,
   worldPublishTextToolModule,
+  ...musicWorkToolModules,
   ...extensionReviewToolModules,
   relationPagesTool,
   ...recordingToolModules,
@@ -136,6 +143,9 @@ export const businessToolModules: readonly ArkmeToolModule[] = [
   listSourcesToolModule,
   pinBotDirectoryToolModule,
   topicHomeVisibilityToolModule,
+  ...topicGovernanceToolModules,
+  ...dingTalkBoundToolModules,
+  ...docsToolModules,
   ...archiveToolModules,
   unreadConversationsToolModule,
   privateInteractionSummaryToolModule,

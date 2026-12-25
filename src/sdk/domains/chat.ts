@@ -1,5 +1,6 @@
 import { ArkmeSdkAuthAccount } from './auth-account.js'
 import { ArkmeClientError, ArkmeSdkCore, expectedUserIdParam, getSdkInternals } from '../core.js'
+import type { ArkmePluginOperation } from '../../types.js'
 import type { RecallCommand, RecallPolicyEvent, RecallPolicyState, RecallSnapshot, RecallSnapshotTarget, RecallTarget } from '../../conversation-recall.js'
 import type { TeamRepresentationSelection } from '../../team-group-contract.js'
 import type { NativeAnnotationRequest, NativeAnnotationTarget, NativeAnnotationContext, NativeAnnotationSnapshot, NativeAnnotationCapabilities } from '../../native-annotations.js'
@@ -959,6 +960,297 @@ export class ArkmeSdkChat extends ArkmeSdkAuthAccount {
       ...input,
       recordUid: input.recordUid ?? crypto.randomUUID(),
       relationUid: input.relationUid ?? crypto.randomUUID(),
+    }, signal)
+  }
+
+  /** Rename one group chat via the shared Host group owner. */
+  async renameGroup(
+    sourceRef: string,
+    title: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeGroupProjectionResult> {
+    const normalizedRef = sourceRef.trim()
+    const normalizedTitle = title.trim()
+    if (normalizedRef === '') throw new TypeError('Arkme group sourceRef must not be empty')
+    if (normalizedTitle === '' || Array.from(normalizedTitle).length > 80) {
+      throw new TypeError('Arkme group title is invalid')
+    }
+    return await this.call('group.rename', { sourceRef: normalizedRef, title: normalizedTitle }, signal)
+  }
+
+  /** Read managed Bot profile settings without exposing plaintext Bot tokens. */
+  async manageBotProfile(
+    botRef: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeBotManageProfile> {
+    const normalizedRef = botRef.trim()
+    if (normalizedRef === '') throw new TypeError('Arkme botRef must not be empty')
+    return await this.call('bots.manage.profile', { botRef: normalizedRef }, signal)
+  }
+
+  /** Update managed Bot settings. Plaintext token reveal remains intentionally blocked. */
+  async updateManagedBot(
+    botRef: string,
+    input: {
+      name: string
+      description: string
+      avatar?: string
+      mentionEntryEnabled?: boolean
+      webhookSecurity?: import('../../types.js').ArkmeBotWebhookSecurity
+    },
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeBotManageProfile> {
+    const normalizedRef = botRef.trim()
+    if (normalizedRef === '') throw new TypeError('Arkme botRef must not be empty')
+    const name = input.name.trim()
+    if (name === '' || Array.from(name).length > 50) throw new TypeError('Arkme Bot name must be 1-50 characters')
+    const description = input.description.trim()
+    if (Array.from(description).length > 200) throw new TypeError('Arkme Bot description must not exceed 200 characters')
+    const avatar = input.avatar?.trim() ?? ''
+    if (avatar !== '' && !isArkmeBotAvatarRef(avatar)) {
+      throw new TypeError('Arkme Bot avatar must be a file_asset reference')
+    }
+    return await this.call('bots.manage.update', {
+      botRef: normalizedRef,
+      name,
+      description,
+      ...(avatar === '' ? {} : { avatar }),
+      ...(input.mentionEntryEnabled === undefined ? {} : { mentionEntryEnabled: input.mentionEntryEnabled }),
+      ...(input.webhookSecurity === undefined ? {} : { webhookSecurity: input.webhookSecurity }),
+    }, signal)
+  }
+
+  /** Delete one managed Bot using its exact confirmation name. */
+  async deleteManagedBot(
+    botRef: string,
+    confirmationName: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const normalizedRef = botRef.trim()
+    const normalizedName = confirmationName.trim()
+    if (normalizedRef === '' || normalizedName === '') {
+      throw new TypeError('Arkme botRef and confirmationName must not be empty')
+    }
+    await this.call('bots.manage.delete', { botRef: normalizedRef, confirmationName: normalizedName }, signal)
+  }
+
+  // Topic governance
+  async createTopic(
+    title: string,
+    options: { parentSourceRef?: string; contextSourceRef?: string; signal?: AbortSignal } = {},
+  ): Promise<import('../../types.js').ArkmeTopicCreateResult> {
+    const normalizedTitle = title.trim()
+    if (normalizedTitle === '') throw new TypeError('Arkme topic title must not be empty')
+    return await this.call('topic.create' as ArkmePluginOperation, {
+      title: normalizedTitle,
+      ...(options.parentSourceRef?.trim() ? { parentSourceRef: options.parentSourceRef.trim() } : {}),
+      ...(options.contextSourceRef?.trim() ? { contextSourceRef: options.contextSourceRef.trim() } : {}),
+    }, options.signal)
+  }
+
+  async renameTopic(
+    sourceRef: string,
+    title: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeTopicRenameResult> {
+    const normalizedRef = sourceRef.trim()
+    const normalizedTitle = title.trim()
+    if (normalizedRef === '' || normalizedTitle === '') {
+      throw new TypeError('Arkme topic sourceRef and title must not be empty')
+    }
+    return await this.call('topic.rename', { sourceRef: normalizedRef, title: normalizedTitle }, signal)
+  }
+
+  async dissolveTopic(
+    input: {
+      sourceRef: string
+      parentSourceRef?: string
+      childSourceRefs?: readonly string[]
+      requestId?: string
+      expectedRecordCount?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeTopicDissolveResult> {
+    const sourceRef = input.sourceRef.trim()
+    if (sourceRef === '') throw new TypeError('Arkme topic sourceRef must not be empty')
+    return await this.call('topic.dissolve', {
+      sourceRef,
+      ...(input.parentSourceRef?.trim() ? { parentSourceRef: input.parentSourceRef.trim() } : {}),
+      childSourceRefs: [...(input.childSourceRefs ?? [])],
+      ...(input.requestId?.trim() ? { requestId: input.requestId.trim() } : {}),
+      ...(input.expectedRecordCount === undefined ? {} : { expectedRecordCount: input.expectedRecordCount }),
+    }, signal)
+  }
+
+  async topicDissolveStatus(
+    requestId: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeTopicDissolveTask | null> {
+    const normalizedId = requestId.trim()
+    if (normalizedId === '') throw new TypeError('Arkme topic dissolve requestId must not be empty')
+    return await this.call('topic.dissolve.status', { requestId: normalizedId }, signal)
+  }
+
+  async activeTopicDissolve(
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeTopicDissolveTask | null> {
+    return await this.call('topic.dissolve.active', undefined, signal)
+  }
+
+  async moveTopicHierarchy(
+    input: {
+      sourceRef: string
+      currentParentSourceRef?: string
+      nextParentSourceRef?: string
+      insertBeforeSourceRef?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeTopicHierarchyMoveResult> {
+    const sourceRef = input.sourceRef.trim()
+    if (sourceRef === '') throw new TypeError('Arkme topic sourceRef must not be empty')
+    return await this.call('topic.hierarchy.move', {
+      sourceRef,
+      ...(input.currentParentSourceRef?.trim() ? { currentParentSourceRef: input.currentParentSourceRef.trim() } : {}),
+      ...(input.nextParentSourceRef?.trim() ? { nextParentSourceRef: input.nextParentSourceRef.trim() } : {}),
+      ...(input.insertBeforeSourceRef?.trim() ? { insertBeforeSourceRef: input.insertBeforeSourceRef.trim() } : {}),
+    }, signal)
+  }
+
+  async listTopicCandidates(
+    keyword: string,
+    options: { cursor?: string; signal?: AbortSignal } = {},
+  ): Promise<Pick<ArkmeSourceList, 'items' | 'hasMore' | 'nextCursor'>> {
+    return await this.call('topic.candidates' as ArkmePluginOperation, {
+      keyword: keyword.trim(),
+      ...(options.cursor?.trim() ? { cursor: options.cursor.trim() } : {}),
+    }, options.signal)
+  }
+
+  async hiddenTopicSource(
+    sourceRef: string,
+    signal?: AbortSignal,
+  ): Promise<ArkmeSourceItem | null> {
+    const normalizedRef = sourceRef.trim()
+    if (normalizedRef === '') throw new TypeError('Arkme topic sourceRef must not be empty')
+    return await this.call('topic.hidden-source', { sourceRef: normalizedRef }, signal)
+  }
+
+  // DingTalk bound records (dingtalk.bound.upgrade is intentionally blocked: requires raw counterpartUserId)
+  async dingTalkBoundStatus(
+    bindingIds: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeDingTalkBoundStatusItem[]> {
+    const normalized = bindingIds.map(id => id.trim()).filter(Boolean)
+    if (normalized.length === 0) return []
+    return await this.call('dingtalk.bound.status', { bindingIds: normalized }, signal)
+  }
+
+  async dingTalkBoundListBySession(
+    sourceRef: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeDingTalkBoundStatusItem[]> {
+    const normalizedRef = sourceRef.trim()
+    if (normalizedRef === '') throw new TypeError('Arkme session sourceRef must not be empty')
+    return await this.call('dingtalk.bound.list-by-session', { sourceRef: normalizedRef }, signal)
+  }
+
+  async dingTalkBoundListBySpeaker(
+    speakerRef: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeDingTalkBoundStatusItem[]> {
+    const normalizedRef = speakerRef.trim()
+    if (normalizedRef === '') throw new TypeError('Arkme speakerRef must not be empty')
+    return await this.call('dingtalk.bound.list-by-speaker', { speakerRef: normalizedRef }, signal)
+  }
+
+  async dingTalkBoundMessages(
+    params: { bindingId: string; q?: string; from?: number; to?: number; cursor?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeDingTalkBoundMessagesPage> {
+    const bindingId = params.bindingId.trim()
+    if (bindingId === '') throw new TypeError('Arkme DingTalk bindingId must not be empty')
+    return await this.call('dingtalk.bound.messages', {
+      bindingId,
+      ...(params.q?.trim() ? { q: params.q.trim() } : {}),
+      ...(params.from === undefined ? {} : { from: params.from }),
+      ...(params.to === undefined ? {} : { to: params.to }),
+      ...(params.cursor?.trim() ? { cursor: params.cursor.trim() } : {}),
+      ...(params.limit === undefined ? {} : { limit: params.limit }),
+    }, signal)
+  }
+
+  async dingTalkBoundPeerAction(
+    bindingId: string,
+    action: import('../../types.js').ArkmeDingTalkPeerAction,
+    signal?: AbortSignal,
+  ): Promise<import('../../types.js').ArkmeDingTalkBoundStatusItem> {
+    const normalizedId = bindingId.trim()
+    if (normalizedId === '') throw new TypeError('Arkme DingTalk bindingId must not be empty')
+    if (action !== 'hide' && action !== 'unhide' && action !== 'report_wrong_person') {
+      throw new TypeError('Arkme DingTalk peer action is invalid')
+    }
+    return await this.call('dingtalk.bound.peer-action', { bindingId: normalizedId, action }, signal)
+  }
+
+  async dingTalkBoundUnbind(
+    bindingId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const normalizedId = bindingId.trim()
+    if (normalizedId === '') throw new TypeError('Arkme DingTalk bindingId must not be empty')
+    await this.call('dingtalk.bound.unbind', { bindingId: normalizedId }, signal)
+  }
+
+  // Docs safe link preview & notifications (docs.open SSO handoff is intentionally blocked)
+  async previewDocsLink(
+    url: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../docs-contract.js').ArkmeDocsLinkPreview | null> {
+    const trimmed = url.trim()
+    if (trimmed === '') throw new TypeError('Arkme docs url must not be empty')
+    return await this.call('docs.link.preview' as ArkmePluginOperation, { url: trimmed }, signal)
+  }
+
+  async docsNotificationSummary(
+    accountKey?: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../docs-contract.js').ArkmeDocsNotificationSummary> {
+    const normalizedKey = accountKey?.trim()
+    return await this.call(
+      'docs.notifications.summary' as ArkmePluginOperation,
+      normalizedKey ? { accountKey: normalizedKey } : undefined,
+      signal,
+    )
+  }
+
+  async listDocsNotifications(
+    input: { unreadOnly?: boolean; limit?: number; accountKey?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<import('../../docs-contract.js').ArkmeDocsNotificationPage> {
+    const normalizedKey = input.accountKey?.trim()
+    return await this.call('docs.notifications.list' as ArkmePluginOperation, {
+      ...(input.unreadOnly === true ? { unreadOnly: true } : {}),
+      ...(input.limit === undefined ? {} : { limit: input.limit }),
+      ...(normalizedKey ? { accountKey: normalizedKey } : {}),
+    }, signal)
+  }
+
+  async markDocsNotificationsRead(
+    input: { notificationIds?: readonly string[]; threadId?: string; markAll?: boolean; accountKey?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<{ updatedCount: number }> {
+    const notificationIds = input.notificationIds?.map(id => id.trim()).filter(Boolean)
+    const threadId = input.threadId?.trim()
+    const markAll = input.markAll === true
+    if (!notificationIds?.length && !threadId && !markAll) {
+      throw new TypeError('markDocsNotificationsRead requires notificationIds, threadId, or markAll')
+    }
+    const normalizedKey = input.accountKey?.trim()
+    return await this.call('docs.notifications.mark-read' as ArkmePluginOperation, {
+      ...(notificationIds?.length ? { notificationIds } : {}),
+      ...(threadId ? { threadId } : {}),
+      ...(markAll ? { markAll: true } : {}),
+      ...(normalizedKey ? { accountKey: normalizedKey } : {}),
     }, signal)
   }
 }

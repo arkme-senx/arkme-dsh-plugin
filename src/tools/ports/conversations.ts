@@ -9,7 +9,15 @@ import type {
   ArkmeRelatedRecordingPage, ArkmeRelatedRecordingPageOptions, ArkmeTimelineCursor, ArkmeTimelinePage,
   ArkmeFavoriteStickerAddInput, ArkmeFavoriteStickerList,
   ArkmeFavoriteStickerManageAction,
+  ArkmeTopicCreateResult, ArkmeTopicDissolveResult, ArkmeTopicDissolveTask,
+  ArkmeTopicHierarchyMoveResult, ArkmeTopicRenameResult, ArkmeSourceItem,
+  ArkmeDingTalkBoundMessagesPage, ArkmeDingTalkBoundStatusItem, ArkmeDingTalkPeerAction,
 } from '../../types.js'
+import type {
+  ArkmeDocsLinkPreview,
+  ArkmeDocsNotificationPage,
+  ArkmeDocsNotificationSummary,
+} from '../../docs-contract.js'
 
 export interface ArkmeConversationToolPort {
  prepareSelectedText(input:{expectedAccountKey:string;quote:unknown},signal?:AbortSignal):Promise<import('../../selected-text-note.js').SelectedTextNoteQuote>
@@ -175,4 +183,57 @@ export interface ArkmeConversationToolPort {
     confirmationRef: string,
     options?: { signal?: AbortSignal },
   ): Promise<ArkmeGroupAiPolishMutationResult>
+  // Topic governance
+  createTopic(
+    titleInput: string,
+    parentSourceRef?: string,
+    options?: { contextSourceRef?: string; signal?: AbortSignal },
+  ): Promise<ArkmeTopicCreateResult>
+  renameTopic(sourceRef: string, title: string): Promise<ArkmeTopicRenameResult>
+  dissolveTopic(
+    sourceRef: string,
+    parentSourceRef: string | undefined,
+    childSourceRefs: readonly string[],
+    requestId?: string,
+    expectedRecordCount?: number,
+  ): Promise<ArkmeTopicDissolveResult>
+  topicDissolveStatus(requestId: string): Promise<ArkmeTopicDissolveTask | undefined>
+  activeTopicDissolve(): Promise<ArkmeTopicDissolveTask | undefined>
+  moveTopicHierarchy(
+    sourceRef: string,
+    currentParentSourceRef?: string,
+    nextParentSourceRef?: string,
+    insertBeforeSourceRef?: string,
+  ): Promise<ArkmeTopicHierarchyMoveResult>
+  listTopicCandidates(
+    keyword: string,
+    cursor?: string,
+    signal?: AbortSignal,
+  ): Promise<Pick<ArkmeSourceList, 'items' | 'hasMore' | 'nextCursor'>>
+  hiddenTopicSource(sourceRef: string, signal?: AbortSignal): Promise<ArkmeSourceItem | null>
+  // DingTalk bound records
+  dingTalkBoundStatus(bindingIds: string[], signal?: AbortSignal): Promise<ArkmeDingTalkBoundStatusItem[]>
+  dingTalkBoundListBySession(sourceRef: string, signal?: AbortSignal): Promise<ArkmeDingTalkBoundStatusItem[]>
+  dingTalkBoundListBySpeaker(speakerRef: string, signal?: AbortSignal): Promise<ArkmeDingTalkBoundStatusItem[]>
+  dingTalkBoundMessages(
+    params: { bindingId: string; q?: string; from?: number; to?: number; cursor?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<ArkmeDingTalkBoundMessagesPage>
+  dingTalkBoundPeerAction(
+    bindingId: string,
+    action: ArkmeDingTalkPeerAction,
+    signal?: AbortSignal,
+  ): Promise<ArkmeDingTalkBoundStatusItem>
+  dingTalkBoundUnbind(bindingId: string, signal?: AbortSignal): Promise<void>
+  // Docs safe link preview & notifications (docs.open SSO handoff is intentionally excluded)
+  previewDocsLink(url: string, signal?: AbortSignal): Promise<ArkmeDocsLinkPreview | null>
+  docsNotificationSummary(signal?: AbortSignal, accountKey?: string): Promise<ArkmeDocsNotificationSummary>
+  listDocsNotifications(
+    input?: { unreadOnly?: boolean; limit?: number; accountKey?: string },
+    signal?: AbortSignal,
+  ): Promise<ArkmeDocsNotificationPage>
+  markDocsNotificationsRead(
+    input?: { notificationIds?: readonly string[]; threadId?: string; markAll?: boolean; accountKey?: string },
+    signal?: AbortSignal,
+  ): Promise<{ updatedCount: number }>
 }

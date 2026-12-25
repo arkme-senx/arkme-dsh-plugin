@@ -3,7 +3,10 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createHash } from 'node:crypto'
 import type { ArkmeToolProfile } from '../contract/module.js'
-import { ArkmeConversationalConfirmation } from '../shared/conversational-confirmation.js'
+import {
+  ArkmeConversationalConfirmation,
+  bindConversationalConfirmationLifecycle,
+} from '../shared/conversational-confirmation.js'
 import { TEXT_OUTPUT, wrapXmlBoundary } from '../shared/output.js'
 import type { ArkmeExtensionManager } from '../../extensions/manager.js'
 import type { ArkmeOwnedExtensionInventory } from '../../extensions/owned-inventory.js'
@@ -129,12 +132,13 @@ export function registerArkmeExtensionTools(
       ...(signal === undefined ? {} : { signal }),
     }),
   })
-  ctx.effect?.(() => () => {
-    publishConversation.dispose()
-  })
+  bindConversationalConfirmationLifecycle(ctx, publishConversation)
   const actionConversation = new ArkmeConversationalConfirmation()
+  bindConversationalConfirmationLifecycle(ctx, actionConversation)
 
   const iconConversation = new ArkmeImageMutationConversation<IconMutationDraft, ArkmeImageBytes, unknown>({
+    operationKey: 'arkme_extension_icon_set',
+    allowedActions: ['替换', '设置', '更新'],
     question: draft => `是否确认使用刚才选择或生成的图片替换扩展 ${draft.extensionId} 的头像？`,
     async preflight(agent, draft, signal) {
       const image = draft.source.kind === 'workspace'
@@ -170,6 +174,8 @@ export function registerArkmeExtensionTools(
       })
     },
   })
+
+  bindConversationalConfirmationLifecycle(ctx, iconConversation)
 
   async function resolvePreviewDraft(
     agent: Agent,
@@ -208,6 +214,8 @@ export function registerArkmeExtensionTools(
   }
 
   const previewConversation = new ArkmeImageMutationConversation<PreviewMutationDraft, ResolvedPreviewImage[], unknown>({
+    operationKey: 'arkme_extension_preview_add',
+    allowedActions: ['添加', '追加', '上传'],
     question: draft => `是否确认把来自${previewSourceLabel(draft.source)}的 ${String(previewSourceCount(draft.source))} 张图片追加到扩展 ${draft.extensionId} 的预览画廊？`,
     async preflight(agent, draft, signal) {
       const images = await resolvePreviewDraft(agent, draft, signal)
@@ -234,6 +242,8 @@ export function registerArkmeExtensionTools(
       })
     },
   })
+
+  bindConversationalConfirmationLifecycle(ctx, previewConversation)
 
   ctx.systemPrompt.section({
     name: 'tool:arkme-extension-authoring',
@@ -270,9 +280,13 @@ export function registerArkmeExtensionTools(
     output: TEXT_OUTPUT,
     async execute(args, exec) {
       const agent = requireAgent(exec) as Agent
+      const callContext = {
+        callId: exec.callId,
+        rootCallId: exec.rootCallId ?? exec.callId,
+      }
       if (args.action === 'confirm') {
         if ((args.items?.length ?? 0) > 0) throw new Error('确认发布时不能重新提交发布参数')
-        const result = await publishConversation.confirm(agent, exec.signal)
+        const result = await publishConversation.confirm(agent, exec.signal, callContext)
         return JSON.stringify(result, undefined, 2)
       }
       const items = args.items ?? []
@@ -285,7 +299,7 @@ export function registerArkmeExtensionTools(
         visibility: item.visibility as ArkmeExtensionVisibility,
         ...(clean(item.changelog) === '' ? {} : { changelog: clean(item.changelog) }),
 		...(clean(item.github_repository_url) === '' ? {} : { githubRepositoryUrl: clean(item.github_repository_url) }),
-      })), exec.signal)
+      })), exec.signal, callContext)
       return JSON.stringify(result, undefined, 2)
     },
   }))
@@ -528,11 +542,15 @@ export function registerArkmeExtensionTools(
     output: TEXT_OUTPUT,
     async execute(args, exec) {
       const agent = requireAgent(exec) as Agent
+      const callContext = {
+        callId: exec.callId,
+        rootCallId: exec.rootCallId ?? exec.callId,
+      }
       if (args.action === 'confirm') {
         if (clean(args.extension_id) !== '' || clean(args.image_ref) !== '' || clean(args.workspace_path) !== '') {
           throw new Error('确认替换头像时不能重新提交扩展或图片参数')
         }
-        return JSON.stringify(await iconConversation.confirm(agent, exec.signal), undefined, 2)
+        return JSON.stringify(await iconConversation.confirm(agent, exec.signal, callContext), undefined, 2)
       }
       const extensionId = clean(args.extension_id)
       const imageRef = clean(args.image_ref)
@@ -545,7 +563,7 @@ export function registerArkmeExtensionTools(
         extensionId,
         source: imageRef === '' ? { kind: 'workspace', workspacePath } : { kind: 'image-ref', imageRef },
       }
-      return JSON.stringify(await iconConversation.prepare(agent, draft, exec.signal), undefined, 2)
+      return JSON.stringify(await iconConversation.prepare(agent, draft, exec.signal, callContext), undefined, 2)
     },
   }))
 
@@ -662,12 +680,16 @@ export function registerArkmeExtensionTools(
     output: TEXT_OUTPUT,
     async execute(args, exec) {
       const agent = requireAgent(exec) as Agent
+      const callContext = {
+        callId: exec.callId,
+        rootCallId: exec.rootCallId ?? exec.callId,
+      }
       if (args.action === 'confirm') {
         if (clean(args.extension_id) !== '' || clean(args.image_ref) !== ''
           || args.attachment_indices !== undefined || args.workspace_paths !== undefined) {
           throw new Error('确认添加预览图时不能重新提交扩展或图片参数')
         }
-        return JSON.stringify(await previewConversation.confirm(agent, exec.signal), undefined, 2)
+        return JSON.stringify(await previewConversation.confirm(agent, exec.signal, callContext), undefined, 2)
       }
       const extensionId = clean(args.extension_id)
       if (extensionId === '') throw new Error('action=prepare requires extension_id')
@@ -690,7 +712,7 @@ export function registerArkmeExtensionTools(
       } else {
         source = { kind: 'image-ref', imageRef }
       }
-      return JSON.stringify(await previewConversation.prepare(agent, { extensionId, source }, exec.signal), undefined, 2)
+      return JSON.stringify(await previewConversation.prepare(agent, { extensionId, source }, exec.signal, callContext), undefined, 2)
     },
   }))
 

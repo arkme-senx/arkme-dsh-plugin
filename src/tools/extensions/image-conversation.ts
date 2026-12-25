@@ -1,14 +1,20 @@
+import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { hasLaterDirectUserMessage, lastSessionSeq } from '../shared/conversational-confirmation.js'
+import { ToolCallId as CallId } from '@deepseek-ai/dsh-llm'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import {
+  ArkmeConversationalConfirmation,
+  type ConversationalConfirmationLifecycleTarget,
+} from '../shared/conversational-confirmation.js'
+import type { ExtensionConfirmationCallContext } from './publish-conversation.js'
 
 const DEFAULT_CONFIRMATION_TTL_MILLIS = 10 * 60_000
 const MAX_PENDING_CONFIRMATIONS = 1024
+const IMAGE_MUTATION_OPERATION_KEY = 'arkme_image_mutation'
 
-interface PreparedMutation<Draft> {
+interface PreparedImageMeta<Draft> {
   draft: Draft
   fingerprint: string
-  preparedAfterSeq: number
-  expiresAtMillis: number
 }
 
 export interface ImageMutationConfirmation {
@@ -18,105 +24,119 @@ export interface ImageMutationConfirmation {
 }
 
 export interface ArkmeImageMutationConversationOptions<Draft, Prepared, Result> {
+  operationKey?: string
+  allowedActions?: readonly string[]
   question(draft: Draft): string
   preflight(agent: Agent, draft: Draft, signal?: AbortSignal): Promise<{ fingerprint: string; prepared: Prepared }>
   apply(draft: Draft, prepared: Prepared, signal?: AbortSignal): Promise<Result>
   now?: () => number
   confirmationTtlMillis?: number
+  maxPending?: number
 }
 
-export class ArkmeImageMutationConversation<Draft, Prepared, Result> {
-  private readonly pending = new Map<string, PreparedMutation<Draft>>()
-  private readonly preparing = new Set<string>()
-  private readonly confirming = new Set<string>()
-  private readonly now: () => number
-  private readonly confirmationTtlMillis: number
+/**
+ * Thin adapter over `ArkmeConversationalConfirmation` so icon and preview image mutations share
+ * the single Host confirmation pipeline (PTC anti-swallow, prompt-presentation check, reply
+ * semantics, rejection/supersede tracking, TTL, capacity cap, and lifecycle disposal).
+ * Raw image bytes are never cloned into confirmation state; `confirm()` re-runs preflight and
+ * verifies the content fingerprint before applying.
+ */
+export class ArkmeImageMutationConversation<Draft, Prepared, Result>
+implements ConversationalConfirmationLifecycleTarget {
+  private readonly confirmation: ArkmeConversationalConfirmation
+  private readonly operationKey: string
+  private readonly allowedActions: readonly string[]
 
   constructor(private readonly options: ArkmeImageMutationConversationOptions<Draft, Prepared, Result>) {
-    this.now = options.now ?? Date.now
-    this.confirmationTtlMillis = options.confirmationTtlMillis ?? DEFAULT_CONFIRMATION_TTL_MILLIS
+    this.operationKey = options.operationKey?.trim() || IMAGE_MUTATION_OPERATION_KEY
+    this.allowedActions = options.allowedActions ?? []
+    this.confirmation = new ArkmeConversationalConfirmation({
+      ...(options.now === undefined ? {} : { now: options.now }),
+      confirmationTtlMillis: options.confirmationTtlMillis ?? DEFAULT_CONFIRMATION_TTL_MILLIS,
+      maxPending: options.maxPending ?? MAX_PENDING_CONFIRMATIONS,
+    })
   }
 
-  async prepare(agent: Agent, draft: Draft, signal?: AbortSignal): Promise<ImageMutationConfirmation> {
-    const agentId = requiredAgentId(agent)
-    this.clearExpired()
-    if (this.preparing.has(agentId) || this.confirming.has(agentId)) {
+  observeSessionEvent(
+    session: { id?: unknown; snapshotEvents?: () => readonly SessionEvent[]; events?: readonly SessionEvent[] },
+    event: SessionEvent,
+  ): void {
+    this.confirmation.observeSessionEvent(session, event)
+  }
+
+  discardAgent(agentId: string): void {
+    this.confirmation.discardAgent(agentId)
+  }
+
+  dispose(): void {
+    this.confirmation.dispose()
+  }
+
+  async prepare(
+    agent: Agent,
+    draft: Draft,
+    signal?: AbortSignal,
+    callContext?: ExtensionConfirmationCallContext,
+  ): Promise<ImageMutationConfirmation> {
+    if (this.confirmation.isRunning(agent, this.operationKey)) {
       throw new Error('图片操作正在处理，请勿重复提交')
     }
-    if (!this.pending.has(agentId) && this.pending.size >= MAX_PENDING_CONFIRMATIONS) {
-      throw new Error('等待确认的图片操作过多，请稍后重试')
-    }
-    this.preparing.add(agentId)
+    const checked = await this.options.preflight(agent, draft, signal)
+    if (checked.fingerprint.trim() === '') throw new Error('图片操作预检没有生成有效内容指纹')
+    const callId = callContext?.callId ?? CallId(`img-prepare-${randomUUID()}`)
+    const rootCallId = callContext?.rootCallId ?? callId
+    let result: ImageMutationConfirmation | undefined
     try {
-      const checked = await this.options.preflight(agent, draft, signal)
-      if (checked.fingerprint.trim() === '') throw new Error('图片操作预检没有生成有效内容指纹')
-      const existing = this.pending.get(agentId)
-      if (existing !== undefined) {
-        if (existing.fingerprint === checked.fingerprint) {
-          return {
-            status: 'confirmation_required',
-            question: this.options.question(existing.draft),
-            expiresAtMillis: existing.expiresAtMillis,
-          }
-        }
-        if (!hasLaterDirectUserMessage(agent, existing.preparedAfterSeq)) {
-          throw new Error('当前已有等待确认的图片操作，请先在对话中处理该操作')
-        }
-      }
-      const expiresAtMillis = this.now() + this.confirmationTtlMillis
-      this.pending.set(agentId, {
-        draft,
-        fingerprint: checked.fingerprint,
-        preparedAfterSeq: lastSessionSeq(agent),
-        expiresAtMillis,
+      const prepared = await this.confirmation.prepareOrExecute<ImageMutationConfirmation, PreparedImageMeta<Draft>>({
+        agent,
+        callId,
+        rootCallId,
+        operationKey: this.operationKey,
+        arguments: { fingerprint: checked.fingerprint },
+        allowedActions: this.allowedActions,
+        prepare: () => ({ draft, fingerprint: checked.fingerprint }),
+        question: meta => this.options.question(meta?.draft ?? draft),
+        execute: async () => {
+          throw new Error('准备图片操作阶段不应直接执行写入')
+        },
       })
-      return {
-        status: 'confirmation_required',
-        question: this.options.question(draft),
-        expiresAtMillis,
+      result = prepared
+    } catch (error) {
+      if (error instanceof Error && error.message === '操作正在执行或准备，请勿重复提交') {
+        throw new Error('图片操作正在处理，请勿重复提交')
       }
-    } finally {
-      this.preparing.delete(agentId)
-    }
-  }
-
-  async confirm(agent: Agent, signal?: AbortSignal): Promise<Result> {
-    const agentId = requiredAgentId(agent)
-    const pending = this.pending.get(agentId)
-    if (pending === undefined) throw new Error('当前没有等待确认的图片操作')
-    if (this.now() > pending.expiresAtMillis) {
-      this.pending.delete(agentId)
-      throw new Error('图片操作确认已过期，请重新准备')
-    }
-    if (!hasLaterDirectUserMessage(agent, pending.preparedAfterSeq)) {
-      throw new Error('需要用户在准备操作后的新消息中明确确认')
-    }
-    if (this.preparing.has(agentId) || this.confirming.has(agentId)) throw new Error('图片操作正在处理，请勿重复提交')
-    this.confirming.add(agentId)
-    try {
-      const checked = await this.options.preflight(agent, pending.draft, signal)
-      if (checked.fingerprint !== pending.fingerprint) {
-        if (this.pending.get(agentId) === pending) this.pending.delete(agentId)
-        throw new Error('图片内容或目标扩展已变化，请重新准备并确认')
+      if (error instanceof Error && error.message === '当前已有等待用户确认的其他操作，请先在对话中处理该操作') {
+        throw new Error('当前已有等待确认的图片操作，请先在对话中处理该操作')
       }
-      if (this.pending.get(agentId) === pending) this.pending.delete(agentId)
-      return await this.options.apply(pending.draft, checked.prepared, signal)
-    } finally {
-      this.confirming.delete(agentId)
+      throw error
     }
+    return result
   }
 
-  private clearExpired(): void {
-    const now = this.now()
-    for (const [agentId, pending] of this.pending) {
-      if (now > pending.expiresAtMillis && !this.confirming.has(agentId)) this.pending.delete(agentId)
-    }
+  async confirm(
+    agent: Agent,
+    signal?: AbortSignal,
+    callContext?: ExtensionConfirmationCallContext,
+  ): Promise<Result> {
+    const callId = callContext?.callId ?? CallId(`img-confirm-${randomUUID()}`)
+    const rootCallId = callContext?.rootCallId ?? callId
+    return await this.confirmation.confirmPending<Result, PreparedImageMeta<Draft>>({
+      agent,
+      callId,
+      rootCallId,
+      operationKey: this.operationKey,
+      missingMessage: '当前没有等待确认的图片操作',
+      expiredMessage: '图片操作确认已过期，请重新准备',
+      notConfirmedMessage: '需要用户在准备操作后的新消息中明确确认',
+      busyMessage: '图片操作正在处理，请勿重复提交',
+      execute: async meta => {
+        if (meta === undefined) throw new Error('当前没有等待确认的图片操作')
+        const checked = await this.options.preflight(agent, meta.draft, signal)
+        if (checked.fingerprint !== meta.fingerprint) {
+          throw new Error('图片内容或目标扩展已变化，请重新准备并确认')
+        }
+        return await this.options.apply(meta.draft, checked.prepared, signal)
+      },
+    })
   }
-}
-
-function requiredAgentId(agent: Agent): string {
-  if (typeof agent.id !== 'string') throw new Error('当前 DSH Agent 会话身份无效')
-  const id = agent.id.trim()
-  if (id === '') throw new Error('当前 DSH Agent 会话身份无效')
-  return id
 }

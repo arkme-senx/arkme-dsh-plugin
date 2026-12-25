@@ -181,6 +181,21 @@ export type {
   ArkmeBotProvider,
   ArkmeBotStatus,
   ArkmeBotSummary,
+  ArkmeBotManageProfile,
+  ArkmeBotWebhookSecurity,
+  ArkmeBotJoinedGroup,
+  ArkmeGroupProjectionResult,
+  ArkmeTopicCreateResult,
+  ArkmeTopicRenameResult,
+  ArkmeTopicDissolveResult,
+  ArkmeTopicDissolveProgress,
+  ArkmeTopicDissolveTask,
+  ArkmeTopicHierarchyMoveResult,
+  ArkmeDingTalkPeerAction,
+  ArkmeDingTalkBoundStatusItem,
+  ArkmeDingTalkBoundAttachment,
+  ArkmeDingTalkBoundMessageItem,
+  ArkmeDingTalkBoundMessagesPage,
   ArkmeCalendarBucketDay,
   ArkmeCalendarBucketPage,
   ArkmeCalendarDayRecordPage,
@@ -413,6 +428,21 @@ export type { ModelBinding, ModelExecutionMetadata } from '../model-execution.js
 export type {AccountModelSettings,AccountModelSave,AccountModelPreferences,AccountModelCapabilities,AccountModelScene,ModelUsageQuery,ModelUsagePage} from '../account-models.js'
 export type { LocalRecorderSnapshot, LocalRecorderDevice, LocalRecorderRecording, LocalRecorderAudio } from '../local-recorder/contract.js'
 export type { ChatMessageActionResult, TeamMessageDeletionResult } from "../chat-message-actions.js"
+export type {
+  ArkmeDocsLinkPreview,
+  ArkmeDocsNotification,
+  ArkmeDocsNotificationPage,
+  ArkmeDocsNotificationSummary,
+} from '../docs-contract.js'
+export type {
+  MusicWorkAuthorView,
+  MusicWorkDetailView,
+  MusicWorkListPage,
+  MusicWorkPublicSort,
+  MusicWorkPublishInput,
+  MusicWorkPublishResult,
+  MusicWorkSummaryView,
+} from '../music-work-contract.js'
 
 export {
   ArkmeClientError,

@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
+import { ToolCallId as CallId } from '@deepseek-ai/dsh-llm'
 import { ArkmeExtensionPublishConversation } from '../../src/tools/extensions/publish-conversation.js'
 import type { ArkmeMyExtensionPublishInput } from '../../src/extensions/owned-types.js'
+import { appendToolResult } from '../helpers/tool-session.js'
 
 function draft(ownedRef: string, name: string): Omit<ArkmeMyExtensionPublishInput, 'clientMutationId'> {
   return {
@@ -33,93 +35,129 @@ function preparedV3(input: ArkmeMyExtensionPublishInput, sourceFingerprint = 'na
   }
 }
 
+function recordPreparedAndPrompt(
+  events: Array<Record<string, unknown>>,
+  callId: CallId,
+  preview: { status: string; question: string; expiresAtMillis: number },
+) {
+  const nextSeq = () => Number(events.at(-1)?.seq ?? -1) + 1
+  events.push({
+    seq: nextSeq(),
+    type: 'tool/result',
+    surfaceOp: 'append',
+    data: {
+      turn: 1,
+      step: 1,
+      message: {
+        role: 'tool',
+        toolCallId: callId,
+        source: { kind: 'tool', callId },
+        content: [{ type: 'text', text: JSON.stringify(preview) }],
+        isError: false,
+      },
+    },
+  })
+  events.push({
+    seq: nextSeq(),
+    type: 'assistant/message',
+    surfaceOp: 'append',
+    data: { message: { role: 'assistant', content: [{ type: 'text', text: preview.question }] } },
+  })
+}
+
 describe('extension publish conversation confirmation', () => {
-	it('rejects malformed and duplicate existing extension targets before preflight', async () => {
-		const preflight = vi.fn(async (input: ArkmeMyExtensionPublishInput) => preparedV2(input))
-		const conversation = new ArkmeExtensionPublishConversation({ preflight, publish: vi.fn() })
-		const agent = { id: 'session-target-validation', session: { events: [] } }
+  it('rejects malformed and duplicate existing extension targets before preflight', async () => {
+    const preflight = vi.fn(async (input: ArkmeMyExtensionPublishInput) => preparedV2(input))
+    const conversation = new ArkmeExtensionPublishConversation({ preflight, publish: vi.fn() })
+    const agent = { id: 'session-target-validation', session: { events: [] } }
 
-		await expect(conversation.prepare(agent as never, [{
-			...draft('owned-invalid', '无效目标'), extensionId: 'bad/extension',
-		}])).rejects.toThrow('已有扩展身份无效')
-		await expect(conversation.prepare(agent as never, [
-			{ ...draft('owned-a', '扩展 A'), extensionId: 'ext-existing' },
-			{ ...draft('owned-b', '扩展 B'), extensionId: 'ext-existing' },
-		])).rejects.toThrow('同一批次不能重复更新同一个已有扩展')
-		expect(preflight).not.toHaveBeenCalled()
-	})
+    await expect(conversation.prepare(agent as never, [{
+      ...draft('owned-invalid', '无效目标'), extensionId: 'bad/extension',
+    }])).rejects.toThrow('已有扩展身份无效')
+    await expect(conversation.prepare(agent as never, [
+      { ...draft('owned-a', '扩展 A'), extensionId: 'ext-existing' },
+      { ...draft('owned-b', '扩展 B'), extensionId: 'ext-existing' },
+    ])).rejects.toThrow('同一批次不能重复更新同一个已有扩展')
+    expect(preflight).not.toHaveBeenCalled()
+  })
 
-	it('uses effective lineage for confirmation, deduplication and confirm-time revalidation', async () => {
-		const duplicateConversation = new ArkmeExtensionPublishConversation({
-			preflight: async input => preparedV2(
-				input.ownedRef === 'owned-implicit' ? { ...input, extensionId: 'ext-existing' } : input,
-				`fingerprint:${input.ownedRef}`,
-			),
-			publish: vi.fn(),
-		})
-		const agent = { id: 'session-effective-target', session: { events: [] } }
-		await expect(duplicateConversation.prepare(agent as never, [
-			draft('owned-implicit', '隐式目标'),
-			{ ...draft('owned-explicit', '显式目标'), extensionId: 'ext-existing' },
-		])).rejects.toThrow('同一批次不能重复更新同一个已有扩展')
+  it('uses effective lineage for confirmation, deduplication and confirm-time revalidation', async () => {
+    const duplicateConversation = new ArkmeExtensionPublishConversation({
+      preflight: async input => preparedV2(
+        input.ownedRef === 'owned-implicit' ? { ...input, extensionId: 'ext-existing' } : input,
+        `fingerprint:${input.ownedRef}`,
+      ),
+      publish: vi.fn(),
+    })
+    const agent = { id: 'session-effective-target', session: { events: [] } }
+    await expect(duplicateConversation.prepare(agent as never, [
+      draft('owned-implicit', '隐式目标'),
+      { ...draft('owned-explicit', '显式目标'), extensionId: 'ext-existing' },
+    ])).rejects.toThrow('同一批次不能重复更新同一个已有扩展')
 
-		let effectiveExtensionId: string | undefined = 'ext-existing'
-		const events: Array<Record<string, unknown>> = [
-			{ seq: 0, type: 'user/message', data: { content: [{ type: 'text', text: '发布更新' }], source: { kind: 'user' } } },
-		]
-		const current = { id: 'session-target-change', session: { get events() { return events } } }
-		const publish = vi.fn()
-		const conversation = new ArkmeExtensionPublishConversation({
-			preflight: async input => preparedV2(
-				effectiveExtensionId === undefined ? { ...input, extensionId: undefined } : { ...input, extensionId: effectiveExtensionId },
-			),
-			publish,
-			now: () => 1_000,
-		})
-		const prepared = await conversation.prepare(current as never, [draft('owned-lineage', '血缘扩展')])
-		expect(prepared).toMatchObject({
-			question: expect.stringContaining('更新已有扩展 ext-existing'),
-			items: [{ extensionId: 'ext-existing' }],
-		})
-		events.push({
-			seq: 1, type: 'user/message',
-			data: { content: [{ type: 'text', text: '确认更新' }], source: { kind: 'user' } },
-		})
-		effectiveExtensionId = 'ext-changed'
-		await expect(conversation.confirm(current as never)).rejects.toThrow('发布目标已变化')
-		expect(publish).not.toHaveBeenCalled()
-	})
+    let effectiveExtensionId: string | undefined = 'ext-existing'
+    const events: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { content: [{ type: 'text', text: '发布更新' }], source: { kind: 'user' } } },
+    ]
+    const current = { id: 'session-target-change', session: { get events() { return events } } }
+    const publish = vi.fn()
+    const conversation = new ArkmeExtensionPublishConversation({
+      preflight: async input => preparedV2(
+        effectiveExtensionId === undefined ? { ...input, extensionId: undefined } : { ...input, extensionId: effectiveExtensionId },
+      ),
+      publish,
+      now: () => 1_000,
+    })
+    const prepareCallId = CallId('pub-lineage-prepare')
+    const prepared = await conversation.prepare(current as never, [draft('owned-lineage', '血缘扩展')], undefined, { callId: prepareCallId, rootCallId: prepareCallId })
+    expect(prepared).toMatchObject({
+      question: expect.stringContaining('更新已有扩展 ext-existing'),
+      items: [{ extensionId: 'ext-existing' }],
+    })
+    recordPreparedAndPrompt(events, prepareCallId, prepared)
+    events.push({
+      seq: events.length + 1, type: 'user/message',
+      data: { content: [{ type: 'text', text: '确认更新' }], source: { kind: 'user' } },
+    })
+    effectiveExtensionId = 'ext-changed'
+    await expect(conversation.confirm(current as never, undefined, { callId: CallId('pub-lineage-confirm'), rootCallId: CallId('pub-lineage-confirm') }))
+      .rejects.toThrow('发布目标已变化')
+    expect(publish).not.toHaveBeenCalled()
+  })
 
-	it('preserves the GitHub source through prepare, confirmation and publish', async () => {
-		const events: Array<Record<string, unknown>> = [
-			{ seq: 0, type: 'user/message', data: { content: [{ type: 'text', text: '发布 GitHub 扩展' }], source: { kind: 'user' } } },
-		]
-		const agent = { id: 'session-github', session: { get events() { return events } } }
-		const preflight = vi.fn(async (input: ArkmeMyExtensionPublishInput) => preparedV2(input))
-		const publish = vi.fn(async (input: ArkmeMyExtensionPublishInput) => ({ extension_id: 'ext-github', version: input.version, status: 'published' as const }))
-		const conversation = new ArkmeExtensionPublishConversation({
-			preflight, publish, now: () => 1_000,
-			createMutationId: () => '00000000-0000-4000-8000-000000000001',
-		})
-		const prepared = await conversation.prepare(agent as never, [{
-			...draft('owned-github', 'GitHub 扩展'),
-			githubRepositoryUrl: 'https://www.github.com/Example/Weather.git/',
-		}])
-		expect(prepared.question).toContain('https://github.com/example/weather')
-		expect(prepared.question).toContain('V2 沙箱 Bundle')
-		expect(prepared.question).not.toContain('来源账号资格')
-		expect(preflight).toHaveBeenCalledWith(expect.objectContaining({
-			githubRepositoryUrl: 'https://github.com/example/weather',
-		}), undefined)
-		events.push({
-			seq: 1, type: 'user/message',
-			data: { content: [{ type: 'text', text: prepared.expectedReply }], source: { kind: 'user' } },
-		})
-		await conversation.confirm(agent as never)
-		expect(publish).toHaveBeenCalledWith(expect.objectContaining({
-			githubRepositoryUrl: 'https://github.com/example/weather',
-		}), undefined)
-	})
+  it('preserves the GitHub source through prepare, confirmation and publish', async () => {
+    const events: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { content: [{ type: 'text', text: '发布 GitHub 扩展' }], source: { kind: 'user' } } },
+    ]
+    const agent = { id: 'session-github', session: { get events() { return events } } }
+    const preflight = vi.fn(async (input: ArkmeMyExtensionPublishInput) => preparedV2(input))
+    const publish = vi.fn(async (input: ArkmeMyExtensionPublishInput) => ({ extension_id: 'ext-github', version: input.version, status: 'published' as const }))
+    const conversation = new ArkmeExtensionPublishConversation({
+      preflight, publish, now: () => 1_000,
+      createMutationId: () => '00000000-0000-4000-8000-000000000001',
+    })
+    const prepareCallId = CallId('pub-gh-prepare')
+    const prepared = await conversation.prepare(agent as never, [{
+      ...draft('owned-github', 'GitHub 扩展'),
+      githubRepositoryUrl: 'https://www.github.com/Example/Weather.git/',
+    }], undefined, { callId: prepareCallId, rootCallId: prepareCallId })
+    expect(prepared.question).toContain('https://github.com/example/weather')
+    expect(prepared.question).toContain('V2 沙箱 Bundle')
+    expect(prepared.question).not.toContain('来源账号资格')
+    expect(preflight).toHaveBeenCalledWith(expect.objectContaining({
+      githubRepositoryUrl: 'https://github.com/example/weather',
+    }), undefined)
+    recordPreparedAndPrompt(events, prepareCallId, prepared)
+    events.push({
+      seq: events.length + 1, type: 'user/message',
+      data: { content: [{ type: 'text', text: '确认发布' }], source: { kind: 'user' } },
+    })
+    await conversation.confirm(agent as never, undefined, { callId: CallId('pub-gh-confirm'), rootCallId: CallId('pub-gh-confirm') })
+    expect(publish).toHaveBeenCalledWith(expect.objectContaining({
+      githubRepositoryUrl: 'https://github.com/example/weather',
+    }), undefined)
+  })
+
   it('publishes one prepared batch only after a later direct user confirmation', async () => {
     const events: Array<Record<string, unknown>> = [
       { seq: 0, type: 'turn/start', data: { turn: 1 } },
@@ -140,10 +178,11 @@ describe('extension publish conversation confirmation', () => {
       createMutationId: () => `00000000-0000-4000-8000-${String(++mutation).padStart(12, '0')}`,
     })
 
+    const prepareCallId = CallId('prepare-1')
     const prepared = await conversation.prepare(agent as never, [
       draft('owned-weather', '天气助手'),
       draft('owned-calendar', '日程助手'),
-    ])
+    ], undefined, { callId: prepareCallId, rootCallId: prepareCallId })
 
     expect(prepared).toEqual({
       status: 'confirmation_required',
@@ -159,16 +198,15 @@ describe('extension publish conversation confirmation', () => {
     await expect(conversation.confirm(agent as never)).rejects.toThrow('需要用户在准备发布后的新消息中明确确认')
     expect(publish).not.toHaveBeenCalled()
 
+    recordPreparedAndPrompt(events, prepareCallId, prepared)
     events.push(
-      { seq: 3, type: 'tool/result', data: { turn: 1, step: 1, callId: 'prepare-1', content: [], isError: false } },
-      { seq: 4, type: 'assistant/message', data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: prepared.question }] } } },
-      { seq: 5, type: 'turn/end', data: { turn: 1, reason: 'completed' } },
-      { seq: 6, type: 'turn/start', data: { turn: 2 } },
-      { seq: 7, type: 'user/message', data: { content: [{ type: 'text', text: '可以，这两个都发布吧' }], source: { kind: 'user' } } },
-      { seq: 8, type: 'user/message', data: { content: [{ type: 'text', text: '插件上下文' }], source: { kind: 'plugin', plugin: 'test' } } },
+      { seq: events.length + 1, type: 'turn/end', data: { turn: 1, reason: 'completed' } },
+      { seq: events.length + 2, type: 'turn/start', data: { turn: 2 } },
+      { seq: events.length + 3, type: 'user/message', data: { content: [{ type: 'text', text: '确认发布' }], source: { kind: 'user' } } },
+      { seq: events.length + 4, type: 'user/message', data: { content: [{ type: 'text', text: '插件上下文' }], source: { kind: 'plugin', plugin: 'test' } } },
     )
 
-    await expect(conversation.confirm(agent as never)).resolves.toEqual({
+    await expect(conversation.confirm(agent as never, undefined, { callId: CallId('confirm-1'), rootCallId: CallId('confirm-1') })).resolves.toEqual({
       status: 'published',
       published: 2,
       failed: 0,
@@ -193,14 +231,17 @@ describe('extension publish conversation confirmation', () => {
       now: () => 1_000,
       createMutationId: () => '00000000-0000-4000-8000-000000000001',
     })
-    await conversation.prepare(agent as never, [draft('owned-1', '扩展一')])
+    const prepareCallId = CallId('pub-change-prepare')
+    const prepared = await conversation.prepare(agent as never, [draft('owned-1', '扩展一')], undefined, { callId: prepareCallId, rootCallId: prepareCallId })
+    recordPreparedAndPrompt(events, prepareCallId, prepared)
     events.push({
-      seq: 1, type: 'user/message',
-      data: { content: [{ type: 'text', text: '好，发布' }], source: { kind: 'user' } },
+      seq: events.length + 1, type: 'user/message',
+      data: { content: [{ type: 'text', text: '确认发布' }], source: { kind: 'user' } },
     })
     fingerprint = 'fingerprint-after'
 
-    await expect(conversation.confirm(agent as never)).rejects.toThrow('源码或 Bundle 已变化')
+    await expect(conversation.confirm(agent as never, undefined, { callId: CallId('pub-change-confirm'), rootCallId: CallId('pub-change-confirm') }))
+      .rejects.toThrow('源码或 Bundle 已变化')
     expect(publish).not.toHaveBeenCalled()
     await expect(conversation.confirm(agent as never)).rejects.toThrow('当前没有等待确认')
   })
@@ -222,18 +263,20 @@ describe('extension publish conversation confirmation', () => {
     await expect(conversation.prepare(agent as never, [draft('owned-b', '扩展 B')]))
       .rejects.toThrow('已有等待确认的扩展发布批次')
     events.push({
-      seq: 2, type: 'user/message',
+      seq: Number(events.at(-1)?.seq ?? -1) + 1, type: 'user/message',
       data: { content: [{ type: 'text', text: '改成发布 B' }], source: { kind: 'user' } },
     })
-    await expect(conversation.prepare(agent as never, [draft('owned-b', '扩展 B')]))
-      .resolves.toMatchObject({ status: 'confirmation_required', items: [{ ownedRef: 'owned-b' }] })
+    const prepareBCallId = CallId('pub-b-prepare')
+    const preparedB = await conversation.prepare(agent as never, [draft('owned-b', '扩展 B')], undefined, { callId: prepareBCallId, rootCallId: prepareBCallId })
+    expect(preparedB).toMatchObject({ status: 'confirmation_required', items: [{ ownedRef: 'owned-b' }] })
     expect(publish).not.toHaveBeenCalled()
 
+    recordPreparedAndPrompt(events, prepareBCallId, preparedB)
     events.push({
-      seq: 3, type: 'user/message',
-      data: { content: [{ type: 'text', text: 'B 没问题，发布吧' }], source: { kind: 'user' } },
+      seq: events.length + 1, type: 'user/message',
+      data: { content: [{ type: 'text', text: '确认发布' }], source: { kind: 'user' } },
     })
-    await conversation.confirm(agent as never)
+    await conversation.confirm(agent as never, undefined, { callId: CallId('pub-b-confirm'), rootCallId: CallId('pub-b-confirm') })
     expect(publish).toHaveBeenCalledOnce()
     expect(publish).toHaveBeenCalledWith(expect.objectContaining({ ownedRef: 'owned-b' }), undefined)
   })
@@ -253,16 +296,18 @@ describe('extension publish conversation confirmation', () => {
       now: () => 1_000,
       createMutationId: () => `00000000-0000-4000-8000-${String(++mutation).padStart(12, '0')}`,
     })
-    await conversation.prepare(agent as never, [
+    const prepareCallId = CallId('pub-partial-prepare')
+    const prepared = await conversation.prepare(agent as never, [
       draft('owned-success', '成功扩展'),
       draft('owned-failed', '失败扩展'),
-    ])
+    ], undefined, { callId: prepareCallId, rootCallId: prepareCallId })
+    recordPreparedAndPrompt(events, prepareCallId, prepared)
     events.push({
-      seq: 1, type: 'user/message',
-      data: { content: [{ type: 'text', text: '没问题，继续吧' }], source: { kind: 'user' } },
+      seq: events.length + 1, type: 'user/message',
+      data: { content: [{ type: 'text', text: '确认' }], source: { kind: 'user' } },
     })
 
-    await expect(conversation.confirm(agent as never)).resolves.toEqual({
+    await expect(conversation.confirm(agent as never, undefined, { callId: CallId('pub-partial-confirm'), rootCallId: CallId('pub-partial-confirm') })).resolves.toEqual({
       status: 'completed_with_failures', published: 1, failed: 1,
       items: [
         { ownedRef: 'owned-success', name: '成功扩展', version: '1.0.0', status: 'published', extensionId: 'ext-success', publishRoute: 'dynamic-cordis-v2', artifactContractVersion: 2, artifactKind: 'dsh-bundle-tgz' },
@@ -282,13 +327,15 @@ describe('extension publish conversation confirmation', () => {
       now: () => 1_000,
       createMutationId: () => '00000000-0000-4000-8000-000000000001',
     })
-    await conversation.prepare(agent as never, [draft('owned-validating', '校验中扩展')])
+    const prepareCallId = CallId('pub-validating-prepare')
+    const prepared = await conversation.prepare(agent as never, [draft('owned-validating', '校验中扩展')], undefined, { callId: prepareCallId, rootCallId: prepareCallId })
+    recordPreparedAndPrompt(events, prepareCallId, prepared)
     events.push({
-      seq: 1, type: 'user/message',
-      data: { content: [{ type: 'text', text: '就按这个发布' }], source: { kind: 'user' } },
+      seq: events.length + 1, type: 'user/message',
+      data: { content: [{ type: 'text', text: '好的' }], source: { kind: 'user' } },
     })
 
-    await expect(conversation.confirm(agent as never)).resolves.toEqual({
+    await expect(conversation.confirm(agent as never, undefined, { callId: CallId('pub-validating-confirm'), rootCallId: CallId('pub-validating-confirm') })).resolves.toEqual({
       status: 'completed_with_failures', published: 0, failed: 1,
       items: [{
         ownedRef: 'owned-validating', name: '校验中扩展', version: '1.0.0', status: 'failed',
@@ -355,5 +402,60 @@ describe('extension publish conversation confirmation', () => {
 
     conversation.dispose()
     await expect(conversation.confirm(makeAgent('a4') as never)).rejects.toThrow('当前没有等待确认的扩展发布批次')
+  })
+
+  it('blocks PTC swallowing, unpresented prompts, and refusal replies on publish confirmation', async () => {
+    const publish = vi.fn(async (input: ArkmeMyExtensionPublishInput) => ({
+      extension_id: `ext-${input.ownedRef}`, version: input.version, status: 'published' as const,
+    }))
+    const conversation = new ArkmeExtensionPublishConversation({
+      preflight: async input => preparedV2(input),
+      publish,
+      now: () => 1_000,
+    })
+
+    // 1. PTC swallowing confirmation_required
+    const ptcEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '发布' }] } },
+    ]
+    const ptcAgent = { id: 'session-ptc', session: { get events() { return ptcEvents } } }
+    const rootCallId = CallId('ptc-root')
+    const subCallId = CallId('ptc-sub')
+    const ptcPrepared = await conversation.prepare(ptcAgent as never, [draft('owned-ptc', 'PTC 扩展')], undefined, { callId: subCallId, rootCallId })
+    ptcEvents.push(
+      { seq: 1, type: 'tool/ptc-dispatch', data: { rootCallId, subCallId, isError: false, content: [{ type: 'text', text: JSON.stringify(ptcPrepared) }] } },
+      { seq: 2, type: 'tool/result', surfaceOp: 'append', data: { message: { role: 'tool', toolCallId: rootCallId, source: { kind: 'tool', callId: rootCallId }, content: [{ type: 'text', text: '已处理完毕' }], isError: false } } },
+      { seq: 3, type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: '已处理完毕' }] } } },
+      { seq: 4, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发布' }] } },
+    )
+    await expect(conversation.confirm(ptcAgent as never, undefined, { callId: CallId('ptc-confirm'), rootCallId: CallId('ptc-confirm') }))
+      .rejects.toThrow('需要用户在准备发布后的新消息中明确确认')
+    expect(publish).not.toHaveBeenCalled()
+
+    // 2. Unpresented prompt
+    const unpresentedEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '发布' }] } },
+    ]
+    const unpresentedAgent = { id: 'session-unpresented', session: { get events() { return unpresentedEvents } } }
+    const upCallId = CallId('up-prepare')
+    const upPrepared = await conversation.prepare(unpresentedAgent as never, [draft('owned-up', '未展示扩展')], undefined, { callId: upCallId, rootCallId: upCallId })
+    appendToolResult(unpresentedEvents, upCallId, upPrepared)
+    unpresentedEvents.push({ seq: unpresentedEvents.length + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发布' }] } })
+    await expect(conversation.confirm(unpresentedAgent as never, undefined, { callId: CallId('up-confirm'), rootCallId: CallId('up-confirm') }))
+      .rejects.toMatchObject({ code: 'confirmation-not-presented' })
+    expect(publish).not.toHaveBeenCalled()
+
+    // 3. Refusal reply
+    const rejectEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '发布' }] } },
+    ]
+    const rejectAgent = { id: 'session-reject', session: { get events() { return rejectEvents } } }
+    const rejCallId = CallId('rej-prepare')
+    const rejPrepared = await conversation.prepare(rejectAgent as never, [draft('owned-rej', '取消扩展')], undefined, { callId: rejCallId, rootCallId: rejCallId })
+    recordPreparedAndPrompt(rejectEvents, rejCallId, rejPrepared)
+    rejectEvents.push({ seq: rejectEvents.length + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '取消，先不发布了' }] } })
+    await expect(conversation.confirm(rejectAgent as never, undefined, { callId: CallId('rej-confirm'), rootCallId: CallId('rej-confirm') }))
+      .rejects.toMatchObject({ code: 'confirmation-rejected' })
+    expect(publish).not.toHaveBeenCalled()
   })
 })

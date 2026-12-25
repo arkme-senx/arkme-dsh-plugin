@@ -1,19 +1,34 @@
 import { randomUUID } from 'node:crypto'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { ToolCallId as CallId } from '@deepseek-ai/dsh-llm'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { ArkmePluginError } from '../../services/service.js'
 import { publishFailure } from '../../extensions/publish-failure.js'
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ArkmeExtensionPublishResult, ArkmeExtensionVisibility } from '../../extensions/types.js'
-import type { ArkmeExtensionPublishArtifactKind, ArkmeExtensionPublishRoute,
-  ArkmeMyExtensionPublishInput, ArkmePreparedExtensionPublish,
+import type {
+  ArkmeExtensionPublishArtifactKind,
+  ArkmeExtensionPublishRoute,
+  ArkmeMyExtensionPublishInput,
+  ArkmePreparedExtensionPublish,
 } from '../../extensions/owned-types.js'
-import { hasLaterDirectUserMessage, lastSessionSeq } from '../shared/conversational-confirmation.js'
+import {
+  ArkmeConversationalConfirmation,
+  type ConversationalConfirmationLifecycleTarget,
+} from '../shared/conversational-confirmation.js'
 import { normalizeGitHubRepositoryURL } from '../../extensions/source.js'
 
 const DEFAULT_CONFIRMATION_TTL_MILLIS = 10 * 60_000
 const MAX_PUBLISH_BATCH_SIZE = 10
 const MAX_PENDING_CONVERSATIONS = 256
+const PUBLISH_OPERATION_KEY = 'arkme_extension_publish'
+const PUBLISH_ALLOWED_ACTIONS = ['发布', '上架', '更新'] as const
 
 export type ArkmeExtensionPublishDraft = Omit<ArkmeMyExtensionPublishInput, 'clientMutationId'>
+
+export interface ExtensionConfirmationCallContext {
+  callId?: CallId
+  rootCallId?: CallId
+}
 
 export interface ArkmeExtensionPublishBatchPreview {
   status: 'confirmation_required'
@@ -52,12 +67,6 @@ export interface ArkmeExtensionPublishBatchResult {
   }>
 }
 
-interface PendingPublishBatch {
-  preparedAfterSeq: number
-  expiresAtMillis: number
-  items: ArkmePreparedExtensionPublish[]
-}
-
 export interface ArkmeExtensionPublishConversationOptions {
   preflight(input: ArkmeMyExtensionPublishInput, signal?: AbortSignal): Promise<ArkmePreparedExtensionPublish>
   publish(input: ArkmeMyExtensionPublishInput, signal?: AbortSignal): Promise<ArkmeExtensionPublishResult>
@@ -67,38 +76,54 @@ export interface ArkmeExtensionPublishConversationOptions {
   maxPendingConversations?: number
 }
 
-export class ArkmeExtensionPublishConversation {
-  private readonly pending = new Map<string, PendingPublishBatch>()
-  private readonly now: () => number
+/**
+ * Thin adapter over `ArkmeConversationalConfirmation` so extension publication shares the single
+ * Host confirmation pipeline (PTC anti-swallow, prompt-presentation check, reply semantics,
+ * rejection/supersede tracking, TTL, capacity cap, and lifecycle disposal).
+ */
+export class ArkmeExtensionPublishConversation implements ConversationalConfirmationLifecycleTarget {
+  private readonly confirmation: ArkmeConversationalConfirmation
   private readonly createMutationId: () => string
   private readonly confirmationTtlMillis: number
-  private readonly maxPendingConversations: number
 
   constructor(private readonly options: ArkmeExtensionPublishConversationOptions) {
-    this.now = options.now ?? Date.now
     this.createMutationId = options.createMutationId ?? randomUUID
     this.confirmationTtlMillis = options.confirmationTtlMillis ?? DEFAULT_CONFIRMATION_TTL_MILLIS
-    this.maxPendingConversations = Math.max(1, Math.trunc(options.maxPendingConversations ?? MAX_PENDING_CONVERSATIONS))
+    const maxPending = Math.max(1, Math.trunc(options.maxPendingConversations ?? MAX_PENDING_CONVERSATIONS))
+    this.confirmation = new ArkmeConversationalConfirmation({
+      ...(options.now === undefined ? {} : { now: options.now }),
+      confirmationTtlMillis: this.confirmationTtlMillis,
+      maxPending,
+      overflowPolicy: 'evict-oldest',
+    })
+  }
+
+  observeSessionEvent(
+    session: { id?: unknown; snapshotEvents?: () => readonly SessionEvent[]; events?: readonly SessionEvent[] },
+    event: SessionEvent,
+  ): void {
+    this.confirmation.observeSessionEvent(session, event)
+  }
+
+  discardAgent(agentId: string): void {
+    this.confirmation.discardAgent(agentId)
   }
 
   dispose(): void {
-    this.pending.clear()
+    this.confirmation.dispose()
   }
 
-  private pruneExpired(now = this.now()): void {
-    for (const [key, entry] of this.pending) {
-      if (now > entry.expiresAtMillis) this.pending.delete(key)
+  async prepare(
+    agent: Agent,
+    drafts: ArkmeExtensionPublishDraft[],
+    signal?: AbortSignal,
+    callContext?: ExtensionConfirmationCallContext,
+  ): Promise<ArkmeExtensionPublishBatchPreview> {
+    if (this.confirmation.isRunning(agent, PUBLISH_OPERATION_KEY)) {
+      throw new Error('扩展发布操作正在处理，请勿重复提交')
     }
-  }
-
-  async prepare(agent: Agent, drafts: ArkmeExtensionPublishDraft[], signal?: AbortSignal): Promise<ArkmeExtensionPublishBatchPreview> {
-    const agentId = requiredAgentId(agent)
-    this.pruneExpired()
-    const existing = this.pending.get(agentId)
-    if (existing !== undefined) {
-      if (!hasLaterDirectUserMessage(agent, existing.preparedAfterSeq)) {
-        throw new Error('当前已有等待确认的扩展发布批次，请先在对话中处理该批次')
-      }
+    if (this.confirmation.hasActivePending(agent, PUBLISH_OPERATION_KEY)) {
+      throw new Error('当前已有等待确认的扩展发布批次，请先在对话中处理该批次')
     }
     if (drafts.length <= 0 || drafts.length > MAX_PUBLISH_BATCH_SIZE) {
       throw new Error(`一次只能准备发布 1-${String(MAX_PUBLISH_BATCH_SIZE)} 个扩展`)
@@ -111,30 +136,47 @@ export class ArkmeExtensionPublishConversation {
     if (new Set(extensionIds).size !== extensionIds.length) {
       throw new Error('同一批次不能重复更新同一个已有扩展')
     }
-    const items: ArkmePreparedExtensionPublish[] = []
-    for (const input of inputs) items.push(await this.options.preflight(input, signal))
-    const preparedInputs = items.map(item => item.input)
-    const preparedExtensionIds = preparedInputs.flatMap(item => item.extensionId === undefined ? [] : [item.extensionId])
-    if (new Set(preparedExtensionIds).size !== preparedExtensionIds.length) {
-      throw new Error('同一批次不能重复更新同一个已有扩展')
-    }
-    const expiresAtMillis = this.now() + this.confirmationTtlMillis
-    this.pending.delete(agentId)
-    while (this.pending.size >= this.maxPendingConversations) {
-      const oldestKey = this.pending.keys().next().value
-      if (oldestKey === undefined) break
-      this.pending.delete(oldestKey)
-    }
-    this.pending.set(agentId, {
-      preparedAfterSeq: lastSessionSeq(agent),
-      expiresAtMillis,
-      items,
+    const callId = callContext?.callId ?? CallId(`ext-publish-prepare-${randomUUID()}`)
+    const rootCallId = callContext?.rootCallId ?? callId
+    let capturedItems: ArkmePreparedExtensionPublish[] = []
+    const required = await this.confirmation.prepareOrExecute<ArkmeExtensionPublishBatchPreview, ArkmePreparedExtensionPublish[]>({
+      agent,
+      callId,
+      rootCallId,
+      operationKey: PUBLISH_OPERATION_KEY,
+      arguments: inputs.map(item => ({
+        ownedRef: item.ownedRef,
+        ...(item.extensionId === undefined ? {} : { extensionId: item.extensionId }),
+        name: item.name,
+        description: item.description,
+        version: item.version,
+        visibility: item.visibility,
+        ...(item.changelog === undefined ? {} : { changelog: item.changelog }),
+        ...(item.githubRepositoryUrl === undefined ? {} : { githubRepositoryUrl: item.githubRepositoryUrl }),
+      })),
+      forcePrepare: true,
+      allowedActions: PUBLISH_ALLOWED_ACTIONS,
+      prepare: async () => {
+        const items: ArkmePreparedExtensionPublish[] = []
+        for (const input of inputs) items.push(await this.options.preflight(input, signal))
+        const preparedExtensionIds = items.flatMap(item => item.input.extensionId === undefined ? [] : [item.input.extensionId])
+        if (new Set(preparedExtensionIds).size !== preparedExtensionIds.length) {
+          throw new Error('同一批次不能重复更新同一个已有扩展')
+        }
+        capturedItems = items
+        return items
+      },
+      question: items => `${publishQuestion(items ?? [])}（请在 ${String(Math.ceil(this.confirmationTtlMillis / 60_000))} 分钟内确认；过期后可重新准备。）`,
+      execute: async () => {
+        throw new Error('准备发布阶段不应直接执行云端发布')
+      },
     })
+    if ('items' in required) return required
     return {
       status: 'confirmation_required',
-      count: items.length,
-      question: `${publishQuestion(items)}（请在 ${String(Math.ceil(this.confirmationTtlMillis / 60_000))} 分钟内确认；过期后可重新准备。）`,
-      items: items.map(prepared => {
+      count: capturedItems.length,
+      question: required.question,
+      items: capturedItems.map(prepared => {
         const item = prepared.input
         return {
           ownedRef: item.ownedRef,
@@ -148,73 +190,83 @@ export class ArkmeExtensionPublishConversation {
           ...(prepared.nativeCapabilities === undefined ? {} : { nativeCapabilities: [...prepared.nativeCapabilities] }),
         }
       }),
-      expiresAtMillis,
+      expiresAtMillis: required.expiresAtMillis,
     }
   }
 
-  async confirm(agent: Agent, signal?: AbortSignal): Promise<ArkmeExtensionPublishBatchResult> {
-    const agentId = requiredAgentId(agent)
-    const pending = this.pending.get(agentId)
-    if (pending === undefined) throw new Error('当前没有等待确认的扩展发布批次')
-    if (this.now() > pending.expiresAtMillis) {
-      this.pending.delete(agentId)
-      throw new Error('扩展发布确认已过期，请重新准备发布')
-    }
-    if (!hasLaterDirectUserMessage(agent, pending.preparedAfterSeq)) {
-      throw new Error('需要用户在准备发布后的新消息中明确确认')
-    }
-    for (const prepared of pending.items) {
-      const current = await this.options.preflight(prepared.input, signal)
-      if (current.sourceFingerprint !== prepared.sourceFingerprint
-        || current.input.extensionId !== prepared.input.extensionId) {
-        this.pending.delete(agentId)
-        throw new Error(`扩展“${prepared.input.name}”的源码或 Bundle 已变化，或发布目标已变化，请重新准备并确认发布`)
-      }
-    }
-    this.pending.delete(agentId)
-    const items: ArkmeExtensionPublishBatchResult['items'] = []
-    for (const prepared of pending.items) {
-      const input = prepared.input
-      try {
-        const result = await this.options.publish(input, signal)
-        if (result.status !== 'published') {
-          throw publishFailure(new Error(`扩展发布尚未完成，当前状态：${result.execution_state ?? result.status}`), result)
+  async confirm(
+    agent: Agent,
+    signal?: AbortSignal,
+    callContext?: ExtensionConfirmationCallContext,
+  ): Promise<ArkmeExtensionPublishBatchResult> {
+    const callId = callContext?.callId ?? CallId(`ext-publish-confirm-${randomUUID()}`)
+    const rootCallId = callContext?.rootCallId ?? callId
+    return await this.confirmation.confirmPending<ArkmeExtensionPublishBatchResult, ArkmePreparedExtensionPublish[]>({
+      agent,
+      callId,
+      rootCallId,
+      operationKey: PUBLISH_OPERATION_KEY,
+      missingMessage: '当前没有等待确认的扩展发布批次',
+      expiredMessage: '扩展发布确认已过期，请重新准备发布',
+      notConfirmedMessage: '需要用户在准备发布后的新消息中明确确认',
+      busyMessage: '扩展发布操作正在处理，请勿重复提交',
+      execute: async preparedItems => {
+        const batch = preparedItems ?? []
+        for (const prepared of batch) {
+          const current = await this.options.preflight(prepared.input, signal)
+          if (current.sourceFingerprint !== prepared.sourceFingerprint
+            || current.input.extensionId !== prepared.input.extensionId) {
+            throw new Error(`扩展“${prepared.input.name}”的源码或 Bundle 已变化，或发布目标已变化，请重新准备并确认发布`)
+          }
         }
-        items.push({
-          ownedRef: input.ownedRef,
-          name: input.name,
-          version: input.version,
-          status: 'published',
-          extensionId: result.extension_id,
-          ...(result.publish_session_id === undefined ? {} : { publishSessionId: result.publish_session_id }),
-          publishRoute: prepared.publishRoute,
-          artifactContractVersion: prepared.artifactContractVersion,
-          artifactKind: prepared.artifactKind,
-        })
-      } catch (error) {
-        const receipt = error instanceof ArkmePluginError ? error.publishReceipt : undefined
-        items.push({
-          ownedRef: input.ownedRef,
-          name: input.name,
-          version: input.version,
-          status: 'failed',
-          message: error instanceof Error ? error.message : String(error),
-          ...(receipt === undefined ? {} : { receipt, extensionId: receipt.extension_id, ...(receipt.publish_session_id === undefined ? {} : { publishSessionId: receipt.publish_session_id }) }),
-          publishRoute: prepared.publishRoute,
-          artifactContractVersion: prepared.artifactContractVersion,
-          artifactKind: prepared.artifactKind,
-        })
-      }
-    }
-    const published = items.filter(item => item.status === 'published').length
-    return {
-      status: published === items.length ? 'published' : 'completed_with_failures',
-      published,
-      failed: items.length - published,
-      items,
-    }
+        const items: ArkmeExtensionPublishBatchResult['items'] = []
+        for (const prepared of batch) {
+          const input = prepared.input
+          try {
+            const result = await this.options.publish(input, signal)
+            if (result.status !== 'published') {
+              throw publishFailure(new Error(`扩展发布尚未完成，当前状态：${result.execution_state ?? result.status}`), result)
+            }
+            items.push({
+              ownedRef: input.ownedRef,
+              name: input.name,
+              version: input.version,
+              status: 'published',
+              extensionId: result.extension_id,
+              ...(result.publish_session_id === undefined ? {} : { publishSessionId: result.publish_session_id }),
+              publishRoute: prepared.publishRoute,
+              artifactContractVersion: prepared.artifactContractVersion,
+              artifactKind: prepared.artifactKind,
+            })
+          } catch (error) {
+            const receipt = error instanceof ArkmePluginError ? error.publishReceipt : undefined
+            items.push({
+              ownedRef: input.ownedRef,
+              name: input.name,
+              version: input.version,
+              status: 'failed',
+              message: error instanceof Error ? error.message : String(error),
+              ...(receipt === undefined ? {} : {
+                receipt,
+                extensionId: receipt.extension_id,
+                ...(receipt.publish_session_id === undefined ? {} : { publishSessionId: receipt.publish_session_id }),
+              }),
+              publishRoute: prepared.publishRoute,
+              artifactContractVersion: prepared.artifactContractVersion,
+              artifactKind: prepared.artifactKind,
+            })
+          }
+        }
+        const published = items.filter(item => item.status === 'published').length
+        return {
+          status: published === items.length ? 'published' : 'completed_with_failures',
+          published,
+          failed: items.length - published,
+          items,
+        }
+      },
+    })
   }
-
 }
 
 function normalizeDraft(draft: ArkmeExtensionPublishDraft, clientMutationId: string): ArkmeMyExtensionPublishInput {
@@ -229,7 +281,7 @@ function normalizeDraft(draft: ArkmeExtensionPublishDraft, clientMutationId: str
   }
   if (!['private', 'unlisted', 'public'].includes(draft.visibility)) throw new Error('扩展可见范围无效')
   const changelog = draft.changelog?.trim() ?? ''
-	const githubRepositoryUrl = normalizeGitHubRepositoryURL(draft.githubRepositoryUrl)
+  const githubRepositoryUrl = normalizeGitHubRepositoryURL(draft.githubRepositoryUrl)
   return {
     ownedRef,
     ...(extensionId === '' ? {} : { extensionId }),
@@ -238,7 +290,7 @@ function normalizeDraft(draft: ArkmeExtensionPublishDraft, clientMutationId: str
     version,
     visibility: draft.visibility,
     ...(changelog === '' ? {} : { changelog }),
-		...(githubRepositoryUrl === undefined ? {} : { githubRepositoryUrl }),
+    ...(githubRepositoryUrl === undefined ? {} : { githubRepositoryUrl }),
     clientMutationId,
   }
 }
@@ -246,22 +298,22 @@ function normalizeDraft(draft: ArkmeExtensionPublishDraft, clientMutationId: str
 function publishQuestion(items: ArkmePreparedExtensionPublish[]): string {
   if (items.length === 1) {
     const item = items[0]!
-			return `是否确认发布“${item.input.name}” ${item.input.version}，可见范围为${visibilityLabel(item.input.visibility)}${sourceConfirmation(item)}？`
+    return `是否确认发布“${item.input.name}” ${item.input.version}，可见范围为${visibilityLabel(item.input.visibility)}${sourceConfirmation(item)}？`
   }
   return `是否确认一次发布以下 ${String(items.length)} 个扩展？\n${items
-			.map(item => `- ${item.input.name} ${item.input.version}，${visibilityLabel(item.input.visibility)}${sourceConfirmation(item)}`)
+    .map(item => `- ${item.input.name} ${item.input.version}，${visibilityLabel(item.input.visibility)}${sourceConfirmation(item)}`)
     .join('\n')}`
 }
 
 function sourceConfirmation(prepared: ArkmePreparedExtensionPublish): string {
   const input = prepared.input
-	const contract = prepared.publishRoute === 'profile-native-v3'
-		? `，发布方式：V3 原生 DSH Package${(prepared.nativeCapabilities?.length ?? 0) === 0 ? '（未检测到额外原生能力）' : `（原生能力：${prepared.nativeCapabilities!.join('、')}）`}`
-		: '，发布方式：V2 沙箱 Bundle（当前会话 Dynamic Cordis Package）'
-	const github = input.githubRepositoryUrl === undefined
-		? ''
-		: `，GitHub 来源：${input.githubRepositoryUrl}`
-		return `${input.extensionId === undefined ? '' : `，更新已有扩展 ${input.extensionId}`}${contract}${github}`
+  const contract = prepared.publishRoute === 'profile-native-v3'
+    ? `，发布方式：V3 原生 DSH Package${(prepared.nativeCapabilities?.length ?? 0) === 0 ? '（未检测到额外原生能力）' : `（原生能力：${prepared.nativeCapabilities!.join('、')}）`}`
+    : '，发布方式：V2 沙箱 Bundle（当前会话 Dynamic Cordis Package）'
+  const github = input.githubRepositoryUrl === undefined
+    ? ''
+    : `，GitHub 来源：${input.githubRepositoryUrl}`
+  return `${input.extensionId === undefined ? '' : `，更新已有扩展 ${input.extensionId}`}${contract}${github}`
 }
 
 function visibilityLabel(visibility: ArkmeExtensionVisibility): string {
@@ -270,10 +322,4 @@ function visibilityLabel(visibility: ArkmeExtensionVisibility): string {
     case 'unlisted': return '通过链接访问'
     case 'public': return '公开'
   }
-}
-
-function requiredAgentId(agent: Agent): string {
-  const id = String(agent.id).trim()
-  if (id === '') throw new Error('当前 DSH Agent 会话身份无效')
-  return id
 }

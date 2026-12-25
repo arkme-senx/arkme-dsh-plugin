@@ -363,7 +363,9 @@ describe('Arkme extension tools', () => {
       agent: applyAgent, extensionId: 'ext-native', version: '1.0.0',
     }))
     expect(previewInstall).toHaveBeenCalledWith('ext-native', '1.0.0')
-    expect(context.on).not.toHaveBeenCalled()
+    expect(context.on).toHaveBeenCalledWith('session/event', expect.any(Function), { global: true })
+    expect(context.on).toHaveBeenCalledWith('agent/disposed', expect.any(Function), { global: true })
+    expect(context.on).toHaveBeenCalledWith('session/disposed', expect.any(Function), { global: true })
   })
 
   it('does not expose extension writes in atomic or disabled profiles', () => {
@@ -424,7 +426,7 @@ describe('Arkme extension tools', () => {
     const previewAgent = {
       id: 'session-1',
       session: {
-        events: [
+        events: sessionEvents([
           { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'image', attachment: first }] } },
           { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'image', attachment: second }] } } },
           { seq: 3, type: 'user/message', data: { source: { kind: 'user' }, content: [
@@ -432,7 +434,7 @@ describe('Arkme extension tools', () => {
             { type: 'image', attachment: first },
             { type: 'image', attachment: second },
           ] } },
-        ],
+        ]),
       },
     }
     const attachmentPrepare = await tool?.execute?.({ action: 'prepare', extension_id: 'ext-1' }, {
@@ -510,7 +512,7 @@ describe('Arkme extension tools', () => {
       const tool = definitions.find(item => item.name === 'arkme_extension_preview_add')
       const previewAgent = { id: 'session-1', session: {
         header: { cwd: workspace },
-        events: [{ seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '添加生成的预览图' }] } }],
+        events: sessionEvents([{ seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '添加生成的预览图' }] } }]),
       } }
       const workspacePrepare = await tool?.execute?.({
         action: 'prepare',
@@ -607,7 +609,7 @@ describe('Arkme extension tools', () => {
       const iconTool = definitions.find(item => item.name === 'arkme_extension_icon_set')
       const iconAgent = { id: 'session-1', session: {
         header: { cwd: workspace },
-        events: [{ seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '替换头像' }] } }],
+        events: sessionEvents([{ seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '替换头像' }] } }]),
       } }
       const workspaceIconPrepare = await iconTool?.execute?.(
         { action: 'prepare', extension_id: 'ext-1', workspace_path: 'assets/icon.svg' },
