@@ -57,6 +57,15 @@ export interface UseMiniAppBridgeAndInputOptions {
   setSelectedGrants: Dispatch<SetStateAction<Record<string, SelectedGrantEntry>>>
   setTitle: Dispatch<SetStateAction<string>>
   setCompanionStateSnapshot: Dispatch<SetStateAction<Record<string, string>>>
+  clearCompanionSessionState?: () => void
+  applyCompanionDeclarativeState?: (params: unknown) => void
+  clearCompanionDeclarativeState?: () => void
+  recordCompanionActivitySignal?: (input: {
+    method: 'mp.activity.begin' | 'mp.activity.emit' | 'mp.activity.end'
+    params: Record<string, unknown>
+    responseData?: Record<string, unknown>
+  }) => void
+  handleCompanionProbeResult?: (data: Record<string, unknown>) => void
   setRuntimeOrientation: Dispatch<SetStateAction<'portrait' | 'landscape' | 'auto' | undefined>>
   setPullRefreshing: Dispatch<SetStateAction<boolean>>
   backVisibleRef: MutableRefObject<boolean>
@@ -165,6 +174,11 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
     setSelectedGrants,
     setTitle,
     setCompanionStateSnapshot,
+    clearCompanionSessionState,
+    applyCompanionDeclarativeState,
+    clearCompanionDeclarativeState,
+    recordCompanionActivitySignal,
+    handleCompanionProbeResult,
     setRuntimeOrientation,
     setPullRefreshing,
     backVisibleRef,
@@ -452,6 +466,19 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
           }
         }
         postReplyToIframe(outboundReply, callSessionId)
+        if (activeSessionRef.current.privacyTier === 'strict_isolated') {
+          clearCompanionSessionState?.()
+        } else if (ok && (method === 'mp.activity.begin' || method === 'mp.activity.emit' || method === 'mp.activity.end')) {
+          const dataObj = result?.data && typeof result.data === 'object' && !Array.isArray(result.data)
+            ? result.data as Record<string, unknown>
+            : undefined
+          const reqParams = envelope.params && typeof envelope.params === 'object' && !Array.isArray(envelope.params)
+            ? envelope.params as Record<string, unknown>
+            : {}
+          if (dataObj?.ok === true && dataObj?.queued === true && dataObj?.granted === true) {
+            recordCompanionActivitySignal?.({ method, params: reqParams, responseData: dataObj })
+          }
+        }
         if (ok && res.refreshSurfaces === true) {
           const auth = arkmeAuthStore.getSnapshot().auth
           const scope = accountKey?.trim() || (auth?.status === 'authenticated' && auth.userId !== undefined ? `${auth.environment}:${auth.userId}` : '')
@@ -799,19 +826,33 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
         setPullRefreshing(false)
       } else if (method === 'mp.ui.setTitle' && typeof params.title === 'string' && params.title.trim() !== '') {
         setTitle(params.title.trim())
-      } else if (method === 'mp.companion.setState' && params.state && typeof params.state === 'object' && !Array.isArray(params.state)) {
-        const nextState: Record<string, string> = {}
-        let count = 0
-        for (const [k, v] of Object.entries(params.state as Record<string, unknown>)) {
-          if (count >= 24) break
-          const cleanKey = k.trim().slice(0, 64)
-          if (!cleanKey || /(password|passwd|token|secret|cookie|authorization|otp|credential)/i.test(cleanKey.toLowerCase())) continue
-          if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
-            const cleanVal = String(v).trim().slice(0, 120)
-            if (cleanVal) { nextState[cleanKey] = cleanVal; count += 1 }
-          }
+      } else if (method === 'mp.companion.setState') {
+        if (activeSessionRef.current.privacyTier === 'strict_isolated') {
+          clearCompanionSessionState?.()
+          return
         }
-        setCompanionStateSnapshot(nextState)
+        if (applyCompanionDeclarativeState) {
+          applyCompanionDeclarativeState(params)
+        } else if (params.state && typeof params.state === 'object' && !Array.isArray(params.state)) {
+          const nextState: Record<string, string> = {}
+          let count = 0
+          for (const [k, v] of Object.entries(params.state as Record<string, unknown>)) {
+            if (count >= 24) break
+            const cleanKey = k.trim().slice(0, 64)
+            if (!cleanKey || /(password|passwd|token|secret|cookie|authorization|otp|credential)/i.test(cleanKey.toLowerCase())) continue
+            if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+              const cleanVal = String(v).trim().slice(0, 120)
+              if (cleanVal) { nextState[cleanKey] = cleanVal; count += 1 }
+            }
+          }
+          setCompanionStateSnapshot(nextState)
+        }
+      } else if (method === 'mp.companion.clearState') {
+        if (clearCompanionDeclarativeState) {
+          clearCompanionDeclarativeState()
+        } else {
+          setCompanionStateSnapshot({})
+        }
       } else if (method === 'mp.ui.setOrientation' && (params.orientation === 'portrait' || params.orientation === 'landscape' || params.orientation === 'auto')) {
         setRuntimeOrientation(params.orientation)
       } else if (method === 'mp.ui.toast' && typeof params.message === 'string') {
@@ -880,6 +921,25 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
           if (devPreviewOpen) { auditReqSeqRef.current += 1; scheduleLiveAudit(260) }
         }
       }
+      return
+    }
+
+    if (data.__arkme_miniapp_companion__ === true) {
+      if (activeSessionRef.current.privacyTier === 'strict_isolated') {
+        clearCompanionSessionState?.()
+        return
+      }
+      const compMethod = typeof data.method === 'string' ? data.method : ''
+      if (compMethod === 'mp.companion.clearState') {
+        clearCompanionDeclarativeState?.()
+      } else if (compMethod === 'mp.companion.setState') {
+        applyCompanionDeclarativeState?.(data.params)
+      }
+      return
+    }
+
+    if (data.__arkme_miniapp_companion_probe_result__ === true) {
+      handleCompanionProbeResult?.(data as Record<string, unknown>)
       return
     }
 

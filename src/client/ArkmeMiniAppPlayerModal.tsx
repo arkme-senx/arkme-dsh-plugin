@@ -7,7 +7,19 @@
 // PARITY_SPEC: docs/feature-parity/device-security-system-miniapp.md (跨端对齐必读：system:account.devices 官方专属权限说明、实时事件转发与表面刷新)
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
-import { ArkmeFloatingArkoCompanion, trackDesktopMiniAppOverlayMount } from './ArkmeFloatingArkoCompanion.js'
+import { ArkmeFloatingArkoCompanion, buildDesktopCompanionScreenContext, trackDesktopMiniAppOverlayMount } from './ArkmeFloatingArkoCompanion.js'
+import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
+import {
+  COMPANION_DOM_PROBE_HOST_TIMEOUT_MS,
+  COMPANION_DOM_PROBE_PROTOCOL_VERSION,
+  composeMiniAppCompanionContextParts,
+  createCompanionActivitySignalBuffer,
+  mergeCompanionRecentSignals,
+  sanitizeCompanionStatePayload,
+  sanitizeSemanticDOMProbeResult,
+  type CompanionDeclarativeState,
+  type CompanionSemanticDOMProbeSnapshot,
+} from '../miniapp-companion-perception.js'
 import { ArkmeMiniAppWindowHeader } from './ArkmeMiniAppWindowHeader.js'
 import { withArkmeReadDeadline } from './read-deadline.js'
 import { callArkme } from './api.js'
@@ -160,6 +172,92 @@ export function ArkmeMiniAppPlayerModal({
   const [activeSession, setActiveSession] = useState<DesktopMiniAppSessionSummary>(session)
   const [title, setTitle] = useState(session.name)
   const [companionStateSnapshot, setCompanionStateSnapshot] = useState<Record<string, string>>({})
+  const companionDeclarativeRef = useRef<CompanionDeclarativeState | null>(null)
+  const hasCompanionSnapshotRef = useRef(false)
+  const iframeDocGenRef = useRef(0)
+  const companionProbeSeqRef = useRef(0)
+  const resolvedAccountKeyRef = useRef(resolvedAccountKey)
+  resolvedAccountKeyRef.current = resolvedAccountKey
+  const activitySignalBufferRef = useRef(createCompanionActivitySignalBuffer())
+  const pendingCompanionProbesRef = useRef<Map<number, {
+    sessionId: string
+    docGen: number
+    resolve: (snap: CompanionSemanticDOMProbeSnapshot | null) => void
+    timer: number
+  }>>(new Map())
+  const cancelPendingCompanionProbes = useCallback(() => {
+    for (const entry of pendingCompanionProbesRef.current.values()) {
+      window.clearTimeout(entry.timer)
+      entry.resolve(null)
+    }
+    pendingCompanionProbesRef.current.clear()
+  }, [])
+  const clearCompanionSessionState = useCallback(() => {
+    const hadDecl = companionDeclarativeRef.current !== null || hasCompanionSnapshotRef.current
+    companionDeclarativeRef.current = null
+    if (hadDecl) {
+      hasCompanionSnapshotRef.current = false
+      setCompanionStateSnapshot({})
+    }
+    activitySignalBufferRef.current.clear()
+    if (pendingCompanionProbesRef.current.size > 0) {
+      cancelPendingCompanionProbes()
+    }
+  }, [cancelPendingCompanionProbes])
+  const applyCompanionDeclarativeState = useCallback((params: unknown) => {
+    if (activeSessionRef.current.privacyTier === 'strict_isolated') {
+      clearCompanionSessionState()
+      return
+    }
+    const sanitizedDecl = sanitizeCompanionStatePayload(params)
+    if (sanitizedDecl) {
+      companionDeclarativeRef.current = sanitizedDecl
+      hasCompanionSnapshotRef.current = Object.keys(sanitizedDecl.state).length > 0
+      setCompanionStateSnapshot(sanitizedDecl.state)
+    }
+  }, [clearCompanionSessionState])
+  const clearCompanionDeclarativeState = useCallback(() => {
+    companionDeclarativeRef.current = null
+    if (hasCompanionSnapshotRef.current) {
+      hasCompanionSnapshotRef.current = false
+      setCompanionStateSnapshot({})
+    }
+  }, [])
+  const recordCompanionActivitySignal = useCallback((input: {
+    method: 'mp.activity.begin' | 'mp.activity.emit' | 'mp.activity.end'
+    params: Record<string, unknown>
+    responseData?: Record<string, unknown>
+  }) => {
+    if (activeSessionRef.current.privacyTier === 'strict_isolated') return
+    activitySignalBufferRef.current.append({
+      method: input.method,
+      params: input.params,
+      ...(input.responseData ? { responseData: input.responseData } : {}),
+      ok: true,
+      queued: true,
+      granted: true,
+    })
+  }, [])
+  const handleCompanionProbeResult = useCallback((data: Record<string, unknown>) => {
+    if (data.protocolVersion !== COMPANION_DOM_PROBE_PROTOCOL_VERSION) return
+    const reqId = typeof data.requestId === 'number' && Number.isFinite(data.requestId) ? data.requestId : -1
+    const docGen = typeof data.docGen === 'number' && Number.isFinite(data.docGen) ? data.docGen : -1
+    const pending = pendingCompanionProbesRef.current.get(reqId)
+    if (!pending) return
+    pendingCompanionProbesRef.current.delete(reqId)
+    window.clearTimeout(pending.timer)
+    if (
+      activeSessionRef.current.privacyTier === 'strict_isolated' ||
+      data.blocked === true ||
+      pending.sessionId !== activeSessionIdRef.current ||
+      pending.docGen !== docGen ||
+      docGen !== iframeDocGenRef.current
+    ) {
+      pending.resolve(null)
+      return
+    }
+    pending.resolve(sanitizeSemanticDOMProbeResult(data.snapshot))
+  }, [])
   const [backVisible, setBackVisible] = useState(false)
   const backVisibleRef = useRef(false)
   const [pullRefreshing, setPullRefreshing] = useState(false)
@@ -386,7 +484,30 @@ export function ArkmeMiniAppPlayerModal({
     evidenceReqSeqRef.current += 1
     evidenceAbortRef.current?.abort()
     evidenceAbortRef.current = null
-  }, [])
+    cancelPendingCompanionProbes()
+  }, [cancelPendingCompanionProbes])
+
+  useEffect(() => {
+    if (activeSession.privacyTier === 'strict_isolated') {
+      clearCompanionSessionState()
+    }
+  }, [activeSession.privacyTier, clearCompanionSessionState])
+
+  useEffect(() => {
+    if (reloadSeq > 0) {
+      iframeDocGenRef.current += 1
+      companionDeclarativeRef.current = null
+      if (hasCompanionSnapshotRef.current) {
+        hasCompanionSnapshotRef.current = false
+        setCompanionStateSnapshot({})
+      }
+      cancelPendingCompanionProbes()
+    }
+  }, [reloadSeq, cancelPendingCompanionProbes])
+
+  useEffect(() => {
+    clearCompanionSessionState()
+  }, [resolvedAccountKey, clearCompanionSessionState])
 
   useEffect(() => {
     const switchedSession = observedCollectionSessionIdRef.current !== session.sessionId
@@ -396,7 +517,8 @@ export function ArkmeMiniAppPlayerModal({
     backVisibleRef.current = false
     setBackVisible(false)
     if (switchedSession) {
-      setCompanionStateSnapshot({})
+      iframeDocGenRef.current += 1
+      clearCompanionSessionState()
       setDiagEntries([])
       setLiveAuditSnapshot(undefined)
       resetWhiteScreenConfirmation()
@@ -714,6 +836,11 @@ export function ArkmeMiniAppPlayerModal({
     setSelectedGrants: grantsAndRules.setSelectedGrants,
     setTitle,
     setCompanionStateSnapshot,
+    clearCompanionSessionState,
+    applyCompanionDeclarativeState,
+    clearCompanionDeclarativeState,
+    recordCompanionActivitySignal,
+    handleCompanionProbeResult,
     setRuntimeOrientation,
     setPullRefreshing,
     backVisibleRef,
@@ -1074,6 +1201,8 @@ export function ArkmeMiniAppPlayerModal({
               src={iframeSrc}
               title={title}
               onLoad={() => {
+                iframeDocGenRef.current += 1
+                cancelPendingCompanionProbes()
                 layoutGenRef.current = 0
                 layoutInstanceRef.current = ''
                 const win = iframeRef.current?.contentWindow
@@ -1240,6 +1369,98 @@ export function ArkmeMiniAppPlayerModal({
               v: 1, type: 'response', id: pending.envelopeId, source: 'host', target: 'web', method: pending.method,
               result: { ok: false, data: null, error: { code: 'mount_failed', message: msg }, meta: {} },
             }, pending.callSessionId)
+          }}
+          resolveContextBeforeSend={async ({ signal }) => {
+            const frozenSession = activeSessionRef.current
+            if (isStrictIsolatedMiniAppSession(frozenSession)) {
+              clearCompanionSessionState()
+              return { suppressed: true }
+            }
+            const frozenSessionId = activeSessionIdRef.current
+            const frozenDocGen = iframeDocGenRef.current
+            const frozenAccount = resolvedAccountKeyRef.current
+            const frozenTitle = title || frozenSession.name
+
+            let probeSnapshot: CompanionSemanticDOMProbeSnapshot | null = null
+            const win = iframeRef.current?.contentWindow
+            if (win && iframeReadyRef.current && !signal.aborted) {
+              companionProbeSeqRef.current += 1
+              const reqId = companionProbeSeqRef.current
+              probeSnapshot = await new Promise<CompanionSemanticDOMProbeSnapshot | null>((resolve) => {
+                let settled = false
+                let timer = 0
+                const finish = (snap: CompanionSemanticDOMProbeSnapshot | null) => {
+                  if (settled) return
+                  settled = true
+                  window.clearTimeout(timer)
+                  signal.removeEventListener('abort', onAbort)
+                  pendingCompanionProbesRef.current.delete(reqId)
+                  resolve(snap)
+                }
+                const onAbort = () => finish(null)
+                timer = window.setTimeout(() => finish(null), COMPANION_DOM_PROBE_HOST_TIMEOUT_MS)
+                signal.addEventListener('abort', onAbort, { once: true })
+                pendingCompanionProbesRef.current.set(reqId, {
+                  sessionId: frozenSessionId,
+                  docGen: frozenDocGen,
+                  resolve: finish,
+                  timer,
+                })
+                try {
+                  win.postMessage({
+                    __arkme_miniapp_companion_probe__: true,
+                    sessionId: frozenSessionId,
+                    protocolVersion: COMPANION_DOM_PROBE_PROTOCOL_VERSION,
+                    requestId: reqId,
+                    docGen: frozenDocGen,
+                  }, '*')
+                } catch {
+                  finish(null)
+                }
+              })
+            }
+
+            if (isStrictIsolatedMiniAppSession(activeSessionRef.current)) {
+              clearCompanionSessionState()
+              return { suppressed: true }
+            }
+            if (
+              activeSessionIdRef.current !== frozenSessionId ||
+              iframeDocGenRef.current !== frozenDocGen ||
+              resolvedAccountKeyRef.current !== frozenAccount
+            ) {
+              return { dropTargetContext: true }
+            }
+
+            // Read latest declarative state and activity signals after probe await.
+            const composed = composeMiniAppCompanionContextParts({
+              declarative: companionDeclarativeRef.current,
+              probeSnapshot,
+              fallbackTitle: frozenTitle,
+              fallbackDescription: frozenSession.description,
+            })
+            const recentSignals = mergeCompanionRecentSignals(activitySignalBufferRef.current.snapshot())
+            const pageId = composed.pageViewSuffix
+              ? `desktop:miniapp:${frozenSession.extensionId}:${composed.pageViewSuffix}`
+              : `desktop:miniapp:${frozenSession.extensionId}`
+            return {
+              screenContext: buildDesktopCompanionScreenContext({
+                surface: 'miniapp',
+                webMode: isArkmeWebRuntimeMode(),
+                mode: 'miniapp',
+                targetId: frozenSession.extensionId,
+                targetName: frozenTitle,
+                pageId,
+                ...(probeSnapshot?.route ? { route: probeSnapshot.route } : {}),
+                title: composed.title,
+                renderMode: probeSnapshot?.render_mode ?? 'hybrid',
+                summary: composed.summary,
+                ...(probeSnapshot?.modal_summary ? { modalSummary: probeSnapshot.modal_summary } : {}),
+                ...(probeSnapshot?.visible_actions?.length ? { visibleActions: probeSnapshot.visible_actions } : {}),
+                ...(Object.keys(composed.stateSnapshot).length > 0 ? { stateSnapshot: composed.stateSnapshot } : {}),
+                ...(recentSignals.length > 0 ? { recentSignals } : {}),
+              }),
+            }
           }}
           contextMeta={{
             mode: 'miniapp',

@@ -784,18 +784,30 @@ export function buildDesktopCompanionScreenContext(input: {
   title?: string | undefined
   targetId?: string | undefined
   targetName?: string | undefined
+  pageId?: string | undefined
+  route?: string | undefined
+  renderMode?: 'dom' | 'hybrid' | 'canvas_game' | undefined
   summary?: string | undefined
+  modalSummary?: string | undefined
+  visibleActions?: readonly string[] | undefined
   stateSnapshot?: Record<string, string> | undefined
+  semanticCardHint?: string | undefined
+  recentSignals?: readonly string[] | undefined
+  isPuzzle?: boolean | undefined
 }): Record<string, unknown> {
   const domain = input.webMode ? 'web' : 'desktop'
-  const route = input.surface === 'miniapp'
-    ? `/miniapp/${input.targetId || 'unknown'}`
-    : input.surface === 'quick-window'
-      ? '/desktop/quick-arko'
-      : `/desktop/${input.mode || 'workspace'}`
-  const pageId = input.surface === 'miniapp'
-    ? `desktop:miniapp:${input.targetId || 'unknown'}`
-    : `${domain}:${input.surface}:${input.mode || 'workspace'}`
+  const route = (input.route || '').trim() || (
+    input.surface === 'miniapp'
+      ? `/miniapp/${input.targetId || 'unknown'}`
+      : input.surface === 'quick-window'
+        ? '/desktop/quick-arko'
+        : `/desktop/${input.mode || 'workspace'}`
+  )
+  const pageId = (input.pageId || '').trim() || (
+    input.surface === 'miniapp'
+      ? `desktop:miniapp:${input.targetId || 'unknown'}`
+      : `${domain}:${input.surface}:${input.mode || 'workspace'}`
+  )
   const summary = (input.summary || '').trim() || (
     input.surface === 'miniapp'
       ? `正在桌面端使用即我小程序「${input.targetName || input.title || '小程序'}」`
@@ -803,6 +815,10 @@ export function buildDesktopCompanionScreenContext(input: {
         ? '通过桌面端全局快捷键唤起的 Arko 随身快捷窗'
         : `正在使用即我客户端（当前模块：${input.mode || '工作区'}）`
   )
+  const visibleActions = (input.visibleActions ?? []).filter((a) => typeof a === 'string' && a.trim() !== '').slice(0, 24)
+  const recentSignals = (input.recentSignals ?? []).filter((s) => typeof s === 'string' && s.trim() !== '').slice(0, 8)
+  const modalSummary = (input.modalSummary || '').trim()
+  const semanticCardHint = (input.semanticCardHint || '').trim()
   return {
     domain,
     target_id: input.targetId || input.surface,
@@ -810,11 +826,16 @@ export function buildDesktopCompanionScreenContext(input: {
     page_id: pageId,
     route,
     title: input.title || input.targetName || '即我客户端',
-    render_mode: input.surface === 'miniapp' ? 'hybrid' : 'dom',
+    render_mode: input.renderMode || (input.surface === 'miniapp' ? 'hybrid' : 'dom'),
     screen_summary: summary,
+    ...(modalSummary ? { modal_summary: modalSummary } : {}),
+    ...(visibleActions.length > 0 ? { visible_actions: visibleActions } : {}),
     ...(input.stateSnapshot && Object.keys(input.stateSnapshot).length > 0
       ? { state_snapshot: input.stateSnapshot }
       : {}),
+    ...(semanticCardHint ? { semantic_card_hint: semanticCardHint } : {}),
+    ...(recentSignals.length > 0 ? { recent_signals: recentSignals } : {}),
+    ...(input.isPuzzle === true ? { is_puzzle: true } : {}),
   }
 }
 
@@ -2158,6 +2179,12 @@ export interface ArkmeFloatingArkoCompanionProps {
     summary?: string
     stateSnapshot?: Record<string, string>
   }
+  /** Optional async pre-send context resolver (e.g. bounded on-demand MiniApp DOM probe + signal ring). */
+  resolveContextBeforeSend?: ((context: { signal: AbortSignal }) => Promise<{
+    screenContext?: Record<string, unknown> | undefined
+    dropTargetContext?: boolean | undefined
+    suppressed?: boolean | undefined
+  }>) | undefined
   /** Host-triggered task/form mount request (e.g. miniapp mp.ui.openTaskForm). */
   pendingTaskMount?: { shareCode: string; nonce: number; fallbackUrl?: string } | undefined
   /** Reports live mount eligibility (auth + server eligible + unsuppressed) back to host shells. */
@@ -2170,6 +2197,7 @@ export function ArkmeFloatingArkoCompanion({
   surface,
   suppressed = false,
   contextMeta,
+  resolveContextBeforeSend,
   pendingTaskMount,
   onEligibilityChange,
   onTaskMountResult,
@@ -3286,6 +3314,22 @@ export function ArkmeFloatingArkoCompanion({
     }
 
     try {
+      let outboundScreenContext: Record<string, unknown> | undefined = screenContext
+      if (resolveContextBeforeSend) {
+        try {
+          const resolvedCtx = await resolveContextBeforeSend({ signal: controller.signal })
+          if (accountKeyRef.current !== turnOwner) return
+          if (controller.signal.aborted) { finalizeAborted(); return }
+          if (resolvedCtx?.suppressed || resolvedCtx?.dropTargetContext) {
+            outboundScreenContext = undefined
+          } else if (resolvedCtx?.screenContext) {
+            outboundScreenContext = resolvedCtx.screenContext
+          }
+        } catch {
+          // Probe failure/timeout must never block user message submission.
+          outboundScreenContext = screenContext
+        }
+      }
       const result = await callArkme<ArkmeArkoAskResult>('arko.ask', {
         text: content,
         waitSeconds: 55,
@@ -3293,7 +3337,7 @@ export function ArkmeFloatingArkoCompanion({
         ...(imageFileRefs.length > 0 ? { imageFileRefs } : {}),
         ...(inputFileRef ? { inputFileRef } : {}),
         thinkingMode: thinking.mode,
-        companionScreenContext: screenContext,
+        ...(outboundScreenContext ? { companionScreenContext: outboundScreenContext } : {}),
       }, controller.signal)
       if (accountKeyRef.current !== turnOwner) return
       if (controller.signal.aborted) { finalizeAborted(); return }
@@ -3474,7 +3518,7 @@ export function ArkmeFloatingArkoCompanion({
         setSending(false)
       }
     }
-  }, [clearAttachments, draft, handleSendDesktopTaskTurn, isAuthenticated, openDesktopLinkPreview, screenContext, taskPhase, userId])
+  }, [clearAttachments, draft, handleSendDesktopTaskTurn, isAuthenticated, openDesktopLinkPreview, resolveContextBeforeSend, screenContext, taskPhase, userId])
 
   if (!isAuthenticated) {
     if (surface === 'quick-window') {

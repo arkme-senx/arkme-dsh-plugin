@@ -11,18 +11,23 @@ import {
   type MiniAppDisplayDeclaration,
   type MiniAppPrivacyTier,
 } from '../types.js'
+import {
+  COMPANION_DOM_PROBE_PROTOCOL_VERSION,
+  buildDesktopCompanionDOMProbeEvaluatorSource,
+} from '../../miniapp-companion-perception.js'
 import { DEFAULT_THEME_TOKENS } from './types.js'
 
 export function buildDesktopBridgeScript(
   sessionId: string,
   launchParams?: Record<string, string>,
   display?: MiniAppDisplayDeclaration,
-  options?: { isSystemApp?: boolean; bootstrap?: Record<string, unknown> },
+  options?: { isSystemApp?: boolean; bootstrap?: Record<string, unknown>; privacyTier?: MiniAppPrivacyTier },
 ): string {
   const layoutMode = display?.layout === 'responsive' ? 'responsive' : 'compact'
   const isImmersive = display?.immersive === true
   const initialThemeMode = display?.theme === 'dark' ? 'dark' : 'light'
   const isSystemApp = options?.isSystemApp === true
+  const isStrictIsolated = options?.privacyTier === 'strict_isolated'
   const bootstrapSnippet = options?.bootstrap
     ? `  try { window.__ARKME_BOOTSTRAP__ = ${JSON.stringify(options.bootstrap)}; } catch (_) {}\n`
     : ''
@@ -39,6 +44,7 @@ export function buildDesktopBridgeScript(
 ${bootstrapSnippet}
 
   var SESSION_ID = ${JSON.stringify(sessionId)};
+  var IS_STRICT_ISOLATED = ${isStrictIsolated ? 'true' : 'false'};
   var LAUNCH_PARAMS = Object.freeze(${JSON.stringify(launchParams ?? {})});
   var DISPLAY_LAYOUT = ${JSON.stringify(layoutMode)};
   var DISPLAY_IMMERSIVE = ${isImmersive ? 'true' : 'false'};
@@ -438,6 +444,50 @@ ${bootstrapSnippet}
           sessionId: SESSION_ID,
           kind: 'page_error',
           detail: 'Live audit failed: ' + String(err && err.message ? err.message : err)
+        });
+      }
+      return;
+    }
+    if (data.__arkme_miniapp_companion_probe__ === true) {
+      if (data.protocolVersion !== ${COMPANION_DOM_PROBE_PROTOCOL_VERSION}) return;
+      var probeReqId = typeof data.requestId === 'number' && isFinite(data.requestId) ? data.requestId : 0;
+      var probeDocGen = typeof data.docGen === 'number' && isFinite(data.docGen) ? data.docGen : 0;
+      if (IS_STRICT_ISOLATED) {
+        notifyParent({
+          __arkme_miniapp_companion_probe_result__: true,
+          sessionId: SESSION_ID,
+          protocolVersion: ${COMPANION_DOM_PROBE_PROTOCOL_VERSION},
+          requestId: probeReqId,
+          docGen: probeDocGen,
+          blocked: true,
+          snapshot: null
+        });
+        return;
+      }
+      try {
+        var companionProbe = ${buildDesktopCompanionDOMProbeEvaluatorSource()};
+        var companionSnapshot = companionProbe({
+          maxNodes: 500,
+          maxText: 1050,
+          maxActions: 18,
+          maxTimeMs: 10
+        });
+        notifyParent({
+          __arkme_miniapp_companion_probe_result__: true,
+          sessionId: SESSION_ID,
+          protocolVersion: ${COMPANION_DOM_PROBE_PROTOCOL_VERSION},
+          requestId: probeReqId,
+          docGen: probeDocGen,
+          snapshot: companionSnapshot
+        });
+      } catch (_) {
+        notifyParent({
+          __arkme_miniapp_companion_probe_result__: true,
+          sessionId: SESSION_ID,
+          protocolVersion: ${COMPANION_DOM_PROBE_PROTOCOL_VERSION},
+          requestId: probeReqId,
+          docGen: probeDocGen,
+          snapshot: null
         });
       }
       return;
@@ -1073,6 +1123,67 @@ ${bootstrapSnippet}
         begin: function (p) { return call('mp.activity.begin', p || {}); },
         emit: function (p) { return call('mp.activity.emit', p || {}); },
         end: function (p) { return call('mp.activity.end', p || {}); }
+      },
+      companion: {
+        setState: function (payload) {
+          if (IS_STRICT_ISOLATED) {
+            return Promise.resolve({ ok: false, reason: 'strict_isolated' });
+          }
+          try {
+            if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+              var flat = {};
+              var count = 0;
+              if (payload.state && typeof payload.state === 'object' && !Array.isArray(payload.state)) {
+                var keys = Object.keys(payload.state);
+                for (var i = 0; i < keys.length && count < 24; i++) {
+                  var origKey = keys[i];
+                  var k = String(origKey || '').trim().slice(0, 64);
+                  if (!k || /password|passwd|token|secret|auth|cookie|api[_-]?key|private[_-]?key|card|cvv|pin|otp|credential|验证码|密码|密钥|口令/i.test(k)) continue;
+                  var v = payload.state[origKey];
+                  if (typeof v === 'string') {
+                    var sv = v.trim().slice(0, 120);
+                    if (sv) { flat[k] = sv; count++; }
+                  } else if (typeof v === 'number' && isFinite(v)) {
+                    flat[k] = String(v);
+                    count++;
+                  } else if (typeof v === 'boolean') {
+                    flat[k] = v ? 'true' : 'false';
+                    count++;
+                  }
+                }
+              }
+              var nextDecl = {
+                view: typeof payload.view === 'string' ? payload.view.trim().slice(0, 120) : '',
+                summary: typeof payload.summary === 'string' ? payload.summary.trim().slice(0, 400) : '',
+                state: flat,
+                updatedAt: Date.now()
+              };
+              window.__jotmoCompanionState = nextDecl;
+              notifyParent({
+                __arkme_miniapp_companion__: true,
+                sessionId: SESSION_ID,
+                method: 'mp.companion.setState',
+                params: nextDecl
+              });
+            }
+          } catch (_) {}
+          return Promise.resolve({ ok: true });
+        },
+        clearState: function () {
+          if (IS_STRICT_ISOLATED) {
+            return Promise.resolve({ ok: false, reason: 'strict_isolated' });
+          }
+          try {
+            delete window.__jotmoCompanionState;
+            notifyParent({
+              __arkme_miniapp_companion__: true,
+              sessionId: SESSION_ID,
+              method: 'mp.companion.clearState',
+              params: {}
+            });
+          } catch (_) {}
+          return Promise.resolve({ ok: true });
+        }
       },
       data: {
         topic: {

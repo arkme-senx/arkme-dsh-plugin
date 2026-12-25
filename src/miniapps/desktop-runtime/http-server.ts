@@ -1194,6 +1194,7 @@ export async function handleIsolatedAssetRequest(
       : undefined
     const js = buildDesktopBridgeScript(sessionId, session.launchParams, session.display, {
       isSystemApp: session.trustTier === 'system',
+      ...(session.privacyTier ? { privacyTier: session.privacyTier } : {}),
       ...(bootstrap ? { bootstrap } : {}),
     })
     res.writeHead(200, {
