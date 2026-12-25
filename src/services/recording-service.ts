@@ -123,6 +123,8 @@ export class RecordingService {
   private get overviewReadOwner() { return this.shared.overviewReadOwner }
   private get transcriptVersions() { return this.shared.transcriptVersions }
   private get cache() { return this.shared.cache }
+  private get importRetryAttempts() { return this.imports.importRetryAttempts }
+  private scheduleRecordingImportRetry(job: Parameters<RecordingImportOrchestrator['scheduleRecordingImportRetry']>[0]) { this.imports.scheduleRecordingImportRetry(job) }
   private async openRecordingImportSessionRef(sessionRef: string) { return await this.shared.openRecordingImportSessionRef(sessionRef) }
   private async openRecordingImportRef(importRef: string) { return await this.imports.openRecordingImportRef(importRef) }
   private async openRecordingItemRef(itemRef: string) { return await this.shared.openRecordingItemRef(itemRef) }

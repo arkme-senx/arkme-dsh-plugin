@@ -150,7 +150,7 @@ export interface RecordingImportHooks {
 export class RecordingImportOrchestrator {
   private readonly recordingImports: RecordingImportCoordinator
   private readonly importRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  private readonly importRetryAttempts = new Map<string, number>()
+  readonly importRetryAttempts = new Map<string, number>()
   private readonly importCommands = new Set<string>()
   private readonly importQueue = new RecordingImportQueue(RECORDING_IMPORT_UPLOAD_CONCURRENCY)
   private importDisposed = false
