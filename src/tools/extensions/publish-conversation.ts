@@ -26,20 +26,19 @@ const MAX_PENDING_CONVERSATIONS = 256
 const PUBLISH_OPERATION_KEY = 'arkme_extension_publish'
 const PUBLISH_ALLOWED_ACTIONS = ['发布', '上架', '更新'] as const
 const EXTENSION_REJECT_REPLY_RE = /(?:取消|放弃|停止|终止|撤回|拒绝|算了|不要(?!紧)|别(?:发|删|执行|改|调|做|创建|加|移|播|打|弄|继续|上传|导入|提交|换|替换|更新|发布)?|不用了|不同意|不行|不可以|不对|不需要|先别|暂不|先不|暂时不|不发|不删|不换|不更新|不发布|不确认|改发|换成|改成|改为|另发|替换成|转给|改到|改去|换个|换一张|另一张|改用|no(?!\s+problem\b)|nope|nah|cancel|cancelled|canceled|abort|stop|don'?t|do\s+not|never|reject|deny|decline|skip|hold\s+off|never\s*mind)/iu
-const EXTENSION_QUESTION_RE = /[?？]|(?:发给谁|发到哪|发什么|哪个|哪种|哪条|谁啊|是谁|是什么|什么意思|为什么|怎么|多少|是否|会不会|能不能|确认一下|等一下|等等|稍等|我想想|考虑一下|但是|不过|如果|要不|吗|呢|么)$/u
-const EXTENSION_QUESTION_CLAUSE_RE = /(?:发给谁|发到哪|发给哪|给谁看|谁能看|谁会收到|什么意思|为什么|多少钱|会不会|能不能|确认一下|等一下|等等|稍等|我想想|先等等|先别急)/u
-const AFFIRMATIVE_MARKER_RE = /(?:确认|同意|批准|允许|没问题|可以|好的|好[，,、\s!！]|行[，,、\s!！]|就按|就用|就这么)/u
-const PUBLISH_NATURAL_TARGET_RE = /(?:发布|发出去|上架|更新|继续|执行|原扩展|都)/u
+const EXTENSION_QUESTION_OR_CONDITION_RE = /[?？]|(?:发给谁|发到哪|发什么|哪个|哪种|哪条|谁啊|是谁|是什么|什么意思|为什么|怎么|多少|是否|会不会|能不能|确认一下|等一下|等等|稍等|我想想|考虑一下|先等等|先别急|如果|只要|前提|仅当|除非|但是|不过|要不|公开范围|私密|仅团队|仅自己|只给|换成|改一下|再看|吗|呢|么)$|(?:发给谁|发到哪|发给哪|给谁看|谁能看|谁会收到|什么意思|为什么|多少钱|会不会|能不能|确认一下|等一下|等等|稍等|我想想|先等等|先别急|如果|只要|前提|仅当|除非|但是|不过|仅限|改为公开|改为私密|公开可见|团队可见|私有发布|换一张|另一张)|\b(?:if|unless|only\s+if|provided|but|except|wait|hold\s+on|instead|different|another|change|private|public|visibility|why|how|what|which|who|when|where)\b/iu
+const PUBLISH_NATURAL_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请|那就|就)[，,、\s]*)?(?:(?:这[个批些一二两三四五六七八九十\d]+[个批项]?|它们|原扩展)?(?:都|全部|一起|一块)?(?:可以|能|直接|继续)?(?:确认|同意|批准|允许|继续|直接|按这个|就按这个|就按这[个套批])?(?:发布|发出去|发|上架|更新)(?:原扩展|这个扩展|这[个批些]?扩展|它们|吧|出去)?|(?:确认|同意|批准|允许)[，,、\s]*(?:发布|上架|更新|继续执行)|就(?:发|上架|更新))(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
+const PUBLISH_NATURAL_EN_RE = /^(?:(?:yes|yep|yeah|ok|okay|sure|please|alright|all\s+right)[,\s]+)?(?:(?:go\s+ahead(?:\s+and)?|please|confirm(?:ed)?\s+to|confirm(?:ed)?(?:\s+and)?)\s+)?(?:publish|release|update|ship|submit)(?:\s+(?:it|them|this|that|all(?:\s+of\s+them)?|the\s+extensions?|the\s+updates?|the\s+batch|now))?(?:[,\s]+(?:please|now|thanks|thank\s+you))*$/iu
 
 /**
  * Shared verifier for extension publish and image mutations:
- * keeps strict rejection/redirection/question blocking while allowing natural unambiguous
- * approvals (including "替换" for icon replacement and multi-item phrasing).
+ * keeps strict rejection/redirection/condition/question blocking while allowing natural unambiguous
+ * Chinese and English imperative/affirmative approvals scoped strictly to the target operation.
  */
 export function verifyExtensionNaturalConfirmationReply(
   messages: readonly ArkmeDirectUserMessage[],
   allowedActions: readonly string[],
-  targetPattern: RegExp,
+  naturalApprovalPatterns: readonly RegExp[],
 ): ArkmeConfirmationReplyDecision {
   for (const message of messages) {
     const trimmed = message.text.trim()
@@ -50,8 +49,10 @@ export function verifyExtensionNaturalConfirmationReply(
   if (messages.length !== 1) return 'unrelated'
   const single = messages[0]!.text.trim()
   if (single === '' || single.length > 80 || /[\r\n]/u.test(single)) return 'unrelated'
-  if (EXTENSION_QUESTION_RE.test(single) || EXTENSION_QUESTION_CLAUSE_RE.test(single)) return 'unrelated'
-  if (AFFIRMATIVE_MARKER_RE.test(single) && targetPattern.test(single)) return 'approved'
+  if (EXTENSION_QUESTION_OR_CONDITION_RE.test(single)) return 'unrelated'
+  const stripped = single.replace(/^[\s"'`“”‘’【】[\]()（）!！。.,，~～]+|[\s"'`“”‘’【】[\]()（）!！。.,，~～]+$/gu, '')
+  if (stripped === '') return 'unrelated'
+  if (naturalApprovalPatterns.some(pattern => pattern.test(stripped))) return 'approved'
   return 'unrelated'
 }
 
@@ -189,7 +190,7 @@ export class ArkmeExtensionPublishConversation implements ConversationalConfirma
       forcePrepare: true,
       allowedActions: PUBLISH_ALLOWED_ACTIONS,
       verifyUserReply: messages => verifyExtensionNaturalConfirmationReply(
-        messages, PUBLISH_ALLOWED_ACTIONS, PUBLISH_NATURAL_TARGET_RE,
+        messages, PUBLISH_ALLOWED_ACTIONS, [PUBLISH_NATURAL_ZH_RE, PUBLISH_NATURAL_EN_RE],
       ),
       busyMessage: '扩展发布操作正在处理，请勿重复提交',
       existingPendingMessage: '当前已有等待确认的扩展发布批次，请先在对话中处理该批次',

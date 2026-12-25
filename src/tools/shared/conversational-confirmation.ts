@@ -123,7 +123,12 @@ export interface ArkmeConfirmationContextHooks<PreparedContext = unknown> {
   verifyUserReply?(messages: readonly ArkmeDirectUserMessage[], preparedContext: PreparedContext): ArkmeConfirmationReplyDecision
   /** Release Host-held resources when a prepared confirmation is superseded, rejected, expired, or disposed. */
   onDiscard?(preparedContext: PreparedContext): void | Promise<void>
-  execute(args: ToolArguments, exec: ToolExecution, preparedContext: PreparedContext): ToolExecutionResult
+  execute(
+    args: ToolArguments,
+    exec: ToolExecution,
+    preparedContext: PreparedContext,
+    confirmedAccountScope?: string,
+  ): ToolExecutionResult
 }
 
 type ArkmeConfirmationContextToolDefinition = ToolDefinition & {
@@ -332,7 +337,10 @@ export class ArkmeConversationalConfirmation {
         && expectedExisting.supersededAtSeq === undefined
         && input.reuseExistingWhen !== undefined
       ) {
-        if (input.reuseExistingWhen(preparedContext, expectedExisting.preparedContext)) {
+        const existingEvents = readSessionEvents(input.agent.session)
+        const existingPublished = confirmationResultFromEvents(existingEvents, expectedExisting)
+        const existingProofValid = existingPublished?.isError !== true
+        if (existingProofValid && input.reuseExistingWhen(preparedContext, expectedExisting.preparedContext)) {
           await this.discardContextAsync(onDiscardUntyped, preparedContext)
           return {
             status: 'confirmation_required',
@@ -340,7 +348,7 @@ export class ArkmeConversationalConfirmation {
             expiresAtMillis: expectedExisting.expiresAtMillis,
           }
         }
-        if (!hasLaterDirectUserMessage(input.agent, expectedExisting.preparedAfterSeq)) {
+        if (existingProofValid && !hasLaterDirectUserMessage(input.agent, expectedExisting.preparedAfterSeq)) {
           await this.discardContextAsync(onDiscardUntyped, preparedContext)
           throw new Error(input.existingPendingMessage ?? '当前已有等待用户确认的其他操作，请先在对话中处理该操作')
         }
@@ -381,7 +389,7 @@ export class ArkmeConversationalConfirmation {
     expiredMessage?: string
     notConfirmedMessage?: string
     busyMessage?: string
-    execute(preparedContext: PreparedContext | undefined): Promise<Result>
+    execute(preparedContext: PreparedContext | undefined, confirmedAccountScope?: string): Promise<Result>
   }): Promise<Result> {
     const agentId = requiredAgentId(input.agent)
     const operationKey = input.operationKey.trim()
@@ -390,132 +398,156 @@ export class ArkmeConversationalConfirmation {
     if (this.running.has(runningKey)) {
       throw new Error(input.busyMessage ?? '操作正在执行或准备，请勿重复提交')
     }
-    const existing = this.pending.get(agentId)
-    if (existing === undefined || existing.operationKey !== operationKey) {
-      throw new Error(input.missingMessage ?? '当前没有等待确认的操作')
-    }
-    if (this.disposed || this.currentGeneration(agentId) !== existing.agentGeneration) {
-      this.pending.delete(agentId)
-      await this.discardPendingEntryAsync(existing)
-      throw new Error(input.missingMessage ?? '当前没有等待确认的操作')
-    }
-    if (existing.rejectedAtSeq !== undefined) {
-      await existing.discardPromise
-      if (hasLaterDirectUserMessage(input.agent, existing.rejectedAtSeq)) {
-        this.pending.delete(agentId)
-      }
-      throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
-    }
-    if (existing.supersededAtSeq !== undefined) {
-      await existing.discardPromise
-      if (hasLaterDirectUserMessage(input.agent, existing.supersededAtSeq)) {
-        this.pending.delete(agentId)
-      }
-      throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
-    }
-    if (this.now() >= existing.expiresAtMillis) {
-      this.pending.delete(agentId)
-      await this.discardPendingEntryAsync(existing)
-      throw new Error(input.expiredMessage ?? '操作确认已过期，请重新准备')
-    }
-    const events = readSessionEvents(input.agent.session)
-    const published = confirmationResultFromEvents(events, existing)
-    if (published === undefined || published.isError === true) {
-      throw new Error(input.notConfirmedMessage ?? '需要用户在准备操作后的新消息中明确确认')
-    }
-    const scanAfterSeq = existing.promptSearchAfterSeq ?? published.seq
-    const laterMessages = directUserMessagesFromEvents(events, scanAfterSeq)
-    const unconsumedInboxMessages = unconsumedInboxDirectUserMessagesAfter(events, scanAfterSeq)
-    const verifyReply = existing.verifyUserReply
-      ?? ((messages: readonly ArkmeDirectUserMessage[]) => defaultVerifyConfirmationUserReply(messages, existing.allowedActions))
-    for (const message of [...laterMessages, ...unconsumedInboxMessages]) {
-      const msgDecision = verifyReply([message], existing.preparedContext)
-      if (msgDecision === 'rejected') {
-        this.pending.delete(agentId)
-        await this.discardPendingEntryAsync(existing)
-        throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
-      }
-      if (msgDecision === 'superseded') {
-        this.pending.delete(agentId)
-        await this.discardPendingEntryAsync(existing)
-        throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
-      }
-    }
-    if (laterMessages.length === 0) {
-      throw new Error(input.notConfirmedMessage ?? '需要用户在准备操作后的新消息中明确确认')
-    }
-    const firstReply = laterMessages[0]!
-    const hasLaterSteeredInput = unconsumedInboxMessages.some(message => message.seq > firstReply.seq)
-    if (laterMessages.length > 1 || hasLaterSteeredInput || hasSessionMovedPastReply(events, firstReply.seq, operationKey, input.callId, input.rootCallId)) {
-      this.pending.delete(agentId)
-      await this.discardPendingEntryAsync(existing)
-      throw new ArkmePluginError('confirmation-stale', '原待确认暂存批次已因对话切换失效并清理，如需执行请重新向用户确认', false, 409)
-    }
-    const lastVisiblePrompt = lastVisibleAssistantMessageBetween(events, scanAfterSeq, firstReply.seq)
-    const presentedTexts = lastVisiblePrompt === undefined ? [] : [lastVisiblePrompt]
-    const promptOk = existing.verifyPresentedPrompt !== undefined
-      ? existing.verifyPresentedPrompt(presentedTexts, existing.preparedContext)
-      : defaultVerifyConfirmationPresentedPrompt(presentedTexts, existing.question)
-    if (!promptOk) {
-      this.pending.delete(agentId)
-      await this.discardPendingEntryAsync(existing)
-      throw new ArkmePluginError('confirmation-not-presented', '尚未向用户完整展示本次操作的确认问题，已清理待确认操作，请先向用户展示确认问题后再等待明确确认', false, 409)
-    }
-    const decision = verifyReply([firstReply], existing.preparedContext)
-    if (decision === 'rejected') {
-      this.pending.delete(agentId)
-      await this.discardPendingEntryAsync(existing)
-      throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
-    }
-    if (decision === 'superseded') {
-      this.pending.delete(agentId)
-      await this.discardPendingEntryAsync(existing)
-      throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
-    }
-    if (decision === 'unrelated') {
-      // Preserve the original valid prepare proof so a subsequent re-presentation + explicit reply can succeed.
-      existing.promptSearchAfterSeq = firstReply.seq
-      existing.firstDirectUserSeq = undefined
-      throw new Error(input.notConfirmedMessage ?? '需要用户在准备操作后的新消息中明确确认')
-    }
-    if (this.currentAccountScope !== undefined) {
-      const liveScope = await this.readAccountScope()
-      if (liveScope !== existing.preparedAccountScope) {
-        this.pending.delete(agentId)
-        await this.discardPendingEntryAsync(existing)
-        throw new ArkmePluginError('confirmation-account-changed', '当前 Arkme 账号已切换，原待确认操作已自动失效，请重新发起确认', false, 409)
-      }
-    }
     this.running.add(runningKey)
     try {
+      const existing = this.pending.get(agentId)
+      if (existing === undefined || existing.operationKey !== operationKey) {
+        throw new Error(input.missingMessage ?? '当前没有等待确认的操作')
+      }
       if (this.disposed || this.currentGeneration(agentId) !== existing.agentGeneration) {
+        this.pending.delete(agentId)
+        await this.discardPendingEntryAsync(existing)
+        throw new Error(input.missingMessage ?? '当前没有等待确认的操作')
+      }
+      if (existing.rejectedAtSeq !== undefined) {
+        await existing.discardPromise
+        if (hasLaterDirectUserMessage(input.agent, existing.rejectedAtSeq)) {
+          this.pending.delete(agentId)
+        }
+        throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
+      }
+      if (existing.supersededAtSeq !== undefined) {
+        await existing.discardPromise
+        if (hasLaterDirectUserMessage(input.agent, existing.supersededAtSeq)) {
+          this.pending.delete(agentId)
+        }
+        throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
+      }
+      if (this.now() >= existing.expiresAtMillis) {
+        this.pending.delete(agentId)
+        await this.discardPendingEntryAsync(existing)
+        throw new Error(input.expiredMessage ?? '操作确认已过期，请重新准备')
+      }
+      const verifyReply = existing.verifyUserReply
+        ?? ((messages: readonly ArkmeDirectUserMessage[]) => defaultVerifyConfirmationUserReply(messages, existing.allowedActions))
+      const validatePendingConfirmEvents = async (): Promise<'ok' | 'unrelated'> => {
+        const events = readSessionEvents(input.agent.session)
+        const published = confirmationResultFromEvents(events, existing)
+        if (published === undefined || published.isError === true) {
+          throw new Error(input.notConfirmedMessage ?? '需要用户在准备操作后的新消息中明确确认')
+        }
+        const scanAfterSeq = existing.promptSearchAfterSeq ?? published.seq
+        const laterMessages = directUserMessagesFromEvents(events, scanAfterSeq)
+        const unconsumedInboxMessages = unconsumedInboxDirectUserMessagesAfter(events, scanAfterSeq)
+        for (const message of [...laterMessages, ...unconsumedInboxMessages]) {
+          const msgDecision = verifyReply([message], existing.preparedContext)
+          if (msgDecision === 'rejected') {
+            this.pending.delete(agentId)
+            await this.discardPendingEntryAsync(existing)
+            throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
+          }
+          if (msgDecision === 'superseded') {
+            this.pending.delete(agentId)
+            await this.discardPendingEntryAsync(existing)
+            throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
+          }
+        }
+        if (laterMessages.length === 0) {
+          throw new Error(input.notConfirmedMessage ?? '需要用户在准备操作后的新消息中明确确认')
+        }
+        const firstReply = laterMessages[0]!
+        const hasLaterSteeredInput = unconsumedInboxMessages.some(message => message.seq > firstReply.seq)
+        if (laterMessages.length > 1 || hasLaterSteeredInput || hasSessionMovedPastReply(events, firstReply.seq, operationKey, input.callId, input.rootCallId)) {
+          this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw new ArkmePluginError('confirmation-stale', '原待确认暂存批次已因对话切换失效并清理，如需执行请重新向用户确认', false, 409)
+        }
+        const lastVisiblePrompt = lastVisibleAssistantMessageBetween(events, scanAfterSeq, firstReply.seq)
+        const presentedTexts = lastVisiblePrompt === undefined ? [] : [lastVisiblePrompt]
+        const promptOk = existing.verifyPresentedPrompt !== undefined
+          ? existing.verifyPresentedPrompt(presentedTexts, existing.preparedContext)
+          : defaultVerifyConfirmationPresentedPrompt(presentedTexts, existing.question)
+        if (!promptOk) {
+          this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw new ArkmePluginError('confirmation-not-presented', '尚未向用户完整展示本次操作的确认问题，已清理待确认操作，请先向用户展示确认问题后再等待明确确认', false, 409)
+        }
+        const decision = verifyReply([firstReply], existing.preparedContext)
+        if (decision === 'rejected') {
+          this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
+        }
+        if (decision === 'superseded') {
+          this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
+        }
+        if (decision === 'unrelated') {
+          // Preserve the original valid prepare proof so a subsequent re-presentation + explicit reply can succeed.
+          existing.promptSearchAfterSeq = firstReply.seq
+          existing.firstDirectUserSeq = undefined
+          return 'unrelated'
+        }
+        return 'ok'
+      }
+      const initialCheck = await validatePendingConfirmEvents()
+      if (initialCheck === 'unrelated') {
+        throw new Error(input.notConfirmedMessage ?? '需要用户在准备操作后的新消息中明确确认')
+      }
+      let confirmedAccountScope = existing.preparedAccountScope
+      if (this.currentAccountScope !== undefined) {
+        const liveScope = await this.readAccountScope()
+        if (this.disposed || this.currentGeneration(agentId) !== existing.agentGeneration || this.pending.get(agentId) !== existing) {
+          if (this.pending.get(agentId) === existing) this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw new Error(input.missingMessage ?? '当前没有等待确认的操作')
+        }
+        if (existing.rejectedAtSeq !== undefined) {
+          this.pending.delete(agentId)
+          await existing.discardPromise
+          throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
+        }
+        if (existing.supersededAtSeq !== undefined) {
+          this.pending.delete(agentId)
+          await existing.discardPromise
+          throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
+        }
+        if (this.now() >= existing.expiresAtMillis) {
+          this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw new Error(input.expiredMessage ?? '操作确认已过期，请重新准备')
+        }
+        const recheck = await validatePendingConfirmEvents()
+        if (recheck === 'unrelated') {
+          throw new Error(input.notConfirmedMessage ?? '需要用户在准备操作后的新消息中明确确认')
+        }
+        if (liveScope !== existing.preparedAccountScope) {
+          this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw new ArkmePluginError('confirmation-account-changed', '当前 Arkme 账号已切换，原待确认操作已自动失效，请重新发起确认', false, 409)
+        }
+        confirmedAccountScope = liveScope
+      }
+      if (this.disposed || this.currentGeneration(agentId) !== existing.agentGeneration || this.pending.get(agentId) !== existing) {
         if (this.pending.get(agentId) === existing) this.pending.delete(agentId)
         this.discardPendingEntry(existing)
         throw new Error(input.missingMessage ?? '当前没有等待确认的操作')
       }
       if (fingerprintPreparedContext(operationKey, existing.preparedContext) !== existing.preparedContextFingerprint) {
-        if (this.pending.get(agentId) === existing) this.pending.delete(agentId)
+        this.pending.delete(agentId)
         this.discardPendingEntry(existing)
         throw new Error('已确认操作的 Host 上下文已变化，请重新发起')
       }
-      const result = await input.execute(existing.preparedContext as PreparedContext | undefined)
-      if (this.pending.get(agentId) === existing) {
-        this.pending.delete(agentId)
-        if (existing.expiryTimer !== undefined) {
-          clearTimeout(existing.expiryTimer)
-          existing.expiryTimer = undefined
-        }
+      // Synchronously consume pending state right before invoking the write callback.
+      this.pending.delete(agentId)
+      if (existing.expiryTimer !== undefined) {
+        clearTimeout(existing.expiryTimer)
+        existing.expiryTimer = undefined
       }
-      return result
-    } catch (error) {
-      if (this.pending.get(agentId) === existing) {
-        this.pending.delete(agentId)
-        if (existing.expiryTimer !== undefined) {
-          clearTimeout(existing.expiryTimer)
-          existing.expiryTimer = undefined
-        }
-      }
-      throw error
+      return confirmedAccountScope === undefined
+        ? await input.execute(existing.preparedContext as PreparedContext | undefined)
+        : await input.execute(existing.preparedContext as PreparedContext | undefined, confirmedAccountScope)
     } finally {
       this.running.delete(runningKey)
     }
@@ -534,7 +566,7 @@ export class ArkmeConversationalConfirmation {
     verifyPresentedPrompt?: ((assistantTexts: readonly string[], preparedContext: PreparedContext | undefined) => boolean) | undefined
     verifyUserReply?: ((messages: readonly ArkmeDirectUserMessage[], preparedContext: PreparedContext | undefined) => ArkmeConfirmationReplyDecision) | undefined
     onDiscard?: ((preparedContext: PreparedContext | undefined) => void | Promise<void>) | undefined
-    execute(preparedContext: PreparedContext | undefined): Promise<Result>
+    execute(preparedContext: PreparedContext | undefined, confirmedAccountScope?: string): Promise<Result>
   }): Promise<ArkmeConversationalConfirmationRequired | Result> {
     const agentId = requiredAgentId(input.agent)
     const operationKey = input.operationKey.trim()
@@ -590,7 +622,9 @@ export class ArkmeConversationalConfirmation {
             this.pending.delete(agentId)
             await this.discardPendingEntryAsync(prior)
           }
-          return await input.execute(preparedContext)
+          return preparedAccountScope === undefined
+            ? await input.execute(preparedContext)
+            : await input.execute(preparedContext, preparedAccountScope)
         }
         if (question.trim() === '') {
           await this.discardContextAsync(onDiscardUntyped, preparedContext)
@@ -639,136 +673,179 @@ export class ArkmeConversationalConfirmation {
       return await prepare()
     }
     if (input.forcePrepare === true) return await prepare()
-    const events = readSessionEvents(input.agent.session)
-    const published = confirmationResultFromEvents(events, existing)
-    if (published?.isError === true) return await prepare()
-    if (published === undefined && input.rootCallId !== existing.preparedRootCallId) return await prepare()
-    if (published === undefined || directUserMessagesFromEvents(events, published.seq).length === 0) {
-      return {
-        status: 'confirmation_required',
-        question: existing.question,
-        expiresAtMillis: existing.expiresAtMillis,
-      }
-    }
-    const laterMessages = directUserMessagesFromEvents(events, published.seq)
-    const unconsumedInboxMessages = unconsumedInboxDirectUserMessagesAfter(events, published.seq)
     const verifyExistingUserReply = input.verifyUserReply
       ?? ((messages: readonly ArkmeDirectUserMessage[]) => defaultVerifyConfirmationUserReply(messages, existing.allowedActions))
-    for (const message of [...laterMessages, ...unconsumedInboxMessages]) {
-      const msgDecision = verifyExistingUserReply([message], existing.preparedContext as PreparedContext | undefined)
-      if (msgDecision === 'rejected') {
-        this.pending.delete(agentId)
-        await this.discardPendingEntryAsync(existing)
-        throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
+    type SyncValidationResult =
+      | { kind: 'approved' }
+      | { kind: 'confirmation_required' }
+      | { kind: 'reprepare' }
+      | { kind: 'discard'; error: Error }
+    // Purely synchronous check so claiming `this.running` has ZERO microtask gap against duplicate concurrent commits.
+    const checkPrepareOrExecuteEventsSync = (target: PendingConfirmation): SyncValidationResult => {
+      const events = readSessionEvents(input.agent.session)
+      const published = confirmationResultFromEvents(events, target)
+      if (published?.isError === true) return { kind: 'reprepare' }
+      if (published === undefined && input.rootCallId !== target.preparedRootCallId) return { kind: 'reprepare' }
+      const scanAfterSeq = target.promptSearchAfterSeq ?? published?.seq
+      if (published === undefined || scanAfterSeq === undefined || directUserMessagesFromEvents(events, scanAfterSeq).length === 0) {
+        return { kind: 'confirmation_required' }
       }
-      if (msgDecision === 'superseded') {
-        this.pending.delete(agentId)
-        await this.discardPendingEntryAsync(existing)
-        throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
+      const laterMessages = directUserMessagesFromEvents(events, scanAfterSeq)
+      const unconsumedInboxMessages = unconsumedInboxDirectUserMessagesAfter(events, scanAfterSeq)
+      for (const message of [...laterMessages, ...unconsumedInboxMessages]) {
+        const msgDecision = verifyExistingUserReply([message], target.preparedContext as PreparedContext | undefined)
+        if (msgDecision === 'rejected') {
+          return { kind: 'discard', error: new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409) }
+        }
+        if (msgDecision === 'superseded') {
+          return { kind: 'discard', error: new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409) }
+        }
       }
+      if (laterMessages.length === 0) {
+        return { kind: 'confirmation_required' }
+      }
+      const firstReply = laterMessages[0]!
+      const hasLaterSteeredInput = unconsumedInboxMessages.some(message => message.seq > firstReply.seq)
+      if (laterMessages.length > 1 || hasLaterSteeredInput || hasSessionMovedPastReply(events, firstReply.seq, operationKey, input.callId, input.rootCallId)) {
+        return { kind: 'discard', error: new ArkmePluginError('confirmation-stale', '原待确认暂存批次已因对话切换失效并清理，如需暂存请先向用户重新确认', false, 409) }
+      }
+      if (input.verifyUserReply !== undefined) {
+        if (input.verifyPresentedPrompt !== undefined) {
+          const lastVisiblePrompt = lastVisibleAssistantMessageBetween(events, scanAfterSeq, firstReply.seq)
+          const presentedTexts = lastVisiblePrompt === undefined ? [] : [lastVisiblePrompt]
+          if (!input.verifyPresentedPrompt(presentedTexts, target.preparedContext as PreparedContext | undefined)) {
+            return { kind: 'discard', error: new ArkmePluginError('confirmation-not-presented', '尚未向用户完整展示本批次文件的确认问题，已清理待确认批次，请先向用户展示确认问题后再等待明确确认', false, 409) }
+          }
+        }
+        const decision = input.verifyUserReply([firstReply], target.preparedContext as PreparedContext | undefined)
+        if (decision === 'rejected') {
+          return { kind: 'discard', error: new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409) }
+        }
+        if (decision === 'superseded') {
+          return { kind: 'discard', error: new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409) }
+        }
+        if (decision === 'unrelated') {
+          target.preparedAfterSeq = lastSessionSeq(input.agent)
+          target.promptSearchAfterSeq = undefined
+          target.preparedCallId = input.callId
+          target.preparedRootCallId = input.rootCallId
+          target.ptcPreparedSucceeded = input.callId === input.rootCallId
+          target.publishedSeq = undefined
+          target.firstDirectUserSeq = undefined
+          return { kind: 'confirmation_required' }
+        }
+      } else {
+        const lastVisiblePrompt = lastVisibleAssistantMessageBetween(events, scanAfterSeq, firstReply.seq)
+        const presentedTexts = lastVisiblePrompt === undefined ? [] : [lastVisiblePrompt]
+        if (!defaultVerifyConfirmationPresentedPrompt(presentedTexts, target.question)) {
+          return { kind: 'discard', error: new ArkmePluginError('confirmation-not-presented', '尚未向用户完整展示本次操作的确认问题，已清理待确认操作，请先向用户展示确认问题后再等待明确确认', false, 409) }
+        }
+        const decision = defaultVerifyConfirmationUserReply([firstReply], target.allowedActions)
+        if (decision === 'rejected') {
+          return { kind: 'discard', error: new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409) }
+        }
+        if (decision === 'unrelated') {
+          target.preparedAfterSeq = lastSessionSeq(input.agent)
+          target.promptSearchAfterSeq = undefined
+          target.preparedCallId = input.callId
+          target.preparedRootCallId = input.rootCallId
+          target.ptcPreparedSucceeded = input.callId === input.rootCallId
+          target.publishedSeq = undefined
+          target.firstDirectUserSeq = undefined
+          return { kind: 'confirmation_required' }
+        }
+      }
+      return { kind: 'approved' }
     }
-    if (laterMessages.length === 0) {
+
+    const initialOutcome = checkPrepareOrExecuteEventsSync(existing)
+    if (initialOutcome.kind === 'discard') {
+      this.pending.delete(agentId)
+      await this.discardPendingEntryAsync(existing)
+      throw initialOutcome.error
+    }
+    if (initialOutcome.kind === 'reprepare') return await prepare()
+    if (initialOutcome.kind === 'confirmation_required') {
       return {
         status: 'confirmation_required',
         question: existing.question,
         expiresAtMillis: existing.expiresAtMillis,
-      }
-    }
-    const firstReply = laterMessages[0]!
-    const hasLaterSteeredInput = unconsumedInboxMessages.some(message => message.seq > firstReply.seq)
-    if (laterMessages.length > 1 || hasLaterSteeredInput || hasSessionMovedPastReply(events, firstReply.seq, operationKey, input.callId, input.rootCallId)) {
-      this.pending.delete(agentId)
-      await this.discardPendingEntryAsync(existing)
-      throw new ArkmePluginError('confirmation-stale', '原待确认暂存批次已因对话切换失效并清理，如需暂存请先向用户重新确认', false, 409)
-    }
-    if (input.verifyUserReply !== undefined) {
-      if (input.verifyPresentedPrompt !== undefined) {
-        const lastVisiblePrompt = lastVisibleAssistantMessageBetween(events, published.seq, firstReply.seq)
-        const presentedTexts = lastVisiblePrompt === undefined ? [] : [lastVisiblePrompt]
-        if (!input.verifyPresentedPrompt(presentedTexts, existing.preparedContext as PreparedContext | undefined)) {
-          this.pending.delete(agentId)
-          await this.discardPendingEntryAsync(existing)
-          throw new ArkmePluginError('confirmation-not-presented', '尚未向用户完整展示本批次文件的确认问题，已清理待确认批次，请先向用户展示确认问题后再等待明确确认', false, 409)
-        }
-      }
-      const decision = input.verifyUserReply([firstReply], existing.preparedContext as PreparedContext | undefined)
-      if (decision === 'rejected') {
-        this.pending.delete(agentId)
-        await this.discardPendingEntryAsync(existing)
-        throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
-      }
-      if (decision === 'superseded') {
-        this.pending.delete(agentId)
-        await this.discardPendingEntryAsync(existing)
-        throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
-      }
-      if (decision === 'unrelated') {
-        existing.preparedAfterSeq = lastSessionSeq(input.agent)
-        existing.preparedCallId = input.callId
-        existing.preparedRootCallId = input.rootCallId
-        existing.ptcPreparedSucceeded = input.callId === input.rootCallId
-        existing.publishedSeq = undefined
-        existing.firstDirectUserSeq = undefined
-        return {
-          status: 'confirmation_required',
-          question: existing.question,
-          expiresAtMillis: existing.expiresAtMillis,
-        }
-      }
-    } else {
-      const lastVisiblePrompt = lastVisibleAssistantMessageBetween(events, published.seq, firstReply.seq)
-      const presentedTexts = lastVisiblePrompt === undefined ? [] : [lastVisiblePrompt]
-      if (!defaultVerifyConfirmationPresentedPrompt(presentedTexts, existing.question)) {
-        this.pending.delete(agentId)
-        await this.discardPendingEntryAsync(existing)
-        throw new ArkmePluginError('confirmation-not-presented', '尚未向用户完整展示本次操作的确认问题，已清理待确认操作，请先向用户展示确认问题后再等待明确确认', false, 409)
-      }
-      const decision = defaultVerifyConfirmationUserReply([firstReply], existing.allowedActions)
-      if (decision === 'rejected') {
-        this.pending.delete(agentId)
-        await this.discardPendingEntryAsync(existing)
-        throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
-      }
-      if (decision === 'unrelated') {
-        existing.preparedAfterSeq = lastSessionSeq(input.agent)
-        existing.preparedCallId = input.callId
-        existing.preparedRootCallId = input.rootCallId
-        existing.ptcPreparedSucceeded = input.callId === input.rootCallId
-        existing.publishedSeq = undefined
-        existing.firstDirectUserSeq = undefined
-        return {
-          status: 'confirmation_required',
-          question: existing.question,
-          expiresAtMillis: existing.expiresAtMillis,
-        }
       }
     }
 
-    if (this.disposed || this.currentGeneration(agentId) !== existing.agentGeneration) {
-      this.pending.delete(agentId)
+    if (this.disposed || this.currentGeneration(agentId) !== existing.agentGeneration || this.pending.get(agentId) !== existing) {
+      if (this.pending.get(agentId) === existing) this.pending.delete(agentId)
       await this.discardPendingEntryAsync(existing)
       return await prepare()
     }
-    if (this.currentAccountScope !== undefined) {
-      const liveScope = await this.readAccountScope()
-      if (liveScope !== existing.preparedAccountScope) {
-        this.pending.delete(agentId)
-        await this.discardPendingEntryAsync(existing)
-        throw new ArkmePluginError('confirmation-account-changed', '当前 Arkme 账号已切换，原待确认操作已自动失效，请重新发起确认', false, 409)
-      }
-    }
-    this.pending.delete(agentId)
-    if (existing.expiryTimer !== undefined) {
-      clearTimeout(existing.expiryTimer)
-      existing.expiryTimer = undefined
-    }
+    // Synchronously claim the execution mutex BEFORE any await, then re-verify cancellation,
+    // session events, disposal, generation, and expiry synchronously before consuming pending.
     this.running.add(runningKey)
     try {
+      let confirmedAccountScope = existing.preparedAccountScope
+      if (this.currentAccountScope !== undefined) {
+        const liveScope = await this.readAccountScope()
+        if (this.disposed || this.currentGeneration(agentId) !== existing.agentGeneration || this.pending.get(agentId) !== existing) {
+          if (this.pending.get(agentId) === existing) this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw new ArkmePluginError('confirmation-stale', '确认期间会话已失效，请重新发起确认', false, 409)
+        }
+        if (existing.rejectedAtSeq !== undefined) {
+          this.pending.delete(agentId)
+          await existing.discardPromise
+          throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
+        }
+        if (existing.supersededAtSeq !== undefined) {
+          this.pending.delete(agentId)
+          await existing.discardPromise
+          throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
+        }
+        if (this.now() >= existing.expiresAtMillis) {
+          this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw new ArkmePluginError('confirmation-expired', '操作确认已过期，请重新发起确认', false, 409)
+        }
+        const recheckOutcome = checkPrepareOrExecuteEventsSync(existing)
+        if (recheckOutcome.kind === 'discard') {
+          this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw recheckOutcome.error
+        }
+        if (recheckOutcome.kind !== 'approved') {
+          if (recheckOutcome.kind === 'confirmation_required') {
+            return {
+              status: 'confirmation_required',
+              question: existing.question,
+              expiresAtMillis: existing.expiresAtMillis,
+            }
+          }
+          throw new ArkmePluginError('confirmation-stale', '确认期间对话状态已变化，请重新发起确认', false, 409)
+        }
+        if (liveScope !== existing.preparedAccountScope) {
+          this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw new ArkmePluginError('confirmation-account-changed', '当前 Arkme 账号已切换，原待确认操作已自动失效，请重新发起确认', false, 409)
+        }
+        confirmedAccountScope = liveScope
+      }
+      if (this.disposed || this.currentGeneration(agentId) !== existing.agentGeneration || this.pending.get(agentId) !== existing) {
+        if (this.pending.get(agentId) === existing) this.pending.delete(agentId)
+        this.discardPendingEntry(existing)
+        throw new ArkmePluginError('confirmation-stale', '确认期间会话已失效，请重新发起确认', false, 409)
+      }
       if (fingerprintPreparedContext(operationKey, existing.preparedContext) !== existing.preparedContextFingerprint) {
+        this.pending.delete(agentId)
         this.discardPendingEntry(existing)
         throw new Error('已确认操作的 Host 上下文已变化，请重新发起')
       }
-      return await input.execute(existing.preparedContext as PreparedContext | undefined)
+      this.pending.delete(agentId)
+      if (existing.expiryTimer !== undefined) {
+        clearTimeout(existing.expiryTimer)
+        existing.expiryTimer = undefined
+      }
+      return confirmedAccountScope === undefined
+        ? await input.execute(existing.preparedContext as PreparedContext | undefined)
+        : await input.execute(existing.preparedContext as PreparedContext | undefined, confirmedAccountScope)
     } finally {
       this.running.delete(runningKey)
     }
@@ -857,6 +934,18 @@ export class ArkmeConversationalConfirmation {
           pending.supersededAtSeq = direct.seq
           return
         }
+        if (decision === 'unrelated') {
+          if (pending.firstDirectUserSeq !== undefined && direct.seq > pending.firstDirectUserSeq) {
+            this.pending.delete(agentId)
+            this.discardPendingEntry(pending)
+            return
+          }
+          // Keep the prepared confirmation intact across clarifying questions; require fresh prompt
+          // re-presentation and explicit approval after this follow-up message.
+          pending.promptSearchAfterSeq = direct.seq
+          pending.firstDirectUserSeq = undefined
+          continue
+        }
         if (pending.firstDirectUserSeq !== undefined && direct.seq > pending.firstDirectUserSeq) {
           this.pending.delete(agentId)
           this.discardPendingEntry(pending)
@@ -876,7 +965,8 @@ export class ArkmeConversationalConfirmation {
     } catch {
       return
     }
-    const laterMessages = directUserMessagesFromEvents(events, pending.publishedSeq)
+    const scanAfterSeq = pending.promptSearchAfterSeq ?? pending.publishedSeq
+    const laterMessages = directUserMessagesFromEvents(events, scanAfterSeq)
     const current = laterMessages.find(message => message.messageId === userEvent.data.id && message.seq <= userEvent.seq)
       ?? laterMessages.find(message => message.seq === userEvent.seq)
     if (current === undefined) return
@@ -901,6 +991,17 @@ export class ArkmeConversationalConfirmation {
       pending.supersededAtSeq = current.seq
       return
     }
+    if (decision === 'unrelated') {
+      if (pending.firstDirectUserSeq !== undefined && current.seq > pending.firstDirectUserSeq) {
+        this.pending.delete(agentId)
+        this.discardPendingEntry(pending)
+        return
+      }
+      // Preserve pending confirmation across clarifying user questions without consuming it at turn/end.
+      pending.promptSearchAfterSeq = current.seq
+      pending.firstDirectUserSeq = undefined
+      return
+    }
     if (pending.firstDirectUserSeq !== undefined && current.seq > pending.firstDirectUserSeq) {
       this.pending.delete(agentId)
       this.discardPendingEntry(pending)
@@ -913,6 +1014,12 @@ export class ArkmeConversationalConfirmation {
     const normalized = agentId.trim()
     if (normalized === '') return
     this.agentGenerations.set(normalized, this.currentGeneration(normalized) + 1)
+    if (this.agentGenerations.size > 4096) {
+      for (const key of this.agentGenerations.keys()) {
+        if (this.agentGenerations.size <= 2048) break
+        if (key !== normalized && !this.pending.has(key)) this.agentGenerations.delete(key)
+      }
+    }
     const entry = this.pending.get(normalized)
     if (entry === undefined) return
     if (this.running.has(JSON.stringify([normalized, entry.operationKey]))) return
@@ -1018,6 +1125,10 @@ export class ArkmeConversationalConfirmation {
     if (previous !== undefined) {
       this.pending.delete(agentId)
       await this.discardPendingEntryAsync(previous)
+    }
+    if (this.disposed || this.currentGeneration(agentId) !== agentGeneration) {
+      await this.discardContextAsync(onDiscard, capturedContext)
+      throw new Error('准备期间会话已销毁或切换，请重新发起确认')
     }
     const entry: PendingConfirmation = {
       operationKey,

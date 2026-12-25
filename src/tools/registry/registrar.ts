@@ -795,9 +795,9 @@ function withCoreConversationalConfirmation(
         ...(hooks?.verifyPresentedPrompt === undefined ? {} : { verifyPresentedPrompt: (assistantTexts, preparedContext) => hooks.verifyPresentedPrompt!(assistantTexts, preparedContext) }),
         ...(hooks?.verifyUserReply === undefined ? {} : { verifyUserReply: (messages, preparedContext) => hooks.verifyUserReply!(messages, preparedContext) }),
         ...(hooks?.onDiscard === undefined ? {} : { onDiscard: preparedContext => hooks.onDiscard!(preparedContext) }),
-        execute: async preparedContext => hooks === undefined
+        execute: async (preparedContext, confirmedAccountScope) => hooks === undefined
           ? await definition.execute(args, exec)
-          : await hooks.execute(args, exec, preparedContext),
+          : await hooks.execute(args, exec, preparedContext, confirmedAccountScope),
       })
       return typeof result === 'string' ? result : JSON.stringify(result, undefined, 2)
     },

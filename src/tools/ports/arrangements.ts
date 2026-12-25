@@ -49,5 +49,8 @@ export interface ArkmeArrangementToolPort {
     eventRefs: readonly string[],
     signal?: AbortSignal,
   ): Promise<ArkmeArrangementReminderWriteResult>
-  markAllArrangementRemindersRead(signal?: AbortSignal): Promise<ArkmeArrangementReminderWriteResult>
+  markAllArrangementRemindersRead(
+    signal?: AbortSignal,
+    expectedAccountScope?: string,
+  ): Promise<ArkmeArrangementReminderWriteResult>
 }

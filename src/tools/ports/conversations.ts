@@ -185,7 +185,7 @@ export interface ArkmeConversationToolPort {
   createTopic(
     titleInput: string,
     parentSourceRef?: string,
-    options?: { contextSourceRef?: string; signal?: AbortSignal },
+    options?: { contextSourceRef?: string; signal?: AbortSignal; expectedAccountScope?: string },
   ): Promise<ArkmeTopicCreateResult>
   moveTopicHierarchy(
     sourceRef: string,

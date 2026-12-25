@@ -3203,7 +3203,11 @@ recordingAnalysisV1: true,
     return await this.profile.setArkmeIdOnce(name)
   }
 
-  async createTopic(titleInput: string, parentSourceRef?: string, options: { contextSourceRef?: string; signal?: AbortSignal } = {}): Promise<ArkmeTopicCreateResult> {
+  async createTopic(
+    titleInput: string,
+    parentSourceRef?: string,
+    options: { contextSourceRef?: string; signal?: AbortSignal; expectedAccountScope?: string } = {},
+  ): Promise<ArkmeTopicCreateResult> {
     return await this.source.createTopic(titleInput, parentSourceRef, options)
   }
 
@@ -5843,8 +5847,11 @@ recordingAnalysisV1: true,
     return await this.arrangement.markArrangementRemindersRead(eventRefs, signal)
   }
 
-  async markAllArrangementRemindersRead(signal?: AbortSignal): Promise<ArkmeArrangementReminderWriteResult> {
-    return await this.arrangement.markAllArrangementRemindersRead(signal)
+  async markAllArrangementRemindersRead(
+    signal?: AbortSignal,
+    expectedAccountScope?: string,
+  ): Promise<ArkmeArrangementReminderWriteResult> {
+    return await this.arrangement.markAllArrangementRemindersRead(signal, expectedAccountScope)
   }
 
   async clearArrangementReminders(signal?: AbortSignal): Promise<ArkmeArrangementReminderWriteResult> {

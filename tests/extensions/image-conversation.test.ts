@@ -279,4 +279,68 @@ describe('extension image conversational confirmation', () => {
     await expect(conversation.confirm(raceAgent as never)).rejects.toThrow('当前没有等待确认的图片操作')
     expect(apply).not.toHaveBeenCalled()
   })
+
+  it('supports natural Chinese/English approvals and recovers when retrying same image after swallowed PTC (R2-003/R2-007)', async () => {
+    const apply = vi.fn(async () => 'applied')
+    const iconConv = new ArkmeImageMutationConversation({
+      allowedActions: ['替换'],
+      question: () => '是否确认替换头像？',
+      preflight: async () => ({ fingerprint: 'fp-same-icon', prepared: {} }),
+      apply,
+    })
+
+    // 1. Swallowed PTC prepare followed by normal prepare with the SAME fingerprint replaces invalid proof (R2-007)
+    const ptcRetryEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '换头像' }] } },
+    ]
+    const ptcRetryAgent = { id: 'img-ptc-retry', session: { get events() { return ptcRetryEvents } } }
+    const ptcSub = CallId('img-ptc-sub')
+    const ptcRoot = CallId('img-ptc-root')
+    const swallowed = await iconConv.prepare(ptcRetryAgent as never, {}, undefined, { callId: ptcSub, rootCallId: ptcRoot })
+    ptcRetryEvents.push(
+      { seq: 1, type: 'tool/ptc-dispatch', data: { rootCallId: ptcRoot, subCallId: ptcSub, isError: false, content: [{ type: 'text', text: JSON.stringify(swallowed) }] } },
+      { seq: 2, type: 'tool/result', surfaceOp: 'append', data: { turn: 0, step: 1, message: { role: 'tool', toolCallId: ptcRoot, source: { kind: 'tool', callId: ptcRoot }, content: [{ type: 'text', text: 'ptc swallowed question' }], isError: false } } },
+    )
+    // Retry with same image in a fresh direct call
+    const retryCall = CallId('img-direct-retry')
+    const retried = await iconConv.prepare(ptcRetryAgent as never, {}, undefined, { callId: retryCall, rootCallId: retryCall })
+    recordPreparedAndPrompt(ptcRetryEvents, retryCall, retried)
+    ptcRetryEvents.push({ seq: Number(ptcRetryEvents.at(-1)?.seq ?? -1) + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Yes, replace the icon.' }] } })
+    await expect(iconConv.confirm(ptcRetryAgent as never, undefined, { callId: CallId('img-direct-conf'), rootCallId: CallId('img-direct-conf') }))
+      .resolves.toBe('applied')
+    expect(apply).toHaveBeenCalledTimes(1)
+
+    // 2. Natural Chinese icon phrasing ("就拿这张当头像吧") succeeds while unrelated/conditional fails (R2-003)
+    const zhEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '换头像' }] } },
+    ]
+    const zhAgent = { id: 'img-zh-natural', session: { get events() { return zhEvents } } }
+    const zhPrepCall = CallId('img-zh-prep')
+    const zhPrepared = await iconConv.prepare(zhAgent as never, {}, undefined, { callId: zhPrepCall, rootCallId: zhPrepCall })
+    recordPreparedAndPrompt(zhEvents, zhPrepCall, zhPrepared)
+    zhEvents.push({ seq: Number(zhEvents.at(-1)?.seq ?? -1) + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '就拿这张当头像吧' }] } })
+    await expect(iconConv.confirm(zhAgent as never, undefined, { callId: CallId('img-zh-conf'), rootCallId: CallId('img-zh-conf') }))
+      .resolves.toBe('applied')
+    expect(apply).toHaveBeenCalledTimes(2)
+
+    // 3. Preview image English approval succeeds while conditional fails
+    const previewApply = vi.fn(async () => 'preview-applied')
+    const previewConv = new ArkmeImageMutationConversation({
+      allowedActions: ['添加'],
+      question: () => '是否确认追加预览图？',
+      preflight: async () => ({ fingerprint: 'fp-preview', prepared: {} }),
+      apply: previewApply,
+    })
+    const prevEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '加预览图' }] } },
+    ]
+    const prevAgent = { id: 'img-preview-en', session: { get events() { return prevEvents } } }
+    const prevPrepCall = CallId('img-prev-prep')
+    const prevPrepared = await previewConv.prepare(prevAgent as never, {}, undefined, { callId: prevPrepCall, rootCallId: prevPrepCall })
+    recordPreparedAndPrompt(prevEvents, prevPrepCall, prevPrepared)
+    prevEvents.push({ seq: Number(prevEvents.at(-1)?.seq ?? -1) + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Go ahead and add the preview image.' }] } })
+    await expect(previewConv.confirm(prevAgent as never, undefined, { callId: CallId('img-prev-conf'), rootCallId: CallId('img-prev-conf') }))
+      .resolves.toBe('preview-applied')
+    expect(previewApply).toHaveBeenCalledTimes(1)
+  })
 })

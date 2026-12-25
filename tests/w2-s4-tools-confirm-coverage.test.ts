@@ -18,6 +18,7 @@ import {
   registerArkmeTools,
   type ArkmeToolPorts,
 } from '../src/tools/index.js'
+import { ArkmeConversationalConfirmation } from '../src/tools/shared/conversational-confirmation.js'
 import { registerArkmeMiniAppTools } from '../src/tools/miniapps/index.js'
 import { registerArkmeExtensionTools } from '../src/tools/extensions/index.js'
 import { appendAssistantQuestion, recordToolResults, sessionEvents } from './helpers/tool-session.js'
@@ -362,8 +363,216 @@ describe('W2-S4: unified confirmation lifecycle, account fence, and safe 6-domai
         { markAll: true, accountKey: 'test:1001' },
         expect.any(AbortSignal),
       )
+
+      // 7. R2-001: music work publish preserves existing team publisher identity for already-public team works
+      //    and defaults private works to person, matching prompt & submitted payload 1:1.
+      mockPorts.getMusicWorkDetail.mockResolvedValueOnce({
+        work_id: 'mw-team-pub',
+        title: '团队专辑曲',
+        visibility: 'public',
+        status: 'active',
+        publisher_type: 'team',
+        publisher_team_id: 77,
+        publisher_team_name: '星火乐队',
+        duration_ms: 120_000,
+        author: { author_type: 'team', team_id: 77, nick_name: '星火乐队' },
+        listener_count: 1, play_count: 1, comment_count: 0, derivatives_count: 0, created_at: 1, updated_at: 1,
+      })
+      const teamMusicEvents = sessionEvents()
+      const teamMusicAgent = { id: SessionId('music-team-pub'), session: { events: teamMusicEvents } } as unknown as Agent
+      const teamMusicPrep = await ctx.tools.execute({
+        callId: CallId('music-team-prep'), name: 'arkme_music_work_publish_change',
+        arguments: { action: 'publish', work_id: 'mw-team-pub', description: '新版简介' },
+        agent: teamMusicAgent, signal,
+      })
+      const teamMusicQuestion = String(teamMusicPrep.isError ? '' : teamMusicPrep.value)
+      expect(teamMusicQuestion).toContain('团队身份')
+      expect(teamMusicQuestion).toContain('星火乐队')
+      expect(teamMusicQuestion).toContain('team_id=77')
+      expect(teamMusicQuestion).not.toContain('个人身份')
+      appendAssistantQuestion(teamMusicEvents, teamMusicPrep)
+      teamMusicEvents.push({ seq: teamMusicEvents.length + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发布' }] } })
+      const teamMusicCommit = await ctx.tools.execute({
+        callId: CallId('music-team-conf'), name: 'arkme_music_work_publish_change',
+        arguments: { action: 'publish', work_id: 'mw-team-pub', description: '新版简介' },
+        agent: teamMusicAgent, signal,
+      })
+      expect(teamMusicCommit.isError).toBe(false)
+      expect(mockPorts.publishMusicWork).toHaveBeenCalledWith(
+        expect.objectContaining({ work_id: 'mw-team-pub', description: '新版简介', publisher_type: 'team', team_id: 77 }),
+        expect.any(AbortSignal),
+      )
+
+      mockPorts.getMusicWorkDetail.mockResolvedValueOnce({
+        work_id: 'mw-private',
+        title: '个人小样',
+        visibility: 'private',
+        status: 'active',
+        duration_ms: 90_000,
+        author: { author_type: 'person', user_id: 1001, nick_name: '我' },
+        listener_count: 0, play_count: 0, comment_count: 0, derivatives_count: 0, created_at: 1, updated_at: 1,
+      })
+      const privateMusicEvents = sessionEvents()
+      const privateMusicAgent = { id: SessionId('music-private-pub'), session: { events: privateMusicEvents } } as unknown as Agent
+      const privateMusicPrep = await ctx.tools.execute({
+        callId: CallId('music-priv-prep'), name: 'arkme_music_work_publish_change',
+        arguments: { action: 'publish', work_id: 'mw-private', description: '个人首发布' },
+        agent: privateMusicAgent, signal,
+      })
+      expect(String(privateMusicPrep.isError ? '' : privateMusicPrep.value)).toContain('个人身份')
+      appendAssistantQuestion(privateMusicEvents, privateMusicPrep)
+      privateMusicEvents.push({ seq: privateMusicEvents.length + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发布' }] } })
+      const privateMusicCommit = await ctx.tools.execute({
+        callId: CallId('music-priv-conf'), name: 'arkme_music_work_publish_change',
+        arguments: { action: 'publish', work_id: 'mw-private', description: '个人首发布' },
+        agent: privateMusicAgent, signal,
+      })
+      expect(privateMusicCommit.isError).toBe(false)
+      expect(mockPorts.publishMusicWork).toHaveBeenCalledWith(
+        expect.objectContaining({ work_id: 'mw-private', description: '个人首发布', publisher_type: 'person' }),
+        expect.any(AbortSignal),
+      )
+
+      // 8. R2-005: root topic create & mark-all arrangement reminders pass confirmed expectedAccountScope to services
+      mockPorts.createTopic.mockClear()
+      mockPorts.markAllArrangementRemindersRead.mockClear()
+      const topicEvents = sessionEvents()
+      const topicAgent = { id: SessionId('topic-scope-ok'), session: { events: topicEvents } } as unknown as Agent
+      const topicPrep = await ctx.tools.execute({
+        callId: CallId('topic-scope-prep'), name: 'arkme_topic_create',
+        arguments: { title: '带作用域根主题' }, agent: topicAgent, signal,
+      })
+      appendAssistantQuestion(topicEvents, topicPrep)
+      topicEvents.push({ seq: topicEvents.length + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认创建' }] } })
+      const topicCommit = await ctx.tools.execute({
+        callId: CallId('topic-scope-conf'), name: 'arkme_topic_create',
+        arguments: { title: '带作用域根主题' }, agent: topicAgent, signal,
+      })
+      expect(topicCommit.isError).toBe(false)
+      expect(mockPorts.createTopic).toHaveBeenCalledWith(
+        '带作用域根主题',
+        undefined,
+        expect.objectContaining({ expectedAccountScope: 'test:1001' }),
+      )
+
+      const remEvents = sessionEvents()
+      const remAgent = { id: SessionId('rem-scope-ok'), session: { events: remEvents } } as unknown as Agent
+      const remPrep = await ctx.tools.execute({
+        callId: CallId('rem-scope-prep'), name: 'arkme_arrangement_reminders_mark_read',
+        arguments: { all: true }, agent: remAgent, signal,
+      })
+      appendAssistantQuestion(remEvents, remPrep)
+      remEvents.push({ seq: remEvents.length + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认已读' }] } })
+      const remCommit = await ctx.tools.execute({
+        callId: CallId('rem-scope-conf'), name: 'arkme_arrangement_reminders_mark_read',
+        arguments: { all: true }, agent: remAgent, signal,
+      })
+      expect(remCommit.isError).toBe(false)
+      expect(mockPorts.markAllArrangementRemindersRead).toHaveBeenCalledWith(
+        expect.any(AbortSignal),
+        'test:1001',
+      )
+
+      // 9. R2-008: merged historical arrangement ref is rejected during prepare instead of prompting B and mutating A
+      mockPorts.arrangementDetail.mockResolvedValueOnce({
+        arrangementRef: 'arr-ref-merged-B',
+        resolvedFromRef: 'arr-ref-old-A',
+        title: '归并后的目标安排 B',
+      })
+      const mergedEvents = sessionEvents()
+      const mergedAgent = { id: SessionId('arr-merged-ref'), session: { events: mergedEvents } } as unknown as Agent
+      const mergedPrep = await ctx.tools.execute({
+        callId: CallId('arr-merged-prep'), name: 'arkme_arrangement_mutate',
+        arguments: { arrangement_ref: 'arr-ref-old-A', intent: 'delete' }, agent: mergedAgent, signal,
+      })
+      expect(mergedPrep.isError).toBe(true)
+      expect(JSON.stringify(mergedPrep)).toContain('已归并')
+      expect(mockPorts.mutateArrangement).not.toHaveBeenCalled()
     } finally {
       await ctx.fiber.dispose()
     }
+  })
+
+  it('blocks writes when cancel, disposal, or duplicate confirm arrives while awaiting account scope (R2-002/R2-004)', async () => {
+    let releaseScope!: () => void
+    let scopeGate: Promise<void> | undefined
+    const scopeReader = vi.fn(async () => {
+      if (scopeGate !== undefined) await scopeGate
+      return 'prod:1001'
+    })
+    const conversation = new ArkmeConversationalConfirmation({ currentAccountScope: scopeReader })
+    const execute = vi.fn(async () => ({ ok: true }))
+
+    // Case A: user sends "取消" into session while readAccountScope() is pending
+    const cancelEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '删除 Bot' }] } },
+    ]
+    const cancelAgent = { id: SessionId('await-cancel'), session: { get events() { return cancelEvents } } } as unknown as Agent
+    const prepCall = CallId('cancel-prep')
+    const prep = await conversation.prepareOrExecute({
+      agent: cancelAgent, callId: prepCall, rootCallId: prepCall,
+      operationKey: 'arkme_bot_manage_delete', arguments: { bot_ref: 'b1' },
+      question: '是否确认永久删除 Bot？', execute,
+    })
+    expect((prep as { status: string }).status).toBe('confirmation_required')
+    cancelEvents.push(
+      { seq: 1, type: 'tool/result', surfaceOp: 'append', data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: prepCall, source: { kind: 'tool', callId: prepCall }, content: [{ type: 'text', text: JSON.stringify(prep) }], isError: false } } },
+      { seq: 2, type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: '是否确认永久删除 Bot？' }] } } },
+      { seq: 3, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } },
+    )
+    scopeGate = new Promise<void>(resolve => { releaseScope = resolve })
+    const firstCommit = conversation.prepareOrExecute({
+      agent: cancelAgent, callId: CallId('cancel-conf-1'), rootCallId: CallId('cancel-conf-1'),
+      operationKey: 'arkme_bot_manage_delete', arguments: { bot_ref: 'b1' },
+      question: '是否确认永久删除 Bot？', execute,
+    })
+    // Concurrent duplicate confirm must be rejected immediately by running mutex
+    await expect(conversation.prepareOrExecute({
+      agent: cancelAgent, callId: CallId('cancel-conf-dup'), rootCallId: CallId('cancel-conf-dup'),
+      operationKey: 'arkme_bot_manage_delete', arguments: { bot_ref: 'b1' },
+      question: '是否确认永久删除 Bot？', execute,
+    })).rejects.toThrow('操作正在执行或准备')
+    // User sends "取消" into inbox before scope lookup finishes
+    cancelEvents.push({
+      seq: 4,
+      type: 'agent/inbox/spliced',
+      data: {
+        target: 'next-step',
+        start: 0,
+        outcome: 'spliced',
+        inserted: [{ id: 'cancel-msg', source: { kind: 'user' }, content: [{ type: 'text', text: '取消' }] }],
+      },
+    })
+    releaseScope()
+    await expect(firstCommit).rejects.toThrow(/拒绝或取消/)
+    expect(execute).not.toHaveBeenCalled()
+
+    // Case B: agent disposed while readAccountScope() is pending
+    scopeGate = undefined
+    const disposeEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '公开发布' }] } },
+    ]
+    const disposeAgent = { id: SessionId('await-dispose'), session: { get events() { return disposeEvents } } } as unknown as Agent
+    const prepCall2 = CallId('dispose-prep')
+    const prep2 = await conversation.prepareOrExecute({
+      agent: disposeAgent, callId: prepCall2, rootCallId: prepCall2,
+      operationKey: 'arkme_world_publish_text', arguments: { text: 'hello' },
+      question: '是否公开发布？', execute,
+    })
+    disposeEvents.push(
+      { seq: 1, type: 'tool/result', surfaceOp: 'append', data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: prepCall2, source: { kind: 'tool', callId: prepCall2 }, content: [{ type: 'text', text: JSON.stringify(prep2) }], isError: false } } },
+      { seq: 2, type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: '是否公开发布？' }] } } },
+      { seq: 3, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } },
+    )
+    scopeGate = new Promise<void>(resolve => { releaseScope = resolve })
+    const secondCommit = conversation.prepareOrExecute({
+      agent: disposeAgent, callId: CallId('dispose-conf'), rootCallId: CallId('dispose-conf'),
+      operationKey: 'arkme_world_publish_text', arguments: { text: 'hello' },
+      question: '是否公开发布？', execute,
+    })
+    conversation.discardAgent('await-dispose')
+    releaseScope()
+    await expect(secondCommit).rejects.toThrow(/会话已失效/)
+    expect(execute).not.toHaveBeenCalled()
   })
 })

@@ -1,5 +1,6 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
+import { withArkmeConfirmationContext } from '../../shared/conversational-confirmation.js'
 import { taggedJSON, TEXT_OUTPUT } from '../../shared/output.js'
 
 const topicCandidatesToolModule = defineArkmeCoreToolModule({
@@ -27,6 +28,13 @@ const topicCandidatesToolModule = defineArkmeCoreToolModule({
   }),
 })
 
+interface PreparedTopicCreateContext {
+  title: string
+  parentSourceRef?: string
+  contextSourceRef?: string
+  accountScope?: string
+}
+
 const topicCreateToolModule = defineArkmeCoreToolModule({
   meta: {
     id: 'business.conversation.topic-create.v1',
@@ -37,31 +45,76 @@ const topicCreateToolModule = defineArkmeCoreToolModule({
     grant: 'explicit-user-write',
     profiles: ['business', 'hybrid'],
   },
-  create: ports => defineTool({
-    name: 'arkme_topic_create',
-    description: 'Create one personal Arkme topic (optionally under an existing parent topic) after explicit user request and conversational confirmation.',
-    parameters: {
-      title: { type: 'string', required: true, description: 'New topic title.' },
-      parent_source_ref: { type: 'string', description: 'Optional opaque parent topic sourceRef.' },
-      context_source_ref: { type: 'string', description: 'Optional opaque context sourceRef.' },
-    },
-    output: TEXT_OUTPUT,
-    execute: async (args, exec) => {
-      const title = args.title.trim()
-      if (title === '') throw new Error('主题名称不能为空')
-      return taggedJSON(
-        'Arkme 主题创建结果',
-        await ports.createTopic(
+  create(ports) {
+    const definition = defineTool({
+      name: 'arkme_topic_create',
+      description: 'Create one personal Arkme topic (optionally under an existing parent topic) after explicit user request and conversational confirmation.',
+      parameters: {
+        title: { type: 'string', required: true, description: 'New topic title.' },
+        parent_source_ref: { type: 'string', description: 'Optional opaque parent topic sourceRef.' },
+        context_source_ref: { type: 'string', description: 'Optional opaque context sourceRef.' },
+      },
+      output: TEXT_OUTPUT,
+      execute: async (args, exec) => {
+        const title = args.title.trim()
+        if (title === '') throw new Error('主题名称不能为空')
+        return taggedJSON(
+          'Arkme 主题创建结果',
+          await ports.createTopic(
+            title,
+            args.parent_source_ref?.trim() || undefined,
+            {
+              ...(args.context_source_ref?.trim() ? { contextSourceRef: args.context_source_ref.trim() } : {}),
+              ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+            },
+          ),
+        )
+      },
+    })
+    return withArkmeConfirmationContext<PreparedTopicCreateContext>(definition, {
+      prepare: async rawArgs => {
+        const args = rawArgs as { title: string; parent_source_ref?: string; context_source_ref?: string }
+        const title = args.title.trim()
+        if (title === '') throw new Error('主题名称不能为空')
+        const parentSourceRef = args.parent_source_ref?.trim() || undefined
+        const contextSourceRef = args.context_source_ref?.trim() || undefined
+        let accountScope: string | undefined
+        if (typeof ports.providerState === 'function') {
+          const state = await ports.providerState()
+          if (state.userId !== undefined) accountScope = `${state.environment}:${String(state.userId)}`
+        }
+        return {
           title,
-          args.parent_source_ref?.trim() || undefined,
-          {
-            ...(args.context_source_ref?.trim() ? { contextSourceRef: args.context_source_ref.trim() } : {}),
-            ...(exec.signal === undefined ? {} : { signal: exec.signal }),
-          },
-        ),
-      )
-    },
-  }),
+          ...(parentSourceRef === undefined ? {} : { parentSourceRef }),
+          ...(contextSourceRef === undefined ? {} : { contextSourceRef }),
+          ...(accountScope === undefined ? {} : { accountScope }),
+        }
+      },
+      question: (_rawArgs, prepared) => {
+        const cleanTitle = prepared.title.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 80)
+        const location = prepared.parentSourceRef === undefined ? '根主题' : `父主题 ${prepared.parentSourceRef.slice(0, 128)}`
+        return `是否确认在${location}下创建主题“${cleanTitle}”？`
+      },
+      execute: async (_rawArgs, exec, prepared, confirmedAccountScope) => {
+        const expectedAccountScope = confirmedAccountScope ?? prepared.accountScope
+        if (expectedAccountScope === undefined && prepared.parentSourceRef === undefined && prepared.contextSourceRef === undefined && typeof ports.providerState === 'function') {
+          throw new Error('缺少当前 Arkme 账号作用域，无法安全创建根主题，请重新登录后再试')
+        }
+        return taggedJSON(
+          'Arkme 主题创建结果',
+          await ports.createTopic(
+            prepared.title,
+            prepared.parentSourceRef,
+            {
+              ...(prepared.contextSourceRef === undefined ? {} : { contextSourceRef: prepared.contextSourceRef }),
+              ...(expectedAccountScope === undefined ? {} : { expectedAccountScope }),
+              ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+            },
+          ),
+        )
+      },
+    })
+  },
 })
 
 const topicMoveToolModule = defineArkmeCoreToolModule({

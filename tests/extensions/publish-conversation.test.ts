@@ -516,5 +516,45 @@ describe('extension publish conversation confirmation', () => {
     await expect(pendingPrep).rejects.toThrow(/已变化/)
     await expect(conversation.confirm(raceAgent as never)).rejects.toThrow('当前没有等待确认的扩展发布批次')
     expect(publish).toHaveBeenCalledOnce()
+
+    // 3. R2-006 + R2-003: real session/event lifecycle preserves pending across clarifying question + turn/end
+    //    and accepts natural Chinese/English approvals while rejecting conditional/changed-scope replies.
+    delayNext = false
+    const liveEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '发布扩展' }] } },
+    ]
+    const liveSession = { id: 'session-live-followup', get events() { return liveEvents } }
+    const liveAgent = { id: 'session-live-followup', session: liveSession }
+    const livePrepCall = CallId('live-prep')
+    const livePrepared = await conversation.prepare(liveAgent as never, [draft('owned-live', '实时追问扩展')], undefined, { callId: livePrepCall, rootCallId: livePrepCall })
+    const emitEvent = (ev: Record<string, unknown>) => {
+      liveEvents.push(ev)
+      conversation.observeSessionEvent(liveSession as never, ev as never)
+    }
+    emitEvent({ seq: 1, type: 'tool/result', surfaceOp: 'append', data: { turn: 0, step: 1, message: { role: 'tool', toolCallId: livePrepCall, source: { kind: 'tool', callId: livePrepCall }, content: [{ type: 'text', text: JSON.stringify(livePrepared) }], isError: false } } })
+    emitEvent({ seq: 2, type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: livePrepared.question }] } } })
+    emitEvent({ seq: 3, type: 'turn/end', data: { turn: 0, reason: 'completed' } })
+    // User asks clarifying question — assistant does NOT call confirm yet, answers & re-presents, turn ends!
+    emitEvent({ seq: 4, type: 'user/message', data: { id: 'u-q', source: { kind: 'user' }, content: [{ type: 'text', text: '这个会公开吗？' }] } })
+    emitEvent({ seq: 5, type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: `仅自己可见。${livePrepared.question}` }] } } })
+    emitEvent({ seq: 6, type: 'turn/end', data: { turn: 1, reason: 'completed' } })
+    // Next turn: user replies naturally in English; assistant calls confirm ONCE!
+    emitEvent({ seq: 7, type: 'user/message', data: { id: 'u-ok', source: { kind: 'user' }, content: [{ type: 'text', text: 'Go ahead and publish it.' }] } })
+    const liveResult = await conversation.confirm(liveAgent as never, undefined, { callId: CallId('live-conf'), rootCallId: CallId('live-conf') })
+    expect(liveResult.status).toBe('published')
+    expect(publish).toHaveBeenCalledTimes(2)
+
+    // Conditional reply with visibility constraint must NOT auto-approve
+    const condEvents: Array<Record<string, unknown>> = [
+      { seq: 0, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '发布扩展' }] } },
+    ]
+    const condAgent = { id: 'session-cond', session: { get events() { return condEvents } } }
+    const condPrepCall = CallId('cond-prep')
+    const condPrepared = await conversation.prepare(condAgent as never, [draft('owned-cond', '条件测试')], undefined, { callId: condPrepCall, rootCallId: condPrepCall })
+    recordPreparedAndPrompt(condEvents, condPrepCall, condPrepared)
+    condEvents.push({ seq: Number(condEvents.at(-1)?.seq ?? -1) + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Yes, publish it only if private.' }] } })
+    await expect(conversation.confirm(condAgent as never, undefined, { callId: CallId('cond-conf'), rootCallId: CallId('cond-conf') }))
+      .rejects.toThrow('需要用户在准备发布后的新消息中明确确认')
+    expect(publish).toHaveBeenCalledTimes(2)
   })
 })

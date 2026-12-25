@@ -172,6 +172,10 @@ const mutateArrangementToolModule = defineArkmeCoreToolModule({
           const ref = args.arrangement_ref.trim()
           if (ref === '') throw new Error('arrangement_ref 不能为空')
           const detail = await ports.arrangementDetail(ref, exec.signal)
+          if (detail.resolvedFromRef !== undefined && detail.arrangementRef !== ref) {
+            const targetTitle = detail.title.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 120)
+            throw new Error(`该安排引用已归并至${targetTitle === '' ? detail.arrangementRef : `“${targetTitle}”`}，请重新查询安排列表后使用最新 arrangement_ref 操作`)
+          }
           const title = detail.title.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 120)
           return { arrangementRef: ref, title, intent: args.intent }
         },
@@ -264,6 +268,12 @@ const readArrangementRemindersToolModule = defineArkmeCoreToolModule({
   },
 })
 
+interface PreparedMarkRemindersReadContext {
+  all: boolean
+  eventRefs: string[]
+  accountScope?: string
+}
+
 const markArrangementRemindersReadToolModule = defineArkmeCoreToolModule({
   meta: {
     id: 'business.arrangements.reminders-mark-read.v1',
@@ -275,7 +285,7 @@ const markArrangementRemindersReadToolModule = defineArkmeCoreToolModule({
     profiles: ['business', 'hybrid'],
   },
   create(ports) {
-    return defineTool({
+    const definition = defineTool({
       name: 'arkme_arrangement_reminders_mark_read',
       description: 'Mark selected arrangement reminder events (1-50 eventRefs) or all arrangement reminders read after explicit user request and conversational confirmation.',
       parameters: {
@@ -299,6 +309,47 @@ const markArrangementRemindersReadToolModule = defineArkmeCoreToolModule({
           throw new Error('请选择 1 至 50 条安排提醒 event_refs，或设置 all=true')
         }
         return taggedJSON('Arkme 安排提醒已读结果', await ports.markArrangementRemindersRead(refs, exec.signal))
+      },
+    })
+    return withArkmeConfirmationContext<PreparedMarkRemindersReadContext>(definition, {
+      prepare: async rawArgs => {
+        const args = rawArgs as { event_refs?: string[]; all?: boolean }
+        const all = args.all === true
+        const refs = all ? [] : [...new Set((args.event_refs ?? []).map(value => value.trim()).filter(Boolean))]
+        if (!all && (refs.length === 0 || refs.length > 50)) {
+          throw new Error('请选择 1 至 50 条安排提醒 event_refs，或设置 all=true')
+        }
+        let accountScope: string | undefined
+        if (typeof ports.providerState === 'function') {
+          const state = await ports.providerState()
+          if (state.userId !== undefined) accountScope = `${state.environment}:${String(state.userId)}`
+        }
+        return {
+          all,
+          eventRefs: refs,
+          ...(accountScope === undefined ? {} : { accountScope }),
+        }
+      },
+      question: (_rawArgs, prepared) => (
+        prepared.all
+          ? '是否确认将全部安排提醒标记为已读？'
+          : `是否确认将选定的 ${String(prepared.eventRefs.length)} 条安排提醒标记为已读？`
+      ),
+      execute: async (_rawArgs, exec, prepared, confirmedAccountScope) => {
+        if (prepared.all) {
+          const expectedAccountScope = confirmedAccountScope ?? prepared.accountScope
+          if (expectedAccountScope === undefined && typeof ports.providerState === 'function') {
+            throw new Error('缺少当前 Arkme 账号作用域，无法将全部安排提醒标记为已读，请重新登录后再试')
+          }
+          return taggedJSON(
+            'Arkme 安排提醒已读结果',
+            await ports.markAllArrangementRemindersRead(exec.signal, expectedAccountScope),
+          )
+        }
+        return taggedJSON(
+          'Arkme 安排提醒已读结果',
+          await ports.markArrangementRemindersRead(prepared.eventRefs, exec.signal),
+        )
       },
     })
   },
