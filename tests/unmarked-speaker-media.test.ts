@@ -14,12 +14,14 @@ const ossMock = vi.hoisted(() => ({
     objectPath: string
     options: Record<string, unknown>
   }>,
+  destroyCalls: 0,
   hostname: '',
   pathname: '',
 }))
 
 vi.mock('ali-oss', () => ({
   default: class FakeOss {
+    readonly agent = { destroy: () => { ossMock.destroyCalls += 1 } }
     constructor(private readonly config: Record<string, unknown>) {}
 
     signatureUrl(objectPath: string, options: Record<string, unknown>): string {
@@ -343,5 +345,18 @@ describe('controlled unmarked-speaker media', () => {
     } finally {
       await new Promise<void>((resolve, reject) => server.close(error => error === undefined ? resolve() : reject(error)))
     }
+  })
+
+  it('destroys temporary OSS client agent after issueUnmarkedSpeakerMediaRef signs or fails', async () => {
+    const before = ossMock.destroyCalls
+    const { media, speakers } = fixture({ connectMedia: false })
+    const { candidateRef, segmentRef } = await refs(speakers)
+    await media.issueUnmarkedSpeakerMediaRef(speakers, candidateRef, segmentRef)
+    expect(ossMock.destroyCalls).toBe(before + 1)
+
+    ossMock.hostname = 'attacker.example'
+    await expect(media.issueUnmarkedSpeakerMediaRef(speakers, candidateRef, segmentRef))
+      .rejects.toMatchObject({ code: 'unmarked-audio-sign-target-rejected' })
+    expect(ossMock.destroyCalls).toBe(before + 2)
   })
 })

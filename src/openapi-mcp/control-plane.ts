@@ -72,9 +72,13 @@ export class HttpManagedOpenApiControlPlane implements ManagedOpenApiControlPlan
       throw new OpenApiControlPlaneError('transient', 'OpenAPI MCP 控制面暂时不可用', { cause: error })
     }
     if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel().catch(() => undefined)
       throw new OpenApiControlPlaneError('unauthorized', 'OpenAPI MCP 控制凭据已失效')
     }
-    if (!response.ok) throw new OpenApiControlPlaneError('transient', 'OpenAPI MCP 控制面暂时不可用')
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new OpenApiControlPlaneError('transient', 'OpenAPI MCP 控制面暂时不可用')
+    }
     let raw: string
     try { raw = await readBoundedResponse(response) } catch (error) {
       throw new OpenApiControlPlaneError('contract', 'OpenAPI MCP 控制响应超出限制', { cause: error })

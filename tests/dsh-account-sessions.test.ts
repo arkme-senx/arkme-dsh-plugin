@@ -940,3 +940,37 @@ it('reads explicit cloud history without waiting for executor discovery or realt
     expect(f.transport.connect).not.toHaveBeenCalled()
   } finally { f.directory.close() }
 })
+
+it('clears retained sessionChannel nativeStreams and their timers on close()', async () => {
+  const f = fixture(), original = f.post.getMockImplementation()!, reader = new DshRemoteFragmentReader()
+  f.post.mockImplementation(async (path, body, signal) => {
+    const result = await original(path, body, signal)
+    if (path.endsWith('/desktops/list')) (result as any).desktops[0].runtimes[0].runtime.capabilities.push('session.native.channel')
+    return result
+  })
+  f.transport.publish = vi.fn(async input => {
+    const request = reader.accept(input.payload)
+    if (request?.kind === 'session.request') {
+      const body = request.body as Record<string, unknown>
+      f.emit({ kind: 'session.response', runtimeRef: request.runtimeRef, sessionRef: request.sessionRef,
+        requestRef: request.requestRef, streamRef: body.streamRef, epoch: 2,
+        value: { items: [{ type: 'snapshot', records: [], cursor: 2 }] } })
+    }
+    return { sequence: 1 }
+  })
+  try {
+    await f.directory.native({
+      runtimeRef: 'runtime-remote',
+      sessionRef: 'same-session',
+      requestRef: 'channel-retain-close',
+      body: { mode: 'pull', streamRef: 'stream-leak-check', endpoint: 'session/follow', payload: { args: { request: { address: { kind: 'session', sessionId: 'same-session' } } } } },
+    })
+    const streams = (f.directory as unknown as { nativeStreams: Map<string, { timer: ReturnType<typeof setTimeout> }> }).nativeStreams
+    expect(streams.size).toBe(1)
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout')
+    f.directory.close()
+    expect(streams.size).toBe(0)
+    expect(clearTimeoutSpy).toHaveBeenCalled()
+    clearTimeoutSpy.mockRestore()
+  } finally { f.directory.close() }
+})

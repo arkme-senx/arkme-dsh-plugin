@@ -33,13 +33,23 @@ function persistentClientFactory(requireModule: (id: string) => unknown, spec: P
   const unavailable = (name: string) => (): never => { throw new Error(`${name} is unavailable in persistent Arkme extensions`) }
   const jsonValue = (value: unknown): unknown => value === undefined ? null : JSON.parse(JSON.stringify(value)) as unknown
   const callOperation = async (operation: string, params: Record<string, unknown>): Promise<unknown> => {
+    const timeoutSignal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(30_000)
+      : undefined
     const response = await fetch(spec.apiPath, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ operation, params }),
+      ...(timeoutSignal === undefined ? {} : { signal: timeoutSignal }),
     })
-    const envelope = await response.json() as { ok?: boolean; value?: unknown; error?: { code?: string; message?: string } }
+    let envelope: { ok?: boolean; value?: unknown; error?: { code?: string; message?: string } }
+    try {
+      envelope = await response.json() as { ok?: boolean; value?: unknown; error?: { code?: string; message?: string } }
+    } catch (error) {
+      await response.body?.cancel().catch(() => undefined)
+      throw error
+    }
     if (!response.ok || envelope.ok !== true) {
       const error = new Error(envelope.error?.message ?? `Arkme Host returned HTTP ${String(response.status)}`) as Error & { code?: string }
       if (envelope.error?.code !== undefined) error.code = envelope.error.code

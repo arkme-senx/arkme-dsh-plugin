@@ -325,4 +325,35 @@ describe('extension publish conversation confirmation', () => {
       { publishRoute: 'profile-native-v3', artifactContractVersion: 3, artifactKind: 'dsh-native-package-tgz', nativeCapabilities: ['runtime_dependencies'] },
     ])
   })
+
+  it('bounds pending batches, prunes expired entries, and clears pending state on dispose()', async () => {
+    let clock = 1_000
+    const conversation = new ArkmeExtensionPublishConversation({
+      preflight: async input => preparedV2(input),
+      publish: vi.fn(),
+      now: () => clock,
+      confirmationTtlMillis: 5_000,
+      maxPendingConversations: 2,
+    })
+    const makeAgent = (id: string) => ({
+      id,
+      session: { events: [{ seq: 0, type: 'user/message', data: { content: [{ type: 'text', text: '发布' }], source: { kind: 'user' } } }] },
+    })
+
+    await conversation.prepare(makeAgent('a1') as never, [draft('owned-1', '扩展 1')])
+    await conversation.prepare(makeAgent('a2') as never, [draft('owned-2', '扩展 2')])
+    await conversation.prepare(makeAgent('a3') as never, [draft('owned-3', '扩展 3')])
+
+    // Oldest entry a1 was evicted when maxPendingConversations=2 was reached.
+    await expect(conversation.confirm(makeAgent('a1') as never)).rejects.toThrow('当前没有等待确认的扩展发布批次')
+
+    // Advancing clock beyond TTL prunes expired pending entries on next prepare.
+    clock += 10_000
+    await conversation.prepare(makeAgent('a4') as never, [draft('owned-4', '扩展 4')])
+    await expect(conversation.confirm(makeAgent('a2') as never)).rejects.toThrow('当前没有等待确认的扩展发布批次')
+    await expect(conversation.confirm(makeAgent('a3') as never)).rejects.toThrow('当前没有等待确认的扩展发布批次')
+
+    conversation.dispose()
+    await expect(conversation.confirm(makeAgent('a4') as never)).rejects.toThrow('当前没有等待确认的扩展发布批次')
+  })
 })

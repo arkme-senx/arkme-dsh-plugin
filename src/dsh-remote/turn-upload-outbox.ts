@@ -1045,16 +1045,21 @@ export class DshRemoteTurnUploadOutbox {
     const uploadUrl = requiredString(credential.uploadUrl, 'persisted upload_url', 8_192)
     const headers = new Headers(record(credential.uploadHeaders ?? {}, 'persisted upload_headers') as Record<string, string>)
     headers.set('content-length', String(row.compressed_bytes))
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(120_000)])
     const response = await this.fetcher(uploadUrl, {
       method: 'PUT', headers,
-      body: Readable.toWeb(createReadStream(this.objectPath(row), { signal })) as ReadableStream,
-      signal,
+      body: Readable.toWeb(createReadStream(this.objectPath(row), { signal: requestSignal })) as ReadableStream,
+      signal: requestSignal,
       duplex: 'half',
     } as RequestInit & { duplex: 'half' })
     // A no-overwrite exact-object policy can report an earlier unknown-success
     // retry as conflict; Backend HEAD validation remains the final authority.
-    if (!response.ok && response.status !== 409 && response.status !== 412) {
-      throw new DshRemoteError('REMOTE_NETWORK_UNAVAILABLE', `OSS Turn 上传失败（HTTP ${String(response.status)}）`, true)
+    try {
+      if (!response.ok && response.status !== 409 && response.status !== 412) {
+        throw new DshRemoteError('REMOTE_NETWORK_UNAVAILABLE', `OSS Turn 上传失败（HTTP ${String(response.status)}）`, true)
+      }
+    } finally {
+      await response.body?.cancel().catch(() => undefined)
     }
   }
 

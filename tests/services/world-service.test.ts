@@ -949,3 +949,49 @@ it('host-api world.record.previews validates recordRefs strictly without shiftin
   expect(spy).toHaveBeenCalledWith(['ref-a', 'ref-b'], undefined)
   expect(ok).toEqual([null, null])
 })
+
+it('aborts background direct-chat pagination when the 4s voiceprint social guard expires and cleans up parent abort listeners', async () => {
+  vi.useFakeTimers()
+  const sessions = { read: async () => ({ userId: 42, accessToken: 'access', refreshToken: 'refresh' }), write: async () => {}, delete: async () => {} }
+  let directChatSignal: AbortSignal | undefined
+  let pageCalls = 0
+  const runtime = {
+    config,
+    requireSession: async () => await sessions.read(),
+    stateStore: { uniqueCode: async () => 'unique-code' },
+    post: vi.fn(async () => ({
+      items: [mixedPerson({ record_uid: 'pub-vp-1', user_id: 77, nick_name: '作者', text_content: '测试世界' })],
+      has_more: false,
+    })),
+    authenticatedAudioPost: vi.fn(async () => ({ received: { requesters: [] } })),
+    authenticatedChatPost: vi.fn(async (path: string, _body: unknown, _session: unknown, signal?: AbortSignal) => {
+      if (path === '/api/v1/chats/list') {
+        pageCalls += 1
+        directChatSignal = signal
+        return await new Promise<Record<string, unknown>>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true })
+        })
+      }
+      return {}
+    }),
+    authenticatedWorldPost: vi.fn(async () => ({ list: [] })),
+  } as unknown as ServiceRuntime
+  const world = new WorldService(runtime, {} as never, {} as never, {} as never)
+  const parentController = new AbortController()
+  const addSpy = vi.spyOn(parentController.signal, 'addEventListener')
+  const removeSpy = vi.spyOn(parentController.signal, 'removeEventListener')
+  try {
+    const feed = await world.listWorldFeed()
+    const recordRef = feed.items[0]!.recordRef
+    const pending = world.worldVoiceprintSocialContext(recordRef, { forceRefresh: true, signal: parentController.signal })
+    await vi.advanceTimersByTimeAsync(4_000)
+    const context = await pending
+    expect(context).toEqual({ relations: [] })
+    expect(pageCalls).toBe(1)
+    expect(directChatSignal?.aborted).toBe(true)
+    expect(removeSpy).toHaveBeenCalledTimes(addSpy.mock.calls.length)
+  } finally {
+    world.dispose()
+    vi.useRealTimers()
+  }
+})

@@ -1625,4 +1625,24 @@ describe('team channel avatar CDN policy, phone_avatar fallback, zero-hard-expir
       dataBase64: Buffer.from('boot-thumb-webp').toString('base64'),
     })
   })
+
+  it('removes parent abort listeners after groupSourcesAvatars finishes without leaking', async () => {
+    const f = fixture(() => ({ items: [] }))
+    const controller = new AbortController()
+    const addSpy = vi.spyOn(controller.signal, 'addEventListener')
+    const removeSpy = vi.spyOn(controller.signal, 'removeEventListener')
+    ;(f.contacts as unknown as { groupDirectoryAvatars: ReturnType<typeof vi.fn> }).groupDirectoryAvatars = vi.fn(
+      async (rows: Array<{ source: import('../src/types.js').ArkmeSourceItem }>) => rows.map(r => r.source),
+    )
+    const rawRows = [{ presentation: { avatar: { member_ids: [1, 2], member_count: 2, strategy: 'mosaic', computed_at: 1 } } }]
+    const sources = [{ sourceKey: 'g:1', sourceRef: 'ref:1', kind: 'group_chat' } as unknown as import('../src/types.js').ArkmeSourceItem]
+
+    await (f.service as unknown as {
+      groupSourcesAvatars(s: typeof sources, r: typeof rawRows, actor: number, signal?: AbortSignal): Promise<typeof sources>
+    }).groupSourcesAvatars(sources, rawRows, 90, controller.signal)
+
+    expect(addSpy).toHaveBeenCalledTimes(1)
+    expect(removeSpy).toHaveBeenCalledTimes(1)
+    expect(removeSpy.mock.calls[0]?.[1]).toBe(addSpy.mock.calls[0]?.[1])
+  })
 })

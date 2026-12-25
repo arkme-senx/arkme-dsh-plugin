@@ -1360,6 +1360,61 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         ctxMsg.content.some(b => b.type === 'image'),
       )
       expect(ptcImgExtra).toHaveLength(1)
+
+      // Case 5 (B13): propagatedErrors is cleaned up in finally even if a downstream tools/execute middleware throws.
+      compact.ctx.tools.register(defineTool({
+        name: 'arkme_test_error_probe',
+        description: 'Emits an error result via inner execute.',
+        parameters: {},
+        output: {
+          schema: { type: 'object', properties: {}, additionalProperties: false },
+          render: () => [{ type: 'text', text: 'err' }],
+        },
+        execute: async () => { throw new Error('inner-failure') },
+      }))
+      compact.ctx.tools.register(defineTool({
+        name: 'arkme_test_ok_probe',
+        description: 'Succeeds cleanly.',
+        parameters: {},
+        output: {
+          schema: { type: 'object', properties: { ok: { type: 'boolean' } }, additionalProperties: false },
+          render: () => [{ type: 'text', text: 'ok' }],
+        },
+        execute: async () => ({ ok: true }),
+      }))
+      let shouldThrowMiddleware = true
+      const disposeThrowHook = compact.ctx.on('tools/execute', async (exec, next) => {
+        const res = await next()
+        if (exec.name === ARKME_TOOL_INVOKE_NAME && shouldThrowMiddleware) {
+          throw new Error('downstream-middleware-failure')
+        }
+        return res
+      })
+      try {
+        const sharedToken = Symbol('b13-shared-token')
+        const thrownRes = await compact.ctx.tools.execute({
+          callId: CallId('b13-propagated-err-throw'),
+          name: ARKME_TOOL_INVOKE_NAME,
+          arguments: { tool_name: 'arkme_test_error_probe', arguments: {} },
+          token: sharedToken,
+          signal: new AbortController().signal,
+        })
+        expect(thrownRes.isError).toBe(true)
+        expect(JSON.stringify(thrownRes)).toContain('downstream-middleware-failure')
+
+        shouldThrowMiddleware = false
+        // Reusing the same execution token with an ok tool must NOT observe stale propagatedErrors!
+        const postHookRes = await compact.ctx.tools.execute({
+          callId: CallId('b13-propagated-err-ok'),
+          name: ARKME_TOOL_INVOKE_NAME,
+          arguments: { tool_name: 'arkme_test_ok_probe', arguments: {} },
+          token: sharedToken,
+          signal: new AbortController().signal,
+        })
+        expect(postHookRes.isError).toBe(false)
+      } finally {
+        disposeThrowHook()
+      }
     } finally {
       await compact.dispose()
     }

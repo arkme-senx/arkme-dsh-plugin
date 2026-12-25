@@ -134,10 +134,20 @@ async function healthy(plan: ArkmeExtensionProfileRestartPlan): Promise<boolean>
         signal: AbortSignal.timeout(2_000),
       })
       if (response.ok) {
-        const body = await response.json() as {
+        let body: {
           ok?: boolean
           value?: Array<{ extensionId?: string; enabled?: boolean; active?: boolean }>
             | { profileEnabled?: boolean; active?: boolean }
+        }
+        try {
+          body = await response.json() as {
+            ok?: boolean
+            value?: Array<{ extensionId?: string; enabled?: boolean; active?: boolean }>
+              | { profileEnabled?: boolean; active?: boolean }
+          }
+        } catch (error) {
+          await response.body?.cancel().catch(() => undefined)
+          throw error
         }
         if (plan.desktopQuarantineActivation === true) {
           const status = body.value as { profileEnabled?: boolean; active?: boolean } | undefined
@@ -152,12 +162,18 @@ async function healthy(plan: ArkmeExtensionProfileRestartPlan): Promise<boolean>
               : installed?.enabled === false && installed.active === false
             : plan.expectActive ? installed?.active === true : installed === undefined)
         }
+      } else {
+        await response.body?.cancel().catch(() => undefined)
       }
     } catch { /* Restart is still in progress. */ }
     if (extensionReady) {
       try {
         const root = await fetch(new URL('/', plan.healthUrl), { signal: AbortSignal.timeout(2_000) })
-        if (root.ok || root.status === 401 || root.status === 403) return true
+        try {
+          if (root.ok || root.status === 401 || root.status === 403) return true
+        } finally {
+          await root.body?.cancel().catch(() => undefined)
+        }
       } catch { /* The Web root is still starting. */ }
     }
     await new Promise(resolve => setTimeout(resolve, 500))

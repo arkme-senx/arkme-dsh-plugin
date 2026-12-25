@@ -87,6 +87,7 @@ export class DshAccountSessions {
   close(): void {
     this.sessionChannel?.close(); this.sessionChannel = undefined
     this.lifetime.abort(new Error('会话账号已切换'))
+    for (const key of [...this.nativeStreams.keys()]) this.releaseStream(key)
     for (const route of this.nativeRoutes.values()) this.invalidateNativeRoute(route)
     for (const channel of this.channels.values()) channel.controller.abort()
     this.discovery = undefined
@@ -413,7 +414,7 @@ export class DshAccountSessions {
 
   private releaseNativeRoute(route: NativeRoute): void {
     if (--route.users !== 0) return
-    if (!route.sessionChannel) { this.invalidateNativeRoute(route); return }
+    if (!route.sessionChannel || route.controller.signal.aborted) { this.invalidateNativeRoute(route); return }
     // Native generations may all close during handoff. Keep their stable
     // session capability briefly; it contains no live executor routing truth.
     route.idle = setTimeout(() => this.invalidateNativeRoute(route), 45_000); route.idle.unref()

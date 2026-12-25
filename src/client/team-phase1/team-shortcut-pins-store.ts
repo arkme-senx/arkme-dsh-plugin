@@ -249,6 +249,7 @@ async function performSaveShortcutPins(accountKey: string, items: UserShortcutPi
     return true
   } catch (err) {
     if (isAccountChangedError(err)) {
+      setAccountState(accountKey, { ...cur, saving: false })
       return false
     }
     if (isRouteUnavailableError(err)) {

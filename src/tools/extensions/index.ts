@@ -129,6 +129,9 @@ export function registerArkmeExtensionTools(
       ...(signal === undefined ? {} : { signal }),
     }),
   })
+  ctx.effect?.(() => () => {
+    publishConversation.dispose()
+  })
   const actionConversation = new ArkmeConversationalConfirmation()
 
   const iconConversation = new ArkmeImageMutationConversation<IconMutationDraft, ArkmeImageBytes, unknown>({

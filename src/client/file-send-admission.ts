@@ -92,7 +92,9 @@ export function rememberFileSendAdmission(scope: string, params: Record<string, 
   const remaining = entries.filter(entry => entry.task.taskRef !== task.taskRef)
   if (remaining.length >= 100) throw new Error('待确认的发送过多，请先处理原消息')
   const entry = { scope, params, task }
-  if (typeof localStorage !== 'undefined') localStorage.setItem(prefix + task.taskRef, JSON.stringify(entry))
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(prefix + task.taskRef, JSON.stringify(entry))
+  } catch { /* QuotaExceededError or restricted storage must not block file sending. */ }
   publish([...remaining, entry])
 }
 

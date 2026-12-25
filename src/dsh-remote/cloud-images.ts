@@ -98,7 +98,10 @@ export async function readCloudImage(
   if (grant.attachment_id !== attachmentID || !imageTypes.has(String(grant.media_type)) ||
       !Number.isSafeInteger(size) || size < 1 || size > maxBytes) throw new Error('DSH 图片下载回执无效')
   const response = await fetcher(signedURL(grant.download_url), { signal, redirect: 'error' })
-  if (!response.ok || !response.body) throw new Error('DSH 图片下载失败')
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new Error('DSH 图片下载失败')
+  }
   const reader = response.body.getReader()
   const bytes = Buffer.allocUnsafe(size)
   let offset = 0
@@ -378,7 +381,11 @@ export class DshCloudImageSync {
             method: 'PUT', body: new Uint8Array(stored.data), headers: putHeaders(grant.upload_headers),
             redirect: 'error', signal,
           })
-          if (!upload.ok && upload.status !== 409 && upload.status !== 412) throw new Error(`DSH 图片上传返回 HTTP ${upload.status}`)
+          try {
+            if (!upload.ok && upload.status !== 409 && upload.status !== 412) throw new Error(`DSH 图片上传返回 HTTP ${upload.status}`)
+          } finally {
+            await upload.body?.cancel().catch(() => undefined)
+          }
           const confirmed = await this.options.request.post(`${prefix}/commit`, request, signal)
           if (confirmed.ready !== true) throw new Error('DSH 图片上传尚未确认')
         }

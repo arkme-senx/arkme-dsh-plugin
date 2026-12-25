@@ -1247,42 +1247,77 @@ export class WorldService {
     signal?: AbortSignal
   }): Promise<ArkmeWorldVoiceprintSocialLoadResult> {
     const session = await this.runtime.requireSession()
-    const directChat = this.loadWorldVoiceprintDirectChat(input.authorUserId, session, input.signal)
-    const results = await Promise.all([
-      this.guardWorldVoiceprintSocialSource(
-        async () => await this.loadWorldVoiceprintReciprocalExpectation(input.authorUserId, session, input.signal),
-      ),
-      this.guardWorldVoiceprintSocialSource(
-        async () => await this.loadWorldVoiceprintInterwovenRelations(input.authorUserId, directChat, session, input.signal),
-      ),
-      this.guardWorldVoiceprintSocialSource(
-        async () => await this.loadWorldVoiceprintPrivateChatRelation(input.authorUserId, directChat),
-      ),
-      this.guardWorldVoiceprintSocialSource(
-        async () => await this.loadWorldVoiceprintCommentRelation(input.viewerUserId, input.recordUid, session, input.signal),
-      ),
-    ])
-    return {
-      context: { relations: this.dedupeWorldVoiceprintRelations(results.flatMap(result => result.relations)) },
-      allSourcesSucceeded: results.every(result => result.succeeded),
+    const directChatController = new AbortController()
+    const onDirectChatParentAbort = (): void => { directChatController.abort(input.signal?.reason) }
+    if (input.signal !== undefined) {
+      if (input.signal.aborted) onDirectChatParentAbort()
+      else input.signal.addEventListener('abort', onDirectChatParentAbort, { once: true })
+    }
+    const directChat = this.loadWorldVoiceprintDirectChat(input.authorUserId, session, directChatController.signal)
+    // Prevent an unhandled rejection if both consumers time out before the background pagination settles.
+    void directChat.catch(() => undefined)
+    let remainingDirectChatConsumers = 2
+    const releaseDirectChatConsumer = (): void => {
+      remainingDirectChatConsumers -= 1
+      if (remainingDirectChatConsumers <= 0) {
+        directChatController.abort()
+      }
+    }
+    try {
+      const results = await Promise.all([
+        this.guardWorldVoiceprintSocialSource(
+          async signal => await this.loadWorldVoiceprintReciprocalExpectation(input.authorUserId, session, signal),
+          input.signal,
+        ),
+        this.guardWorldVoiceprintSocialSource(
+          async signal => await this.loadWorldVoiceprintInterwovenRelations(input.authorUserId, directChat, session, signal),
+          input.signal,
+        ).finally(releaseDirectChatConsumer),
+        this.guardWorldVoiceprintSocialSource(
+          async () => await this.loadWorldVoiceprintPrivateChatRelation(input.authorUserId, directChat),
+          input.signal,
+        ).finally(releaseDirectChatConsumer),
+        this.guardWorldVoiceprintSocialSource(
+          async signal => await this.loadWorldVoiceprintCommentRelation(input.viewerUserId, input.recordUid, session, signal),
+          input.signal,
+        ),
+      ])
+      return {
+        context: { relations: this.dedupeWorldVoiceprintRelations(results.flatMap(result => result.relations)) },
+        allSourcesSucceeded: results.every(result => result.succeeded),
+      }
+    } finally {
+      directChatController.abort()
+      input.signal?.removeEventListener('abort', onDirectChatParentAbort)
     }
   }
 
   private async guardWorldVoiceprintSocialSource(
-    loader: () => Promise<ArkmeWorldVoiceprintSocialSourceResult>,
+    loader: (signal: AbortSignal) => Promise<ArkmeWorldVoiceprintSocialSourceResult>,
+    parentSignal?: AbortSignal,
   ): Promise<ArkmeWorldVoiceprintSocialSourceResult> {
+    const controller = new AbortController()
+    const onParentAbort = (): void => { controller.abort(parentSignal?.reason) }
+    if (parentSignal !== undefined) {
+      if (parentSignal.aborted) onParentAbort()
+      else parentSignal.addEventListener('abort', onParentAbort, { once: true })
+    }
     let timeout: ReturnType<typeof setTimeout> | undefined
     try {
       return await Promise.race([
-        loader(),
+        loader(controller.signal),
         new Promise<ArkmeWorldVoiceprintSocialSourceResult>(resolve => {
-          timeout = setTimeout(() => { resolve({ succeeded: false, relations: [] }) }, ARKME_VOICEPRINT_SOCIAL_SOURCE_TIMEOUT_MILLIS)
+          timeout = setTimeout(() => {
+            controller.abort(new DOMException('World voiceprint social source timed out', 'TimeoutError'))
+            resolve({ succeeded: false, relations: [] })
+          }, ARKME_VOICEPRINT_SOCIAL_SOURCE_TIMEOUT_MILLIS)
         }),
       ])
     } catch {
       return { succeeded: false, relations: [] }
     } finally {
       if (timeout !== undefined) clearTimeout(timeout)
+      parentSignal?.removeEventListener('abort', onParentAbort)
     }
   }
 

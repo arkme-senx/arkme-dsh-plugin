@@ -869,11 +869,10 @@ export function ArkmePersistentWorkspace({
   }, [authenticatedUserId, contactsAccountKey])
   const desktopEngine = useDesktopDshEngine()
   useArkmeAppearanceTheme(contactsAccountKey)
-  const fullUiSnapshot = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getSnapshot, arkmeUi.getSnapshot)
   const activeChatUid = ui.mode === 'source' && !contactsMode
-    ? (fullUiSnapshot.selectedSource?.canonicalChatSourceKey
-      ?? fullUiSnapshot.selectedSource?.sourceKey
-      ?? fullUiSnapshot.selectedSource?.sourceRef)
+    ? (ui.selectedSource?.canonicalChatSourceKey
+      ?? ui.selectedSource?.sourceKey
+      ?? ui.selectedSource?.sourceRef)
     : undefined
   useEffect(() => {
     arkmeAppearanceThemeStore.setActiveChatUid(activeChatUid)
