@@ -1,13 +1,13 @@
-# 跨端功能契约：桌面端（主窗 + 小程序窗 + 全局快捷窗）与 `web.jiwo.cc` 统一 Arko 浮窗与截屏分享（含长屏/整页截图） v6
+# 跨端功能契约：桌面端（主窗 + 小程序窗 + 全局快捷窗）与 `web.jiwo.cc` 统一 Arko 浮窗与截屏分享（含长屏/整页截图与四层小程序界面感知） v7
 
-> 最新编辑时间：2026-12-23 13:28 (UTC+08:00)
-> 状态：`🔵 快捷窗满高布局/输入框防裁切 + 展开态浮窗拖动 + 安全白名单防误锁主窗拖拽已实现并验证` ｜ 分支：`codex/c20261223-arko-quick-window-drag`
+> 最新编辑时间：2026-12-25 10:15 (UTC-08:00)
+> 状态：`🔵 四层小程序界面感知 Phase 1 底座（Layer 1 沙箱 postMessage <15ms 脱敏 DOM 探针 + Layer 2 window.mp.companion 原子声明态 + activity_semantic_v1 -> recent_signals 会话内存环 + strict_isolated 四层全阻断）已实现` ｜ 分支：`feat/c20261225-companion-perception`
 
 ## 1. 产品拍板与明确禁止项（DO NOTs）
 
 1. **三表面 + 主对话统一复用与协议对齐**：
    - `surface="main"`（`ArkmePersistentShell.tsx`，一次实现同时覆盖桌面端主窗与 `web.jiwo.cc`）：在非 Arko 主对话页展示可拖拽吸边悬浮球与侧浮弹窗；进入 `arko` / `arko-home` / `login` 或弹出小程序时自动抑制防双球。
-   - `surface="miniapp"`（`ArkmeMiniAppPlayerModal.tsx`，兼容模态窗与独立 `BrowserWindow`）：挂在小程序宿主框层（沙箱 `<iframe>` 外部，不破坏 `CSP: frame-src 'none'`），消费 `mp.companion.setState` Layer 2 状态与小程序元信息透传至 `companion_screen_context`。
+   - `surface="miniapp"`（`ArkmeMiniAppPlayerModal.tsx`，兼容模态窗与独立 `BrowserWindow`）：挂在小程序宿主框层（沙箱 `<iframe>` 外部，严禁加 `allow-same-origin`），通过 `postMessage` 独立信封完成 Layer 1 按需 `<15ms`（内部预算 10ms / 宿主等待 50ms、≤500 节点、`data-arko-ignore` 硬屏蔽、PII 正则脱敏、大 `<canvas>` 检测、携带 `protocolVersion`/`sessionId`/`requestId`/`docGen` 防陈旧）语义 DOM 探针、Layer 2 `window.mp.companion.setState/clearState` 整份原子声明态（`view`/`summary`/`state` 全对齐 iOS），以及会话级内存环形缓冲 `activity_semantic_v1 → recent_signals`（仅收录 `ok&&queued&&granted`、上限 8 条 / TTL 120s / 2s 相邻折叠、`mp.activity.end` 不清环、切号/切会话/升级隔离立即清空）。`privacy_tier="strict_isolated"` 在浮窗挂载、运行时注入、探针应答、状态/缓冲接收与发送出口四层全阻断。
    - `surface="quick-window"`（`standalone-shell.tsx` `?arkmeQuickArko=1`）：承接桌面端全局热键（默认 `Option+Space`）与 Tray 唤起，直连云端个人 Arko 主对话保记忆闭环。**满高红线**：登录态与未登录态根节点必须统一应用 `QUICK_WINDOW_ROOT_STYLE`（`position: fixed; inset: 0; width: 100%; height: 100%; overflow: hidden`），内部主面板使用 `role="region"`（严禁用 `role="dialog"` 误命中 `modal-interactions.css`）、`height: 100%; minHeight: 0; overflow: hidden`，消息滚动区必带 `minHeight: 0`，顶栏（`≥36px`、`userSelect: none`、`WebkitAppRegion: drag`，操作按钮 `no-drag`）与输入区必带 `flexShrink: 0`，杜绝窗口底部出现空白带。
    - **桌面端主 Arko 对话同步支持截屏卡**：`arko-service.ts` 对全部非委托（`delegated === undefined`）个人轮次始终声明 `screen_screenshot_share.v1`，`ArkmeArkoSurface.tsx` 与 `ArkmeArkoThreadPane.tsx` 直接内联渲染 `DesktopScreenshotConfirmCard` 并在结束/取消/切换时清理旧 `runUid` 卡片。
 2. **按需零遮挡截屏与真实线协议对齐（`screen_screenshot_share.v1`）**：
