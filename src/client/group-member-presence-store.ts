@@ -144,7 +144,7 @@ export class GroupMemberPresenceStore {
         if (isEligibleGroup(source) && this.core.isForeground() && entry.mergedTargets.length > 0) {
           queueMicrotask(() => {
             if (this.core.isCurrentEntry(identity, entry)) {
-              void this.core.refreshEntry(entry, false)
+              this.core.triggerConsumerRefresh(entry, 0, true)
             }
           })
         }

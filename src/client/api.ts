@@ -566,10 +566,15 @@ let snapshotOutbox: RecordingSnapshotOutbox | undefined
 let snapshotOutboxInterval: ReturnType<typeof setInterval> | undefined
 let snapshotOutboxBootTimer: ReturnType<typeof setTimeout> | undefined
 let snapshotOutboxAuthUnsubscribe: (() => void) | undefined
+let snapshotOutboxStorageListening = false
 
 function currentSnapshotAccountKey(): string | undefined {
   const auth = arkmeAuthStore.getSnapshot().auth
   return auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined
+}
+
+function isSnapshotOutboxStorageKey(key: string | null): boolean {
+  return key === null || SNAPSHOT_OUTBOX_PREFIXES.some(prefix => key.startsWith(prefix))
 }
 
 function hasStoredSnapshotOutboxEntries(storage: Storage): boolean {
@@ -589,12 +594,16 @@ function stopSnapshotOutboxInterval(): void {
   }
 }
 
-function syncSnapshotOutboxInterval(): void {
+function syncSnapshotOutboxInterval(knownHasPending?: boolean): boolean {
   const accountKey = currentSnapshotAccountKey()
-  const shouldPoll = Boolean(snapshotOutbox && accountKey && snapshotOutbox.hasPendingWork(accountKey))
-  if (!shouldPoll) {
+  const hasPending = Boolean(
+    snapshotOutbox
+    && accountKey
+    && (knownHasPending ?? snapshotOutbox.hasPendingWork(accountKey)),
+  )
+  if (!hasPending) {
     stopSnapshotOutboxInterval()
-    return
+    return false
   }
   if (snapshotOutboxInterval === undefined) {
     snapshotOutboxInterval = setInterval(() => {
@@ -602,6 +611,7 @@ function syncSnapshotOutboxInterval(): void {
     }, SNAPSHOT_OUTBOX_POLL_INTERVAL_MS)
     ;(snapshotOutboxInterval as unknown as { unref?: () => void }).unref?.()
   }
+  return true
 }
 
 async function flushAndSyncSnapshotOutbox(): Promise<void> {
@@ -616,9 +626,35 @@ async function flushAndSyncSnapshotOutbox(): Promise<void> {
   }
 }
 
+function handleSnapshotOutboxStorageEvent(event: StorageEvent): void {
+  if (!isSnapshotOutboxStorageKey(event.key)) return
+  if (currentSnapshotAccountKey() === undefined) {
+    stopSnapshotOutboxInterval()
+    return
+  }
+  try {
+    if (!snapshotOutbox) {
+      if (hasStoredSnapshotOutboxEntries(localStorage)) {
+        recordingSnapshotOutbox()
+      }
+      return
+    }
+    if (syncSnapshotOutboxInterval()) {
+      void flushAndSyncSnapshotOutbox()
+    }
+  } catch { /* Storage may be disabled. */ }
+}
+
+function ensureSnapshotOutboxStorageListener(): void {
+  if (snapshotOutboxStorageListening || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+  window.addEventListener('storage', handleSnapshotOutboxStorageEvent)
+  snapshotOutboxStorageListening = true
+}
+
 function recordingSnapshotOutbox(): RecordingSnapshotOutbox | undefined {
   if (snapshotOutbox) return snapshotOutbox
   try {
+    ensureSnapshotOutboxStorageListener()
     snapshotOutbox = new RecordingSnapshotOutbox({
       storage: localStorage,
       account: currentSnapshotAccountKey,
@@ -628,16 +664,14 @@ function recordingSnapshotOutbox(): RecordingSnapshotOutbox | undefined {
         return enrichRecordingUploadAddress(observed, arkmeAuthStore.getSnapshot().config?.baiduMapBrowserAk ?? '')
       },
       send: value => callArkme('recordings.snapshot.save', value, AbortSignal.timeout(15_000)),
-      onWorkChange: syncSnapshotOutboxInterval,
+      onWorkChange: () => { syncSnapshotOutboxInterval() },
     })
     snapshotOutboxAuthUnsubscribe = arkmeAuthStore.subscribe(() => {
-      syncSnapshotOutboxInterval()
-      if (currentSnapshotAccountKey() !== undefined && snapshotOutbox?.hasPendingWork(currentSnapshotAccountKey())) {
+      if (syncSnapshotOutboxInterval()) {
         void flushAndSyncSnapshotOutbox()
       }
     })
-    syncSnapshotOutboxInterval()
-    if (currentSnapshotAccountKey() !== undefined && snapshotOutbox.hasPendingWork(currentSnapshotAccountKey())) {
+    if (syncSnapshotOutboxInterval()) {
       void flushAndSyncSnapshotOutbox()
     }
   } catch { return undefined }
@@ -649,6 +683,10 @@ export function stopRecordingSnapshotOutbox(): void {
     clearTimeout(snapshotOutboxBootTimer)
     snapshotOutboxBootTimer = undefined
   }
+  if (snapshotOutboxStorageListening && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('storage', handleSnapshotOutboxStorageEvent)
+  }
+  snapshotOutboxStorageListening = false
   stopSnapshotOutboxInterval()
   snapshotOutboxAuthUnsubscribe?.()
   snapshotOutboxAuthUnsubscribe = undefined
@@ -657,6 +695,7 @@ export function stopRecordingSnapshotOutbox(): void {
 
 // Restore pending metadata only when durable outbox entries already exist; avoid idle timers when signed out or empty.
 if (typeof window !== 'undefined') {
+  ensureSnapshotOutboxStorageListener()
   snapshotOutboxBootTimer = setTimeout(() => {
     snapshotOutboxBootTimer = undefined
     try {

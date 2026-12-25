@@ -103,11 +103,11 @@ export class SerialIdlePrewarmScheduler<TCandidate> {
   }
 
   private cancelWork(): void {
-    this.epoch++
     if (this.activeAttemptKey !== undefined) {
       this.attempted.delete(this.activeAttemptKey)
       this.activeAttemptKey = undefined
     }
+    this.epoch++
     if (this.timer !== undefined) {
       this.clearTimer(this.timer)
       this.timer = undefined
@@ -164,23 +164,26 @@ export class SerialIdlePrewarmScheduler<TCandidate> {
         isVisible: this.isVisible,
         isForegroundBusy: this.isForegroundBusy,
         markAttempted: (activeRemote = false) => {
+          if (runEpoch !== this.epoch) return
           this.attempted.add(attemptKey)
           if (activeRemote) this.activeAttemptKey = attemptKey
         },
         unmarkAttempted: () => {
+          if (runEpoch !== this.epoch) return
           this.attempted.delete(attemptKey)
         },
         clearActiveAttempt: () => {
+          if (runEpoch !== this.epoch) return
           if (this.activeAttemptKey === attemptKey) this.activeAttemptKey = undefined
         },
       })
     } finally {
-      if (controller.signal.aborted || runEpoch !== this.epoch) {
-        this.attempted.delete(attemptKey)
-      }
-      if (this.activeAttemptKey === attemptKey) this.activeAttemptKey = undefined
-      if (this.controller === controller) this.controller = undefined
       if (runEpoch === this.epoch) {
+        if (controller.signal.aborted) {
+          this.attempted.delete(attemptKey)
+        }
+        if (this.activeAttemptKey === attemptKey) this.activeAttemptKey = undefined
+        if (this.controller === controller) this.controller = undefined
         this.running = false
         if (shouldContinue && !this.disposed) {
           this.scheduleIfReady(this.stepMs)

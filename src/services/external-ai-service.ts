@@ -37,7 +37,11 @@ interface ReconcileDeleteBudget {
 
 export interface ExternalAiServiceDeps {
   readTextFile?: (filePath: string) => Promise<string | null> | string | null
-  writeTextFileAtomic?: (filePath: string, content: string) => Promise<void> | void
+  writeTextFileAtomic?: (
+    filePath: string,
+    content: string,
+    options?: { beforeCommit?: () => void | Promise<void> },
+  ) => Promise<void> | void
   resolveConfigPath?: (target: ExternalAiLocalConfigTarget) => string
   writeClipboardText?: (text: string, signal?: AbortSignal) => Promise<void> | void
   registryPath?: string
@@ -52,7 +56,11 @@ export interface ExternalAiServiceDeps {
 
 export class ExternalAiService {
   private readonly readTextFile: (filePath: string) => Promise<string | null> | string | null
-  private readonly writeTextFileAtomic: (filePath: string, content: string) => Promise<void> | void
+  private readonly writeTextFileAtomic: (
+    filePath: string,
+    content: string,
+    options?: { beforeCommit?: () => void | Promise<void> },
+  ) => Promise<void> | void
   private readonly resolveConfigPath: (target: ExternalAiLocalConfigTarget) => string
   private readonly writeClipboardText: (text: string, signal?: AbortSignal) => Promise<void> | void
   private readonly registryPath: string
@@ -124,10 +132,13 @@ export class ExternalAiService {
     }
   }
 
-  private async updateRegistryStrict(mutator: (current: ExternalAiOwnedKeyRecord[]) => ExternalAiOwnedKeyRecord[]): Promise<void> {
+  private async updateRegistryStrict(
+    mutator: (current: ExternalAiOwnedKeyRecord[]) => ExternalAiOwnedKeyRecord[],
+    options?: { beforeCommit?: () => void | Promise<void> },
+  ): Promise<void> {
     const current = await this.readRegistryStrict()
     const next = mutator(current)
-    await this.writeTextFileAtomic(this.registryPath, serializeOwnedKeyRegistry(next))
+    await this.writeTextFileAtomic(this.registryPath, serializeOwnedKeyRegistry(next), options)
   }
 
   private async updateRegistryBestEffort(mutator: (current: ExternalAiOwnedKeyRecord[]) => ExternalAiOwnedKeyRecord[]): Promise<boolean> {
@@ -155,10 +166,13 @@ export class ExternalAiService {
     }
   }
 
-  private async updateTodayRegistryStrict(mutator: (current: ExternalAiTodayOwnedKeyRecord[]) => ExternalAiTodayOwnedKeyRecord[]): Promise<void> {
+  private async updateTodayRegistryStrict(
+    mutator: (current: ExternalAiTodayOwnedKeyRecord[]) => ExternalAiTodayOwnedKeyRecord[],
+    options?: { beforeCommit?: () => void | Promise<void> },
+  ): Promise<void> {
     const current = await this.readTodayRegistryStrict()
     const next = mutator(current)
-    await this.writeTextFileAtomic(this.todayRegistryPath, serializeTodayOwnedKeyRegistry(next))
+    await this.writeTextFileAtomic(this.todayRegistryPath, serializeTodayOwnedKeyRegistry(next), options)
   }
 
   private async updateTodayRegistryBestEffort(mutator: (current: ExternalAiTodayOwnedKeyRecord[]) => ExternalAiTodayOwnedKeyRecord[]): Promise<boolean> {
@@ -780,7 +794,7 @@ export class ExternalAiService {
         ...(allPendingCleanups.length > 0 ? { pendingLocalCleanups: allPendingCleanups } : {}),
         ...(pendingRevokes.length > 0 ? { pendingRevokes } : {}),
       }
-    })
+    }, signal)
   }
 
   private async listOwnedApiKeyGrantsPaginated(
@@ -958,7 +972,7 @@ export class ExternalAiService {
           ...(!registryPersisted ? { registryPersistFailed: true } : {}),
         }
       }
-    })
+    }, signal)
   }
 
   async connectLocalClient(
@@ -1040,7 +1054,9 @@ export class ExternalAiService {
               createdAt: created.grant.approvedAt,
               status: 'active' as const,
             },
-          ])
+          ], {
+            beforeCommit: () => this.assertSessionUnchanged(bound.initialUserId, bound.initialRefreshToken, signal),
+          })
         } catch (error) {
           const deleted = await this.compensateDeleteKey(created.keyId, bound)
           const pendingPersisted = deleted
@@ -1190,7 +1206,9 @@ export class ExternalAiService {
         previousRawConfig = await this.readTextFile(configPath)
         const planned = planLocalMcpConfigWrite(previousRawConfig, target, mcpUrl, created.apiKey, ownedForTarget)
         previousKeyId = planned.previousKeyId
-        await this.writeTextFileAtomic(configPath, planned.content)
+        await this.writeTextFileAtomic(configPath, planned.content, {
+          beforeCommit: () => this.assertSessionUnchanged(bound.initialUserId, bound.initialRefreshToken, signal),
+        })
         wroteLocalConfig = true
 
         // Atomically commit new key as 'active' AND transition any replaced previousKeyId to 'pending-delete'
@@ -1216,6 +1234,8 @@ export class ExternalAiService {
             status: 'active' as const,
           })
           return next
+        }, {
+          beforeCommit: () => this.assertSessionUnchanged(bound.initialUserId, bound.initialRefreshToken, signal),
         })
       } catch (error) {
         let localConfigStillContainsKey = false
@@ -1248,7 +1268,7 @@ export class ExternalAiService {
       }
 
       return { grant: created.grant }
-    })
+    }, signal)
   }
 
   async getPendingOAuthRequest(

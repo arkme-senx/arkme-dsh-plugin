@@ -56,6 +56,7 @@ export type ExtensionAuthenticatedPost = <T>(
   path: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,
+  options?: { expectedUserId?: number },
 ) => Promise<T>
 
 export interface ExtensionDownloadProgress {
@@ -139,31 +140,36 @@ export class ExtensionPublishClient {
     bundle: ArkmeBundleArtifact
     source: ArkmeBundlePublishSource['source']
 	listingSource?: { type: 'github_repository'; url: string }
+    expectedUserId?: number
   }, signal?: AbortSignal): Promise<ArkmeBundlePublishSession> {
     if (input.bundle.bytes.byteLength <= 0 || input.bundle.bytes.byteLength > ARKME_BUNDLE_MAX_BYTES
       || input.source.bytes.byteLength <= 0 || input.source.bytes.byteLength > ARKME_BUNDLE_MAX_BYTES) {
       throw new ArkmePluginError('extension-bundle-size-invalid', '扩展 Bundle 或源码大小无效', false, 400)
     }
+		const expectedUserId = input.expectedUserId
+		const payload = {
+			artifact_contract_version: ARKME_BUNDLE_CONTRACT_VERSION,
+			artifact_kind: ARKME_BUNDLE_ARTIFACT_KIND,
+			...(input.extension_id === undefined ? {} : { extension_id: input.extension_id }),
+			name: input.name,
+			description: input.description,
+			package_name: input.bundle.packageName,
+			version: input.bundle.version,
+			execution_model: input.bundle.executionModel,
+			visibility: input.visibility,
+			...(input.changelog === undefined ? {} : { changelog: input.changelog }),
+			bundle_size: input.bundle.bytes.byteLength,
+			bundle_sha256: input.bundle.bundleSha256,
+			package_json_sha256: input.bundle.packageJsonSha256,
+			source_size: input.source.bytes.byteLength,
+			source_sha256: input.source.sourceSha256,
+			...(input.listingSource === undefined ? {} : { source: input.listingSource }),
+			idempotency_key: input.idempotency_key,
+		}
 		try {
-			return await this.post('/api/v1/extensions/publish-session/create', {
-				artifact_contract_version: ARKME_BUNDLE_CONTRACT_VERSION,
-				artifact_kind: ARKME_BUNDLE_ARTIFACT_KIND,
-				...(input.extension_id === undefined ? {} : { extension_id: input.extension_id }),
-				name: input.name,
-				description: input.description,
-				package_name: input.bundle.packageName,
-				version: input.bundle.version,
-				execution_model: input.bundle.executionModel,
-				visibility: input.visibility,
-				...(input.changelog === undefined ? {} : { changelog: input.changelog }),
-				bundle_size: input.bundle.bytes.byteLength,
-				bundle_sha256: input.bundle.bundleSha256,
-				package_json_sha256: input.bundle.packageJsonSha256,
-				source_size: input.source.bytes.byteLength,
-				source_sha256: input.source.sourceSha256,
-				...(input.listingSource === undefined ? {} : { source: input.listingSource }),
-				idempotency_key: input.idempotency_key,
-			}, signal)
+			return expectedUserId === undefined
+				? await this.post('/api/v1/extensions/publish-session/create', payload, signal)
+				: await this.post('/api/v1/extensions/publish-session/create', payload, signal, { expectedUserId })
 		} catch (error) {
 			throw extensionSourceError(error)
 		}
@@ -179,31 +185,36 @@ export class ExtensionPublishClient {
     bundle: ArkmeNativeBundleArtifact
     source: ArkmeNativeBundlePublishSource['source']
     listingSource?: { type: 'github_repository'; url: string }
+    expectedUserId?: number
   }, signal?: AbortSignal): Promise<ArkmeBundlePublishSession> {
     if (input.bundle.bytes.byteLength <= 0 || input.bundle.bytes.byteLength > ARKME_BUNDLE_MAX_BYTES
       || input.source.bytes.byteLength <= 0 || input.source.bytes.byteLength > ARKME_BUNDLE_MAX_BYTES) {
       throw new ArkmePluginError('extension-bundle-size-invalid', '扩展 Bundle 或源码大小无效', false, 400)
     }
+    const expectedUserId = input.expectedUserId
+    const payload = {
+      artifact_contract_version: ARKME_NATIVE_BUNDLE_CONTRACT_VERSION,
+      artifact_kind: ARKME_NATIVE_BUNDLE_ARTIFACT_KIND,
+      ...(input.extension_id === undefined ? {} : { extension_id: input.extension_id }),
+      name: input.name,
+      description: input.description,
+      package_name: input.bundle.packageName,
+      version: input.bundle.version,
+      execution_model: 'dsh-native',
+      visibility: input.visibility,
+      ...(input.changelog === undefined ? {} : { changelog: input.changelog }),
+      bundle_size: input.bundle.bytes.byteLength,
+      bundle_sha256: input.bundle.bundleSha256,
+      package_json_sha256: input.bundle.packageJsonSha256,
+      source_size: input.source.bytes.byteLength,
+      source_sha256: input.source.sourceSha256,
+      ...(input.listingSource === undefined ? {} : { source: input.listingSource }),
+      idempotency_key: input.idempotency_key,
+    }
     try {
-      return await this.post('/api/v1/extensions/publish-session/create', {
-        artifact_contract_version: ARKME_NATIVE_BUNDLE_CONTRACT_VERSION,
-        artifact_kind: ARKME_NATIVE_BUNDLE_ARTIFACT_KIND,
-        ...(input.extension_id === undefined ? {} : { extension_id: input.extension_id }),
-        name: input.name,
-        description: input.description,
-        package_name: input.bundle.packageName,
-        version: input.bundle.version,
-        execution_model: 'dsh-native',
-        visibility: input.visibility,
-        ...(input.changelog === undefined ? {} : { changelog: input.changelog }),
-        bundle_size: input.bundle.bytes.byteLength,
-        bundle_sha256: input.bundle.bundleSha256,
-        package_json_sha256: input.bundle.packageJsonSha256,
-        source_size: input.source.bytes.byteLength,
-        source_sha256: input.source.sourceSha256,
-        ...(input.listingSource === undefined ? {} : { source: input.listingSource }),
-        idempotency_key: input.idempotency_key,
-      }, signal)
+      return expectedUserId === undefined
+        ? await this.post('/api/v1/extensions/publish-session/create', payload, signal)
+        : await this.post('/api/v1/extensions/publish-session/create', payload, signal, { expectedUserId })
     } catch (error) {
       throw extensionSourceError(error)
     }
@@ -313,12 +324,20 @@ export class ExtensionPublishClient {
     }
   }
 
-  async completePublishSession(publishSessionId: string, signal?: AbortSignal): Promise<ArkmeExtensionPublishResult> {
+  async completePublishSession(
+    publishSessionId: string,
+    signal?: AbortSignal,
+    expectedUserId?: number,
+  ): Promise<ArkmeExtensionPublishResult> {
     try {
-      const result = await this.post<ArkmeExtensionPublishResult>('/api/v1/extensions/publish-session/complete', {
-        publish_session_id: publishSessionId,
-      }, signal)
-      return await this.awaitPublishAttempt({ ...result, publish_session_id: publishSessionId }, signal)
+      const result = expectedUserId === undefined
+        ? await this.post<ArkmeExtensionPublishResult>('/api/v1/extensions/publish-session/complete', {
+          publish_session_id: publishSessionId,
+        }, signal)
+        : await this.post<ArkmeExtensionPublishResult>('/api/v1/extensions/publish-session/complete', {
+          publish_session_id: publishSessionId,
+        }, signal, { expectedUserId })
+      return await this.awaitPublishAttempt({ ...result, publish_session_id: publishSessionId }, signal, expectedUserId)
     } catch (error) {
       if (error instanceof ArkmePluginError && error.upstreamStatus === 409
         && ['制品尚未上传完成', '源码尚未上传完成'].some(message => error.message.includes(message))) {
@@ -348,7 +367,11 @@ export class ExtensionPublishClient {
     } catch (error) { throw publishFailure(error) }
   }
 
-  private async awaitPublishAttempt(initial: ArkmeExtensionPublishResult, signal?: AbortSignal): Promise<ArkmeExtensionPublishResult> {
+  private async awaitPublishAttempt(
+    initial: ArkmeExtensionPublishResult,
+    signal?: AbortSignal,
+    expectedUserId?: number,
+  ): Promise<ArkmeExtensionPublishResult> {
     let receipt = initial
     // Poll only after this explicit write was accepted. No write is retried, and
     // closing the caller stops reads while the durable server attempt continues.
@@ -357,7 +380,7 @@ export class ExtensionPublishClient {
     try {
       for (let reads = 0; receipt.execution_state === 'running' && reads < 50; reads += 1) {
         await delay(2_000, undefined, { signal: readSignal })
-        receipt = await this.publishStatus(initial.publish_session_id!, readSignal)
+        receipt = await this.publishStatus(initial.publish_session_id!, readSignal, expectedUserId)
       }
       if (receipt.status === 'published') return receipt
       if (receipt.execution_state !== undefined) {
@@ -374,10 +397,18 @@ export class ExtensionPublishClient {
     if (page.publication_capabilities?.publish_recovery !== true) throw new ArkmePluginError('capability-unsupported', '当前发布服务尚不支持发布记录与恢复，请升级发布服务', false, 409)
   }
 
-  async publishStatus(publishSessionId: string, signal?: AbortSignal): Promise<ArkmeExtensionPublishResult> {
-    const result = await this.post<unknown>('/api/v1/extensions/publish-session/status', {
-      publish_session_id: publishSessionId,
-    }, signal)
+  async publishStatus(
+    publishSessionId: string,
+    signal?: AbortSignal,
+    expectedUserId?: number,
+  ): Promise<ArkmeExtensionPublishResult> {
+    const result = expectedUserId === undefined
+      ? await this.post<unknown>('/api/v1/extensions/publish-session/status', {
+        publish_session_id: publishSessionId,
+      }, signal)
+      : await this.post<unknown>('/api/v1/extensions/publish-session/status', {
+        publish_session_id: publishSessionId,
+      }, signal, { expectedUserId })
     const receipt = publishReceipt({ ...record(result), publish_session_id: publishSessionId })
     if (receipt === undefined) {
       throw new ArkmePluginError('extension-publish-status-invalid', '发布状态回执格式无效，请稍后重新查询', false, 502)

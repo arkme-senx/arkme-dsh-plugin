@@ -550,7 +550,12 @@ export function apply(ctx: Context, config: Config): void {
   const ownedExtensionRefs = new ArkmeOwnedExtensionRefs()
   const ownedExtensionHostInstanceId = randomUUID()
   const extensionClient = new ExtensionPublishClient(
-    async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
+    async <T>(
+      path: string,
+      body: Record<string, unknown>,
+      signal?: AbortSignal,
+      options?: { expectedUserId?: number },
+    ) => await service.extensionPost<T>(path, body, signal, options),
     fetch,
     config.requestTimeoutMs,
   )

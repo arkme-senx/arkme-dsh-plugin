@@ -50,16 +50,42 @@ export class RecordingSnapshotOutbox {
     this.memory.set(id, entry)
     try { this.deps.storage.setItem(id, JSON.stringify(entry)) } catch { /* Audio remains independent. */ }
   }
-  private save(entry: Entry): void {
+  private save(entry: Entry, notify = true): void {
     this.persist(this.id(entry.key, entry.accountKey), entry)
-    this.deps.onWorkChange?.()
+    if (notify) this.deps.onWorkChange?.()
+  }
+  private isFlushable(entry: Entry): boolean {
+    return !entry.sent && (entry.pending || Boolean(entry.importRef))
   }
   hasPendingWork(accountKey?: string): boolean {
-    return this.entries().some(entry =>
-      !entry.sent
-      && (accountKey === undefined || entry.accountKey === accountKey)
-      && (entry.pending || Boolean(entry.importRef)),
-    )
+    for (const entry of this.memory.values()) {
+      if ((accountKey === undefined || entry.accountKey === accountKey) && this.isFlushable(entry)) {
+        return true
+      }
+    }
+    const authPrefix = accountKey === undefined ? storagePrefix : `${storagePrefix}[${JSON.stringify(accountKey)},`
+    const attPrefix = accountKey === undefined ? attemptPrefix : `${attemptPrefix}[${JSON.stringify(accountKey)},`
+    try {
+      for (let i = 0; i < this.deps.storage.length; i++) {
+        const key = this.deps.storage.key(i)
+        if (!key) continue
+        if (key.startsWith(authPrefix)) {
+          const entry = this.read(key)
+          if (entry && (accountKey === undefined || entry.accountKey === accountKey) && this.isFlushable(entry)) {
+            return true
+          }
+          continue
+        }
+        if (key.startsWith(attPrefix)) {
+          const attempt = this.read(key)
+          if (!attempt || (accountKey !== undefined && attempt.accountKey !== accountKey)) continue
+          const authId = this.id(attempt.key, attempt.accountKey)
+          if (this.deps.storage.getItem(authId) !== null || this.memory.has(authId)) continue
+          if (this.isFlushable(attempt)) return true
+        }
+      }
+    } catch { /* Storage may be disabled. */ }
+    return false
   }
   private async locked(entry: Entry, ifAvailable: boolean, operation: () => Promise<void>): Promise<void> {
     if (this.locks) { await this.locks.request(this.id(entry.key, entry.accountKey), { ifAvailable }, async lock => { if (lock) await operation() }); return }
@@ -70,7 +96,9 @@ export class RecordingSnapshotOutbox {
     await this.locks?.request(this.id(entry.key, entry.accountKey) + ':capture', { ifAvailable }, async lock => { if (lock) await operation() })
   }
   private scheduleRecovery(entry: Entry): void {
-    const timer = setTimeout(() => { void this.flush() }, Math.max(1, entry.recoverAfter - this.now() + 1))
+    const timer = setTimeout(() => {
+      void this.flush().finally(() => { this.deps.onWorkChange?.() })
+    }, Math.max(1, entry.recoverAfter - this.now() + 1))
     ;(timer as unknown as { unref?: () => void }).unref?.()
   }
   begin(key: string, accountKey: string, device?: RecordingDevice): void {
@@ -132,19 +160,19 @@ export class RecordingSnapshotOutbox {
           if (!this.locks || current.recoverAfter > this.now()) return
           let recovered = false
           await this.captureLease(current, true, async () => {
-            current.pending = false; current.location ??= { status: 'interrupted', coordinate_system: 'wgs84' }; this.save(current); recovered = true
+            current.pending = false; current.location ??= { status: 'interrupted', coordinate_system: 'wgs84' }; this.save(current, false); recovered = true
           })
           if (!recovered) return
         }
         if (!current.importRef || current.sent) return
         try {
           await this.deps.send({ accountKey: current.accountKey, importRef: current.importRef, ...(current.device ? { recording_device: current.device } : {}), ...(current.location ? { upload_location: current.location } : {}) })
-          current.sent = true; this.save(current)
+          current.sent = true; this.save(current, false)
         } catch (error) {
           // Terminal server rejection (e.g., deleted/trashed session, invalid payload, or immutable conflict)
           // will never succeed on replay; settle the entry instead of retrying every 30 s forever.
           if (isPermanentSnapshotRejection(error)) {
-            current.sent = true; this.save(current)
+            current.sent = true; this.save(current, false)
           }
           /* Otherwise retry exact facts, never request a new location. */
         }

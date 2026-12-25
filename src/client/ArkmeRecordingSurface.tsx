@@ -548,23 +548,29 @@ export function ArkmeRecordingTranscriptRow({ item, selected, isPlaying = false,
   </li>
 }
 
+const EMPTY_RECORDING_POSITION_STORE: RecordingPlaybackPositionStore = {
+  getSnapshot: () => undefined,
+  subscribe: () => () => undefined,
+}
+
 /** Subscribes a single transcript row to boolean playhead containment so 4Hz ticks only flip boundary rows. */
 export const PlaybackSubscribedRecordingTranscriptRow = memo(function PlaybackSubscribedRecordingTranscriptRow({
   positionStore,
   baseSelected,
   ...props
 }: Omit<ArkmeRecordingTranscriptRowProps, 'selected'> & {
-  positionStore: RecordingPlaybackPositionStore
+  positionStore?: RecordingPlaybackPositionStore | undefined
   baseSelected: boolean
 }) {
+  const store = positionStore ?? EMPTY_RECORDING_POSITION_STORE
   const startAtMillis = props.item.startAtMillis
   const endAtMillis = props.item.endAtMillis
   const getSelected = useCallback(() => {
     if (baseSelected) return true
-    const value = positionStore.getSnapshot()
+    const value = store.getSnapshot()
     return value !== undefined && value >= startAtMillis && value < endAtMillis
-  }, [baseSelected, endAtMillis, positionStore, startAtMillis])
-  const selected = useSyncExternalStore(positionStore.subscribe, getSelected, () => baseSelected)
+  }, [baseSelected, endAtMillis, startAtMillis, store])
+  const selected = useSyncExternalStore(store.subscribe, getSelected, () => baseSelected)
   return <ArkmeRecordingTranscriptRow {...props} selected={selected} />
 })
 

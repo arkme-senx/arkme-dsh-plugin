@@ -48,6 +48,22 @@ export interface ScanOwnedProfileExtensionsInput {
   userId: number
   cloudOwnedExtensionIds: ReadonlySet<string>
   store: ArkmeOwnedExtensionStore
+  signal?: AbortSignal
+}
+
+function throwIfScanAborted(signal?: AbortSignal): void {
+  if (signal?.aborted === true) {
+    const reason = signal.reason
+    if (reason instanceof Error && reason.name === 'AbortError') throw reason
+    const error = new Error(typeof reason === 'string' && reason !== '' ? reason : 'The operation was aborted.')
+    error.name = 'AbortError'
+    throw error
+  }
+}
+
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  return signal?.aborted === true
+    || (error instanceof Error && error.name === 'AbortError')
 }
 
 interface OwnedProfileCandidate {
@@ -189,20 +205,24 @@ export function scanOwnedProfileExtensions(input: ScanOwnedProfileExtensionsInpu
 export async function scanOwnedProfileExtensionsAsync(
   input: ScanOwnedProfileExtensionsInput,
 ): Promise<OwnedProfileInventoryResult> {
+  throwIfScanAborted(input.signal)
   const collected = collectOwnedProfileCandidates(input)
   if (collected === undefined) return { items: [], invalidEntries: 1 }
   const items: OwnedProfileExtension[] = []
   for (const candidate of collected.candidates) {
+    throwIfScanAborted(input.signal)
     if (!candidate.publishable) {
       items.push(finalizeCandidate(candidate, undefined, undefined))
       continue
     }
     try {
       const source = candidate.localSource.kind === 'profile-tarball'
-        ? await readNativeBundleTarballV3Async(candidate.localSource.path)
-        : await packLocalNativeBundleDirectoryV3Async(candidate.localSource.path)
+        ? await readNativeBundleTarballV3Async(candidate.localSource.path, input.signal)
+        : await packLocalNativeBundleDirectoryV3Async(candidate.localSource.path, input.signal)
+      throwIfScanAborted(input.signal)
       items.push(finalizeCandidate(candidate, source, undefined))
     } catch (error) {
+      if (isAbortError(error, input.signal)) throw error
       items.push(finalizeCandidate(candidate, undefined, error))
     }
   }

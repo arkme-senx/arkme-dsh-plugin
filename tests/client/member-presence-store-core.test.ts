@@ -166,4 +166,48 @@ describe('shared MemberPresenceStoreCore behavior', () => {
     teamStore.reset()
     groupStore.reset()
   })
+
+  it('reuses fresh positive and negative cache when reopening the group drawer within 45s without postponing the refresh timer (R1-007/R1-010)', async () => {
+    let now = 100_000
+    const requestedBatches: string[][] = []
+    const fetchPresence = vi.fn(async (_sourceRef: string, memberRefs: readonly string[]) => {
+      requestedBatches.push([...memberRefs])
+      return makeBatch(
+        memberRefs.includes('m-alice') ? { 'm-alice': { tier: 'online', activityBucket: 'now' } } : {},
+      )
+    })
+    const groupStore = new GroupMemberPresenceStore({
+      now: () => now,
+      refreshIntervalMs: 45_000,
+      ttlMs: 60_000,
+      fetchPresence,
+    })
+    groupStore.activateAccount('prod:1')
+    groupStore.syncConsumer('prod:1', GROUP_SOURCE, 'timeline', ['m-alice', 'm-bob'], { priority: 2, debounceMs: 0 })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(requestedBatches).toEqual([['m-alice', 'm-bob']])
+
+    // Repeatedly reopen/close drawer within 45s: zero extra fetches!
+    for (let i = 0; i < 3; i += 1) {
+      now += 5_000
+      await vi.advanceTimersByTimeAsync(5_000)
+      const unsub = groupStore.subscribe('prod:1', GROUP_SOURCE, () => undefined)
+      await vi.advanceTimersByTimeAsync(0)
+      unsub()
+    }
+    expect(requestedBatches).toEqual([['m-alice', 'm-bob']])
+
+    // Adding one uncovered member fetches ONLY that member incrementally.
+    groupStore.syncConsumer('prod:1', GROUP_SOURCE, 'timeline', ['m-alice', 'm-bob', 'm-carol'], { priority: 2, debounceMs: 0 })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(requestedBatches).toEqual([['m-alice', 'm-bob'], ['m-carol']])
+
+    // Original 45s refresh timer anchor (100_000 + 45_000 = 145_000) fires on schedule at +30s more.
+    now += 30_000
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(requestedBatches).toHaveLength(3)
+    expect(requestedBatches[2]).toEqual(['m-alice', 'm-bob', 'm-carol'])
+
+    groupStore.reset()
+  })
 })
