@@ -45,16 +45,25 @@ it('commits a relaunching account scope only after Keychain JXA stdin write comp
 
   execFileMock.mockImplementation(async (_file: string, args: string[]) => {
     if (args[0] === 'find-generic-password') {
-      if (!disk) throw Object.assign(new Error('missing'), { code: 44 })
-      return { stdout: disk }
+      throw Object.assign(new Error('missing'), { code: 44, stderr: 'could not be found' })
     }
-    throw new Error(`unexpected execFile call: ${args.join(' ')}`)
+    throw new Error(`unexpected legacy execFile call: ${args.join(' ')}`)
   })
   spawnMock.mockImplementation((cmd: string, args: string[]) => {
     expect(cmd).toBe('/usr/bin/osascript')
+    const script = args[3] ?? ''
     expect(args.join(' ')).not.toContain(session.accessToken)
     expect(args.join(' ')).not.toContain(session.refreshToken)
     return fakeSpawnChild((payload, child) => {
+      if (script.includes('SecItemCopyMatching')) {
+        child.stdout.write(disk === undefined
+          ? JSON.stringify({ found: false })
+          : JSON.stringify({ found: true, payload: Buffer.from(disk, 'utf8').toString('base64') }))
+        child.stdout.end()
+        child.stderr.end()
+        child.emit('close', 0)
+        return
+      }
       void pending.then(() => {
         disk = payload
         child.stdout.end()
@@ -70,26 +79,42 @@ it('commits a relaunching account scope only after Keychain JXA stdin write comp
     commit, abort: async () => ({ status: 'ready' }),
   })
   const writing = owner.write(session)
-  await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledOnce())
+  await vi.waitFor(() => expect(spawnMock.mock.calls.some(call => String(call[1]?.[3] ?? '').includes('SecItemUpdate'))).toBe(true))
   expect(commit).not.toHaveBeenCalled()
   finish()
   await writing
   expect(commit).toHaveBeenCalledOnce()
+  const legacyCallsBeforeColdRead = execFileMock.mock.calls.length
   await expect(new ArkmeKeychainStore('test').read()).resolves.toEqual(session)
+  // Cold read of the JXA-written session must stay inside the JXA ACL domain.
+  expect(execFileMock).toHaveBeenCalledTimes(legacyCallsBeforeColdRead)
 })
 
 it('keeps the previous session and aborts account switching when persistence fails without exposing credentials', async () => {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+  const stored = JSON.stringify(session)
   execFileMock.mockImplementation(async (_file: string, args: string[]) => {
-    if (args[0] === 'find-generic-password') return { stdout: JSON.stringify(session) }
-    throw new Error(`unexpected execFile call: ${args.join(' ')}`)
+    if (args[0] === 'find-generic-password') {
+      throw Object.assign(new Error('missing'), { code: 44, stderr: 'could not be found' })
+    }
+    throw new Error(`unexpected legacy execFile call: ${args.join(' ')}`)
   })
-  spawnMock.mockImplementation(() => fakeSpawnChild((_payload, child) => {
-    child.stderr.write('command contained secret-access-token')
-    child.stderr.end()
-    child.stdout.end()
-    child.emit('close', 1)
-  }))
+  spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+    const script = args[3] ?? ''
+    return fakeSpawnChild((_payload, child) => {
+      if (script.includes('SecItemCopyMatching')) {
+        child.stdout.write(JSON.stringify({ found: true, payload: Buffer.from(stored, 'utf8').toString('base64') }))
+        child.stdout.end()
+        child.stderr.end()
+        child.emit('close', 0)
+        return
+      }
+      child.stderr.write('command contained secret-access-token')
+      child.stderr.end()
+      child.stdout.end()
+      child.emit('close', 1)
+    })
+  })
 
   const store = new ArkmeKeychainStore('test')
   const commit = vi.fn()
@@ -103,4 +128,5 @@ it('keeps the previous session and aborts account switching when persistence fai
   expect(commit).not.toHaveBeenCalled()
   expect(abort).toHaveBeenCalledOnce()
   await expect(store.read()).resolves.toEqual(session)
+  expect(execFileMock).not.toHaveBeenCalled()
 })

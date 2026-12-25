@@ -2,6 +2,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId as CallId, createUserMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import { createSessionInput } from '../helpers/session-input.js'
+import { appendAssistantQuestion } from '../helpers/tool-session.js'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -46,7 +47,8 @@ it('requires real current human confirmation for every new Team write and dispos
     for (const [name, args, owner] of cases) {
       expect(JSON.stringify(await invoke(name, args))).toContain('confirmation_required')
       expect(owner).not.toHaveBeenCalled()
-      inbox.append('next-step', createUserMessage({content: [{type: 'text', text: '确认执行刚才指定的操作'}], source: {kind: 'user'}}))
+      appendAssistantQuestion(session)
+      inbox.append('next-step', createUserMessage({content: [{type: 'text', text: '确认执行'}], source: {kind: 'user'}}))
       for (const message of inbox.claim('next-step', 0)) session.append('user/message', message, {surfaceOp: 'append'})
       expect((await invoke(name, args)).isError).toBe(false)
       expect(owner).toHaveBeenCalledOnce()

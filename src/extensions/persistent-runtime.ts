@@ -9,10 +9,7 @@ import {
   ARKME_PERSISTENT_BUNDLE_FORMAT_VERSION, quarantinePersistentExtension,
   readPersistentExtensionActivation, type ArkmePersistentInstallation,
 } from './persistent-bundle.js'
-import {
-  ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
-  parseExtensionTrustedSigningKeys,
-} from './trusted-signing-keys.js'
+import { parseExtensionTrustedSigningKeys } from './trusted-signing-keys.js'
 
 type PersistentHandler = (args: unknown) => unknown | Promise<unknown>
 const persistentHandlers = new Map<string, Map<string, PersistentHandler>>()
@@ -32,27 +29,51 @@ export interface PersistentArkmeExtensionRuntimeState {
 export interface PersistentArkmeExtensionOptions {
   /** Authoritative key ring override (primarily for isolated tests and explicit Host wiring). */
   trustedKeys?: ReadonlyMap<string, string>
+  /** Maximum time to wait for Host startup to configure authoritative signing keys before skipping mount without quarantine. */
+  trustedKeysReadyTimeoutMs?: number
 }
+const DEFAULT_TRUSTED_KEYS_READY_TIMEOUT_MS = 10_000
 const persistentRegistrations = new Map<string, PersistentRuntimeRegistration>()
 const persistentClientActivations = new Map<string, object>()
 let configuredTrustedSigningKeys: ReadonlyMap<string, string> | undefined
+let resolveTrustedKeysReady: (() => void) | undefined
+let trustedKeysReady = new Promise<void>(resolve => { resolveTrustedKeysReady = resolve })
 
 /** Configures the process-wide authoritative signing key ring used when loading persistent extensions. */
 export function configurePersistentArkmeTrustedSigningKeys(keys: ReadonlyMap<string, string> | string | undefined): void {
   if (keys === undefined) {
     configuredTrustedSigningKeys = undefined
+    trustedKeysReady = new Promise<void>(resolve => { resolveTrustedKeysReady = resolve })
     return
   }
   const parsed = typeof keys === 'string'
     ? parseExtensionTrustedSigningKeys(keys)
     : new Map(keys.entries())
   configuredTrustedSigningKeys = parsed
+  const resolve = resolveTrustedKeysReady
+  resolveTrustedKeysReady = undefined
+  resolve?.()
 }
 
-function resolveAuthoritativeTrustedKeys(explicit?: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+async function waitForAuthoritativeTrustedKeys(
+  explicit: ReadonlyMap<string, string> | undefined,
+  timeoutMs: number = DEFAULT_TRUSTED_KEYS_READY_TIMEOUT_MS,
+): Promise<ReadonlyMap<string, string> | undefined> {
   if (explicit !== undefined) return explicit
   if (configuredTrustedSigningKeys !== undefined) return configuredTrustedSigningKeys
-  return parseExtensionTrustedSigningKeys(ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      trustedKeysReady,
+      new Promise<void>(resolve => {
+        timer = setTimeout(resolve, Math.max(0, timeoutMs))
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+  return configuredTrustedSigningKeys
 }
 
 function readInstallation(url: URL): ArkmePersistentInstallation {
@@ -131,6 +152,7 @@ async function mountPersistentArkmeHostExtension(
   installation: ArkmePersistentInstallation,
   registration: PersistentRuntimeRegistration,
   explicitTrustedKeys?: ReadonlyMap<string, string>,
+  trustedKeysReadyTimeoutMs?: number,
 ): Promise<boolean> {
   if (registration.fiber !== undefined || registration.clientActivation !== undefined) return true
   const bytes = new Uint8Array(readFileSync(installation.artifact_path))
@@ -140,7 +162,19 @@ async function mountPersistentArkmeHostExtension(
     || unpacked.manifest.version !== installation.version) {
     throw new Error('persistent extension manifest mismatch')
   }
-  const trustedKeys = resolveAuthoritativeTrustedKeys(explicitTrustedKeys ?? registration.trustedKeys)
+  const explicit = explicitTrustedKeys ?? registration.trustedKeys
+  const waitedForKeys = explicit === undefined && configuredTrustedSigningKeys === undefined
+  const trustedKeys = await waitForAuthoritativeTrustedKeys(explicit, trustedKeysReadyTimeoutMs)
+  if (persistentRegistrations.get(installation.extension_id) !== registration) return false
+  if (trustedKeys === undefined) {
+    console.warn(`[arkme-extension:${installation.extension_id}] skipped mount because authoritative signing keys were not configured yet`)
+    return false
+  }
+  if (waitedForKeys) {
+    const activation = readPersistentExtensionActivation(registration.installationUrl)
+    if (activation.extension_id !== installation.extension_id || !activation.enabled) return false
+  }
+  if (registration.fiber !== undefined || registration.clientActivation !== undefined) return true
   verifyAgainstAuthoritativeKeyRing(installation, trustedKeys)
   if (unpacked.hostCode === undefined) {
     const activation = {}
@@ -245,7 +279,15 @@ export async function applyPersistentArkmeHostExtension(
       throw new Error('Arkme persistent extension activation identity mismatch')
     }
     if (!activation.enabled) return
-    await mountPersistentArkmeHostExtension(installation, registration, options?.trustedKeys)
+    const mounted = await mountPersistentArkmeHostExtension(
+      installation,
+      registration,
+      options?.trustedKeys,
+      options?.trustedKeysReadyTimeoutMs,
+    )
+    if (!mounted && persistentRegistrations.get(installation.extension_id) === registration) {
+      persistentRegistrations.delete(installation.extension_id)
+    }
   } catch (error) {
     if (persistentRegistrations.get(installation.extension_id) === registration) {
       persistentRegistrations.delete(installation.extension_id)
@@ -290,7 +332,12 @@ export async function activatePersistentArkmeExtension(
   if (registration === undefined) return false
   const installation = readInstallation(registration.installationUrl)
   try {
-    return await mountPersistentArkmeHostExtension(installation, registration, options?.trustedKeys)
+    return await mountPersistentArkmeHostExtension(
+      installation,
+      registration,
+      options?.trustedKeys,
+      options?.trustedKeysReadyTimeoutMs,
+    )
   } catch (error) {
     quarantineRuntimeFailure(installation, registration.installationUrl, error)
     throw error

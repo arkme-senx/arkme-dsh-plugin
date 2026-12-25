@@ -353,6 +353,111 @@ describe('Arkme conversational confirmation', () => {
     expect(execute).not.toHaveBeenCalled()
   })
 
+  it('blocks redirected confirmation reply "确认改发给乙" and follow-up redirect message after "确认发送"', async () => {
+    const events1 = sessionEvents([
+      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '给甲发私信' }] } },
+    ])
+    const agent1 = agent(events1)
+    const execute1 = vi.fn(async () => 'sent-to-a')
+    const conv1 = conversationFixture()
+    const input1 = {
+      agent: agent1,
+      operationKey: 'arkme_direct_text_send',
+      arguments: { recipient: '甲', text: 'hi' },
+      question: '是否确认向甲发送私信“hi”？',
+      execute: execute1,
+    }
+    await conv1.prepareOrExecute(input1)
+    appendPrompt(events1, '是否确认向甲发送私信“hi”？')
+    events1.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认改发给乙' }] } })
+    await expect(conv1.prepareOrExecute(input1)).rejects.toMatchObject({ code: 'confirmation-rejected' })
+    expect(execute1).not.toHaveBeenCalled()
+
+    const events2 = sessionEvents([
+      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '给甲发私信' }] } },
+    ])
+    const agent2 = agent(events2)
+    const execute2 = vi.fn(async () => 'sent-to-a')
+    const conv2 = conversationFixture()
+    const input2 = {
+      agent: agent2,
+      operationKey: 'arkme_direct_text_send',
+      arguments: { recipient: '甲', text: 'hi' },
+      question: '是否确认向甲发送私信“hi”？',
+      execute: execute2,
+    }
+    await conv2.prepareOrExecute(input2)
+    appendPrompt(events2, '是否确认向甲发送私信“hi”？')
+    events2.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发送' }] } })
+    events2.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '改发给乙' }] } })
+    await expect(conv2.prepareOrExecute(input2)).rejects.toMatchObject({ code: 'confirmation-rejected' })
+    expect(execute2).not.toHaveBeenCalled()
+
+    const events3 = sessionEvents([
+      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '给甲发私信' }] } },
+    ])
+    const agent3 = agent(events3)
+    const execute3 = vi.fn(async () => 'sent-to-a')
+    const conv3 = conversationFixture()
+    const input3 = {
+      agent: agent3,
+      operationKey: 'arkme_direct_text_send',
+      arguments: { recipient: '甲', text: 'hi' },
+      question: '是否确认向甲发送私信“hi”？',
+      execute: execute3,
+    }
+    await conv3.prepareOrExecute(input3)
+    appendPrompt(events3, '是否确认向甲发送私信“hi”？')
+    events3.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发送' }] } })
+    events3.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '先等等顺便查一下天气' }] } })
+    await expect(conv3.prepareOrExecute(input3)).rejects.toMatchObject({ code: 'confirmation-stale' })
+    expect(execute3).not.toHaveBeenCalled()
+  })
+
+  it('blocks default confirmations on trailing non-exact wording or unconsumed steered inbox messages', async () => {
+    const events1 = sessionEvents([
+      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '给甲发私信' }] } },
+    ])
+    const agent1 = agent(events1)
+    const execute1 = vi.fn(async () => 'sent-to-a')
+    const conv1 = conversationFixture()
+    const input1 = {
+      agent: agent1,
+      operationKey: 'arkme_direct_text_send',
+      arguments: { recipient: '甲', text: 'hi' },
+      question: '是否确认向甲发送私信“hi”？',
+      execute: execute1,
+    }
+    await conv1.prepareOrExecute(input1)
+    appendPrompt(events1, '是否确认向甲发送私信“hi”？')
+    events1.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发给乙吧' }] } })
+    await expect(conv1.prepareOrExecute(input1)).resolves.toMatchObject({ status: 'confirmation_required' })
+    expect(execute1).not.toHaveBeenCalled()
+
+    const events2 = sessionEvents([
+      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '给甲发私信' }] } },
+    ])
+    const agent2 = agent(events2)
+    const execute2 = vi.fn(async () => 'sent-to-a')
+    const conv2 = conversationFixture()
+    const input2 = {
+      agent: agent2,
+      operationKey: 'arkme_direct_text_send',
+      arguments: { recipient: '甲', text: 'hi' },
+      question: '是否确认向甲发送私信“hi”？',
+      execute: execute2,
+    }
+    await conv2.prepareOrExecute(input2)
+    appendPrompt(events2, '是否确认向甲发送私信“hi”？')
+    events2.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发送' }] } })
+    events2.push({
+      type: 'agent/inbox/spliced',
+      data: { target: 'next-step', start: 0, removedCount: 0, outcome: 'appended', inserted: [{ id: 'steer-1', source: { kind: 'user' }, content: [{ type: 'text', text: '先发给丙' }] }] },
+    })
+    await expect(conv2.prepareOrExecute(input2)).rejects.toMatchObject({ code: 'confirmation-stale' })
+    expect(execute2).not.toHaveBeenCalled()
+  })
+
   it('blocks PTC run_code from swallowing confirmation_required', async () => {
     const events = sessionEvents([
       { type: 'user/message', data: { source: { kind: 'user' }, content: [] } },

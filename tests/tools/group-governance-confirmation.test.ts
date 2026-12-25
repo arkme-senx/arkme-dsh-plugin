@@ -66,7 +66,7 @@ async function fixture(name: string, code = false) {
         }
       }
     }
-    inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认执行刚才选定的操作' }], source: kind === 'user' ? { kind } : { kind, plugin: 'fixture' } }))
+    inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认执行' }], source: kind === 'user' ? { kind } : { kind, plugin: 'fixture' } }))
     for (const message of inbox.claim('next-step', 0)) session.append('user/message', message, { surfaceOp: 'append' })
   }
   return { ctx, execute, invoke, user, invalidate, currentAccount, session, runtimeState }

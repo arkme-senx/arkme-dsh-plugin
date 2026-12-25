@@ -7,6 +7,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { expect, it, vi } from 'vitest'
 import { registerArkmeTools, type ArkmeToolPorts } from '../../src/tools/index.js'
 import { createSessionInput } from '../helpers/session-input.js'
+import { appendAssistantQuestion } from '../helpers/tool-session.js'
 
 it('discovers sound tools in a DSH session and requires a later human message before public submission', async () => {
   const ctx = new Context(); await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime)
@@ -29,7 +30,8 @@ it('discovers sound tools in a DSH session and requires a later human message be
     const command = { accountKey: 'test:7', action: 'publish', draftRef: 'opaque', requestUid: 'stable-command-uid', confirmed: true }
     expect(JSON.stringify(await invoke('arkme_world_sound_write', command))).toContain('confirmation_required')
     expect(owner).not.toHaveBeenCalled()
-    inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认公开这些选段' }], source: { kind: 'user' } }))
+    appendAssistantQuestion(session)
+    inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认发布' }], source: { kind: 'user' } }))
     for (const m of inbox.claim('next-step', 0)) session.append('user/message', m, { surfaceOp: 'append' })
     expect((await invoke('arkme_world_sound_write', command)).isError).toBe(false)
     expect(owner).toHaveBeenCalledWith(command, expect.any(AbortSignal))

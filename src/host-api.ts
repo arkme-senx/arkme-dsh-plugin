@@ -1081,25 +1081,22 @@ export interface ArkmeHostApiOptions {
   openDocsExternalUrl?: (url: string) => void | Promise<void>
 }
 
-const HEADLESS_AUTH_READ_OPERATIONS = new Set([
-  'auth.status',
-  'auth.config',
-  'auth.poll',
-  'auth.app.poll',
-])
-
-const HEADLESS_BOT_READ_OPERATIONS = new Set([
-  'bots.list',
-  'bots.manage.profile',
-  'bots.private-chat.directory',
-  'bots.private-chat.history.read',
-  'bots.private-chat.notification.status',
-])
-
 const EXPLICIT_ORIGIN_REQUIRED_OPERATIONS = new Set([
   'plugin.update.install',
   'plugin.update.acknowledge',
   'plugin.update.check',
+  'bots.manage.reveal-token',
+  'bots.manage.delete',
+  'bots.manage.update',
+  'auth.logout',
+  'auth.password.login',
+  'auth.phone.unbind',
+  'auth.cancellation.submit',
+  'device.lock.lock',
+  'device.lock.unlock',
+  'device.lock.setup',
+  'device.lock.change-passcode',
+  'device.lock.disable',
   'link.metadata',
   'share.preview',
   'docs.open',
@@ -1203,33 +1200,23 @@ const EXPLICIT_ORIGIN_REQUIRED_OPERATIONS = new Set([
   'openapi.mcp.retry',
   'team.create',
   'team.join-by-jotmo-id',
-  'models.hub.platform.test',
-  'models.hub.platform.identifyKey',
-  'models.hub.platform.save',
-  'models.hub.platform.delete',
-  'models.hub.custom.save',
-  'models.hub.custom.delete',
-  'models.hub.preferences.save',
-  'models.hub.migration.apply',
-  'models.hub.media.execute',
-  'models.hub.media.cancel',
-  'models.account.save',
-  'models.account.disable',
   'models.connector.enroll',
-  'models.preferences.save',
   'billing.order.create',
-  'group.bot.add',
-  'group.bot.remove',
   'miniapps.desktop.bridge',
-  'miniapps.notifications.rules.delete',
 ])
 
+const EXPLICIT_ORIGIN_REQUIRED_PREFIXES = [
+  'bots.manage.webhook.',
+  'auth.phone.',
+  'auth.cancellation.',
+  'auth.qr.',
+  'auth.sms.',
+] as const
+
 function requiresOriginWithoutHeader(operation: string): boolean {
-  if (operation.startsWith('device.lock.')) return true
-  if (operation.startsWith('auth.')) return !HEADLESS_AUTH_READ_OPERATIONS.has(operation)
-  if (operation.startsWith('bots.')) return !HEADLESS_BOT_READ_OPERATIONS.has(operation)
   if (operation.startsWith('self-roles.')) return operation !== 'self-roles.list'
-  return EXPLICIT_ORIGIN_REQUIRED_OPERATIONS.has(operation)
+  if (EXPLICIT_ORIGIN_REQUIRED_OPERATIONS.has(operation)) return true
+  return EXPLICIT_ORIGIN_REQUIRED_PREFIXES.some(prefix => operation.startsWith(prefix))
 }
 
 export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiOptions) {

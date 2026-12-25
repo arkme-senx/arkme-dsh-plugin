@@ -7,6 +7,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import {expect,it,vi} from 'vitest'
 import {registerArkmeTools,type ArkmeToolPorts} from '../../src/tools/index.js'
 import {createSessionInput} from '../helpers/session-input.js'
+import {appendAssistantQuestion} from '../helpers/tool-session.js'
 
 it('discovers selected-text Tools in an official DSH session and requires human grant before the shared send owner',async()=>{
  const ctx=new Context();ctx.provide('workingDirectory',{ensure:async()=>process.cwd()});await ctx.plugin(SystemPrompt);await ctx.plugin(ToolRuntime)
@@ -20,7 +21,8 @@ it('discovers selected-text Tools in an official DSH session and requires human 
   expect((await invoke('arkme_selected_text_prepare',{expectedAccountKey:'test:11',quote})).isError).toBe(false);expect(prepare).toHaveBeenCalledOnce()
   const command={expectedAccountKey:'test:11',targetSourceRef:'opaque-target',recordUid:'record',relationUid:'relation',sendAtMillis:1000,commentText:'',quote,confirmed:true}
   expect(JSON.stringify(await invoke('arkme_selected_text_forward',command))).toContain('confirmation_required');expect(send).not.toHaveBeenCalled()
-  inbox.append('next-step',createUserMessage({content:[{type:'text',text:'确认发送选段'}],source:{kind:'user'}}));for(const message of inbox.claim('next-step',0))session.append('user/message',message,{surfaceOp:'append'})
+  appendAssistantQuestion(session)
+  inbox.append('next-step',createUserMessage({content:[{type:'text',text:'确认发送'}],source:{kind:'user'}}));for(const message of inbox.claim('next-step',0))session.append('user/message',message,{surfaceOp:'append'})
   expect((await invoke('arkme_selected_text_forward',command)).isError).toBe(false);expect(send).toHaveBeenCalledOnce();expect(send.mock.calls[0]![0].quote).toEqual(quote)
   expect((await invoke('arkme_selected_text_original',{recordUid:'record'})).isError).toBe(false);expect(original).toHaveBeenCalledOnce()
  }finally{await mounted.dispose()}

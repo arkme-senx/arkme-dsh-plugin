@@ -1,6 +1,7 @@
 import {Context} from '@deepseek-ai/cordis'
 import type {Agent} from '@deepseek-ai/dsh-agent'
 import {createSessionInput} from '../helpers/session-input.js'
+import {appendAssistantQuestion} from '../helpers/tool-session.js'
 import {ToolCallId as CallId,createUserMessage,createToolResultMessage} from '@deepseek-ai/dsh-llm'
 import {Session,SessionId} from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -13,7 +14,7 @@ it('discovers team join in a real DSH session and enforces human confirmation',a
  const mounted=await ctx.plugin(Object.assign((inner:Context)=>registerArkmeTools(inner,{searchContact:read,joinContactTeam:write} as unknown as ArkmeToolPorts),{inject:['tools','systemPrompt']}))
  const session=Session.create(SessionId('team-profile-session')),inbox=createSessionInput(session),agent={id:session.id,session,inbox} as unknown as Agent
  let count=0
- const human=()=>{inbox.append('next-step',createUserMessage({content:[{type:'text',text:'确认申请加入团队 arkme_cn'}],source:{kind:'user'}}));for(const m of inbox.claim('next-step',0))session.append('user/message',m,{surfaceOp:'append'})}
+ const human=()=>{appendAssistantQuestion(session);inbox.append('next-step',createUserMessage({content:[{type:'text',text:'确认执行'}],source:{kind:'user'}}));for(const m of inbox.claim('next-step',0))session.append('user/message',m,{surfaceOp:'append'})}
  const invoke=async(name:string,args:Record<string,unknown>)=>{
   const callId=CallId(`profile-${++count}`),call=session.append('tool/call',{turn:1,step:count,callId,name,arguments:JSON.stringify(args)})
   const result=await ctx.tools.execute({callId,name,arguments:args,agent,signal:new AbortController().signal})

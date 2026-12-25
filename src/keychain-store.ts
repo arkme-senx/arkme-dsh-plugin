@@ -44,6 +44,13 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
     if (this.loaded) return this.cached === undefined ? undefined : { ...this.cached }
     this.requireMacOS()
     try {
+      const jxaPayload = await readArkmeMacOSSecureValue(this.account, this.service)
+      if (jxaPayload !== undefined) {
+        this.cached = validSession(JSON.parse(jxaPayload.trim()))
+        this.loaded = true
+        return this.cached === undefined ? undefined : { ...this.cached }
+      }
+      // Fall back once to legacy `/usr/bin/security` entries written prior to JXA migration.
       const { stdout } = await execFileAsync('/usr/bin/security', [
         'find-generic-password',
         '-a', this.account,
@@ -96,6 +103,13 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
     this.cached = undefined
     this.loaded = true
     await this.persistence
+    let jxaError: unknown
+    let legacyError: unknown
+    try {
+      await deleteArkmeMacOSSecureValue(this.account, this.service)
+    } catch (error) {
+      jxaError = error
+    }
     try {
       await execFileAsync('/usr/bin/security', [
         'delete-generic-password',
@@ -105,8 +119,12 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
     } catch (error) {
       const code = (error as { code?: unknown }).code
       const stderr = String((error as { stderr?: unknown }).stderr ?? '')
-      if (code === 44 || code === 45 || stderr.includes('could not be found')) return
-      throw new Error('无法删除 Arkme 登录凭据', { cause: error })
+      if (code !== 44 && code !== 45 && !stderr.includes('could not be found')) {
+        legacyError = error
+      }
+    }
+    if (jxaError !== undefined || legacyError !== undefined) {
+      throw new Error('无法删除 Arkme 登录凭据', { cause: jxaError ?? legacyError })
     }
   }
 

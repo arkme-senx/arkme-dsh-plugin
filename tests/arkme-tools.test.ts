@@ -1,4 +1,4 @@
-import { recordDefinitionResults, sessionEvents } from './helpers/tool-session.js'
+import { appendAssistantQuestion, recordDefinitionResults, sessionEvents } from './helpers/tool-session.js'
 import { describe, expect, it, vi } from 'vitest'
 import {
   consumerPluginContract, createArkmeCoreToolDefinitions, ARKME_TOOL_PROMPT, recordUidForToolCall,
@@ -832,8 +832,9 @@ describe('Arkme conversation tools', () => {
     expect(idPrepare).not.toContain('expectedReply')
     expect(service.setArkmeIdOnce).not.toHaveBeenCalled()
 
+    appendAssistantQuestion(events, idPrepare)
     events.push({
-      seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Yes, that is the one I want.' }] },
+      seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Yes, confirm' }] },
     })
     const idResult = await idSet.execute(idArgs, {
       agent, callId: 'id-confirm', signal: new AbortController().signal,
@@ -1175,12 +1176,13 @@ describe('Arkme conversation tools', () => {
     expect(preview).toContain('新产品群')
     expect(service.renameGroup).not.toHaveBeenCalled()
 
+    appendAssistantQuestion(events, preview)
     events.push({
       seq: 2,
       type: 'user/message',
       data: {
         source: { kind: 'user' },
-        content: [{ type: 'text', text: '确认修改' }],
+        content: [{ type: 'text', text: '确认执行' }],
       },
     })
     const result = await rename.execute(args, {

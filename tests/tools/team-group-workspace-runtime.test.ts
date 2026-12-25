@@ -1,6 +1,7 @@
 import {Context} from '@deepseek-ai/cordis'
 import type {Agent} from '@deepseek-ai/dsh-agent'
 import {createSessionInput} from '../helpers/session-input.js'
+import {appendAssistantQuestion} from '../helpers/tool-session.js'
 import {ToolCallId,createUserMessage,createToolResultMessage} from '@deepseek-ai/dsh-llm'
 import {Session,SessionId} from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -39,21 +40,23 @@ it('discovers reads and commands in an official DSH session and enforces the wri
   groups.mockClear()
   const command={sourceRef:'group',teamRef:'team',action:'join',requestUid:'attempt',expectedRevision:0}
   expect(JSON.stringify(await invoke('arkme_team_groups_change',{command}))).toContain('confirmation_required');expect(groups).not.toHaveBeenCalled()
-  inbox.append('next-step',createUserMessage({content:[{type:'text',text:'确认将所选团队加入这个群'}],source:{kind:'user'}}));for(const m of inbox.claim('next-step',0))session.append('user/message',m,{surfaceOp:'append'})
+  appendAssistantQuestion(session)
+  inbox.append('next-step',createUserMessage({content:[{type:'text',text:'确认执行'}],source:{kind:'user'}}));for(const m of inbox.claim('next-step',0))session.append('user/message',m,{surfaceOp:'append'})
   expect((await invoke('arkme_team_groups_change',{command})).isError).toBe(false)
   expect(groups).toHaveBeenCalledWith({operation:'command',command},expect.any(AbortSignal))
   const confirm = (text:string) => {
+   appendAssistantQuestion(session)
    inbox.append('next-step',createUserMessage({content:[{type:'text',text}],source:{kind:'user'}}))
    for(const message of inbox.claim('next-step',0))session.append('user/message',message,{surfaceOp:'append'})
   }
   const reportArgs={message_ref:'message',category:'illegal',source_ref:'exact-source'}
   expect(JSON.stringify(await invoke('arkme_message_report',reportArgs))).toContain('confirmation_required')
-  expect(report).not.toHaveBeenCalled();confirm('确认举报刚才指定的违法消息')
+  expect(report).not.toHaveBeenCalled();confirm('确认提交')
   expect((await invoke('arkme_message_report',reportArgs)).isError).toBe(false)
   expect(report).toHaveBeenCalledWith('message',2,expect.objectContaining({sourceRef:'exact-source',signal:expect.any(AbortSignal)}))
   const withdrawArgs={message_withdrawal_ref:'withdrawal',source_ref:'exact-source'}
   expect(JSON.stringify(await invoke('arkme_message_withdraw',withdrawArgs))).toContain('confirmation_required')
-  expect(withdraw).not.toHaveBeenCalled();confirm('确认以真实群主权限撤回刚才指定的消息')
+  expect(withdraw).not.toHaveBeenCalled();confirm('确认执行')
   expect((await invoke('arkme_message_withdraw',withdrawArgs)).isError).toBe(false)
   expect(withdraw).toHaveBeenCalledWith('withdrawal',expect.objectContaining({sourceRef:'exact-source',signal:expect.any(AbortSignal)}))
   const calls=groups.mock.calls.length

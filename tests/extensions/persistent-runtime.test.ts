@@ -1,5 +1,5 @@
 import { generateKeyPairSync, sign } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -10,6 +10,7 @@ import {
   configurePersistentArkmeTrustedSigningKeys, deactivatePersistentArkmeExtension,
   invokePersistentArkmeExtension, persistentArkmeExtensionActive, persistentArkmeExtensionRuntimeState,
 } from '../../src/extensions/persistent-runtime.js'
+import { ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS } from '../../src/extensions/trusted-signing-keys.js'
 
 const directories: string[] = []
 afterEach(() => {
@@ -154,6 +155,7 @@ describe('persistent extension Host runtime', () => {
   })
 
   it('rejects and quarantines a self-signed installation whose signing_key_id is not in the authoritative ring', async () => {
+    configurePersistentArkmeTrustedSigningKeys(ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS)
     const { url } = signedInstallation({
       extensionId: 'ext_self_signed_attack',
       signingKeyId: 'attacker-key-1',
@@ -173,6 +175,77 @@ describe('persistent extension Host runtime', () => {
         message: expect.stringContaining('not trusted'),
       },
     })
+    consoleError.mockRestore()
+  })
+
+  it('waits for authoritative key ring configuration before mounting TEST/custom-signed extensions and never quarantines on timeout', async () => {
+    const valid = signedInstallation({
+      extensionId: 'ext_boot_order_valid',
+      signingKeyId: 'test-key-1',
+      hostCode: 'return { name: "boot-order-valid", apply() {} }',
+    })
+    const untrusted = signedInstallation({
+      extensionId: 'ext_boot_order_untrusted',
+      signingKeyId: 'rogue-key-1',
+      hostCode: 'return { name: "boot-order-untrusted", apply() {} }',
+    })
+    const timeoutExt = signedInstallation({
+      extensionId: 'ext_boot_order_timeout',
+      signingKeyId: 'test-key-timeout',
+      hostCode: 'return { name: "boot-order-timeout", apply() {} }',
+    })
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    // 1. Timeout without key ring configuration skips mount without quarantining to activation.json.
+    const timedOutRuntime = runtimeContext()
+    await expect(applyPersistentArkmeHostExtension(
+      timedOutRuntime.context,
+      timeoutExt.url,
+      { trustedKeysReadyTimeoutMs: 25 },
+    )).resolves.toBeUndefined()
+    expect(timedOutRuntime.plugin).not.toHaveBeenCalled()
+    expect(persistentArkmeExtensionActive('ext_boot_order_timeout')).toBe(false)
+    expect(existsSync(new URL('./activation.json', timeoutExt.url))).toBe(false)
+    expect(consoleWarn).toHaveBeenCalled()
+
+    // 2. Starting before config waits until configured, then mounts valid TEST/custom extension and quarantines untrusted one.
+    const validRuntime = runtimeContext()
+    const untrustedRuntime = runtimeContext()
+    const validPromise = applyPersistentArkmeHostExtension(
+      validRuntime.context,
+      valid.url,
+      { trustedKeysReadyTimeoutMs: 1_000 },
+    )
+    const untrustedPromise = applyPersistentArkmeHostExtension(
+      untrustedRuntime.context,
+      untrusted.url,
+      { trustedKeysReadyTimeoutMs: 1_000 },
+    )
+    await Promise.resolve()
+    expect(validRuntime.plugin).not.toHaveBeenCalled()
+    expect(untrustedRuntime.plugin).not.toHaveBeenCalled()
+    configurePersistentArkmeTrustedSigningKeys(valid.trustedKeys)
+    await Promise.all([validPromise, untrustedPromise])
+    expect(validRuntime.plugin).toHaveBeenCalledOnce()
+    expect(persistentArkmeExtensionActive('ext_boot_order_valid')).toBe(true)
+    expect(untrustedRuntime.plugin).not.toHaveBeenCalled()
+    expect(persistentArkmeExtensionActive('ext_boot_order_untrusted')).toBe(false)
+    expect(JSON.parse(readFileSync(new URL('./activation.json', untrusted.url), 'utf8'))).toMatchObject({
+      enabled: false,
+      quarantine: { code: 'runtime-load-failed' },
+    })
+
+    // 3. Subsequent load after config mounts immediately without waiting.
+    const immediateRuntime = runtimeContext()
+    await applyPersistentArkmeHostExtension(
+      immediateRuntime.context,
+      timeoutExt.url,
+      { trustedKeys: timeoutExt.trustedKeys, trustedKeysReadyTimeoutMs: 0 },
+    )
+    expect(immediateRuntime.plugin).toHaveBeenCalledOnce()
+    for (const cleanup of [...validRuntime.cleanups, ...immediateRuntime.cleanups]) cleanup()
+    consoleWarn.mockRestore()
     consoleError.mockRestore()
   })
 

@@ -1,7 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { recordToolResults, sessionEvents } from './helpers/tool-session.js'
+import { appendAssistantQuestion, recordToolResults, sessionEvents } from './helpers/tool-session.js'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { expect, it, vi } from 'vitest'
@@ -43,7 +43,8 @@ it('exposes Chat and Team actions through the same SDK and DSH owners', async ()
     ] as const) {
       const run = (stage: string) => ctx.tools.execute({ callId: ToolCallId(`${name}:${stage}`), name, agent: agent as never, arguments: args, signal })
       expect(JSON.stringify(await run('prepare'))).toContain('confirmation_required')
-      events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认仅从我的会话中删除这条消息' }] } })
+      appendAssistantQuestion(events)
+      events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认删除' }] } })
       expect((await run('confirmed')).isError).toBe(false)
     }
     expect(owner.changeChatMessage).toHaveBeenLastCalledWith('source', 'message', 'delete', expect.any(AbortSignal))
@@ -98,7 +99,8 @@ it('requires human confirmation for changing rules and reading original recalled
       const callCount = owner.changeRecallPolicy.mock.calls.length + owner.recallSnapshot.mock.calls.length
       expect(JSON.stringify(await run('prepare'))).toContain('confirmation_required')
       expect(owner.changeRecallPolicy.mock.calls.length + owner.recallSnapshot.mock.calls.length).toEqual(callCount)
-      events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认刚才指定的操作' }] } })
+      appendAssistantQuestion(events)
+      events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认执行' }] } })
       const result = await run('confirmed')
       expect(result.isError).toBe(false)
       if (name === 'arkme_recall_snapshot') {

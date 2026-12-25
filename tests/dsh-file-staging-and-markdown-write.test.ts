@@ -457,6 +457,8 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         signal,
       })
       expect(sendPrep.isError).toBe(false)
+      const sendQuestion = (JSON.parse(String(sendPrep.isError ? '' : sendPrep.value)) as { question: string }).question
+      events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: sendQuestion }] } } })
       events.push({ type: 'user/message', data: { id: 'msg-confirm-send', source: { kind: 'user' }, content: [{ type: 'text', text: '确认发送' }] } })
       const sendResult = await ctx.tools.execute({
         callId: CallId('files-send-confirm'),
@@ -477,7 +479,9 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         signal,
       })
       expect(prepareInlinePrep.isError).toBe(false)
-      events.push({ type: 'user/message', data: { id: 'msg-confirm-prepare', source: { kind: 'user' }, content: [{ type: 'text', text: '确认暂存 tiny.png' }] } })
+      const prepareInlineQuestion = (JSON.parse(String(prepareInlinePrep.isError ? '' : prepareInlinePrep.value)) as { question: string }).question
+      events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: prepareInlineQuestion }] } } })
+      events.push({ type: 'user/message', data: { id: 'msg-confirm-prepare', source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } })
       const preparedInline = await ctx.tools.execute({
         callId: CallId('file-prepare-confirm'),
         name: 'arkme_file_prepare',

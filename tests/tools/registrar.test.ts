@@ -1,4 +1,4 @@
-import { recordToolResults, sessionEvents } from '../helpers/tool-session.js'
+import { appendAssistantQuestion, recordToolResults, sessionEvents } from '../helpers/tool-session.js'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AttachmentStore, { AttachmentId } from '@deepseek-ai/dsh-attachment'
@@ -123,7 +123,8 @@ describe('registerArkmeTools', () => {
     expect(loginDevices.mock.calls.every(([x]) => x.action === 'prepare')).toBe(true)
     events.push({ type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: '确认' }] } })
     expect(JSON.stringify(await run('plugin'))).toContain('confirmation_required')
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认退出工作电脑' }] } })
+    appendAssistantQuestion(events)
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认退出' }] } })
     expect((await run('human')).isError).toBe(false)
     expect(loginDevices).toHaveBeenLastCalledWith({ action: 'confirm', accountScope: 'test:7', ticket: 'host-ticket' }, expect.any(AbortSignal))
     await mounted.dispose()
@@ -141,12 +142,14 @@ describe('registerArkmeTools', () => {
     events.push({ type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: '确认' }] } })
     expect(JSON.stringify(await run('untrusted'))).toContain('confirmation_required')
     expect(recordingAnalysis).not.toHaveBeenCalled()
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认原操作' }] } })
+    appendAssistantQuestion(events)
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } })
     // A changed target needs a fresh confirmation, even after the human approves the original.
     const changed = { ...args, account_scope: 'test:43' }
     expect(JSON.stringify(await run('changed', changed))).toContain('confirmation_required')
     expect(recordingAnalysis).not.toHaveBeenCalled()
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认变更后的账号' }] } })
+    appendAssistantQuestion(events)
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } })
     expect((await run('confirmed', changed)).isError).toBe(false)
     expect(recordingAnalysis).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ action, accountScope: 'test:43', kind: 'summary' }), expect.any(AbortSignal))
     await mounted.dispose()
@@ -158,7 +161,8 @@ describe('registerArkmeTools', () => {
     const args = {action:'change',account_key:'test:7',ref:'sealed',command_json:JSON.stringify({operation_id:'one',expected_revision:0,original_version:'v1',action:'restore'})}
     const run = (id:string) => ctx.tools.execute({callId:CallId(id),name:'arkme_transcript_view_change',arguments:args,agent,signal:new AbortController().signal})
     expect(JSON.stringify(await run('prepare'))).toContain('confirmation_required');expect(changeTranscriptView).not.toHaveBeenCalled()
-    events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认恢复刚才这段个人转写原文'}]}})
+    appendAssistantQuestion(events)
+    events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认恢复'}]}})
     expect((await run('confirmed')).isError).toBe(false);expect(changeTranscriptView).toHaveBeenCalledOnce()
     await mounted.dispose()
   })
@@ -173,7 +177,8 @@ describe('registerArkmeTools', () => {
     events.push({ type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: '确认' }] } })
     expect(JSON.stringify(await run('untrusted'))).toContain('confirmation_required')
     expect(extendSourceMessage).not.toHaveBeenCalled()
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发送回复' }] } })
+    appendAssistantQuestion(events)
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发送' }] } })
     expect((await run('confirmed')).isError).toBe(false)
     expect(extendSourceMessage).toHaveBeenCalledOnce()
     await mounted.dispose()
@@ -187,7 +192,8 @@ describe('registerArkmeTools', () => {
     expect(JSON.stringify(await run('prepare'))).toContain('confirmation_required');expect(publicSocialWrite).not.toHaveBeenCalled()
     events.push({type:'user/message',data:{source:{kind:'plugin'},content:[{type:'text',text:'确认'}]}})
     expect(JSON.stringify(await run('untrusted'))).toContain('confirmation_required');expect(publicSocialWrite).not.toHaveBeenCalled()
-    events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认同意入群申请'}]}})
+    appendAssistantQuestion(events)
+    events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认'}]}})
     expect((await run('confirmed')).isError).toBe(false);expect(publicSocialWrite).toHaveBeenCalledOnce()
     await mounted.dispose()
   })
@@ -202,7 +208,8 @@ describe('registerArkmeTools', () => {
     expect(changeTeamEntryPreferences).not.toHaveBeenCalled()
     events.push({ type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: '确认' }] } })
     expect(JSON.stringify(await run('untrusted'))).toContain('confirmation_required')
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认置顶我的团队入口' }] } })
+    appendAssistantQuestion(events)
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认置顶' }] } })
     expect((await run('human')).isError).toBe(false)
     expect(changeTeamEntryPreferences).toHaveBeenCalledExactlyOnceWith({ operationId: args.operation_id, changes: [{ target: { kind: 'folder', ref: 'opaque' }, action: 'pin', expectedVersion: 0 }] }, expect.any(AbortSignal))
   })
@@ -255,7 +262,8 @@ describe('registerArkmeTools', () => {
     events.push({ type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: '确认' }] } })
     expect(JSON.stringify(await run('untrusted'))).toContain('confirmation_required')
     expect(createDayReview).not.toHaveBeenCalled()
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认使用我的积分生成当天回顾' }] } })
+    appendAssistantQuestion(events)
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认生成' }] } })
     expect((await run('confirmed')).isError).toBe(false)
     expect(createDayReview).toHaveBeenCalledExactlyOnceWith({ accountScope: 'test:7', bucketDate: '2026-10-16', timezone: 'Asia/Shanghai', requestId: args.request_id, sourceKinds: ['self'] }, expect.any(AbortSignal))
     await registration.dispose()
@@ -626,11 +634,11 @@ describe('registerArkmeTools', () => {
     expect(prepared.isError).toBe(false)
     expect(prepared.isError ? '' : prepared.value).toContain('confirmation_required')
     expect(inviteWorldVoiceprint).not.toHaveBeenCalled()
-
+    appendAssistantQuestion(events, prepared)
     events.push(
       { seq: 3, type: 'turn/end', data: { turn: 1, reason: 'completed' } },
       { seq: 4, type: 'turn/start', data: { turn: 2 } },
-      { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: '确认，就提醒他吧' }], source: { kind: 'user' } } },
+      { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: '确认' }], source: { kind: 'user' } } },
     )
     const confirmed = await ctx.tools.execute({
       callId: CallId('confirmed'), name: 'arkme_world_voiceprint_invite', arguments: args, agent, signal,
@@ -666,11 +674,11 @@ describe('registerArkmeTools', () => {
     expect(prepared.isError ? '' : prepared.value).toContain('confirmation_required')
     expect(prepared.isError ? '' : prepared.value).toContain('刚才搜索到的 Arkme 用户')
     expect(createRecognizedPersonVoiceprintInvitation).not.toHaveBeenCalled()
-
+    appendAssistantQuestion(events, prepared)
     events.push(
       { seq: 3, type: 'turn/end', data: { turn: 1, reason: 'completed' } },
       { seq: 4, type: 'turn/start', data: { turn: 2 } },
-      { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: '确认，生成专属邀请' }], source: { kind: 'user' } } },
+      { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: '确认生成' }], source: { kind: 'user' } } },
     )
     await ctx.tools.execute({
       callId: CallId('confirmed'), name: 'arkme_voiceprint_recognized_person_invite', arguments: args, agent, signal,
@@ -1067,8 +1075,11 @@ describe('recording import write authorization', () => {
     const invoke = (arguments_: Record<string, unknown> = args, signal = new AbortController().signal) => ctx.tools.execute({
       callId: CallId(`directory-${++call}`), name: 'arkme_recording_import_folder', arguments: arguments_, agent, signal,
     })
-    const message = (text: string) => events.push({ seq: events.length + 1, type: 'user/message',
-      data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } })
+    const message = (text: string) => {
+      appendAssistantQuestion(events)
+      events.push({ seq: events.length + 1, type: 'user/message',
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } })
+    }
     return { ctx, prepared, prepareRecordingDirectory, importRecordingDirectory, backgroundSoundPreference, updateBackgroundSoundPreference, agent, args, invoke, message }
   }
 
@@ -1092,7 +1103,7 @@ describe('recording import write authorization', () => {
       const prepared = await invokeOther('background-prepare')
       expect(prepared.isError).toBe(false)
       expect(prepared.isError ? '' : prepared.value).toContain('confirmation_required')
-      f.message('确认关闭文字背景音')
+      f.message('确认关闭')
       expect((await invokeOther('background-confirm')).isError).toBe(false)
       expect(f.updateBackgroundSoundPreference).toHaveBeenCalledOnce()
     } finally { release() }
@@ -1200,7 +1211,7 @@ describe('recording import write authorization', () => {
       expect(expired.isError ? '' : expired.value).toContain('confirmation_required')
       expect(f.prepareRecordingDirectory).toHaveBeenCalledTimes(2)
       expect(f.importRecordingDirectory).not.toHaveBeenCalled()
-      f.message('确认刚才重新核对的清单')
+      f.message('确认')
       expect((await f.invoke({ ...f.args, action: 'upload' })).isError).toBe(false)
       expect(f.importRecordingDirectory).toHaveBeenCalledOnce()
     } finally { now.mockRestore() }
@@ -1218,7 +1229,7 @@ describe('recording import write authorization', () => {
     expect(response.isError ? '' : response.value).toContain('confirmation_required')
     expect(f.prepareRecordingDirectory).toHaveBeenCalledTimes(2)
     expect(f.importRecordingDirectory).not.toHaveBeenCalled()
-    f.message('确认更改后的范围')
+    f.message('确认上传')
     expect((await f.invoke(args)).isError).toBe(false)
     expect(f.importRecordingDirectory).toHaveBeenCalledOnce()
   })
@@ -1340,7 +1351,8 @@ describe('recording import write authorization', () => {
     expect(next.isError ? '' : next.value).toContain('待上传 3')
     expect(next.isError ? '' : next.value).toContain('时间待补 0')
     expect(importRecordingDirectory).not.toHaveBeenCalled()
-    events.push({ seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '确认上传，归属自己' }], source: { kind: 'user' } } })
+    appendAssistantQuestion(events, next)
+    events.push({ seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '确认上传' }], source: { kind: 'user' } } })
     const done = await ctx.tools.execute({ callId: CallId('mixed-confirmed'), name: 'arkme_recording_import_folder', arguments: { ...corrected, action: 'upload' }, agent, signal })
     expect(done.isError).toBe(false)
     expect(prepareRecordingDirectory).toHaveBeenCalledTimes(2)
@@ -1439,7 +1451,8 @@ describe('recording import write authorization', () => {
     const args={conversation_ref:'conversation',message_ref:'message',version:1,revision_uid:revisionUid,text:'new'}
     const first=await ctx.tools.execute({name:'arkme_team_message_edit',callId:CallId('edit-prepare'),arguments:args,agent,signal})
     expect(first.isError?'':first.value).toContain('confirmation_required');expect(editTeamMessage).not.toHaveBeenCalled();expect(readTeamEditReceipt).not.toHaveBeenCalled()
-    events.push({type:'user/message',data:{content:[{type:'text',text:'确认修改'}],source:{kind:'user'}}})
+    appendAssistantQuestion(events, first)
+    events.push({type:'user/message',data:{content:[{type:'text',text:'确认保存'}],source:{kind:'user'}}})
     const accepted=await ctx.tools.execute({name:'arkme_team_message_edit',callId:CallId('edit-confirmed'),arguments:args,agent,signal})
     expect(accepted.isError).toBe(false);expect(editTeamMessage).toHaveBeenCalledOnce();expect(editTeamMessage.mock.calls[0]![0]).toMatchObject({revisionUid,version:1})
     await registration.dispose()
@@ -1459,7 +1472,8 @@ it('discovers account/points tools and fences preference changes behind a curren
  expect(JSON.stringify(await invoke('arkme_account_model_preference','prepare',args))).toContain('confirmation_required');expect(save).not.toHaveBeenCalled()
  events.push({type:'user/message',data:{source:{kind:'plugin'},content:[{type:'text',text:'确认'}]}})
  await invoke('arkme_account_model_preference','untrusted',args);expect(save).not.toHaveBeenCalled()
- events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认修改默认模型'}]}})
+ appendAssistantQuestion(events)
+ events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认设置'}]}})
  await invoke('arkme_account_model_preference','commit',args)
  expect(save).toHaveBeenCalledWith('test:42',8,expect.objectContaining({default_route:'system-default',points_fallback:false}),expect.any(AbortSignal))
  await mounted.dispose()
@@ -1491,7 +1505,8 @@ it('fences arkme_beans_buy_ai_points behind prepared balance/product confirmatio
  events.push({type:'user/message',data:{source:{kind:'plugin'},content:[{type:'text',text:'确认'}]}})
  expect(JSON.stringify(await invoke('untrusted'))).toContain('confirmation_required')
  expect(purchaseAiPointsWithBeans).not.toHaveBeenCalled()
- events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认兑换 600 AI 积分'}]}})
+ appendAssistantQuestion(events)
+ events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认兑换'}]}})
  expect(JSON.stringify(await invoke('changed',{...args,productCode:'ai_points_1800'}))).toContain('confirmation_required')
  expect(purchaseAiPointsWithBeans).not.toHaveBeenCalled()
  events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'还是兑换 600 AI 积分'}]}})

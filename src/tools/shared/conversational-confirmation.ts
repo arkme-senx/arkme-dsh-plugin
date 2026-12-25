@@ -9,10 +9,10 @@ import { ArkmePluginError } from '../../services/service-error.js'
 const DEFAULT_CONFIRMATION_TTL_MILLIS = 10 * 60_000
 const MAX_PENDING_CONFIRMATIONS = 1024
 
-const DEFAULT_REJECT_REPLY_RE = /(?:取消|放弃|停止|终止|撤回|拒绝|算了|不要(?!紧)|别(?:发|删|执行|改|调|做|创建|加|移|播|打|弄|继续|上传|导入|提交)?|不用了|不同意|不行|不可以|不对|不需要|先别|暂不|先不|暂时不|不发|不删|不确认|no(?!\s+problem\b)|nope|nah|cancel|cancelled|canceled|abort|stop|don'?t|do\s+not|never|reject|deny|decline|skip|hold\s+off|never\s*mind)/iu
+const DEFAULT_REJECT_REPLY_RE = /(?:取消|放弃|停止|终止|撤回|拒绝|算了|不要(?!紧)|别(?:发|删|执行|改|调|做|创建|加|移|播|打|弄|继续|上传|导入|提交)?|不用了|不同意|不行|不可以|不对|不需要|先别|暂不|先不|暂时不|不发|不删|不确认|改发|修改|换成|改成|改为|另发|替换|转给|改到|改去|换个|改用|no(?!\s+problem\b)|nope|nah|cancel|cancelled|canceled|abort|stop|don'?t|do\s+not|never|reject|deny|decline|skip|hold\s+off|never\s*mind)/iu
 const DEFAULT_QUESTION_OR_AMBIGUOUS_RE = /[?？]|(?:发给谁|发到哪|给谁|发什么|哪个|哪种|哪条|谁啊|是谁|是什么|什么意思|为什么|怎么|多少|是否|会不会|能不能|确认一下|等一下|等等|稍等|我想想|考虑一下|还是先|但是|不过|如果|要不|吗|呢|么)$/u
 const DEFAULT_QUESTION_CLAUSE_RE = /(?:发给谁|发到哪|发给哪|给谁看|谁能看|谁会收到|什么意思|为什么|多少钱|会不会|能不能|确认一下|等一下|等等|稍等|我想想|先等等|先别急)/u
-const DEFAULT_APPROVE_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:(?:确认|同意|批准|允许)[^\r\n?？]{0,24}|(?:继续|就按这个来|按这个来|没问题|好(?:的|吧)?|行(?:的|吧)?|可以(?:的|吧)?|安装|创建|发布|发送|执行|上传|导入|打开)(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?)$/u
+const DEFAULT_APPROVE_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认(?:发送|发布|创建|添加|移除|删除|执行|呼叫|拨打|延期|设置|生成|保存|提交|上传|导入|打开|关闭|共享|封禁|解封|拒收|计算|置顶|继续|退出|恢复|兑换|安装|卸载|重启|导出|归档|转发)?|同意(?:发送|发布|创建|添加|移除|删除|执行|呼叫|拨打|延期|设置|生成|继续)?|批准|允许|继续|就按这个来|按这个来|没问题|好(?:的|吧)?|行(?:的|吧)?|可以(?:的|吧)?|安装|创建|发布|发送|执行|上传|导入|打开)(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
 const DEFAULT_APPROVE_EN_RE = /^(?:(?:yes|yep|yeah|ok|okay|sure|please)[,\s]+)?(?:confirm(?:ed)?|approve[d]?|allow|proceed|go\s+ahead|yes|yep|yeah|ok|okay|sure|no\s+problem)(?:[,\s]+(?:please|thanks|thank\s+you|go\s+ahead|proceed|do\s+it|it|this|that))*$/iu
 
 export function defaultVerifyConfirmationUserReply(
@@ -284,21 +284,21 @@ export class ArkmeConversationalConfirmation {
         throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
       }
     }
+    if (laterMessages.length === 0) {
+      return {
+        status: 'confirmation_required',
+        question: existing.question,
+        expiresAtMillis: existing.expiresAtMillis,
+      }
+    }
+    const firstReply = laterMessages[0]!
+    const hasLaterSteeredInput = unconsumedInboxMessages.some(message => message.seq > firstReply.seq)
+    if (laterMessages.length > 1 || hasLaterSteeredInput || hasSessionMovedPastReply(events, firstReply.seq, operationKey, input.callId, input.rootCallId)) {
+      this.pending.delete(agentId)
+      await this.discardPendingEntryAsync(existing)
+      throw new ArkmePluginError('confirmation-stale', '原待确认暂存批次已因对话切换失效并清理，如需暂存请先向用户重新确认', false, 409)
+    }
     if (input.verifyUserReply !== undefined) {
-      if (laterMessages.length === 0) {
-        return {
-          status: 'confirmation_required',
-          question: existing.question,
-          expiresAtMillis: existing.expiresAtMillis,
-        }
-      }
-      const firstReply = laterMessages[0]!
-      const hasLaterSteeredInput = unconsumedInboxMessages.some(message => message.seq > firstReply.seq)
-      if (laterMessages.length > 1 || hasLaterSteeredInput || hasSessionMovedPastReply(events, firstReply.seq, operationKey, input.callId, input.rootCallId)) {
-        this.pending.delete(agentId)
-        await this.discardPendingEntryAsync(existing)
-        throw new ArkmePluginError('confirmation-stale', '原待确认暂存批次已因对话切换失效并清理，如需暂存请先向用户重新确认', false, 409)
-      }
       if (input.verifyPresentedPrompt !== undefined) {
         const lastVisiblePrompt = lastVisibleAssistantMessageBetween(events, published.seq, firstReply.seq)
         const presentedTexts = lastVisiblePrompt === undefined ? [] : [lastVisiblePrompt]
@@ -333,14 +333,6 @@ export class ArkmeConversationalConfirmation {
         }
       }
     } else {
-      if (laterMessages.length === 0) {
-        return {
-          status: 'confirmation_required',
-          question: existing.question,
-          expiresAtMillis: existing.expiresAtMillis,
-        }
-      }
-      const firstReply = laterMessages[0]!
       const lastVisiblePrompt = lastVisibleAssistantMessageBetween(events, published.seq, firstReply.seq)
       const presentedTexts = lastVisiblePrompt === undefined ? [] : [lastVisiblePrompt]
       if (!defaultVerifyConfirmationPresentedPrompt(presentedTexts, existing.question)) {
