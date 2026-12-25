@@ -106,24 +106,9 @@ export function forgetFileSendAdmissions(scope: string, recordUids: ReadonlySet<
   if (next.length !== entries.length) publish(next)
 }
 
-function admissionAccountKey(scope: string): string | undefined {
-  try {
-    const parsed: unknown = JSON.parse(scope)
-    if (Array.isArray(parsed) && typeof parsed[0] === 'string' && parsed[0].trim() !== '') {
-      return parsed[0]
-    }
-  } catch {
-    // Support legacy bare accountKey scopes.
-  }
-  const trimmed = scope.trim()
-  return trimmed === '' ? undefined : trimmed
-}
-
-/** Release only in-memory active entries for the departing account; preserve durable recovery records in localStorage. */
+/** Only drop account-scoped capability policy cache; durable admissions stay isolated by [accountKey, sourceKey]. */
 export function clearFileSendAdmissionsForAccount(accountKey: string): void {
   if (filePolicy?.accountKey === accountKey) filePolicy = undefined
-  const next = entries.filter(entry => admissionAccountKey(entry.scope) !== accountKey)
-  if (next.length !== entries.length) publish(next)
 }
 
 export async function retryFileSendAdmission(entry: Admission, accountKey: string): Promise<ArkmeFileSendTask> {

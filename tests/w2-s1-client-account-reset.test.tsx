@@ -18,6 +18,17 @@ vi.mock('../src/client/arko-workrooms-store.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/client/arko-workrooms-store.js')>()
   return {
     ...actual,
+    useArkoWorkrooms: (scope?: string) => {
+      const snap = actual.useArkoWorkrooms(scope)
+      return {
+        ...snap,
+        desktopTargets: [
+          ...snap.desktopTargets,
+          { runtimeRef: 'rt_populated', desktopName: 'Desk', local: false, online: true },
+          { runtimeRef: 'rt_empty', desktopName: 'Desk', local: false, online: true },
+        ],
+      }
+    },
     arkoWorkroomsStore: {
       ...actual.arkoWorkroomsStore,
       renameLocalDesktop: (...args: unknown[]) => renameLocalDesktopMock(...args),
@@ -40,7 +51,7 @@ import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { InMemoryArkmeAvatarImageStore } from '../src/client/avatar-image-store.js'
 import { clearClientAccountState } from '../src/client/client-account-reset.js'
 import { DetailExtensionSendQueue } from '../src/client/detail-extension-send.js'
-import { clearFileSendAdmissionsForAccount, forgetFileSendAdmissions, rememberFileSendAdmission } from '../src/client/file-send-admission.js'
+import { clearFileSendAdmissionsForAccount, forgetFileSendAdmissions, rememberFileSendAdmission, useFileSendAdmissions } from '../src/client/file-send-admission.js'
 import { RecordReeditBackgroundQueue } from '../src/client/record-reedit-background.js'
 import {
   RECORDING_ORIGIN_INDICATORS_STORAGE_KEY,
@@ -175,7 +186,7 @@ describe('W2-S1 client account reset and stale async guards', () => {
     reeditQueue.clearAccount('test:1')
     expect(reeditQueue.views('test:2', 'src-a')).toEqual([])
     expect(JSON.parse(window.localStorage.getItem('arkme.record-reedit.pending.v1')!)[0].view.itemUid).toBe('item-a')
-    expect(reeditQueue.views('test:1', 'src-a').map(v => [v.itemUid, v.state])).toEqual([['item-a', 'uncertain']])
+    expect(reeditQueue.views('test:1', 'src-a').map(v => [v.itemUid, v.state])).toEqual([['item-a', 'failed']])
 
     clearClientAccountState('test:1', window.localStorage)
     clearRememberedVideoDurationsForAccount('test:1', window.localStorage)
@@ -388,6 +399,199 @@ describe('W2-S1 client account reset and stale async guards', () => {
         await Promise.resolve()
       })
       expect(host.textContent).toContain('SLOW_READ_COMPLETED')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps file-send-admission recovery entries visible across A -> B -> A under a persistent subscription', async () => {
+    const scopeA = JSON.stringify(['test:1', 'src-a'])
+    const scopeB = JSON.stringify(['test:2', 'src-b'])
+    let latestSnapshot: ReturnType<typeof useFileSendAdmissions> = []
+    function Probe() {
+      latestSnapshot = useFileSendAdmissions()
+      return null
+    }
+    await act(async () => { root.render(<Probe />) })
+    await act(async () => {
+      rememberFileSendAdmission(scopeA, { recordUid: 'rec-keep-1', relationUid: 'rel-keep-1', textContent: 'hello A' }, {
+        taskRef: 'local-admission.rec-keep-1', sourceRef: 'src-a', recordUid: 'rec-keep-1', relationUid: 'rel-keep-1',
+        fileRefs: [], files: [], content: { sendAtMillis: 1 }, createdAtMillis: 1, state: 'uncertain',
+      })
+    })
+    const visibleFor = (acct: string) => latestSnapshot.filter(e => JSON.parse(e.scope)[0] === acct)
+    expect(visibleFor('test:1')).toHaveLength(1)
+    expect(visibleFor('test:2')).toHaveLength(0)
+
+    await act(async () => { clearFileSendAdmissionsForAccount('test:1') })
+    expect(visibleFor('test:2')).toHaveLength(0)
+    expect(visibleFor('test:1')).toHaveLength(1)
+    expect(visibleFor('test:1')[0]?.params).toMatchObject({ recordUid: 'rec-keep-1', relationUid: 'rel-keep-1', textContent: 'hello A' })
+    expect(visibleFor('test:1')[0]?.task.recordUid).toBe('rec-keep-1')
+    forgetFileSendAdmissions(scopeA, new Set(['rec-keep-1']))
+    forgetFileSendAdmissions(scopeB, new Set())
+  })
+
+  it('distinguishes pre-write failed vs post-write uncertain on A -> B -> A, survives QuotaExceededError, and preserves 101 reedit candidates', async () => {
+    const roleGate = deferred<never>()
+    const extendGate = deferred<never>()
+    callArkmeMock.mockImplementation((op: string, _params: unknown, signal?: AbortSignal) => {
+      if (op === 'self-roles.bind') {
+        return new Promise((_res, rej) => {
+          signal?.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true })
+          void roleGate.promise
+        })
+      }
+      if (op === 'source.message-extension.extend') {
+        return new Promise((_res, rej) => {
+          signal?.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true })
+          void extendGate.promise
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    // 1. QuotaExceededError storage must never lose in-memory extension or reedit candidates.
+    const quotaStorage = {
+      getItem: () => null,
+      setItem: () => { throw new DOMException('quota', 'QuotaExceededError') },
+      removeItem: () => {},
+    }
+    await act(async () => { arkmeAuthStore.setAuth(authSnapshot(1)) })
+    const extQueue = new DetailExtensionSendQueue(quotaStorage)
+    extQueue.enqueue({
+      accountKey: 'test:1', sourceKey: 's1', sourceRef: 'sr1', rootRecordUid: 'root1',
+      parent: { itemUid: 'p1', senderName: 'A', isMe: true, sendAtMillis: 1, title: '', textContent: 'p', status: 1 },
+      messageActionRef: 'act1', recordUid: 'ext-prewrite', relationUid: 'rel1', textContent: 'prewrite body', fileRefs: [],
+      role: { userId: 1, roleId: 'role-1' },
+      extension: { recordUid: 'ext-prewrite', senderDisplayName: 'A', sendAtMillis: 1, title: '', textContent: 'prewrite body' },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    await vi.waitFor(() => expect(callArkmeMock).toHaveBeenCalledWith('self-roles.bind', expect.anything(), expect.anything()))
+
+    extQueue.enqueue({
+      accountKey: 'test:1', sourceKey: 's1', sourceRef: 'sr1', rootRecordUid: 'root1',
+      parent: { itemUid: 'p1', senderName: 'A', isMe: true, sendAtMillis: 1, title: '', textContent: 'p', status: 1 },
+      messageActionRef: 'act1', recordUid: 'ext-postwrite', relationUid: 'rel2', textContent: 'postwrite body', fileRefs: [],
+      extension: { recordUid: 'ext-postwrite', senderDisplayName: 'A', sendAtMillis: 1, title: '', textContent: 'postwrite body' },
+    })
+    await vi.waitFor(() => expect(callArkmeMock).toHaveBeenCalledWith('source.message-extension.extend', expect.anything(), expect.anything()))
+
+    // Switch A -> B: pre-write becomes retryable 'failed'; post-write stays 'uncertain'.
+    await act(async () => {
+      arkmeAuthStore.setAuth(authSnapshot(2))
+      extQueue.clearAccount('test:1')
+    })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(extQueue.views('test:2', 's1')).toEqual([])
+    await act(async () => { arkmeAuthStore.setAuth(authSnapshot(1)) })
+    const restoredTasks = new Map(extQueue.views('test:1', 's1').map(t => [t.recordUid, t]))
+    expect(restoredTasks.get('ext-prewrite')?.state).toBe('failed')
+    expect(restoredTasks.get('ext-postwrite')?.state).toBe('uncertain')
+
+    // Retrying pre-write reuses the exact original recordUid.
+    const callsBeforeRetry = callArkmeMock.mock.calls.filter(([op]) => op === 'self-roles.bind').length
+    extQueue.retry(restoredTasks.get('ext-prewrite')!)
+    await vi.waitFor(() => expect(callArkmeMock.mock.calls.filter(([op]) => op === 'self-roles.bind').length).toBe(callsBeforeRetry + 1))
+    // Retrying uncertain post-write is ignored.
+    const extendCallsBefore = callArkmeMock.mock.calls.filter(([op]) => op === 'source.message-extension.extend').length
+    extQueue.retry(restoredTasks.get('ext-postwrite')!)
+    expect(callArkmeMock.mock.calls.filter(([op]) => op === 'source.message-extension.extend').length).toBe(extendCallsBefore)
+    extQueue.clear()
+
+    // 2. RecordReeditBackgroundQueue survives QuotaExceededError in memory and preserves 101 candidates without truncation.
+    const reeditQuota = new RecordReeditBackgroundQueue(quotaStorage)
+    reeditQuota.start({
+      accountKey: 'test:1', sourceKey: 's1',
+      view: { submissionId: 'q-1', itemUid: 'item-q', baseVersion: 1, title: 'T', textContent: 'quota body', attachments: [], state: 'pending', updatedAtMillis: 1 },
+      run: () => deferred<never>().promise,
+      failed: () => {},
+    })
+    reeditQuota.clearAccount('test:1')
+    expect(reeditQuota.views('test:2', 's1')).toEqual([])
+    expect(reeditQuota.views('test:1', 's1')[0]).toMatchObject({ itemUid: 'item-q', state: 'failed', textContent: 'quota body' })
+    reeditQuota.clear()
+
+    const reedit101 = new RecordReeditBackgroundQueue(window.localStorage)
+    for (let i = 0; i < 101; i += 1) {
+      reedit101.start({
+        accountKey: 'test:1', sourceKey: 's1',
+        view: { submissionId: `sub-${i}`, itemUid: `item-${i}`, baseVersion: 1, title: `T${i}`, textContent: `Body ${i}`, attachments: [], state: 'pending', updatedAtMillis: i },
+        run: () => deferred<never>().promise,
+        failed: () => {},
+      })
+    }
+    await Promise.resolve()
+    reedit101.clearAccount('test:1')
+    // Account B writes into the same storage; candidate #101 (item-100) for account A MUST NOT be truncated.
+    reedit101.start({
+      accountKey: 'test:2', sourceKey: 's2',
+      view: { submissionId: 'sub-b', itemUid: 'item-b', baseVersion: 1, title: 'TB', textContent: 'Body B', attachments: [], state: 'pending', updatedAtMillis: 200 },
+      run: () => deferred<never>().promise,
+      failed: () => {},
+    })
+    await Promise.resolve()
+    expect(reedit101.views('test:1', 's1')).toHaveLength(101)
+    expect(reedit101.latest('test:1', 'item-100')).toMatchObject({ itemUid: 'item-100', textContent: 'Body 100' })
+    const saved = JSON.parse(window.localStorage.getItem('arkme.record-reedit.pending.v1')!) as Array<{ accountKey: string; view: { itemUid: string } }>
+    expect(saved.some(e => e.accountKey === 'test:1' && e.view.itemUid === 'item-100')).toBe(true)
+    reedit101.clear()
+  })
+
+  it('clears history read error on subsequent silent poll success for both populated and empty sessions without clearing action errors', async () => {
+    vi.useFakeTimers()
+    try {
+      for (const mode of ['populated', 'empty'] as const) {
+        let callIndex = 0
+        callArkmeMock.mockImplementation((op: string) => {
+          if (op === 'remote.session.read') {
+            callIndex += 1
+            if (callIndex === 1) return Promise.reject(new Error('网络暂时不可用'))
+            if (mode === 'populated') {
+              return Promise.resolve({
+                online: true, complete: true,
+                nodes: [{ node_ref: 'n1', kind: 'assistant', presentation: { title: 'RECOVERED_NODE' }, anchor_seq: 1, ordinal: 0, time: 1 }],
+              })
+            }
+            return Promise.resolve({ online: true, complete: true, nodes: [] })
+          }
+          return Promise.reject(new Error('发送失败'))
+        })
+
+        await act(async () => {
+          root.render(<ArkmeWebRemoteSessionSurface runtimeRef={`rt_${mode}`} sessionRef={`s_${mode}`} accountScope="test:1" />)
+          await Promise.resolve()
+        })
+        expect(host.querySelector('[role="alert"]')?.textContent).toContain('网络暂时不可用')
+
+        // Wait for the real 3.5s silent poll (canExecute is true via online directory target).
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3_600)
+          await Promise.resolve()
+        })
+        expect(callIndex).toBeGreaterThanOrEqual(2)
+        expect(host.querySelector('[role="alert"]')).toBeNull()
+        if (mode === 'populated') {
+          expect(host.textContent).toContain('RECOVERED_NODE')
+          // Trigger independent sendPrompt failure, then advance 3.5s silent poll and verify actionError persists.
+          const textarea = host.querySelector('textarea')!
+          await act(async () => {
+            const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+            setter.call(textarea, 'hello')
+            textarea.dispatchEvent(new Event('input', { bubbles: true }))
+          })
+          const sendBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('发送'))
+          if (sendBtn) {
+            await act(async () => { sendBtn.click(); await Promise.resolve() })
+            expect(host.querySelector('[role="alert"]')?.textContent).toContain('发送失败')
+            await act(async () => { await vi.advanceTimersByTimeAsync(3_600); await Promise.resolve() })
+            expect(host.querySelector('[role="alert"]')?.textContent).toContain('发送失败')
+          }
+        } else {
+          expect(host.textContent).toContain('远程工作间已就绪')
+        }
+      }
     } finally {
       vi.useRealTimers()
     }

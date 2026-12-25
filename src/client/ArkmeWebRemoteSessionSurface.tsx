@@ -219,7 +219,9 @@ export function ArkmeWebRemoteSessionSurface({
   const [loadedOlderPages, setLoadedOlderPages] = useState(false)
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+  const [readError, setReadError] = useState('')
+  const [actionError, setActionError] = useState('')
+  const error = actionError || readError
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [cancelling, setCancelling] = useState(false)
@@ -268,7 +270,7 @@ export function ArkmeWebRemoteSessionSurface({
       foregroundLoadingRef.current = true
       setLoading(true)
     }
-    if (!silent) setError('')
+    if (!silent) setReadError('')
     try {
       const next = await callArkme<DshAccountSessionHistory>('remote.session.read', {
         runtimeRef,
@@ -276,6 +278,7 @@ export function ArkmeWebRemoteSessionSurface({
         ...(forceHost ? { source: 'host' } : {}),
       }, controller.signal)
       if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
+      setReadError('')
       setHistoryOnline(next.online)
       setWarning(next.warning)
       if (resetPages) {
@@ -297,7 +300,7 @@ export function ArkmeWebRemoteSessionSurface({
       }
     } catch (caught) {
       if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
-      setError(caught instanceof Error ? caught.message : tr('无法读取远程会话内容'))
+      setReadError(caught instanceof Error ? caught.message : tr('无法读取远程会话内容'))
     } finally {
       if (loadAbortRef.current === controller) {
         loadAbortRef.current = undefined
@@ -316,7 +319,7 @@ export function ArkmeWebRemoteSessionSurface({
     const controller = new AbortController()
     loadOlderAbortRef.current = controller
     setLoadingOlder(true)
-    setError('')
+    setReadError('')
     try {
       const page = await callArkme<DshAccountSessionHistory>('remote.session.read', {
         runtimeRef,
@@ -324,6 +327,7 @@ export function ArkmeWebRemoteSessionSurface({
         cursor: olderCursor,
       }, controller.signal)
       if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
+      setReadError('')
       shouldScrollBottomRef.current = false
       setNodes(curr => mergeTimelineNodes(page.nodes, curr))
       setOlderCursor(page.nextCursor)
@@ -331,7 +335,7 @@ export function ArkmeWebRemoteSessionSurface({
       setLoadedOlderPages(true)
     } catch (caught) {
       if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
-      setError(caught instanceof Error ? caught.message : tr('加载更早历史失败'))
+      setReadError(caught instanceof Error ? caught.message : tr('加载更早历史失败'))
     } finally {
       if (loadOlderAbortRef.current === controller) loadOlderAbortRef.current = undefined
       if (!controller.signal.aborted && accountScopeRef.current === requestScope) setLoadingOlder(false)
@@ -346,7 +350,8 @@ export function ArkmeWebRemoteSessionSurface({
     setComplete(true)
     setLoadedOlderPages(false)
     setLoadingOlder(false)
-    setError('')
+    setReadError('')
+    setActionError('')
     setDraft('')
     setSending(false)
     setCancelling(false)
@@ -394,7 +399,7 @@ export function ArkmeWebRemoteSessionSurface({
     const controller = new AbortController()
     mutationAbortRef.current = controller
     setSending(true)
-    setError('')
+    setActionError('')
     try {
       await callArkme('remote.session.command', {
         runtimeRef,
@@ -412,7 +417,7 @@ export function ArkmeWebRemoteSessionSurface({
       await loadLatest({ silent: true })
     } catch (caught) {
       if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
-      setError(caught instanceof Error ? caught.message : tr('发送指令到远程电脑失败'))
+      setActionError(caught instanceof Error ? caught.message : tr('发送指令到远程电脑失败'))
     } finally {
       if (mutationAbortRef.current === controller) mutationAbortRef.current = undefined
       if (!controller.signal.aborted && accountScopeRef.current === requestScope) setSending(false)
@@ -425,6 +430,7 @@ export function ArkmeWebRemoteSessionSurface({
     const controller = new AbortController()
     mutationAbortRef.current = controller
     setCancelling(true)
+    setActionError('')
     try {
       await callArkme('remote.session.command', {
         runtimeRef,
@@ -437,7 +443,7 @@ export function ArkmeWebRemoteSessionSurface({
       await loadLatest({ silent: true })
     } catch (caught) {
       if (controller.signal.aborted || accountScopeRef.current !== requestScope) return
-      setError(caught instanceof Error ? caught.message : tr('取消远程执行失败'))
+      setActionError(caught instanceof Error ? caught.message : tr('取消远程执行失败'))
     } finally {
       if (mutationAbortRef.current === controller) mutationAbortRef.current = undefined
       if (!controller.signal.aborted && accountScopeRef.current === requestScope) setCancelling(false)

@@ -55,18 +55,12 @@ export class DetailExtensionSendQueue {
   private tasks = new Map<string, DetailExtensionSend>()
   private controllers = new Map<string, AbortController>()
   private listeners = new Set<() => void>()
-  private readonly parkedAccounts = new Set<string>()
   private revision = 0
   private readonly storageKey = 'arkme.detail-extension-sends.v1'
   constructor(private readonly storage?: Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>) {
-    this.restoreFromStorage()
-  }
-  private readStoredTasks(): DetailExtensionSend[] {
     try {
-      const saved: unknown = JSON.parse(this.storage?.getItem(this.storageKey) ?? '[]')
-      if (!Array.isArray(saved)) return []
-      const restored: DetailExtensionSend[] = []
-      for (const task of saved) {
+      const saved: unknown = JSON.parse(storage?.getItem(this.storageKey) ?? '[]')
+      if (Array.isArray(saved)) for (const task of saved) {
         if (typeof task?.accountKey !== 'string' || typeof task.sourceKey !== 'string'
           || typeof task.sourceRef !== 'string' || typeof task.recordUid !== 'string'
           || typeof task.messageActionRef !== 'string' || !task.parent?.itemUid || !task.extension?.recordUid
@@ -81,17 +75,9 @@ export class DetailExtensionSendQueue {
           : restoredState === 'failed'
             ? (typeof task.error === 'string' && task.error.trim() !== '' ? task.error : '延展发送失败，内容已保留')
             : '发送被中断，内容已保留，请核对发送结果'
-        restored.push({ ...task, state: restoredState, error: restoredError })
+        this.tasks.set(this.key(task), { ...task, state: restoredState, error: restoredError })
       }
-      return restored
-    } catch { return [] }
-  }
-  private restoreFromStorage(targetAccountKey?: string) {
-    for (const task of this.readStoredTasks()) {
-      if (targetAccountKey !== undefined && task.accountKey !== targetAccountKey) continue
-      const key = this.key(task)
-      if (!this.tasks.has(key)) this.tasks.set(key, task)
-    }
+    } catch { /* An unavailable journal never supplies message content. */ }
   }
   private key(task: Pick<DetailExtensionSend, 'accountKey' | 'recordUid'>) { return JSON.stringify([task.accountKey, task.recordUid]) }
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
@@ -99,30 +85,15 @@ export class DetailExtensionSendQueue {
   private publish() {
     this.revision++
     for (const listener of this.listeners) listener()
-    this.persist()
-  }
-  private persist(extraToKeep: readonly DetailExtensionSend[] = []) {
     try {
-      const retainedParked = this.parkedAccounts.size === 0
-        ? []
-        : this.readStoredTasks().filter(task => this.parkedAccounts.has(task.accountKey) && !this.tasks.has(this.key(task)))
-      const merged = new Map<string, DetailExtensionSend>()
-      for (const task of [...retainedParked, ...this.tasks.values(), ...extraToKeep]) {
-        merged.set(this.key(task), task)
-      }
-      const list = [...merged.values()]
-      if (list.length === 0 && typeof this.storage?.removeItem === 'function') {
+      if (this.tasks.size === 0 && typeof this.storage?.removeItem === 'function') {
         this.storage.removeItem(this.storageKey)
       } else {
-        this.storage?.setItem(this.storageKey, JSON.stringify(list))
+        this.storage?.setItem(this.storageKey, JSON.stringify([...this.tasks.values()]))
       }
     } catch { /* Retain the in-memory recovery task. */ }
   }
   views(accountKey: string | undefined, sourceKey: string) {
-    if (accountKey !== undefined && this.parkedAccounts.has(accountKey)) {
-      this.parkedAccounts.delete(accountKey)
-      this.restoreFromStorage(accountKey)
-    }
     return [...this.tasks.values()].filter(task => task.accountKey === accountKey && task.sourceKey === sourceKey)
   }
   enqueue(input: Omit<DetailExtensionSend, 'state'>) {
@@ -228,37 +199,16 @@ export class DetailExtensionSendQueue {
     if (task.state !== 'sent') return
     this.tasks.delete(this.key(task)); this.publish()
   }
+  /** Abort in-flight work for the departing account without evicting entries or overriding pre-write vs post-write state. */
   clearAccount(accountKey: string) {
-    const parked: DetailExtensionSend[] = []
-    let changed = false
     for (const [key, task] of this.tasks) {
       if (task.accountKey !== accountKey) continue
       this.controllers.get(key)?.abort()
-      this.controllers.delete(key)
-      if (task.state !== 'sent') {
-        const nextState = task.state === 'failed' ? 'failed' : 'uncertain'
-        parked.push({
-          ...task,
-          state: nextState,
-          error: nextState === 'failed'
-            ? (task.error || '延展发送失败，内容已保留')
-            : '发送被中断，内容已保留，请核对发送结果',
-        })
-      }
-      this.tasks.delete(key)
-      changed = true
     }
-    if (!changed) return
-    if (parked.length > 0) this.parkedAccounts.add(accountKey)
-    // Persist unconfirmed recovery entries so switching A -> B -> A preserves original UIDs.
-    this.persist(parked)
-    this.revision++
-    for (const listener of this.listeners) listener()
   }
   clear() {
     for (const controller of this.controllers.values()) controller.abort()
     this.controllers.clear()
-    this.parkedAccounts.clear()
     this.tasks.clear(); this.publish()
   }
 }
