@@ -630,6 +630,11 @@ function handleSnapshotOutboxStorageEvent(event: StorageEvent): void {
   if (!isSnapshotOutboxStorageKey(event.key)) return
   if (currentSnapshotAccountKey() === undefined) {
     stopSnapshotOutboxInterval()
+    try {
+      if (hasStoredSnapshotOutboxEntries(localStorage)) {
+        ensureSnapshotOutboxAuthListener()
+      }
+    } catch { /* Storage may be disabled. */ }
     return
   }
   try {
@@ -651,10 +656,33 @@ function ensureSnapshotOutboxStorageListener(): void {
   snapshotOutboxStorageListening = true
 }
 
+function ensureSnapshotOutboxAuthListener(): void {
+  if (snapshotOutboxAuthUnsubscribe !== undefined) return
+  snapshotOutboxAuthUnsubscribe = arkmeAuthStore.subscribe(() => {
+    const accountKey = currentSnapshotAccountKey()
+    if (accountKey === undefined) {
+      stopSnapshotOutboxInterval()
+      return
+    }
+    if (!snapshotOutbox) {
+      try {
+        if (hasStoredSnapshotOutboxEntries(localStorage)) {
+          recordingSnapshotOutbox()
+        }
+      } catch { /* Storage may be disabled. */ }
+      return
+    }
+    if (syncSnapshotOutboxInterval()) {
+      void flushAndSyncSnapshotOutbox()
+    }
+  })
+}
+
 function recordingSnapshotOutbox(): RecordingSnapshotOutbox | undefined {
   if (snapshotOutbox) return snapshotOutbox
   try {
     ensureSnapshotOutboxStorageListener()
+    ensureSnapshotOutboxAuthListener()
     snapshotOutbox = new RecordingSnapshotOutbox({
       storage: localStorage,
       account: currentSnapshotAccountKey,
@@ -665,11 +693,6 @@ function recordingSnapshotOutbox(): RecordingSnapshotOutbox | undefined {
       },
       send: value => callArkme('recordings.snapshot.save', value, AbortSignal.timeout(15_000)),
       onWorkChange: () => { syncSnapshotOutboxInterval() },
-    })
-    snapshotOutboxAuthUnsubscribe = arkmeAuthStore.subscribe(() => {
-      if (syncSnapshotOutboxInterval()) {
-        void flushAndSyncSnapshotOutbox()
-      }
     })
     if (syncSnapshotOutboxInterval()) {
       void flushAndSyncSnapshotOutbox()

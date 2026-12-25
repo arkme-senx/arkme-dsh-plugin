@@ -439,8 +439,10 @@ export class ArkmeOwnedExtensionInventory {
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
     if (result.status === 'published') {
-      await this.assertProfileTargetAfterAsync(userId, target, input.signal)
-      this.linkPublishedTarget('profile', target.sourceKey, userId, extensionId, result.extension_id)
+      if (this.options.store.owner('profile', target.sourceKey) === userId
+        && this.options.store.specDigest('profile', target.sourceKey) === target.specDigest) {
+        this.linkPublishedTarget('profile', target.sourceKey, userId, extensionId, result.extension_id)
+      }
     }
     return result
   }

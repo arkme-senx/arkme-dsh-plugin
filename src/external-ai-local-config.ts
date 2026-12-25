@@ -467,41 +467,40 @@ async function tryReclaimLockUnderGuard(
   lockPath: string,
   observed: { kind: 'dead'; pid: number; token?: unknown } | { kind: 'corrupt'; mtimeMs?: number },
   staleMs: number,
+  myPid: number,
   checkAlive: (pid: number) => boolean,
 ): Promise<boolean> {
   const recoverPath = `${lockPath}.recover`
   const recoverToken = randomUUID()
-  let handle: Awaited<ReturnType<typeof fs.open>> | undefined
+  const recoverPayload = JSON.stringify({ pid: myPid, token: recoverToken, at: Date.now() })
   try {
-    handle = await fs.open(recoverPath, 'wx', 0o600)
-    await handle.writeFile(JSON.stringify({ pid: process.pid, token: recoverToken, at: Date.now() }), 'utf8')
-    await handle.close()
-    handle = undefined
-  } catch (error) {
-    const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: unknown }).code : undefined
-    if (code !== 'EEXIST') return false
-    // Reclaim an abandoned recovery guard only if its owner exited or it is strictly older than staleMs.
-    try {
-      const rawGuard = await fs.readFile(recoverPath, 'utf8')
-      const parsedGuard = JSON.parse(rawGuard) as { pid?: unknown; at?: unknown }
-      const guardPid = typeof parsedGuard.pid === 'number' && Number.isSafeInteger(parsedGuard.pid) && parsedGuard.pid > 0
-        ? parsedGuard.pid : undefined
-      const guardAt = typeof parsedGuard.at === 'number' && Number.isFinite(parsedGuard.at) ? parsedGuard.at : undefined
-      const guardDead = guardPid !== undefined && !checkAlive(guardPid)
-      const guardExpired = guardAt !== undefined ? Date.now() - guardAt > staleMs : (await fs.stat(recoverPath)).mtimeMs < Date.now() - staleMs
-      if (guardDead || guardExpired) {
-        await fs.unlink(recoverPath).catch(() => undefined)
-      }
-    } catch {
+    const acquired = await tryWriteLockFileAtomically(recoverPath, recoverPayload, recoverToken)
+    if (acquired !== 'acquired') {
+      // Reclaim an abandoned recovery guard only if its owner exited or it is strictly older than staleMs.
       try {
-        const stat = await fs.stat(recoverPath)
-        if (Date.now() - stat.mtimeMs > staleMs) {
+        const rawGuard = await fs.readFile(recoverPath, 'utf8')
+        const parsedGuard = JSON.parse(rawGuard) as { pid?: unknown; at?: unknown }
+        const guardPid = typeof parsedGuard.pid === 'number' && Number.isSafeInteger(parsedGuard.pid) && parsedGuard.pid > 0
+          ? parsedGuard.pid : undefined
+        const guardAt = typeof parsedGuard.at === 'number' && Number.isFinite(parsedGuard.at) ? parsedGuard.at : undefined
+        const guardDead = guardPid !== undefined && !checkAlive(guardPid)
+        const guardExpired = guardAt !== undefined ? Date.now() - guardAt > staleMs : (await fs.stat(recoverPath)).mtimeMs < Date.now() - staleMs
+        if (guardDead || guardExpired) {
           await fs.unlink(recoverPath).catch(() => undefined)
         }
       } catch {
-        // Already removed.
+        try {
+          const stat = await fs.stat(recoverPath)
+          if (Date.now() - stat.mtimeMs > staleMs) {
+            await fs.unlink(recoverPath).catch(() => undefined)
+          }
+        } catch {
+          // Already removed.
+        }
       }
+      return false
     }
+  } catch {
     return false
   }
 
@@ -619,15 +618,15 @@ export async function acquireOwnedKeyRegistryLock(
         // NEVER evict a lock whose owner PID is still alive — only reclaim under `.recover` guard when owner exited
         // or the lock file is malformed without a valid PID and older than staleMs.
         if (ownerPid !== undefined && !checkAlive(ownerPid)) {
-          reclaimed = await tryReclaimLockUnderGuard(lockPath, { kind: 'dead', pid: ownerPid, token: parsed.token }, staleMs, checkAlive)
+          reclaimed = await tryReclaimLockUnderGuard(lockPath, { kind: 'dead', pid: ownerPid, token: parsed.token }, staleMs, myPid, checkAlive)
         } else if (ownerPid === undefined && (lockedAt === undefined || Date.now() - lockedAt > staleMs)) {
-          reclaimed = await tryReclaimLockUnderGuard(lockPath, { kind: 'corrupt' }, staleMs, checkAlive)
+          reclaimed = await tryReclaimLockUnderGuard(lockPath, { kind: 'corrupt' }, staleMs, myPid, checkAlive)
         }
       } catch {
         try {
           const stat = await fs.stat(lockPath)
           if (Date.now() - stat.mtimeMs > staleMs) {
-            reclaimed = await tryReclaimLockUnderGuard(lockPath, { kind: 'corrupt', mtimeMs: stat.mtimeMs }, staleMs, checkAlive)
+            reclaimed = await tryReclaimLockUnderGuard(lockPath, { kind: 'corrupt', mtimeMs: stat.mtimeMs }, staleMs, myPid, checkAlive)
           }
         } catch {
           continue

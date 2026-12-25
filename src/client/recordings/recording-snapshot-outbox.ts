@@ -58,31 +58,35 @@ export class RecordingSnapshotOutbox {
     return !entry.sent && (entry.pending || Boolean(entry.importRef))
   }
   hasPendingWork(accountKey?: string): boolean {
-    for (const entry of this.memory.values()) {
-      if ((accountKey === undefined || entry.accountKey === accountKey) && this.isFlushable(entry)) {
-        return true
-      }
-    }
     const authPrefix = accountKey === undefined ? storagePrefix : `${storagePrefix}[${JSON.stringify(accountKey)},`
     const attPrefix = accountKey === undefined ? attemptPrefix : `${attemptPrefix}[${JSON.stringify(accountKey)},`
+    const checked = new Set<string>()
+    const checkKey = (id: string): boolean => {
+      if (checked.has(id)) return false
+      checked.add(id)
+      if (id.startsWith(authPrefix)) {
+        const entry = this.read(id)
+        return Boolean(entry && (accountKey === undefined || entry.accountKey === accountKey) && this.isFlushable(entry))
+      }
+      if (id.startsWith(attPrefix)) {
+        const attempt = this.read(id)
+        if (!attempt || (accountKey !== undefined && attempt.accountKey !== accountKey)) return false
+        const authId = this.id(attempt.key, attempt.accountKey)
+        if (this.memory.has(authId)) return false
+        try {
+          if (this.deps.storage.getItem(authId) !== null) return false
+        } catch { /* Storage may be disabled. */ }
+        return this.isFlushable(attempt)
+      }
+      return false
+    }
+    for (const id of this.memory.keys()) {
+      if (checkKey(id)) return true
+    }
     try {
       for (let i = 0; i < this.deps.storage.length; i++) {
         const key = this.deps.storage.key(i)
-        if (!key) continue
-        if (key.startsWith(authPrefix)) {
-          const entry = this.read(key)
-          if (entry && (accountKey === undefined || entry.accountKey === accountKey) && this.isFlushable(entry)) {
-            return true
-          }
-          continue
-        }
-        if (key.startsWith(attPrefix)) {
-          const attempt = this.read(key)
-          if (!attempt || (accountKey !== undefined && attempt.accountKey !== accountKey)) continue
-          const authId = this.id(attempt.key, attempt.accountKey)
-          if (this.deps.storage.getItem(authId) !== null || this.memory.has(authId)) continue
-          if (this.isFlushable(attempt)) return true
-        }
+        if (key && checkKey(key)) return true
       }
     } catch { /* Storage may be disabled. */ }
     return false
