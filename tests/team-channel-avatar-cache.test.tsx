@@ -221,6 +221,42 @@ describe('Team avatar UI, frame-0 lazy hit, delayed retry, persistent cache, and
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
     expect(permanentCalls).toBe(1)
     await act(async () => { renderer.unmount() })
+
+    // Timeout errors and stores with store-owned failureBackoffMs must NOT trigger layered 2s/6s hook retries.
+    let timeoutCalls = 0
+    const timeoutStore = new InMemoryArkmeAvatarImageStore({
+      reader: async () => {
+        timeoutCalls += 1
+        throw new ArkmeClientError({ code: 'image-download-timeout', message: 'timeout', retryable: true })
+      },
+    })
+    timeoutStore.activateScope('prod:11')
+    await act(async () => { renderer = create(<Probe store={timeoutStore} />) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    expect(timeoutCalls).toBe(1)
+    await act(async () => { renderer.unmount() })
+
+    let backoffCalls = 0
+    const backoffStore = new InMemoryArkmeAvatarImageStore({
+      failureBackoffMs: [5_000, 15_000],
+      reader: async () => {
+        backoffCalls += 1
+        if (backoffCalls === 1) throw new Error('transient network blip')
+        return { mediaType: 'image/png', dataBase64: Buffer.from('recovered-after-backoff').toString('base64') }
+      },
+    })
+    backoffStore.activateScope('prod:11')
+    await act(async () => { renderer = create(<Probe store={backoffStore} />) })
+    expect(backoffCalls).toBe(1)
+    // Must NOT trigger hook's 2s retry during store-owned 5s backoff.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+    expect(backoffCalls).toBe(1)
+    expect(observedUrl).toBeUndefined()
+    // Once store-owned 5s backoff expires, Store auto-recovers the still-mounted avatar once.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_600) })
+    expect(backoffCalls).toBe(2)
+    expect(observedUrl).toBe(`data:image/png;base64,${Buffer.from('recovered-after-backoff').toString('base64')}`)
+    await act(async () => { renderer.unmount() })
   })
 
   it('renders PhoneDefaultAvatar for phone_avatar fallback and peerTeam avatar for team_subscription rows', async () => {

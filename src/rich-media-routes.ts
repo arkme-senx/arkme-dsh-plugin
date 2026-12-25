@@ -284,7 +284,9 @@ export function createArkmeMediaHandler(service: ArkmeService, options: ArkmeRic
 export function createArkmeTeamMediaHandler(service: ArkmeService, options: ArkmeRichMediaRouteOptions) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const controller = new AbortController()
-    const timeout = setTimeout(() => { controller.abort() }, 120_000)
+    const timeout = setTimeout(() => {
+      controller.abort(new ArkmePluginError('team-media-unavailable', '团队附件读取失败', true, 502))
+    }, options.requestTimeoutMs ?? 35_000)
     let clientClosed = false
     const disconnect = () => { clientClosed = true; controller.abort() }
     res.once('close', disconnect)
@@ -296,6 +298,7 @@ export function createArkmeTeamMediaHandler(service: ArkmeService, options: Arkm
       const ref = new URL(req.url ?? '/', `http://127.0.0.1:${options.expectedPort}`).searchParams.get('ref') || ''
       const { response, fileName, mimeType } = await service.fetchTeamMedia(ref, headerText(req, 'range') || undefined, controller.signal)
       teamResponse = response
+      clearTimeout(timeout)
       if (controller.signal.aborted) {
         teamBodyConsumed = true
         await response.body?.cancel().catch(() => undefined)
@@ -315,7 +318,8 @@ export function createArkmeTeamMediaHandler(service: ArkmeService, options: Arkm
       else res.end()
     } catch (error) {
       if (!teamBodyConsumed) await teamResponse?.body?.cancel().catch(() => undefined)
-      const known = error instanceof ArkmePluginError ? error : new ArkmePluginError('team-media-unavailable', '团队附件读取失败', true, 502)
+      const known = controller.signal.reason instanceof ArkmePluginError ? controller.signal.reason
+        : error instanceof ArkmePluginError ? error : new ArkmePluginError('team-media-unavailable', '团队附件读取失败', true, 502)
       if (!res.headersSent) writeJson(res, known.httpStatus, { ok: false, error: { code: known.code, message: known.message, retryable: known.retryable } })
       else res.destroy(error instanceof Error ? error : undefined)
     } finally { clearTimeout(timeout); res.off('close', disconnect) }

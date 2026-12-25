@@ -1,4 +1,5 @@
 import {forwardRef,useCallback,useEffect,useRef,useState,type ImgHTMLAttributes} from 'react'
+import {runArkmeBrowserMediaSlot} from '../sdk/browser-request-admission.js'
 import {arkmeAuthStore} from './auth-store.js'
 import {backgroundUiReads} from './background-read.js'
 import {tr} from './locale.js'
@@ -51,17 +52,20 @@ export const TeamGalleryImage=forwardRef<HTMLImageElement,ImgHTMLAttributes<HTML
       setLoaded(value=>value===attempt?undefined:value)
     }
     const stopAuth=arkmeAuthStore.subscribe(()=>{if(accountScope()!==scope){controller.abort();clear()}})
-    void backgroundUiReads.run({scope,lane:'image',service:'team',signal:controller.signal,operation:signal=>{
-      signal.throwIfAborted()
-      if(accountScope()!==scope)throw new DOMException('Account changed','AbortError')
-      return new Promise<void>((resolve,reject)=>{
-        const abort=()=>{clear();reject(signal.reason)}
-        const finish=()=>{signal.removeEventListener('abort',abort);resolve()}
-        ownCompletion={attempt,finish};completion.current=ownCompletion
-        signal.addEventListener('abort',abort,{once:true})
-        setAdmitted(attempt)
+    void backgroundUiReads.run({scope,lane:'image',service:'team',signal:controller.signal,operation:signal=>
+      runArkmeBrowserMediaSlot(signal,admittedSignal=>{
+        const effectiveSignal=admittedSignal??signal
+        effectiveSignal.throwIfAborted()
+        if(accountScope()!==scope)throw new DOMException('Account changed','AbortError')
+        return new Promise<void>((resolve,reject)=>{
+          const abort=()=>{clear();reject(effectiveSignal.reason)}
+          const finish=()=>{effectiveSignal.removeEventListener('abort',abort);resolve()}
+          ownCompletion={attempt,finish};completion.current=ownCompletion
+          effectiveSignal.addEventListener('abort',abort,{once:true})
+          setAdmitted(attempt)
+        })
       })
-    }}).catch(()=>{
+    }).catch(()=>{
       if(!disposed&&!controller.signal.aborted&&accountScope()===scope)unavailable.current()
     }).finally(()=>{if(completion.current===ownCompletion)completion.current=undefined})
     return()=>{disposed=true;controller.abort();stopAuth();clear()}

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { runArkmeBrowserRequest as run } from '../src/sdk/browser-request-admission.js'
+import { runArkmeBrowserMediaSlot, runArkmeBrowserRequest as run } from '../src/sdk/browser-request-admission.js'
 
 afterEach(() => vi.unstubAllGlobals())
 function browser() {
@@ -178,4 +178,36 @@ it('admits source.message-extension.extend immediately through the reserved writ
     expect(entered).toHaveLength(7)
   })
   await Promise.all([...images, ...reads])
+})
+
+it('shares the 2-slot image lane and 4-slot oss budget across media.asset.read <img> slots and image.read without starving sends or localFast', async () => {
+  browser()
+  const releases: Array<() => void> = [], entered: string[] = []
+  const work = (label: string) => async () => { entered.push(label); await new Promise<void>(r => releases.push(r)); return label }
+
+  const mediaSlots = [
+    runArkmeBrowserMediaSlot(undefined, work('img-dom-0')),
+    run('image.read', undefined, work('avatar-0')),
+    runArkmeBrowserMediaSlot(undefined, work('img-dom-1')),
+  ]
+  await vi.waitFor(() => expect(entered).toEqual(['img-dom-0', 'avatar-0']))
+
+  const reads = [
+    run('world.record.previews', undefined, work('preview-0')),
+    run('source.timeline', undefined, work('timeline-0')),
+    run('sources.list', undefined, work('list-0')),
+  ]
+  await vi.waitFor(() => expect(entered).toEqual(['img-dom-0', 'avatar-0', 'preview-0', 'timeline-0']))
+
+  // Slot 5 stays reserved for sends and local-fast SQLite reads even when media slots + interactive reads saturate all 4 oss slots.
+  await expect(run('source.send-text', undefined, async () => { entered.push('send-text'); return 'sent' })).resolves.toBe('sent')
+  await expect(run('directory.preferences.read', undefined, async () => { entered.push('prefs-read'); return 'prefs' })).resolves.toBe('prefs')
+  expect(entered).toEqual(['img-dom-0', 'avatar-0', 'preview-0', 'timeline-0', 'send-text', 'prefs-read'])
+
+  while (releases.length > 0) releases.shift()!()
+  await vi.waitFor(() => {
+    while (releases.length > 0) releases.shift()!()
+    expect(entered).toHaveLength(8)
+  })
+  await Promise.all([...mediaSlots, ...reads])
 })

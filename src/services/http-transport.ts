@@ -11,6 +11,13 @@ export type ArkmeHttpPool = 'interactive' | 'background'
 export interface ArkmePooledRequestInit extends RequestInit {
   /** Allow one immediate fresh-socket retry on pre-response transport reset (reads or explicitly idempotent writes only). */
   retryOnStaleSocket?: boolean
+  /**
+   * Priority inside the `background` pool:
+   * - `'bulk'` (exports, large media streams, background revalidations) is bounded to
+   *   `max(1, backgroundMaxSockets - 1)` per origin until body completion/cancel, reserving at least
+   *   1 socket per origin for `'short'` reads (visible avatars and thumbnails).
+   */
+  backgroundPriority?: 'short' | 'bulk'
 }
 
 export interface ArkmeHttpPoolCounters {
@@ -140,6 +147,20 @@ export function isTransientSocketResetError(error: unknown): boolean {
 
 export function isArkmePooledFetch(value: unknown): value is ArkmePooledFetch {
   return typeof value === 'function' && (value as { isArkmePooledFetch?: unknown }).isArkmePooledFetch === true
+}
+
+/** Route a fetch through the chosen HTTP pool when backed by ArkmePooledFetch, stripping pool-only flags for plain fetch mocks. */
+export async function fetchOnArkmePool(
+  fetchImpl: typeof fetch,
+  pool: ArkmeHttpPool,
+  input: RequestInfo | URL,
+  init: ArkmePooledRequestInit = {},
+): Promise<Response> {
+  if (isArkmePooledFetch(fetchImpl)) {
+    return await fetchImpl.fetchPool(pool, input, init)
+  }
+  const { retryOnStaleSocket: _retry, backgroundPriority: _priority, ...standardInit } = init
+  return await fetchImpl(input, standardInit)
 }
 
 function createAbortError(reason?: unknown): Error {
@@ -309,6 +330,7 @@ function sendOnce(
   signal: AbortSignal | undefined,
   lookup: LookupFunction,
   timeouts: SendOnceTimeouts,
+  onBodySettled?: () => void,
 ): Promise<SingleAttemptResult> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -370,6 +392,7 @@ function sendOnce(
       if (method === 'HEAD' || NULL_BODY_STATUSES.has(status)) {
         signal?.removeEventListener('abort', onAbort)
         res.resume()
+        onBodySettled?.()
         resolve({
           response: new Response(null, {
             status,
@@ -438,6 +461,7 @@ function sendOnce(
         clearBodyIdleTimer()
         signal?.removeEventListener('abort', onBodyAbort)
         unconsumedBodyFinalizer?.unregister(finalizerToken)
+        onBodySettled?.()
       }
 
       const isUpstreamComplete = (): boolean => (
@@ -622,13 +646,73 @@ export function createArkmePooledFetch(options: ArkmePooledFetchOptions = {}): A
     ),
   })
 
+  const backgroundMaxSockets = options.backgroundMaxSockets ?? DEFAULT_BACKGROUND_MAX_SOCKETS
+  const bulkOriginLimit = Math.max(1, backgroundMaxSockets - 1)
+  type OriginPermitWaiter = {
+    resolve: (release: () => void) => void
+    reject: (error: unknown) => void
+    signal: AbortSignal | undefined
+    onAbort?: () => void
+  }
+  const bulkOriginStates = new Map<string, { active: number; queue: OriginPermitWaiter[] }>()
+
+  const makeOriginRelease = (origin: string): (() => void) => {
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const state = bulkOriginStates.get(origin)
+      if (!state) return
+      state.active = Math.max(0, state.active - 1)
+      while (state.active < bulkOriginLimit && state.queue.length > 0) {
+        const next = state.queue.shift()!
+        if (next.onAbort) next.signal?.removeEventListener('abort', next.onAbort)
+        if (next.signal?.aborted) continue
+        state.active += 1
+        next.resolve(makeOriginRelease(origin))
+      }
+      if (state.active === 0 && state.queue.length === 0) {
+        bulkOriginStates.delete(origin)
+      }
+    }
+  }
+
+  const acquireBulkOriginPermit = (origin: string, signal: AbortSignal | undefined): Promise<() => void> => {
+    if (backgroundMaxSockets <= 1) return Promise.resolve(() => {})
+    if (disposed) return Promise.reject(createAbortError('HTTP transport disposed'))
+    if (signal?.aborted) return Promise.reject(createAbortError(signal.reason))
+    let state = bulkOriginStates.get(origin)
+    if (!state) {
+      state = { active: 0, queue: [] }
+      bulkOriginStates.set(origin, state)
+    }
+    if (state.active < bulkOriginLimit) {
+      state.active += 1
+      return Promise.resolve(makeOriginRelease(origin))
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      const waiter: OriginPermitWaiter = { resolve, reject, signal }
+      if (signal) {
+        const onAbort = () => {
+          const index = state!.queue.indexOf(waiter)
+          if (index !== -1) state!.queue.splice(index, 1)
+          if (state!.active === 0 && state!.queue.length === 0) bulkOriginStates.delete(origin)
+          reject(createAbortError(signal.reason))
+        }
+        waiter.onAbort = onAbort
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      state!.queue.push(waiter)
+    })
+  }
+
   const pools = {
     interactive: makePair(
       options.interactiveMaxSockets ?? DEFAULT_INTERACTIVE_MAX_SOCKETS,
       options.interactiveMaxFreeSockets ?? DEFAULT_INTERACTIVE_MAX_FREE_SOCKETS,
     ),
     background: makePair(
-      options.backgroundMaxSockets ?? DEFAULT_BACKGROUND_MAX_SOCKETS,
+      backgroundMaxSockets,
       options.backgroundMaxFreeSockets ?? DEFAULT_BACKGROUND_MAX_FREE_SOCKETS,
     ),
   }
@@ -677,11 +761,16 @@ export function createArkmePooledFetch(options: ArkmePooledFetchOptions = {}): A
       || currentMethod === 'GET'
       || currentMethod === 'HEAD'
 
+    const isBulkBackground = pool === 'background' && init.backgroundPriority === 'bulk'
+
     for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
       const agent = currentUrl.protocol === 'https:' ? pools[pool].https : pools[pool].http
+      const releaseBulkPermit = isBulkBackground
+        ? await acquireBulkOriginPermit(currentUrl.origin, signal)
+        : undefined
       let attemptResult: SingleAttemptResult
       try {
-        attemptResult = await sendOnce(currentUrl, currentMethod, currentHeaders, currentBody, agent, signal, lookup, bodyTimeouts)
+        attemptResult = await sendOnce(currentUrl, currentMethod, currentHeaders, currentBody, agent, signal, lookup, bodyTimeouts, releaseBulkPermit)
       } catch (caught) {
         const failure = caught as SingleAttemptError
         const canRetry = !signal?.aborted
@@ -689,11 +778,15 @@ export function createArkmePooledFetch(options: ArkmePooledFetchOptions = {}): A
           && !failure.headersReceived
           && isTransientSocketResetError(failure.error)
           && (allowIdempotentRetry && (failure.reusedSocket || init.retryOnStaleSocket === true))
-        if (!canRetry) throw failure.error
+        if (!canRetry) {
+          releaseBulkPermit?.()
+          throw failure.error
+        }
         counters[pool].staleRetries += 1
         try {
-          attemptResult = await sendOnce(currentUrl, currentMethod, currentHeaders, currentBody, agent, signal, lookup, bodyTimeouts)
+          attemptResult = await sendOnce(currentUrl, currentMethod, currentHeaders, currentBody, agent, signal, lookup, bodyTimeouts, releaseBulkPermit)
         } catch (retryCaught) {
+          releaseBulkPermit?.()
           throw (retryCaught as SingleAttemptError).error
         }
       }
@@ -709,14 +802,17 @@ export function createArkmePooledFetch(options: ArkmePooledFetchOptions = {}): A
       }
       if (redirectMode === 'error') {
         await response.body?.cancel().catch(() => undefined)
+        releaseBulkPermit?.()
         throw new TypeError(`Unexpected redirect response (${response.status})`)
       }
       if (redirects === MAX_REDIRECTS) {
         await response.body?.cancel().catch(() => undefined)
+        releaseBulkPermit?.()
         throw new TypeError('Too many redirects')
       }
 
       await response.body?.cancel().catch(() => undefined)
+      releaseBulkPermit?.()
       const nextUrl = new URL(location, currentUrl)
       if (nextUrl.origin !== currentUrl.origin) {
         const { authorization: _a, cookie: _c, ...rest } = currentHeaders
@@ -751,6 +847,13 @@ export function createArkmePooledFetch(options: ArkmePooledFetchOptions = {}): A
       value: (): void => {
         if (disposed) return
         disposed = true
+        for (const state of bulkOriginStates.values()) {
+          for (const waiter of state.queue.splice(0)) {
+            if (waiter.onAbort) waiter.signal?.removeEventListener('abort', waiter.onAbort)
+            waiter.reject(createAbortError('HTTP transport disposed'))
+          }
+        }
+        bulkOriginStates.clear()
         pools.interactive.http.destroy()
         pools.interactive.https.destroy()
         pools.background.http.destroy()

@@ -39,7 +39,7 @@ import { trustedAvatarImageUrl } from './avatar-url-policy.js'
 import { SelfRoleAvatarStore, MAX_SELF_ROLE_AVATAR_BYTES } from '../self-role-avatar-store.js'
 import { isRecordDynamicPhotoMotion, recordDynamicPhotoGroups } from './dynamic-photo.js'
 import { normalizeStickerMeta } from '../sticker-pack-contract.js'
-import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest, type PersistedMediaRefRecovery } from './service.js'
+import { ArkmePluginError, ServiceRuntime, fetchWithRuntimePool, objectValue, stringValue, waitForSharedRequest, type PersistedMediaRefRecovery } from './service.js'
 import { DINGTALK_ARCHIVE_CHUNK_BYTES, DINGTALK_IMAGE_PREVIEW_MAX_BYTES, sniffDingTalkImageMimeType } from '../dingtalk-archive-contract.js'
 import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
 
@@ -1176,10 +1176,11 @@ export class MediaService {
 
   private async fetchWithSafeCdnRedirect(
     url: URL,
-    options: { method?: 'GET' | 'HEAD'; headers?: Record<string, string>; signal?: AbortSignal },
+    options: { method?: 'GET' | 'HEAD'; headers?: Record<string, string>; signal?: AbortSignal; backgroundPriority?: 'short' | 'bulk' },
   ): Promise<Response> {
     const initialHeaders = options.headers ?? {}
     const safeHeaders = stripSensitiveRedirectHeaders(initialHeaders)
+    const priority = options.backgroundPriority ?? 'bulk'
     const redirectCacheKey = `${this.runtime.config.environment}\0${url.toString()}`
     const cachedRedirect = this.cdnRedirectCache.get(redirectCacheKey)
     if (cachedRedirect !== undefined) {
@@ -1187,10 +1188,12 @@ export class MediaService {
         this.cdnRedirectCache.delete(redirectCacheKey)
         this.cdnRedirectCache.set(redirectCacheKey, cachedRedirect)
         try {
-          const cachedResponse = await this.runtime.fetchImpl(cachedRedirect.target, {
+          const cachedResponse = await fetchWithRuntimePool(this.runtime, 'background', cachedRedirect.target, {
             ...(options.method === undefined ? {} : { method: options.method }),
             headers: safeHeaders,
             redirect: 'error',
+            retryOnStaleSocket: true,
+            backgroundPriority: priority,
             ...(options.signal === undefined ? {} : { signal: options.signal }),
           })
           if (![401, 403, 404].includes(cachedResponse.status)) return cachedResponse
@@ -1201,10 +1204,12 @@ export class MediaService {
       }
       this.cdnRedirectCache.delete(redirectCacheKey)
     }
-    const response = await this.runtime.fetchImpl(url, {
+    const response = await fetchWithRuntimePool(this.runtime, 'background', url, {
       ...(options.method === undefined ? {} : { method: options.method }),
       headers: initialHeaders,
       redirect: 'manual',
+      retryOnStaleSocket: true,
+      backgroundPriority: priority,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
     if (response.status === 302) {
@@ -1226,10 +1231,12 @@ export class MediaService {
           this.cdnRedirectCache.delete(oldest)
         }
       }
-      return await this.runtime.fetchImpl(target, {
+      return await fetchWithRuntimePool(this.runtime, 'background', target, {
         ...(options.method === undefined ? {} : { method: options.method }),
         headers: safeHeaders,
         redirect: 'error',
+        retryOnStaleSocket: true,
+        backgroundPriority: priority,
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       })
     }
@@ -1891,9 +1898,11 @@ export class MediaService {
         if (safeAvatarUrl === undefined) {
           throw new ArkmePluginError('media-host-rejected', '微信头像来源不受信任', false, 403)
         }
-        const response = await this.runtime.fetchImpl(new URL(safeAvatarUrl), {
+        const response = await fetchWithRuntimePool(this.runtime, 'background', new URL(safeAvatarUrl), {
           ...(method === 'GET' ? {} : { method }),
           redirect: 'error',
+          retryOnStaleSocket: true,
+          backgroundPriority: 'short',
           ...(signal === undefined ? {} : { signal }),
         })
         if (!response.ok) {
@@ -1966,10 +1975,12 @@ export class MediaService {
         || signedPath !== objectKey) {
         throw new ArkmePluginError('wechat-media-sign-rejected', '微信导入媒体授权目标不受信任', false, 502)
       }
-      const response = await this.runtime.fetchImpl(signedUrl, {
+      const response = await fetchWithRuntimePool(this.runtime, 'background', signedUrl, {
         ...(method === 'GET' ? {} : { method }),
         headers: range === undefined ? {} : { Range: range },
         redirect: 'error',
+        retryOnStaleSocket: true,
+        backgroundPriority: 'bulk',
         ...(signal === undefined ? {} : { signal }),
       })
       if (!response.ok && response.status !== 206) {
@@ -2990,7 +3001,7 @@ export class MediaService {
         )
       } catch (error) {
         signal?.throwIfAborted()
-        if (refreshProfile || !(error instanceof ArkmePluginError) || !['image-download-failed', 'image-download-timeout'].includes(error.code)) {
+        if (refreshProfile || !(error instanceof ArkmePluginError) || error.code !== 'image-download-failed') {
           throw error
         }
         const refreshedUrl = await this.profile.resolveHistoricalAvatarUrl(
@@ -3036,7 +3047,7 @@ export class MediaService {
             )
           } catch (error) {
             signal?.throwIfAborted()
-            if (refreshProfile || !(error instanceof ArkmePluginError) || !['image-download-failed', 'image-download-timeout'].includes(error.code)) {
+            if (refreshProfile || !(error instanceof ArkmePluginError) || error.code !== 'image-download-failed') {
               throw error
             }
             const refreshedSnapshot = await this.profile.refreshProfileForSession(session)
@@ -3088,7 +3099,7 @@ export class MediaService {
         )
       } catch (error) {
         signal?.throwIfAborted()
-        if (!(error instanceof ArkmePluginError) || !['image-download-failed', 'image-download-timeout'].includes(error.code)) throw error
+        if (refreshProfile || !(error instanceof ArkmePluginError) || error.code !== 'image-download-failed') throw error
         await this.profile.invalidatePublicProfile(session.userId, reference.targetUserId)
         const refreshedUrl = (await this.profile.publicProfileSummariesByUserIds([reference.targetUserId], session, signal, 0))
           .get(reference.targetUserId)?.avatarUrl
@@ -3972,12 +3983,14 @@ export class MediaService {
     const abort = (): void => controller.abort(signal?.reason)
     if (signal?.aborted === true) abort()
     else signal?.addEventListener('abort', abort, { once: true })
-    const timeout = setTimeout(() => controller.abort(), this.runtime.config.requestTimeoutMs)
+    const timeoutMs = Math.min(this.runtime.config.requestTimeoutMs, 15_000)
+    const timeout = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const response = await this.fetchWithSafeCdnRedirect(signedUrl, {
         method: 'GET',
         headers: { Accept: 'image/png,image/jpeg,image/webp,image/gif' },
         signal: controller.signal,
+        backgroundPriority: 'short',
       })
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined)
@@ -3986,7 +3999,7 @@ export class MediaService {
       return await this.imageBytesFromResponse(response, byteLimit)
     } catch (error) {
       if (error instanceof ArkmePluginError) throw error
-      if ((error as Error).name === 'AbortError') {
+      if ((error as Error)?.name === 'AbortError' || controller.signal.aborted) {
         throw new ArkmePluginError('image-download-timeout', 'Arkme 图片读取超时或已取消', true, 504, { cause: error })
       }
       throw new ArkmePluginError('image-download-failed', '无法读取 Arkme 图片', true, 502, { cause: error })

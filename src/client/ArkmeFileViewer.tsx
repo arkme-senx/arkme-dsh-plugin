@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/spreadsheet-inline-preview.md | docs/feature-parity/multi-format-inline-preview.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { ArkmeMediaAccessContext, useArkmeMediaUrl } from './media-access.js'
+import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { AttachmentPreviewSurface } from './attachment-preview-window.js'
 import { tr, useArkmeLocale } from './locale.js'
@@ -831,7 +832,7 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
         {original.reception.error && <p role="alert">{original.reception.error}</p>}
         {nativeOpen.error && <p role="alert">{nativeOpen.error}</p>}
       </div>
-        : visualKind === 'image' ? <img ref={previewImage} src={url} alt={block.fileName} style={mediaStyle} />
+        : visualKind === 'image' ? renderAdmittedMediaImage({ ref: previewImage, src: url, alt: block.fileName, style: mediaStyle, eagerVisibility: true, admissionLane: 'preview' })
           : visualKind === 'video' ? <video src={url} controls style={mediaStyle} />
             : inlineAudio ? <audio src={url} controls />
               : inlineSpreadsheet ? (

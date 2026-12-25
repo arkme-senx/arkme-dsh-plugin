@@ -8,13 +8,14 @@ import { tr, arkmeIntlLocale } from './locale.js'
 import { formatArkmeDateTime } from './display-time-zone.js'
 import { RecordingShareSegments } from './RecordingShareSegments.js'
 import { ArkmeConfirmDialog } from './ArkmeConfirmDialog.js'
+import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import { arkmeVoiceDuration } from './ArkmeVoiceContent.js'
 import { WindowedTimelineRows } from './WindowedTimelineRows.js'
 import css from './recording-favorites.css?inline'
 
 const date = (at: number) => at > 0 ? formatArkmeDateTime(new Date(at), arkmeIntlLocale(), { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : ''
 function Avatar({ person, mediaPath }: { person: RecordingFavorite['sharer']; mediaPath: string }) {
-  return <span className="arkme-favorite-avatar">{person.avatarRef ? <img alt="" src={`${mediaPath}?ref=${encodeURIComponent(person.avatarRef)}`} onError={event => { event.currentTarget.hidden = true }} /> : person.name.slice(0, 1)}</span>
+  return <span className="arkme-favorite-avatar">{person.avatarRef ? renderAdmittedMediaImage({ alt: '', src: `${mediaPath}?ref=${encodeURIComponent(person.avatarRef)}`, onError: event => { event.currentTarget.hidden = true } }) : person.name.slice(0, 1)}</span>
 }
 export function RecordingFavorites({ accountKey, mediaPath, initialRef, fromNotifications = false }: { accountKey: string; mediaPath: string; initialRef?: string | undefined; fromNotifications?: boolean | undefined }) {
   const [selected, select] = useState(initialRef), [page, setPage] = useState<RecordingFavoritePage>(), [revision, refresh] = useState(0), [busy, setBusy] = useState(false), [error, setError] = useState('')

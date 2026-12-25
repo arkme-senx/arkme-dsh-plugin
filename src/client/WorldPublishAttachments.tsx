@@ -3,6 +3,7 @@ import type { ArkmeContentBlock, ArkmeUploadedAsset } from '../types.js'
 import { ArkmeAttachmentStrip } from './ArkmeAttachmentStrip.js'
 import { createArkmeSdk } from '../sdk/index.js'
 import { openSessionAttachmentPreview } from './ArkmeRichContent.js'
+import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import { showAttachmentPreview, closeAttachmentPreview } from './attachment-preview-window.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { tr } from './locale.js'
@@ -31,7 +32,7 @@ export function WorldPublishAttachments({ items, disabled, onRemove, onMove, onR
       if (item?.block) { openSessionAttachmentPreview([item.block], item.block, 'world-publish', false); return }
       if (item?.previewUrl) showAttachmentPreview(`world-draft:${item.id}`, () => <div style={{ height: '100%', display: 'flex', flexDirection: 'column', background: arkmeTheme.base, color: arkmeTheme.text }}>
         <ArkmeCloseButton type="button" aria-label={tr('关闭预览')} style={{ alignSelf: 'flex-end', padding: 12 }} onClick={closeAttachmentPreview} />
-        <img src={item.previewUrl} alt={item.file?.name ?? '图片'} style={{ minHeight: 0, flex: 1, width: '100%', objectFit: 'contain' }} />
+        {renderAdmittedMediaImage({ src: item.previewUrl, alt: item.file?.name ?? '图片', style: { minHeight: 0, flex: 1, width: '100%', objectFit: 'contain' }, eagerVisibility: true, admissionLane: 'preview' })}
       </div>)
     }} onRemove={item => onRemove(item.clientId!)} />
     {items.filter(worldPublishAttachmentBlocked).map(item => <p key={item.id} role="note" style={{ margin: '4px 0', fontSize: 12, lineHeight: 1.6, color: arkmeTheme.secondary, overflowWrap: 'anywhere' }}>{item.file?.name ?? item.asset?.fileName ?? tr('附件')} · {tr('暂不支持公开，请移除此附件后继续。')}</p>)}

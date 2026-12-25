@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createArkmePooledFetch,
   extractTransportErrorCode,
+  fetchOnArkmePool,
   isArkmePooledFetch,
   isTransientSocketResetError,
 } from '../../src/services/http-transport.js'
@@ -539,5 +540,102 @@ describe('ArkmePooledFetch (Node native dual-pool HTTP transport)', () => {
     await new Promise(resolve => setTimeout(resolve, 50))
     const okRes = await transport(`${baseUrl}/ok`, { signal: AbortSignal.timeout(1_000) })
     expect(await okRes.text()).toBe('ok')
+  })
+
+  it('routes fetchOnArkmePool to the chosen pool and strips pool-only flags for plain fetch mocks', async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('pong')
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+    const transport = createArkmePooledFetch()
+    transports.push(transport)
+
+    const bg = await fetchOnArkmePool(transport, 'background', `${baseUrl}/bg`, { method: 'GET', retryOnStaleSocket: true })
+    expect(await bg.text()).toBe('pong')
+    expect(transport.stats().background.requests).toBe(1)
+    expect(transport.stats().interactive.requests).toBe(0)
+
+    const plainMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('mock'))
+    const plainRes = await fetchOnArkmePool(plainMock as unknown as typeof fetch, 'background', new URL('https://example.test/a'), {
+      method: 'GET',
+      redirect: 'error',
+      retryOnStaleSocket: true,
+    })
+    expect(await plainRes.text()).toBe('mock')
+    expect(plainMock).toHaveBeenCalledExactlyOnceWith(new URL('https://example.test/a'), { method: 'GET', redirect: 'error' })
+  })
+
+  it('reserves at least one background socket per origin for short reads while bulk streams hold the remaining slots until body settles', async () => {
+    const bulkReleases: Array<() => void> = []
+    let activeBulkOnServer = 0
+    let peakBulkOnServer = 0
+    const server = http.createServer((req, res) => {
+      if (req.url?.startsWith('/bulk/')) {
+        activeBulkOnServer += 1
+        peakBulkOnServer = Math.max(peakBulkOnServer, activeBulkOnServer)
+        res.writeHead(200, { 'content-type': 'application/octet-stream' })
+        res.write('chunk-1')
+        const release = () => {
+          if (!res.writableEnded) res.end('chunk-2')
+        }
+        res.once('close', () => { activeBulkOnServer -= 1 })
+        bulkReleases.push(release)
+        return
+      }
+      if (req.url === '/short-avatar') {
+        res.writeHead(200, { 'content-type': 'image/png' })
+        res.end('avatar-ok')
+        return
+      }
+      if (req.method === 'PUT') {
+        req.resume()
+        req.once('end', () => {
+          res.writeHead(200, { etag: '"ok"' })
+          res.end()
+        })
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+    const transport = createArkmePooledFetch({ interactiveMaxSockets: 4, backgroundMaxSockets: 4 })
+    transports.push(transport)
+
+    // Launch 4 concurrent bulk downloads against the same origin (e.g. 4 directory export workers).
+    // Bulk limiter caps them at backgroundMaxSockets - 1 = 3 until each response body settles.
+    const bulkResponses = Array.from({ length: 4 }, (_, i) =>
+      transport.fetchPool('background', `${baseUrl}/bulk/${String(i)}`, { method: 'GET', backgroundPriority: 'bulk' }),
+    )
+    await vi.waitFor(() => expect(bulkReleases).toHaveLength(3))
+    expect(peakBulkOnServer).toBe(3)
+
+    // A short read (visible avatar / 8s thumbnail) on the SAME origin must succeed immediately via the 4th reserved socket.
+    const shortRes = await transport.fetchPool('background', `${baseUrl}/short-avatar`, {
+      method: 'GET',
+      backgroundPriority: 'short',
+      signal: AbortSignal.timeout(1_000),
+    })
+    expect(await shortRes.text()).toBe('avatar-ok')
+
+    // An interactive PUT upload must also succeed immediately on the interactive pool.
+    const putRes = await transport.fetchPool('interactive', `${baseUrl}/upload`, {
+      method: 'PUT',
+      body: 'payload',
+      signal: AbortSignal.timeout(1_000),
+    })
+    expect(putRes.status).toBe(200)
+
+    // Cancelling one open bulk response body releases its bulk origin permit so the 4th bulk download starts.
+    const firstBulk = await bulkResponses[0]!
+    await firstBulk.body?.cancel()
+    await vi.waitFor(() => expect(bulkReleases).toHaveLength(4))
+
+    for (const release of bulkReleases) release()
+    const rest = await Promise.all(bulkResponses.slice(1))
+    for (const res of rest) await res.text()
   })
 })

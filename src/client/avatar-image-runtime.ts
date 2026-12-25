@@ -95,6 +95,7 @@ export const arkmeAvatarImages: ArkmeAvatarImagePort = new InMemoryArkmeAvatarIm
   cacheProbeConcurrency: AVATAR_CACHE_PROBE_BATCH_SIZE,
   canProbeCache: imageRef => isImmutableAvatarRef(imageRef) || isBatchCacheableAvatarRef(imageRef),
   cachedReader: probeCachedAvatar,
+  failureBackoffMs: [5_000, 15_000, 30_000, 60_000],
   reader: async (imageRef, refresh) => await callArkme<ArkmeImagePayload>('image.read', { imageRef, ...(refresh ? { refresh } : {}) }, undefined, { priority: 'background', avatarDownload: true }),
   invalidateOnError: error => error instanceof ArkmeClientError && [
     'image-ref-unavailable', 'image-ref-invalid', 'image-account-changed',
