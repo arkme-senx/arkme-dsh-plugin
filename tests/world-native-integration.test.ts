@@ -1,7 +1,16 @@
-import { readFile } from 'node:fs/promises'
+import { readFile, readdir } from 'node:fs/promises'
 import { describe, expect, it } from 'vitest'
 
 const source = async (relativePath: string) => await readFile(new URL(`../${relativePath}`, import.meta.url), 'utf8')
+const hostSource = async () => {
+  const dir = new URL('../src/host-routes/', import.meta.url)
+  const files = (await readdir(dir)).filter(name => name.endsWith('.ts')).sort()
+  const parts = await Promise.all([
+    source('src/host-api.ts'),
+    ...files.map(name => source(`src/host-routes/${name}`)),
+  ])
+  return parts.join('\n')
+}
 
 describe('native World integration', () => {
   it('adds a first-party world UI mode and controller transition', async () => {
@@ -39,14 +48,14 @@ describe('native World integration', () => {
   it('routes My World through the canonical Provider and Host contract', async () => {
     const api = await source('src/client/api.ts')
     const types = await source('src/contracts/host-operations.ts')
-    const host = await source('src/host-api.ts')
+    const host = await hostSource()
     const world = await source('src/client/ArkmeWorldSurface.tsx')
 
     expect(api).not.toContain("| 'world.mine'")
     expect(types).toContain("| 'world.mine'")
     expect(types).toContain("| 'world.user'")
-    expect(host).toContain("case 'world.mine': return await service.listMyWorldFeed")
-    expect(host).toContain("case 'world.user'")
+    expect(host).toMatch(/'world\.mine':[\s\S]{0,120}service\.listMyWorldFeed/)
+    expect(host).toContain("'world.user':")
     expect(world).toContain("callArkme<ArkmeWorldFeedPage>('world.user'")
   })
 
@@ -62,12 +71,12 @@ describe('native World integration', () => {
     const api = await source('src/client/api.ts')
     const entry = await source('src/index.ts')
     const types = `${await source('src/contracts/host-operations.ts')}\n${await source('src/contracts/auth-account.ts')}`
-    const host = await source('src/host-api.ts')
+    const host = await hostSource()
     const world = await source('src/client/ArkmeWorldSurface.tsx')
 
     for (const operation of ['world.publish-text', 'world.publish-file-assets']) {
       expect(types).toContain(`| '${operation}'`)
-      expect(host).toContain(`case '${operation}'`)
+      expect(host).toContain(`'${operation}':`)
     }
     expect(types).toContain('worldPublish?: true')
     expect(entry).toContain('ArkmeWorldPublishFileAssetsInput')
