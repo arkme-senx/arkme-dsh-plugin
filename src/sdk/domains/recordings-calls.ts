@@ -1,3 +1,4 @@
+import { ArkmeSdkTeamsContacts } from './teams-contacts.js'
 import { ArkmeClientError, ArkmeSdkCore, getSdkInternals, sdkScopedAccountSignal } from '../core.js'
 import { recordingTimeZone } from '../../recording-import-time.js'
 import type { RecordingFavoriteRequest, RecordingFavoriteResult } from '../../recording-favorite-contract.js'
@@ -45,7 +46,7 @@ async function requireRecordingFileImport(sdk: ArkmeSdkCore, signal?: AbortSigna
   signal?.throwIfAborted()
 }
 
-export class RecordingsCallsSdkDomain extends ArkmeSdkCore {
+export class ArkmeSdkRecordingsCalls extends ArkmeSdkTeamsContacts {
   async realtimeDictation(request: RealtimeDictationRequest, signal?: AbortSignal): Promise<RealtimeDictationSnapshot> {
     await requireRealtimeDictation(this, signal)
     return await this.call('dictation.realtime', { request }, signal)
@@ -379,5 +380,3 @@ export class RecordingsCallsSdkDomain extends ArkmeSdkCore {
     }, options.signal)
   }
 }
-
-export type RecordingsCallsSdkMethods = Omit<RecordingsCallsSdkDomain, keyof ArkmeSdkCore>

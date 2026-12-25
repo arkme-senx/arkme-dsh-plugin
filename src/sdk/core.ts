@@ -150,25 +150,6 @@ export async function sdkExportWithProgress<T extends ArkmeArkoExport>(
   } finally { await reader.cancel().catch(() => undefined); reader.releaseLock() }
 }
 
-export function installSdkDomainMethods(
-  targetPrototype: object,
-  ...domainClasses: Array<{ prototype: object }>
-): void {
-  for (const domainClass of domainClasses) {
-    for (const key of Object.getOwnPropertyNames(domainClass.prototype)) {
-      if (key === 'constructor') continue
-      const descriptor = Object.getOwnPropertyDescriptor(domainClass.prototype, key)
-      if (!descriptor) continue
-      Object.defineProperty(targetPrototype, key, {
-        ...descriptor,
-        enumerable: false,
-        writable: true,
-        configurable: true,
-      })
-    }
-  }
-}
-
 export class ArkmeSdkCore {
   constructor(options: ArkmeSdkOptions = {}) {
     const route = options.route ?? DEFAULT_ROUTE

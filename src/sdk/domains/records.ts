@@ -1,3 +1,4 @@
+import { ArkmeSdkChat } from './chat.js'
 import { ArkmeClientError, ArkmeSdkCore, getSdkInternals, sdkScopedAccountSignal, sdkExportWithProgress } from '../core.js'
 import type { ArkmeRecordReeditPrepareInput, ArkmeRecordReeditEditorSnapshot, ArkmeRecordReeditSubmissionView } from '../../record-reedit-contract.js'
 import type { ArkmeRecordExportOptions, ArkmeRecordExport, ArkmeRecordExportProgress, ArkmeExportPreflight, ArkmeExportSelection, ArkmeRangeExportPreview } from '../../data-management.js'
@@ -13,7 +14,7 @@ async function requireRecordReedit(sdk: ArkmeSdkCore, signal?: AbortSignal): Pro
   if ((await sdk.capabilities(signal)).features.recordReeditTimeOrderedV1 !== true) throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持按完成时间编辑，请升级', retryable: false })
 }
 
-export class RecordsSdkDomain extends ArkmeSdkCore {
+export class ArkmeSdkRecords extends ArkmeSdkChat {
   async recordExportPreflight(expectedAccountScope: string, signal?: AbortSignal): Promise<ArkmeExportPreflight> {
     signal = AbortSignal.any([getSdkInternals(this).requestLifetime.signal, ...(signal ? [signal] : [])])
     if ((await this.capabilities(signal)).features.recordExportV1 !== true) throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前版本不支持完整导出，请升级', retryable: false })
@@ -372,5 +373,3 @@ export class RecordsSdkDomain extends ArkmeSdkCore {
     return await this.call<ArkmeCreateTextResult>('records.retry', { recordUid }, signal)
   }
 }
-
-export type RecordsSdkMethods = Omit<RecordsSdkDomain, keyof ArkmeSdkCore>

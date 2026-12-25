@@ -1,3 +1,4 @@
+import { ArkmeSdkRecords } from './records.js'
 import { ArkmeClientError, ArkmeSdkCore } from '../core.js'
 import type { TeamEntryReference, TeamEntryPreferencePage, TeamEntryPreferenceCommand } from '../../team-entry-preference-contract.js'
 import type { TeamMessageReadOptions, TeamConversation, TeamPage, TeamSide, TeamTimeline, TeamSendInput, TeamSendTask } from '../../team-message-contract.js'
@@ -23,7 +24,7 @@ async function requireTeamNotifications(sdk: ArkmeSdkCore, signal?:AbortSignal):
 
 async function requireTeamProfiles(sdk: ArkmeSdkCore, signal?:AbortSignal):Promise<void>{if((await sdk.capabilities(signal)).features.teamProfiles!==true)throw new Error('当前 Provider 不支持团队资料编辑')}
 
-export class TeamsContactsSdkDomain extends ArkmeSdkCore {
+export class ArkmeSdkTeamsContacts extends ArkmeSdkRecords {
   async externalChats<O extends import('../../team-external-chat-contract.js').ExternalChatOperation>(operation: O, params: import('../../team-external-chat-contract.js').ExternalChatParameters[O], signal?: AbortSignal): Promise<import('../../team-external-chat-contract.js').ExternalChatResults[O]> {
     if ((await this.capabilities(signal)).features.teamExternalChats !== true) throw new Error('当前 Provider 不支持对外私聊')
     return await this.call<import('../../team-external-chat-contract.js').ExternalChatResults[O]>('team.external', { operation, params }, signal)
@@ -249,5 +250,3 @@ export class TeamsContactsSdkDomain extends ArkmeSdkCore {
     return await this.call<import('../../chat-message-actions.js').TeamMessageDeletionResult>('team.messages.delete', { conversationRef, messageRef }, signal)
   }
 }
-
-export type TeamsContactsSdkMethods = Omit<TeamsContactsSdkDomain, keyof ArkmeSdkCore>

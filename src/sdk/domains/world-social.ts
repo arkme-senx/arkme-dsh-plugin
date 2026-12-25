@@ -1,3 +1,4 @@
+import { ArkmeSdkRecordingsCalls } from './recordings-calls.js'
 import { ArkmeClientError, ArkmeSdkCore } from '../core.js'
 import type { PublicSocialReadInput, PublicSocialWriteInput, PublicSocialReadResult, PublicSocialWriteResult } from '../../public-social-contract.js'
 import type { ExploreQuery, ExplorePage, ExploreDetail } from '../../explore-contract.js'
@@ -7,7 +8,7 @@ async function requireWorldReactions(sdk: ArkmeSdkCore, signal?: AbortSignal) {
   if ((await sdk.capabilities(signal)).features.worldReactionsV1 !== true) throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Arkme Provider 不支持世界表态，请升级', retryable: false })
 }
 
-export class WorldSocialSdkDomain extends ArkmeSdkCore {
+export class ArkmeSdkWorldSocial extends ArkmeSdkRecordingsCalls {
   async relationPage(query: Omit<ExploreQuery,'module'> = {}, signal?: AbortSignal): Promise<ExplorePage> {
     if ((await this.capabilities(signal)).features.relationPages !== true) throw new Error('当前 Provider 不支持关系分页')
     return this.call('relations.list',{...query},signal)
@@ -273,5 +274,3 @@ export class WorldSocialSdkDomain extends ArkmeSdkCore {
     return await this.call('world.reactions.archive', input, signal)
   }
 }
-
-export type WorldSocialSdkMethods = Omit<WorldSocialSdkDomain, keyof ArkmeSdkCore>

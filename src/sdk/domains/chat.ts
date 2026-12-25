@@ -1,3 +1,4 @@
+import { ArkmeSdkAuthAccount } from './auth-account.js'
 import { ArkmeClientError, ArkmeSdkCore, expectedUserIdParam, getSdkInternals } from '../core.js'
 import type { RecallCommand, RecallPolicyEvent, RecallPolicyState, RecallSnapshot, RecallSnapshotTarget, RecallTarget } from '../../conversation-recall.js'
 import type { TeamRepresentationSelection } from '../../team-group-contract.js'
@@ -50,7 +51,7 @@ async function requireThoughtReplyProvider(sdk: ArkmeSdkCore, signal?: AbortSign
   }
 }
 
-export class ChatSdkDomain extends ArkmeSdkCore {
+export class ArkmeSdkChat extends ArkmeSdkAuthAccount {
   async nativeAnnotationCapabilities(signal?: AbortSignal): Promise<NativeAnnotationCapabilities> { return await this.call('native-chat.annotations', { request: { action: 'capabilities' } }, signal) }
 
   async nativeAnnotationContexts(targets: NativeAnnotationTarget[], signal?: AbortSignal): Promise<NativeAnnotationContext[]> { return await this.call('native-chat.annotations', { request: { action: 'contexts', targets } }, signal) }
@@ -961,5 +962,3 @@ export class ChatSdkDomain extends ArkmeSdkCore {
     }, signal)
   }
 }
-
-export type ChatSdkMethods = Omit<ChatSdkDomain, keyof ArkmeSdkCore>

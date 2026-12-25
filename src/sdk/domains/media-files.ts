@@ -1,9 +1,10 @@
+import { ArkmeSdkArkoAi } from './arko-ai.js'
 import { ArkmeClientError, ArkmeSdkCore, expectedUserIdHeaders, getSdkInternals } from '../core.js'
 import type { ArkmeSubscribeOptions } from '../core.js'
 import type { ArkmeImagePayload, ArkmeRecordSearchResult, ArkmePluginResponse, ArkmeUploadedAsset } from '../../types.js'
 import type { ArkmeFilePolicy, ArkmeLocalFile, ArkmeFileSendInput, ArkmeFileSendTask, ArkmeFileReception } from '../../file-transfer-contract.js'
 
-export class MediaFilesSdkDomain extends ArkmeSdkCore {
+export class ArkmeSdkMediaFiles extends ArkmeSdkArkoAi {
   /** Read one current-user Arkme image through the authenticated Provider without exposing a signed OSS URL. */
   async readImage(imageRef: string, signal?: AbortSignal): Promise<ArkmeImagePayload> {
     if (imageRef.trim() === '') throw new TypeError('Arkme image reference must not be empty')
@@ -142,5 +143,3 @@ export class MediaFilesSdkDomain extends ArkmeSdkCore {
     return `${getSdkInternals(this).route}/media?ref=${encodeURIComponent(mediaRef)}`
   }
 }
-
-export type MediaFilesSdkMethods = Omit<MediaFilesSdkDomain, keyof ArkmeSdkCore>

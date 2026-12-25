@@ -1,16 +1,21 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { ARKME_SDK_PUBLIC_METHODS } from '../../sdk/public-methods.js'
+import { readInstalledPluginVersion } from '../../plugin-update.js'
+import {
+  filterAvailableSdkMethods,
+  groupOptionalSdkMethodsByCapability,
+} from '../../sdk/public-methods.js'
 import type { ArkmeProviderCapabilities } from '../../types.js'
 import { defineArkmeCoreToolModule } from '../contract/module.js'
 import { TEXT_OUTPUT } from '../shared/output.js'
 
 export function consumerPluginContract(capabilities: ArkmeProviderCapabilities): string {
+  const packageVersion = readInstalledPluginVersion()
   return JSON.stringify({
     contractVersion: capabilities.contractVersion,
     environment: capabilities.environment,
     providerPackage: capabilities.provider,
     sdkImport: capabilities.sdk,
-    dependency: { [capabilities.provider]: '^0.1.0' },
+    dependency: { [capabilities.provider]: `^${packageVersion}` },
     browserUsage: [
       `import { createArkmeSdk } from '${capabilities.sdk}'`,
       'const arkme = createArkmeSdk()',
@@ -44,7 +49,8 @@ export function consumerPluginContract(capabilities: ArkmeProviderCapabilities):
         instruction: 'Ask the human to enter credentials in the login UI. Never request, accept, store, or submit passwords through model tools.',
       },
     } : {}),
-    availableMethods: [...ARKME_SDK_PUBLIC_METHODS],
+    availableMethods: filterAvailableSdkMethods(capabilities.features),
+    optionalMethodsByCapability: groupOptionalSdkMethodsByCapability(),
     limits: capabilities.limits,
     securityRules: [
       'Do not read the OS credential store, SQLite files, or tokens directly.',

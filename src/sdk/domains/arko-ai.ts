@@ -1,3 +1,4 @@
+import { ArkmeSdkWorldSocial } from './world-social.js'
 import { ArkmeClientError, ArkmeSdkCore, sdkScopedAccountSignal, sdkExportWithProgress } from '../core.js'
 import type { ArkmeArkoLifecycleCommand, ArkmeArkoLifecycleResult, ArkmeArkoLifecycleSnapshot, ArkmeArkoDeletedPage } from '../../arko-lifecycle-contract.js'
 import type { ArkmeArkoAskOptions, ArkmeArkoPendingTurn } from '../../arko-turn-contract.js'
@@ -22,7 +23,7 @@ async function requireArkoImages(sdk: ArkmeSdkCore, signal?:AbortSignal):Promise
 
 async function requireAccountModels(sdk: ArkmeSdkCore, signal?:AbortSignal){if((await sdk.capabilities(signal)).features.accountModelsV1!==true)throw new ArkmeClientError({code:'CAPABILITY_UNSUPPORTED',message:'当前 Provider 不支持账号模型，请升级',retryable:false})}
 
-export class ArkoAiSdkDomain extends ArkmeSdkCore {
+export class ArkmeSdkArkoAi extends ArkmeSdkWorldSocial {
   async arkoLifecycle(messageRefs: readonly string[] = [], signal?: AbortSignal): Promise<ArkmeArkoLifecycleSnapshot> {
     await requireArkoLifecycle(this, signal)
     return this.call('arko.lifecycle.query', { messageRefs }, signal)
@@ -192,5 +193,3 @@ export class ArkoAiSdkDomain extends ArkmeSdkCore {
     return this.call('models.hub.arkoCapabilities', { ...(expectedAccountScope ? { expectedAccountScope } : {}) }, sdkScopedAccountSignal(this, signal))
   }
 }
-
-export type ArkoAiSdkMethods = Omit<ArkoAiSdkDomain, keyof ArkmeSdkCore>

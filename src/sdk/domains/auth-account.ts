@@ -39,7 +39,7 @@ async function requireMiniAppNotifications(sdk: ArkmeSdkCore, signal?: AbortSign
   }
 }
 
-export class AuthAccountSdkDomain extends ArkmeSdkCore {
+export class ArkmeSdkAuthAccount extends ArkmeSdkCore {
   async automaticCapabilities(expectedAccountScope: string, signal?: AbortSignal): Promise<ArkmeCapabilitySettings> {
     if ((await this.capabilities(signal)).features.automaticCapabilitiesV1 !== true) throw new Error('当前 Provider 不支持自动 AI 设置')
     return this.call('account.capabilities.query', { expectedAccountScope }, signal)
@@ -396,5 +396,3 @@ export class AuthAccountSdkDomain extends ArkmeSdkCore {
     }
   }
 }
-
-export type AuthAccountSdkMethods = Omit<AuthAccountSdkDomain, keyof ArkmeSdkCore>

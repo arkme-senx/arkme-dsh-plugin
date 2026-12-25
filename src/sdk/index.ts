@@ -2,24 +2,13 @@ import type { DayReviewCreateInput, DayReviewQuery } from '../calendar-day-revie
 import type { ArkmePluginOperation } from '../types.js'
 import {
   ArkmeClientError,
-  ArkmeSdkCore,
-  installSdkDomainMethods,
   type ArkmeImageListOptions,
   type ArkmeSdkOptions,
   type ArkmeSdkTransportOptions,
   type ArkmeSearchOptions,
   type ArkmeSubscribeOptions,
 } from './core.js'
-import { AuthAccountSdkDomain, type AuthAccountSdkMethods } from './domains/auth-account.js'
-import { ChatSdkDomain, type ChatSdkMethods } from './domains/chat.js'
-import { RecordsSdkDomain, type RecordsSdkMethods } from './domains/records.js'
-import { TeamsContactsSdkDomain, type TeamsContactsSdkMethods } from './domains/teams-contacts.js'
-import { RecordingsCallsSdkDomain, type RecordingsCallsSdkMethods } from './domains/recordings-calls.js'
-import { WorldSocialSdkDomain, type WorldSocialSdkMethods } from './domains/world-social.js'
-import { ArkoAiSdkDomain, type ArkoAiSdkMethods } from './domains/arko-ai.js'
-import { MediaFilesSdkDomain, type MediaFilesSdkMethods } from './domains/media-files.js'
-import { ExtensionsRemoteSdkDomain, type ExtensionsRemoteSdkMethods } from './domains/extensions-remote.js'
-import { SearchCalendarArrangementsSdkDomain, type SearchCalendarArrangementsSdkMethods } from './domains/search-calendar-arrangements.js'
+import { ArkmeSdkSearchCalendarArrangements } from './domains/search-calendar-arrangements.js'
 
 export type * from '../recording-favorite-contract.js'
 export type { ArkmeRecordReeditPrepareInput, ArkmeRecordReeditEditorSnapshot, ArkmeRecordReeditSubmissionView } from '../record-reedit-contract.js'
@@ -433,37 +422,15 @@ export {
   type ArkmeSearchOptions,
   type ArkmeSubscribeOptions,
 }
-export { ARKME_SDK_PUBLIC_METHODS } from './public-methods.js'
+export {
+  ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS,
+  ARKME_SDK_PUBLIC_METHODS,
+  filterAvailableSdkMethods,
+  groupOptionalSdkMethodsByCapability,
+  type ArkmeSdkPublicMethod,
+} from './public-methods.js'
 
-export class ArkmeSdk extends ArkmeSdkCore {}
-
-export interface ArkmeSdk
-  extends
-    AuthAccountSdkMethods,
-    ChatSdkMethods,
-    RecordsSdkMethods,
-    TeamsContactsSdkMethods,
-    RecordingsCallsSdkMethods,
-    WorldSocialSdkMethods,
-    ArkoAiSdkMethods,
-    MediaFilesSdkMethods,
-    ExtensionsRemoteSdkMethods,
-    SearchCalendarArrangementsSdkMethods {}
-
-installSdkDomainMethods(
-  ArkmeSdk.prototype,
-  ArkmeSdkCore,
-  AuthAccountSdkDomain,
-  ChatSdkDomain,
-  RecordsSdkDomain,
-  TeamsContactsSdkDomain,
-  RecordingsCallsSdkDomain,
-  WorldSocialSdkDomain,
-  ArkoAiSdkDomain,
-  MediaFilesSdkDomain,
-  ExtensionsRemoteSdkDomain,
-  SearchCalendarArrangementsSdkDomain,
-)
+export class ArkmeSdk extends ArkmeSdkSearchCalendarArrangements {}
 
 export function createArkmeSdk(options?: ArkmeSdkOptions): ArkmeSdk {
   return new ArkmeSdk(options)

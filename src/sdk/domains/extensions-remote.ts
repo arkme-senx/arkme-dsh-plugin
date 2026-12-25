@@ -1,3 +1,4 @@
+import { ArkmeSdkMediaFiles } from './media-files.js'
 import { ArkmeClientError, ArkmeSdkCore, getSdkInternals } from '../core.js'
 import type { ArkmeSubscribeOptions } from '../core.js'
 import { observeDshAccountSession } from '../../dsh-remote/account-session-observer.js'
@@ -13,7 +14,7 @@ async function requireExtensionPublishRecovery(sdk: ArkmeSdkCore, signal?: Abort
   if ((await sdk.capabilities(signal)).features.extensionPublishRecovery !== true) throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持发布状态查询与恢复', retryable: false })
 }
 
-export class ExtensionsRemoteSdkDomain extends ArkmeSdkCore {
+export class ArkmeSdkExtensionsRemote extends ArkmeSdkMediaFiles {
   /** Read Browser-safe installed extension projections without Host filesystem paths or runtime IDs. */
   async installedExtensions(signal?: AbortSignal): Promise<ArkmeInstalledExtensionView[]> {
     return await this.call<ArkmeInstalledExtensionView[]>('extensions.installed-list', undefined, signal)
@@ -429,5 +430,3 @@ export class ExtensionsRemoteSdkDomain extends ArkmeSdkCore {
     return () => { stopped = true; if (timer !== undefined) clearTimeout(timer) }
   }
 }
-
-export type ExtensionsRemoteSdkMethods = Omit<ExtensionsRemoteSdkDomain, keyof ArkmeSdkCore>

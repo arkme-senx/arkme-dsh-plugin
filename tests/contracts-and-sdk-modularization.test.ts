@@ -1,8 +1,13 @@
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import * as typesModule from '../src/types.js'
 import * as sdkModule from '../src/sdk/index.js'
 import {
   ARKME_PROVIDER_CONTRACT_VERSION,
+  ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS,
   ARKME_SDK_PUBLIC_METHODS,
   ArkmeClientError,
   ArkmeSdk,
@@ -12,14 +17,21 @@ import {
 import { consumerPluginContract } from '../src/tools/system/plugin-contract.js'
 import type { ArkmeProviderCapabilities } from '../src/types.js'
 
+const ROOT_DIR = dirname(dirname(fileURLToPath(import.meta.url)))
 const EXCLUDED_CONTRACT_METHODS = new Set(['constructor', 'dispose', 'close', 'call'])
 
 function getArkmeSdkPrototypeBusinessMethods(): string[] {
-  return Object.getOwnPropertyNames(ArkmeSdk.prototype).filter((name) => {
-    if (EXCLUDED_CONTRACT_METHODS.has(name) || name.startsWith('_')) return false
-    const descriptor = Object.getOwnPropertyDescriptor(ArkmeSdk.prototype, name)
-    return typeof descriptor?.value === 'function'
-  })
+  const names = new Set<string>()
+  let proto: object | null = ArkmeSdk.prototype
+  while (proto !== null && proto !== Object.prototype) {
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      if (EXCLUDED_CONTRACT_METHODS.has(name) || name.startsWith('_')) continue
+      const descriptor = Object.getOwnPropertyDescriptor(proto, name)
+      if (typeof descriptor?.value === 'function') names.add(name)
+    }
+    proto = Object.getPrototypeOf(proto)
+  }
+  return [...names]
 }
 
 describe('contracts and SDK modularization', () => {
@@ -77,7 +89,7 @@ describe('contracts and SDK modularization', () => {
           value: {
             callRef: 'call_1',
             mediaType: 'audio',
-            videoRecord: { available: false, source: 'none', internalSecret: 'ignored' },
+            videoRecord: { available: false, source: 'none', extraLeak: 'stripped' },
           },
         }), { headers: { 'Content-Type': 'application/json' } })
       }
@@ -96,7 +108,7 @@ describe('contracts and SDK modularization', () => {
     await sdk.listTeams()
     await sdk.beansWallet('test:1')
     await sdk.arkoModels()
-    await sdk.dayReviewState({ date: '2026-12-25', timeZone: 'UTC' })
+    await sdk.dayReviewState({ accountScope: 'test:1', bucketDate: '2026-12-25', timezone: 'UTC' })
     await sdk.installedExtensions()
     await sdk.snapshot()
     const callDetail = await sdk.callDetail('call_1')
@@ -107,11 +119,22 @@ describe('contracts and SDK modularization', () => {
       override mediaUrl(ref: string): string {
         return `${super.mediaUrl(ref)}&v=2`
       }
+
+      override async listSources(
+        directory: typesModule.ArkmeSourceDirectory,
+        options?: { limit?: number; cursor?: string; signal?: AbortSignal; localFirst?: boolean; refresh?: boolean },
+      ): Promise<typesModule.ArkmeSourceList> {
+        return await super.listSources(directory, options)
+      }
     }
     const sub = new CustomSdk({ fetchImpl })
     expect(sub.mediaUrl('abc')).toBe('/arkme-self/api/media?ref=abc&v=2')
 
-    const spy = vi.spyOn(ArkmeSdk.prototype, 'profile').mockResolvedValueOnce({} as never)
+    const spy = vi.spyOn(ArkmeSdk.prototype, 'profile').mockResolvedValueOnce({
+      profile: null,
+      cachedAtMillis: 0,
+      revision: 0,
+    })
     await sdk.profile()
     expect(spy).toHaveBeenCalledOnce()
     spy.mockRestore()
@@ -133,7 +156,45 @@ describe('contracts and SDK modularization', () => {
     expect(typeof callArkme).toBe('function')
   })
 
-  it('keeps plugin-contract availableMethods 1:1 in sync with ArkmeSdk public business methods', () => {
+  it('allows TypeScript consumer subclassing with override and super calls without TS2425', () => {
+    const tsconfigRaw = ts.readConfigFile(join(ROOT_DIR, 'tsconfig.json'), p => readFileSync(p, 'utf8'))
+    const parsedConfig = ts.parseJsonConfigFileContent(tsconfigRaw.config, ts.sys, ROOT_DIR)
+    const consumerPath = join(ROOT_DIR, 'src/__virtual_sdk_consumer__.ts')
+    const consumerSource = `
+      import { ArkmeSdk, type ArkmeSourceDirectory, type ArkmeSourceList } from './sdk/index.js'
+
+      export class ConsumerSubclassSdk extends ArkmeSdk {
+        override mediaUrl(mediaRef: string): string {
+          return super.mediaUrl(mediaRef) + '&consumer=1'
+        }
+
+        override async listSources(
+          directory: ArkmeSourceDirectory,
+          options?: { limit?: number; cursor?: string; signal?: AbortSignal; localFirst?: boolean; refresh?: boolean },
+        ): Promise<ArkmeSourceList> {
+          return await super.listSources(directory, options)
+        }
+      }
+    `
+
+    const host = ts.createCompilerHost(parsedConfig.options)
+    const origGetSourceFile = host.getSourceFile.bind(host)
+    const origFileExists = host.fileExists.bind(host)
+    host.fileExists = fileName => fileName === consumerPath || origFileExists(fileName)
+    host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
+      if (fileName === consumerPath) {
+        return ts.createSourceFile(fileName, consumerSource, languageVersion, true)
+      }
+      return origGetSourceFile(fileName, languageVersion, onError, shouldCreate)
+    }
+
+    const program = ts.createProgram([consumerPath], { ...parsedConfig.options, noEmit: true }, host)
+    const diagnostics = ts.getPreEmitDiagnostics(program, program.getSourceFile(consumerPath))
+    const formatted = diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n'))
+    expect(formatted).toEqual([])
+  })
+
+  it('keeps plugin-contract availableMethods 1:1 in sync and filters optional capability methods accurately', () => {
     const prototypeMethods = getArkmeSdkPrototypeBusinessMethods()
     const manifestMethods = [...ARKME_SDK_PUBLIC_METHODS]
 
@@ -144,16 +205,85 @@ describe('contracts and SDK modularization', () => {
       expect(manifestMethods).not.toContain(excluded)
     }
 
-    const contract = JSON.parse(consumerPluginContract({
+    const pkg = JSON.parse(readFileSync(join(ROOT_DIR, 'package.json'), 'utf8')) as { version: string }
+    const baseCapabilities = {
       contractVersion: 1,
       provider: '@senguoyun/dsh-arkme',
       sdk: '@senguoyun/dsh-arkme/sdk',
       environment: 'test',
-      features: {},
-      limits: {},
-    } as unknown as ArkmeProviderCapabilities)) as { availableMethods: string[] }
+      features: {
+        authStatus: true,
+        cachedSnapshot: true,
+        remoteRefresh: true,
+        search: true,
+        createText: true,
+        retryOutbox: true,
+        revisionPolling: true,
+        userProfile: true,
+        imageRead: true,
+        sourceDirectory: true,
+        sourceTimeline: true,
+        sourceTextSend: true,
+        richContentRead: true,
+        richContentSend: false,
+        fileUpload: false,
+        outgoingCall: true,
+        groupMembers: true,
+        userCard: true,
+        openPrivateChat: true,
+        groupSettings: true,
+      },
+      limits: { maxTextLength: 20_000, maxSearchResults: 30, maxSyncPages: 20, maxImageBytes: 2_097_152, maxUploadBytes: 10_485_760 },
+    } as unknown as ArkmeProviderCapabilities
 
-    expect(contract.availableMethods).toEqual(manifestMethods)
-    expect(contract.availableMethods.length).toBeGreaterThanOrEqual(400)
+    // 1. Default minimal (no DSH remote, no local recorder / file import)
+    const defaultContract = JSON.parse(consumerPluginContract(baseCapabilities)) as {
+      dependency: Record<string, string>
+      availableMethods: string[]
+      optionalMethodsByCapability: Record<string, string[]>
+    }
+    expect(defaultContract.dependency['@senguoyun/dsh-arkme']).toBe(`^${pkg.version}`)
+    expect(defaultContract.availableMethods).toContain('capabilities')
+    expect(defaultContract.availableMethods).toContain('listSources')
+    expect(defaultContract.availableMethods).toContain('sendText')
+    expect(defaultContract.availableMethods).not.toContain('listDshAccountSessions')
+    expect(defaultContract.availableMethods).not.toContain('localRecorders')
+    expect(defaultContract.availableMethods).not.toContain('importRecordingFile')
+    expect(defaultContract.availableMethods).not.toContain('beansWallet')
+    expect(defaultContract.optionalMethodsByCapability.dshAccountSessions).toContain('listDshAccountSessions')
+    expect(defaultContract.optionalMethodsByCapability.recordingFileImport).toContain('localRecorders')
+    expect(defaultContract.optionalMethodsByCapability.recordingFileImport).toContain('importRecordingFile')
+
+    // 2. With dshAccountSessions enabled (still no recordingFileImport)
+    const remoteCapabilities = {
+      ...baseCapabilities,
+      features: { ...baseCapabilities.features, dshAccountSessions: true },
+    } as unknown as ArkmeProviderCapabilities
+    const remoteContract = JSON.parse(consumerPluginContract(remoteCapabilities)) as {
+      availableMethods: string[]
+    }
+    expect(remoteContract.availableMethods).toContain('listDshAccountSessions')
+    expect(remoteContract.availableMethods).toContain('readDshAccountSession')
+    expect(remoteContract.availableMethods).toContain('remoteStatus')
+    expect(remoteContract.availableMethods).not.toContain('localRecorders')
+    expect(remoteContract.availableMethods).not.toContain('importRecordingFile')
+
+    // 3. Pure Web (recordingFileImport absent) vs enabled recordingFileImport
+    const recordingCapabilities = {
+      ...baseCapabilities,
+      features: { ...baseCapabilities.features, recordingFileImport: true },
+    } as unknown as ArkmeProviderCapabilities
+    const recordingContract = JSON.parse(consumerPluginContract(recordingCapabilities)) as {
+      availableMethods: string[]
+    }
+    expect(recordingContract.availableMethods).toContain('localRecorders')
+    expect(recordingContract.availableMethods).toContain('discoverLocalRecorders')
+    expect(recordingContract.availableMethods).toContain('importRecordingFile')
+    expect(recordingContract.availableMethods).not.toContain('listDshAccountSessions')
+
+    // Every capability-gated method must be a valid public SDK method
+    for (const method of Object.keys(ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS)) {
+      expect(ARKME_SDK_PUBLIC_METHODS).toContain(method)
+    }
   })
 })

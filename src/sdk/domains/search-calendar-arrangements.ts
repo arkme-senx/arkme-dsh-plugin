@@ -1,3 +1,4 @@
+import { ArkmeSdkExtensionsRemote } from './extensions-remote.js'
 import { ArkmeClientError, ArkmeSdkCore, getSdkInternals } from '../core.js'
 import type { ArkmeSearchOptions, ArkmeImageListOptions, ArkmeSubscribeOptions } from '../core.js'
 import type { DayReviewQuery, DayReviewMonthQuery, DayReviewMonthStatus, DayReviewCreateInput, DayReviewState, DayReviewResult, DayReviewEvidenceQuery, DayReviewOriginalEvidence } from '../../calendar-day-review.js'
@@ -43,7 +44,7 @@ async function requireAnalytics(sdk: ArkmeSdkCore, signal?: AbortSignal) {
   if ((await sdk.capabilities(signal)).features.analyticsV1 !== true) throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持统计能力 v1', retryable: false })
 }
 
-export class SearchCalendarArrangementsSdkDomain extends ArkmeSdkCore {
+export class ArkmeSdkSearchCalendarArrangements extends ArkmeSdkExtensionsRemote {
   /** Read the current account's Arrangement owner projection. */
   async arrangements(
     options: { status?: ArkmeArrangementListStatus; limit?: number; offset?: number; order?: 'board'; boardVersion?: string; signal?: AbortSignal } = {},
@@ -310,5 +311,3 @@ export class SearchCalendarArrangementsSdkDomain extends ArkmeSdkCore {
     }, options.signal)
   }
 }
-
-export type SearchCalendarArrangementsSdkMethods = Omit<SearchCalendarArrangementsSdkDomain, keyof ArkmeSdkCore>
