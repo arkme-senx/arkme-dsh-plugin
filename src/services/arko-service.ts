@@ -338,6 +338,16 @@ export class ArkoService {
     return sseStream.authenticatedIntelligentSseEvents(ArkoService.hostOf(this), path, query, waitMillis, initialSession, signal)
   }
 
+  private async readIntelligentSseEvents(
+    path: string,
+    query: Record<string, string | number>,
+    bearer: string | undefined,
+    waitMillis: number,
+    signal?: AbortSignal,
+  ): Promise<{ events: string[]; timedOut: boolean }> {
+    return sseStream.readIntelligentSseEvents(ArkoService.hostOf(this), path, query, bearer, waitMillis, signal)
+  }
+
   async agentSourceDisplayName(session: ArkmeSessionCredentials): Promise<string> {
     return conversationsAndHistory.agentSourceDisplayName(ArkoService.hostOf(this), session)
   }

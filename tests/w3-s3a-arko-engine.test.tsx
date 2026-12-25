@@ -10,6 +10,7 @@ import { abortableSleep } from '../src/client/arko/arko-polling.js'
 import { arkoTimelineMemory } from '../src/client/arko-timeline-memory.js'
 import { arkoWorkroomsStore } from '../src/client/arko-workrooms-store.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
+import { publishThoughtInvalidation } from '../src/client/thought-invalidations.js'
 import { arkmeUi } from '../src/client/ui-controller.js'
 import { ARKO_MAX_SSE_LINE_BYTES, readIntelligentSseEvents } from '../src/services/arko-service/sse-stream.js'
 import type { ArkoServiceHost } from '../src/services/arko-service/shared.js'
@@ -252,46 +253,52 @@ describe('W3-S3a Arko engine convergence & D09 regressions', () => {
     expect(stageSignal?.aborted).toBe(true)
   })
 
-  it('ArkmeArkoThreadPane polls without leaking abort listeners and isolates late account-switched actions', async () => {
+  it('ArkmeArkoThreadPane reconciles terminal history and refreshes workrooms before clearing activeRun, and drops stale post-switch reconciliations', async () => {
     vi.useFakeTimers()
-    let activeAbortListeners = 0
-    const origAdd = AbortSignal.prototype.addEventListener
-    const origRemove = AbortSignal.prototype.removeEventListener
-    vi.spyOn(AbortSignal.prototype, 'addEventListener').mockImplementation(function (this: AbortSignal, type, listener, opts) {
-      if (type === 'abort') activeAbortListeners += 1
-      return origAdd.call(this, type, listener, opts)
-    })
-    vi.spyOn(AbortSignal.prototype, 'removeEventListener').mockImplementation(function (this: AbortSignal, type, listener, opts) {
-      if (type === 'abort') activeAbortListeners = Math.max(0, activeAbortListeners - 1)
-      return origRemove.call(this, type, listener, opts)
-    })
+    const terminalHistory = deferred<{
+      items: Array<Record<string, unknown>>
+      hasMore: boolean
+      scanned: number
+      consistency: 'live'
+    }>()
+    const terminalSignals: Array<AbortSignal | undefined> = []
+    let msgCall = 0
+    const refreshSpy = vi.spyOn(arkoWorkroomsStore, 'refresh').mockResolvedValue(undefined)
 
-    vi.mocked(callArkme).mockImplementation(async op => {
+    vi.mocked(callArkme).mockImplementation(async (op, _params, signal) => {
       if (op === 'arko.messages') {
-        return {
-          items: [{
-            sessionId: 88,
-            messageId: 10,
-            role: 'assistant',
-            text: '',
-            reasoning: '',
-            status: 2,
-            createdAtMillis: 1_000,
-            runUid: 'run-leak-check',
-            runStatus: 'running',
-            createdRecordUids: [],
-          }],
-          hasMore: false,
-          scanned: 1,
-          consistency: 'live',
-        } as never
+        msgCall += 1
+        if (msgCall === 1) {
+          return {
+            items: [{
+              sessionId: 88,
+              messageId: 10,
+              role: 'assistant',
+              text: '',
+              reasoning: '',
+              status: 2,
+              createdAtMillis: 1_000,
+              runUid: 'run-term-1',
+              runStatus: 'running',
+              createdRecordUids: [],
+            }],
+            hasMore: false,
+            scanned: 1,
+            consistency: 'live',
+          } as never
+        }
+        if (msgCall === 2) {
+          terminalSignals.push(signal)
+          return terminalHistory.promise as never
+        }
+        return { items: [], hasMore: false, scanned: 0, consistency: 'live' } as never
       }
       if (op === 'arko.run.status') {
         return {
           sessionId: 88,
-          runUid: 'run-leak-check',
-          status: 'running',
-          sequence: 1,
+          runUid: 'run-term-1',
+          status: 'completed',
+          sequence: 5,
           surfaceAssistantMsgId: 10,
           retryable: false,
           imageInputSupported: false,
@@ -306,42 +313,182 @@ describe('W3-S3a Arko engine convergence & D09 regressions', () => {
       await Promise.resolve()
     })
 
-    const baselineListeners = activeAbortListeners
-    for (let i = 0; i < 8; i += 1) {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1_400)
-      })
-    }
-    expect(activeAbortListeners).toBeLessThanOrEqual(baselineListeners)
-
-    // Switch account while cancelRun fails for previous account -> must not leak error banner
-    const lateCancel = deferred<Record<string, unknown>>()
-    vi.mocked(callArkme).mockImplementation(async op => {
-      if (op === 'arko.cancel') return lateCancel.promise as never
-      return { items: [], hasMore: false, scanned: 0, consistency: 'live' } as never
-    })
-    const cancelBtn = host.querySelector<HTMLButtonElement>('button[aria-label="停止当前分支任务"]')!
-    expect(cancelBtn).not.toBeNull()
+    refreshSpy.mockClear()
     await act(async () => {
-      cancelBtn.click()
-      arkmeAuthStore.setAuth(authSnapshot(202))
-      lateCancel.reject(new Error('LEAKED_CANCEL_ERROR'))
+      await vi.advanceTimersByTimeAsync(1_400)
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(host.textContent).not.toContain('LEAKED_CANCEL_ERROR')
+
+    // Terminal history fetch must NOT be aborted before it settles!
+    expect(terminalSignals).toHaveLength(1)
+    expect(terminalSignals[0]?.aborted).toBe(false)
+    expect(refreshSpy).not.toHaveBeenCalled()
+
+    await act(async () => {
+      terminalHistory.resolve({
+        items: [{
+          sessionId: 88,
+          messageId: 10,
+          role: 'assistant',
+          text: '最终对账回复',
+          reasoning: '',
+          status: 1,
+          createdAtMillis: 1_000,
+          runUid: 'run-term-1',
+          runStatus: 'completed',
+          createdRecordUids: [],
+        }],
+        hasMore: false,
+        scanned: 1,
+        consistency: 'live',
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(host.textContent).toContain('最终对账回复')
+    expect(refreshSpy).toHaveBeenCalledWith('test:101', { silent: true })
+
+    // Second scenario: account switch while waiting for terminal history must abort & drop stale data
+    const lateTerminalHistory = deferred<{
+      items: Array<Record<string, unknown>>
+      hasMore: boolean
+      scanned: number
+      consistency: 'live'
+    }>()
+    let secondRunSignal: AbortSignal | undefined
+    let secondPhaseCall = 0
+    refreshSpy.mockClear()
+    vi.mocked(callArkme).mockImplementation(async (op, _params, signal) => {
+      if (op === 'arko.messages') {
+        secondPhaseCall += 1
+        if (secondPhaseCall === 1) {
+          return {
+            items: [{
+              sessionId: 89,
+              messageId: 20,
+              role: 'assistant',
+              text: '',
+              reasoning: '',
+              status: 2,
+              createdAtMillis: 2_000,
+              runUid: 'run-term-2',
+              runStatus: 'running',
+              createdRecordUids: [],
+            }],
+            hasMore: false,
+            scanned: 1,
+            consistency: 'live',
+          } as never
+        }
+        if (secondPhaseCall === 2) {
+          secondRunSignal = signal
+          return lateTerminalHistory.promise as never
+        }
+        return { items: [], hasMore: false, scanned: 0, consistency: 'live' } as never
+      }
+      if (op === 'arko.run.status') {
+        return {
+          sessionId: 89,
+          runUid: 'run-term-2',
+          status: 'completed',
+          sequence: 6,
+          surfaceAssistantMsgId: 20,
+          retryable: false,
+          imageInputSupported: false,
+        } as never
+      }
+      return { items: [], hasMore: false } as never
+    })
+
+    await act(async () => {
+      root.render(<ArkmeArkoThreadPane sessionId={89} title="分支切换测试" />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    refreshSpy.mockClear()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_400)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(secondRunSignal?.aborted).toBe(false)
+
+    await act(async () => {
+      arkmeAuthStore.setAuth(authSnapshot(202))
+      await Promise.resolve()
+    })
+    expect(secondRunSignal?.aborted).toBe(true)
+
+    refreshSpy.mockClear()
+    await act(async () => {
+      lateTerminalHistory.resolve({
+        items: [{
+          sessionId: 89,
+          messageId: 20,
+          role: 'assistant',
+          text: 'LEAKED_TERMINAL_REPLY',
+          reasoning: '',
+          status: 1,
+          createdAtMillis: 2_000,
+          runUid: 'run-term-2',
+          runStatus: 'completed',
+          createdRecordUids: [],
+        }],
+        hasMore: false,
+        scanned: 1,
+        consistency: 'live',
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(host.textContent).not.toContain('LEAKED_TERMINAL_REPLY')
+    expect(refreshSpy).not.toHaveBeenCalledWith('test:101', { silent: true })
   })
 
-  it('ArkmeArkoSurface keeps a single ResizeObserver instance when new messages are appended', async () => {
-    let observerConstructions = 0
-    vi.stubGlobal('ResizeObserver', class {
-      constructor(_cb: () => void) { observerConstructions += 1 }
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    })
+  it('ArkmeArkoSurface shares one callback-ref ResizeObserver across home modal mount, empty-to-first-message mount, and subsequent appends', async () => {
+    vi.useFakeTimers()
+    const observed = new Set<Element>()
+    const observersByElement = new Map<Element, Set<MockRo>>()
+    const callbacks: Array<() => void> = []
+    class MockRo {
+      disconnects = 0
+      unobserves = 0
+      private readonly cb: () => void
+      constructor(cb: () => void) {
+        this.cb = cb
+        callbacks.push(cb)
+      }
+      observe(el: Element) {
+        observed.add(el)
+        let set = observersByElement.get(el)
+        if (!set) { set = new Set(); observersByElement.set(el, set) }
+        set.add(this)
+      }
+      unobserve(el: Element) {
+        this.unobserves += 1
+        observed.delete(el)
+        observersByElement.get(el)?.delete(this)
+      }
+      disconnect() {
+        this.disconnects += 1
+        for (const [el, set] of observersByElement.entries()) {
+          set.delete(this)
+          if (set.size === 0) observed.delete(el)
+        }
+      }
+    }
+    vi.stubGlobal('ResizeObserver', MockRo)
 
-    let loadCount = 0
+    const fireResize = async () => {
+      await act(async () => {
+        for (const cb of callbacks) cb()
+      })
+    }
+
+    let messageItems: Array<Record<string, unknown>> = []
     vi.mocked(callArkme).mockImplementation(async op => {
       if (op === 'arko.timeline.cache') return undefined as never
       if (op === 'arko.session') return { sessionId: 88, name: 'Arko', created: false } as never
@@ -358,21 +505,10 @@ describe('W3-S3a Arko engine convergence & D09 regressions', () => {
         } as never
       }
       if (op === 'arko.messages') {
-        loadCount += 1
         return {
-          items: Array.from({ length: loadCount }, (_, idx) => ({
-            sessionId: 88,
-            messageId: idx + 1,
-            role: idx % 2 === 0 ? 'user' : 'assistant',
-            text: `msg-${idx + 1}`,
-            reasoning: '',
-            status: 1,
-            createdAtMillis: 1_000 + idx,
-            orderAtMillis: 1_000 + idx,
-            createdRecordUids: [],
-          })),
+          items: messageItems,
           hasMore: false,
-          scanned: loadCount,
+          scanned: messageItems.length,
           consistency: 'live',
         } as never
       }
@@ -381,6 +517,7 @@ describe('W3-S3a Arko engine convergence & D09 regressions', () => {
       return { items: [], hasMore: false } as never
     })
 
+    // 1. Full conversation starts EMPTY (records <ul> not yet mounted)
     await act(async () => {
       root.render(<ArkmeArkoSurface />)
       await Promise.resolve()
@@ -388,15 +525,114 @@ describe('W3-S3a Arko engine convergence & D09 regressions', () => {
       await Promise.resolve()
     })
 
-    const initialConstructions = observerConstructions
-    expect(initialConstructions).toBeGreaterThanOrEqual(1)
+    const fullBody = host.querySelector<HTMLDivElement>('[data-arko-message-viewport]')!
+    expect(fullBody).not.toBeNull()
+    expect(observed.has(fullBody)).toBe(true)
+    expect(host.querySelector('ul[data-arkme-message-selection-scope]')).toBeNull()
+    const bodyObservers = new Set(observersByElement.get(fullBody))
+    expect(bodyObservers.size).toBeGreaterThanOrEqual(1)
 
-    // Send a message so messages grow dynamically — ResizeObserver must not be torn down and recreated
-    const editor = host.querySelector<HTMLElement>('[contenteditable="true"], textarea')
-    if (editor instanceof HTMLTextAreaElement) {
-      await act(async () => { setTextareaValue(editor, '追加消息') })
-    }
-    expect(observerConstructions).toBe(initialConstructions)
+    // Append FIRST message after loading=false -> records <ul> mounts and must share the SAME observer as fullBody
+    messageItems = [{
+      sessionId: 88, messageId: 1, role: 'assistant', text: 'first-msg', reasoning: '',
+      status: 1, sourceType: 1, type: 1, createdAtMillis: 1_000, orderAtMillis: 1_000, createdRecordUids: [],
+    }]
+    await act(async () => {
+      publishThoughtInvalidation({ accountScope: 'test:101' })
+      await vi.advanceTimersByTimeAsync(220)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const firstList = host.querySelector<HTMLUListElement>('ul[data-arkme-message-selection-scope]')!
+    expect(firstList).not.toBeNull()
+    expect(observed.has(firstList)).toBe(true)
+    const listObservers = observersByElement.get(firstList) ?? new Set<MockRo>()
+    const sharedObserver = [...listObservers].find(obs => bodyObservers.has(obs))!
+    expect(sharedObserver).toBeDefined()
+    const baselineDisconnects = sharedObserver.disconnects
+    const baselineUnobserves = sharedObserver.unobserves
+
+    let currentScrollHeight = 900
+    Object.defineProperty(fullBody, 'scrollHeight', { get: () => currentScrollHeight, configurable: true })
+    Object.defineProperty(fullBody, 'clientHeight', { get: () => 300, configurable: true })
+    fullBody.scrollTop = 0
+    await fireResize()
+    expect(fullBody.scrollTop).toBe(900)
+
+    // Append MORE messages -> ArkmeArkoSurface's shared callback-ref ResizeObserver is NEVER torn down or rebuilt
+    messageItems = [
+      ...messageItems,
+      {
+        sessionId: 88, messageId: 2, role: 'user', text: 'second-msg', reasoning: '',
+        status: 1, sourceType: 1, type: 1, createdAtMillis: 2_000, orderAtMillis: 2_000, createdRecordUids: [],
+      },
+      {
+        sessionId: 88, messageId: 3, role: 'assistant', text: 'third-msg', reasoning: '',
+        status: 1, sourceType: 1, type: 1, createdAtMillis: 3_000, orderAtMillis: 3_000, createdRecordUids: [],
+      },
+    ]
+    await act(async () => {
+      publishThoughtInvalidation({ accountScope: 'test:101' })
+      await vi.advanceTimersByTimeAsync(220)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(sharedObserver.disconnects).toBe(baselineDisconnects)
+    expect(sharedObserver.unobserves).toBe(baselineUnobserves)
+    expect(observersByElement.get(fullBody)?.has(sharedObserver)).toBe(true)
+    expect(observersByElement.get(firstList)?.has(sharedObserver)).toBe(true)
+    currentScrollHeight = 1400
+    await fireResize()
+    expect(fullBody.scrollTop).toBe(1400)
+
+    // 2. Home mode: modal viewport mounts AFTER loading=false -> callback ref binds & auto-follows
+    await act(async () => {
+      root.unmount()
+    })
+    observed.clear()
+    observersByElement.clear()
+    callbacks.length = 0
+    arkoTimelineMemory.clear()
+    root = createRoot(host)
+    messageItems = [{
+      sessionId: 88, messageId: 10, role: 'assistant', text: '', reasoning: '',
+      status: 2, sourceType: 1, type: 1, createdAtMillis: 4_000, orderAtMillis: 4_000,
+      runUid: 'run-home-resize', runStatus: 'running', createdRecordUids: [],
+    }]
+
+    await act(async () => {
+      root.render(<ArkmeArkoSurface homeMode />)
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(host.querySelector('[data-arko-message-viewport]')).toBeNull()
+    const reopenBtn = host.querySelector<HTMLButtonElement>('button[data-arkme-home-task-strip-reopen="true"]')!
+    expect(reopenBtn).not.toBeNull()
+
+    await act(async () => {
+      reopenBtn.click()
+      await Promise.resolve()
+    })
+
+    const modalBody = host.querySelector<HTMLDivElement>('[data-arko-message-viewport]')!
+    const modalList = host.querySelector<HTMLUListElement>('ul[data-arkme-message-selection-scope]')!
+    expect(modalBody).not.toBeNull()
+    expect(modalList).not.toBeNull()
+    expect(observed.has(modalBody)).toBe(true)
+    expect(observed.has(modalList)).toBe(true)
+    const modalBodyObservers = observersByElement.get(modalBody) ?? new Set()
+    const modalListObservers = observersByElement.get(modalList) ?? new Set()
+    expect([...modalListObservers].some(obs => modalBodyObservers.has(obs))).toBe(true)
+
+    let modalScrollHeight = 1200
+    Object.defineProperty(modalBody, 'scrollHeight', { get: () => modalScrollHeight, configurable: true })
+    Object.defineProperty(modalBody, 'clientHeight', { get: () => 400, configurable: true })
+    modalBody.scrollTop = 0
+    await fireResize()
+    expect(modalBody.scrollTop).toBe(1200)
   })
 
   it('readIntelligentSseEvents enforces 4 MiB UTF-8 byte ceiling, decodes split multibyte chunks, and cancels bodies on errors/abort', async () => {

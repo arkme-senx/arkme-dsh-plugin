@@ -21,7 +21,7 @@ import { ArkmeDetailShell } from './ArkmeDetailShell.js'
 import { ArkmeWideConversation } from './ArkmeWideConversation.js'
 import {
   Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
-  type CSSProperties,
+  type CSSProperties, type MutableRefObject,
 } from 'react'
 import { CaretDownIcon } from '@phosphor-icons/react/dist/csr/CaretDown'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
@@ -554,19 +554,61 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     })
     bottomVisibility.measure()
   }, [messages, historyWindow, bottomVisibility.measure])
-  // Images and Markdown may grow after the initial commit. Follow only when the
-  // reader was already at the latest edge; reading older messages stays put.
+  // Images and Markdown may grow after the initial commit, and both the home modal
+  // viewport and the message list node can mount/swap after loading becomes false.
+  // Share one ResizeObserver via stable callback refs so node swaps always rebind
+  // while message appends never tear down or recreate the observer.
+  const loadingRef = useRef(loading)
   useLayoutEffect(() => {
-    if (loading || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(() => {
-      const body = bodyRef.current
-      if (body && followTailRef.current && !historyViewRef.current) body.scrollTop = body.scrollHeight
-      measureBottom.current()
-    })
-    if (bodyRef.current) observer.observe(bodyRef.current)
-    if (recordsRef.current) observer.observe(recordsRef.current)
-    return () => observer.disconnect()
+    loadingRef.current = loading
   }, [loading])
+  const sizeObserverRef = useRef<ResizeObserver | null>(null)
+  const ensureSizeObserver = useCallback(() => {
+    if (typeof ResizeObserver === 'undefined') return null
+    if (sizeObserverRef.current === null) {
+      sizeObserverRef.current = new ResizeObserver(() => {
+        if (loadingRef.current) return
+        const body = bodyRef.current
+        if (body && followTailRef.current && !historyViewRef.current) {
+          body.scrollTop = body.scrollHeight
+        }
+        measureBottom.current()
+      })
+    }
+    return sizeObserverRef.current
+  }, [])
+  useEffect(() => () => {
+    sizeObserverRef.current?.disconnect()
+    sizeObserverRef.current = null
+  }, [])
+  const attachObservedNode = useCallback(<T extends HTMLElement>(
+    ref: MutableRefObject<T | null>,
+    node: T | null,
+  ) => {
+    const prev = ref.current
+    if (prev === node) return
+    const observer = ensureSizeObserver()
+    ref.current = node
+    if (observer !== null) {
+      if (prev !== null) {
+        if (typeof observer.unobserve === 'function') {
+          observer.unobserve(prev)
+        } else {
+          observer.disconnect()
+          if (bodyRef.current !== null) observer.observe(bodyRef.current)
+          if (recordsRef.current !== null) observer.observe(recordsRef.current)
+          return
+        }
+      }
+      if (node !== null) observer.observe(node)
+    }
+  }, [ensureSizeObserver])
+  const setBodyNode = useCallback((node: HTMLDivElement | null) => {
+    attachObservedNode(bodyRef, node)
+  }, [attachObservedNode])
+  const setRecordsNode = useCallback((node: HTMLUListElement | null) => {
+    attachObservedNode(recordsRef, node)
+  }, [attachObservedNode])
   const [sending, setSending] = useState(false)
   const [clearing, setClearing] = useState(false)
   const selectingModel = arkoModelCache.isSelecting(accountKey)
@@ -2578,7 +2620,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       {windowError && <span role="alert">{windowError.message}<button type="button" style={styles.retryButton} disabled={windowLoading} onClick={() => { void pageWindow(windowError.direction) }}>{tr('重试历史读取')}</button></span>}
       {historyWindow.items.some(item => item.orderAtMillis && arkoHistoryDate(item.orderAtMillis) !== arkoHistoryDate(item.createdAtMillis)) && <span>{tr('日历按历史排序日期定位，消息保留原显示时间')}</span>}
     </div>}
-    <div ref={bodyRef} data-arkme-width-viewport data-arko-message-viewport style={styles.body}
+    <div ref={setBodyNode} data-arkme-width-viewport data-arko-message-viewport style={styles.body}
       onScroll={event => { const node = event.currentTarget; followTailRef.current = !historyViewRef.current && node.scrollHeight - node.clientHeight - node.scrollTop < 80; bottomVisibility.measure() }}>
       {notice !== '' && <div style={styles.notice}>{notice}</div>}
       {error !== '' && <div style={styles.error}>{error}</div>}
@@ -2645,7 +2687,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       {!loading && historyError === '' && !showHomeLocalEnginePanel && homeLocalFallbackSession === undefined && displayedTimelineRows.length === 0 && (
         <div style={styles.empty}>{homeMode ? tr('在下方输入即可继续与 {v0} 对话', { v0: displayName }) : tr("暂无对话记录")}</div>
       )}
-      {displayedTimelineRows.length > 0 && <ul ref={recordsRef} style={styles.records} data-arkme-message-selection-scope data-arkme-message-selecting={messageActions.selecting}>
+      {displayedTimelineRows.length > 0 && <ul ref={setRecordsNode} style={styles.records} data-arkme-message-selection-scope data-arkme-message-selecting={messageActions.selecting}>
         <WindowedTimelineRows scrollport={bodyRef} rowIds={displayedTimelineRows.map(row=>({id:row.key}))} anchorId={locationTarget!==undefined ? `history:${locationTarget}` : viewportAnchor}>
         {displayedTimelineRows.map((row, index) => {
           const startsDay = row.message.role!=='divider' && (index===0 || dayKey(displayedTimelineRows[index-1]!.at)!==dayKey(row.at))

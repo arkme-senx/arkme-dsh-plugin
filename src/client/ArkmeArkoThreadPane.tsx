@@ -741,12 +741,17 @@ export function ArkmeArkoThreadPane({
             const entries = Object.entries(prev).filter(([, act]) => act.runUid !== activeRun.runUid)
             return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries)
           })
-          setActiveRun(undefined)
-          setSending(false)
+          // Reconcile terminal history and refresh workrooms BEFORE clearing activeRun so
+          // the effect cleanup does not abort our own final reconciliation request.
           await loadThreadMessages(controller.signal)
-          if (!controller.signal.aborted && accountKeyRef.current === requestAccountKey) {
-            void arkoWorkroomsStore.refresh(requestAccountKey, { silent: true })
-          }
+          if (controller.signal.aborted || accountKeyRef.current !== requestAccountKey) return 'stop'
+          void arkoWorkroomsStore.refresh(requestAccountKey, { silent: true })
+          setActiveRun(prev => (
+            prev?.runUid === activeRun.runUid && prev.sessionId === activeRun.sessionId
+              ? undefined
+              : prev
+          ))
+          setSending(false)
           return 'stop'
         }
         return 'continue'
