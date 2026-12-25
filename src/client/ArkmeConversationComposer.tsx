@@ -480,45 +480,16 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
     const composerStatsVisible = composerInputFocused || composerHasUserContent
     const composerInputStartedAtMillis = recordInputCaptureOwner.getStartedAtMillis(recordInputCaptureDraftKey)
 
-    const syncedCaptureRef = useRef<{
-      owner: ArkmeRecordInputCaptureOwner
-      draftKey: string | undefined
-      isActive: boolean
-      hasUserContent: boolean
-    }>()
-    useEffect(() => {
-      if (recordInputCaptureDraftKey === undefined) return
-      return () => {
-        const last = syncedCaptureRef.current
-        if (last?.owner === recordInputCaptureOwner && last.draftKey === recordInputCaptureDraftKey && last.isActive) {
-          recordInputCaptureOwner.sync({
-            draftKey: recordInputCaptureDraftKey,
-            isActive: false,
-            hasUserContent: last.hasUserContent,
-          })
-          syncedCaptureRef.current = {
-            owner: recordInputCaptureOwner,
-            draftKey: recordInputCaptureDraftKey,
-            isActive: false,
-            hasUserContent: last.hasUserContent,
-          }
-        }
-      }
+    useEffect(() => () => {
+      recordInputCaptureOwner.pauseDraft(recordInputCaptureDraftKey)
     }, [recordInputCaptureOwner, recordInputCaptureDraftKey])
     useEffect(() => {
-      const isActive = !directAdmission.blocked && activeConversation
-        && composerInputFocused && arkmeSourceSupportsRecordInputCapture(source?.kind)
       recordInputCaptureOwner.sync({
         draftKey: recordInputCaptureDraftKey,
-        isActive,
+        isActive: !directAdmission.blocked && activeConversation
+          && composerInputFocused && arkmeSourceSupportsRecordInputCapture(source?.kind),
         hasUserContent: composerHasUserContent,
       })
-      syncedCaptureRef.current = {
-        owner: recordInputCaptureOwner,
-        draftKey: recordInputCaptureDraftKey,
-        isActive,
-        hasUserContent: composerHasUserContent,
-      }
     }, [
       directAdmission.blocked,
       activeConversation,
@@ -533,19 +504,12 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
     ])
 
     const syncComposerUserInput = useCallback((hasUserContent: boolean) => {
-      const isActive = !directAdmission.blocked && activeConversation
-        && composerInputFocused && arkmeSourceSupportsRecordInputCapture(source?.kind)
       recordInputCaptureOwner.sync({
         draftKey: recordInputCaptureDraftKey,
-        isActive,
+        isActive: !directAdmission.blocked && activeConversation
+          && composerInputFocused && arkmeSourceSupportsRecordInputCapture(source?.kind),
         hasUserContent,
       })
-      syncedCaptureRef.current = {
-        owner: recordInputCaptureOwner,
-        draftKey: recordInputCaptureDraftKey,
-        isActive,
-        hasUserContent,
-      }
       if (hasUserContent) recordInputCaptureOwner.beginUserInput(recordInputCaptureDraftKey)
     }, [
       directAdmission.blocked,

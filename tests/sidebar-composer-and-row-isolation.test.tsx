@@ -1158,4 +1158,351 @@ describe('W3-S1a composer & virtual row isolation', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('preserves submitted background sound for restoreForRetry after composer unmount (R2-001)', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    apiMock.callArkme.mockReset()
+    apiMock.callArkme.mockImplementation(async (op: string) => op === 'self-roles.list' ? [] : { items: [], hasMore: false })
+    const draftKey = 'record-reedit:prod:1:topic:readonly-3:item-1'
+    const selfSource: ArkmeSourceItem = {
+      sourceRef: 'topic-ro-3',
+      sourceKey: 'topic:readonly-3',
+      kind: 'topic',
+      topicKind: 3,
+      displayName: '只读主题',
+      activeAtMillis: 1_700_000_000_000,
+      unreadCount: 0,
+    }
+    const reeditTarget: ArkmeRecordReeditComposerState = {
+      generation: 11,
+      accountKey: 'prod:1',
+      sourceKey: 'topic:readonly-3',
+      sourceRef: 'topic-ro-3',
+      item: makeMessageItem('item-1', 'reedit with audio', 1_700_000_000_000),
+      snapshot: {
+        sourceRef: 'topic-ro-3',
+        itemUid: 'item-1',
+        version: 1,
+        title: '',
+        textContent: 'reedit with audio',
+        textFormat: 'plain',
+        attachments: [],
+        maxAttachments: 9,
+        maxTextLength: 20000,
+        hasVoice: false,
+      },
+      title: '',
+      textContent: 'reedit with audio',
+      mentions: [],
+      attachments: [],
+      persisted: { candidateKey: 'k', draftRevision: 0, saveTail: Promise.resolve() },
+      loading: false,
+      busy: false,
+      error: '',
+    }
+
+    const capturedBlob = new Blob(['audio-bytes'], { type: 'audio/webm' })
+    const start = vi.fn(async () => {})
+    const stop = vi.fn(async () => ({
+      blob: capturedBlob,
+      fileName: 'bg.webm',
+      mimeType: 'audio/webm',
+      durationMillis: 1200,
+    }))
+    const captureOwner = new ArkmeRecordInputCaptureOwner({
+      accountId: 'prod:1',
+      startDelayMillis: 0,
+      recorder: {
+        start,
+        stop,
+        async cancel() {},
+        async dispose() {},
+        subscribeAmplitude() { return () => undefined },
+      },
+      backgroundSoundEnabled: () => true,
+    })
+
+    function Harness({ mounted }: { mounted: boolean }) {
+      const composerHandleRef = useRef<ArkmeConversationComposerHandle>(null)
+      const itemsRef = useRef<ArkmeTimelineItem[]>([])
+      const bodyRef = useRef<HTMLDivElement>(null)
+      const composerRef = useRef<HTMLDivElement>(null)
+      const textareaRef = useRef<ArkmeRichComposerHandle>(null)
+      const fileInputRef = useRef<HTMLInputElement>(null)
+      const recordReeditRef = useRef<ArkmeRecordReeditComposerState | undefined>(reeditTarget)
+      const preparationJobsRef = useRef(new Map<string, Promise<boolean>>())
+      const emptySet = useMemo(() => new Set<string>(), [])
+      const emptyMembers = useMemo(() => [], [])
+      const emptyMemberMap = useMemo(() => new Map(), [])
+      const emptyPacks = useMemo(() => ({ accountKey: 'prod:1', items: [] }), [])
+      const emptyPackItems = useMemo(() => ({ accountKey: 'prod:1', itemsById: {} }), [])
+      const directAdmission = useMemo(() => ({ blocked: false, message: '' }), [])
+      const quoteNav = useMemo(() => ({ back: undefined, notice: '', clear: () => {} }), [])
+      const scope = useMemo<ArkmeComposerAsyncScope>(() => ({
+        accountKey: 'prod:1',
+        sourceKey: 'topic:readonly-3',
+        draftKey,
+        generation: 1,
+      }), [])
+      if (!mounted) return <div data-submitted="true" />
+      return (
+        <ArkmeConversationComposer
+          ref={composerHandleRef}
+          active
+          activeConversation
+          activeSelectMode={undefined}
+          archiveReadOnly
+          authenticatedAccountKey="prod:1"
+          authenticatedUserId={1}
+          source={selfSource}
+          selectedSource={selfSource}
+          sourceIsChat={false}
+          conversationKey="topic:readonly-3"
+          conversationOverlayKey="active:topic:readonly-3:notification-0"
+          composerDraftKey="arkme-composer:1:source:topic:topic-ro-3"
+          recordInputCaptureDraftKey={draftKey}
+          recordInputCaptureOwner={captureOwner}
+          backgroundSoundSupported
+          backgroundSoundEligibilityReason="eligible"
+          markdownQuickNotesEnabled={false}
+          directAdmission={directAdmission}
+          activeRecordReeditComposer={reeditTarget}
+          recordReeditComposerRef={recordReeditRef}
+          setRecordReeditComposer={() => {}}
+          preparingKeys={emptySet}
+          preparationJobsRef={preparationJobsRef}
+          busy={false}
+          selectedSelfRole={undefined}
+          onSelectSelfRole={() => {}}
+          selectedTeamIdentity={undefined}
+          onSelectTeamIdentity={() => {}}
+          onTeamGroupContextChange={() => {}}
+          speakAsPersonalInDelegatedGroup={false}
+          selectedTeamComposition={undefined}
+          selfProfile={undefined}
+          conversationMembers={emptyMembers}
+          conversationMemberByRef={emptyMemberMap}
+          conversationMemberComplete
+          conversationMemberError={undefined}
+          conversationMemberRefreshing={false}
+          conversationMemberReady
+          conversationArrangementRevision={0}
+          conversationMiniAppEligible={false}
+          activeSidebarMiniAppExtensionId={undefined}
+          onOpenConversationSheetApp={() => {}}
+          quoteNavigation={quoteNav}
+          onJumpToQuoteBack={() => {}}
+          subscribedStickerPacks={emptyPacks}
+          stickerPackItemsById={emptyPackItems}
+          itemsRef={itemsRef}
+          bodyRef={bodyRef}
+          composerRef={composerRef}
+          textareaRef={textareaRef}
+          fileInputRef={fileInputRef}
+          composerAsyncScope={scope}
+          captureComposerAsyncScope={() => scope}
+          sameComposerAsyncScope={() => true}
+          onSelectFiles={async () => {}}
+          onSend={async () => {}}
+          onCloseRecordReedit={() => {}}
+          onRecoverRecordReedit={async () => {}}
+          onReturnToLatestTimeline={async () => {}}
+          onCloseMemberMenu={() => {}}
+          onCloseBotMenu={() => {}}
+          onCloseDrawerForThoughtSuggestion={() => {}}
+          onError={() => {}}
+          onBlockingOverlayChange={() => {}}
+        />
+      )
+    }
+
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<Harness mounted />) })
+      const editor = host.querySelector<HTMLElement>('[contenteditable]')!
+      await act(async () => { editor.focus() })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+      expect(start).toHaveBeenCalledTimes(1)
+      const originalStartedAt = captureOwner.getStartedAtMillis(draftKey)
+      expect(originalStartedAt).toBeDefined()
+
+      // Simulate Enter submit: finishForSubmit detaches session and captures background audio segment.
+      const submittedCapture = await captureOwner.finishForSubmit(draftKey)
+      expect(submittedCapture.backgroundSound.segments).toHaveLength(1)
+      expect(submittedCapture.startedAtMillis).toBe(originalStartedAt)
+
+      // Unmounting composer after submit calls pauseDraft(); it MUST NOT recreate an empty session.
+      await act(async () => { root.render(<Harness mounted={false} />) })
+      expect(captureOwner.getStartedAtMillis(draftKey)).toBeUndefined()
+
+      // On background save failure, restoreForRetry() must restore the original audio segment and start time.
+      captureOwner.restoreForRetry(draftKey, submittedCapture)
+      expect(captureOwner.getStartedAtMillis(draftKey)).toBe(originalStartedAt)
+      const retriedCapture = await captureOwner.finishForSubmit(draftKey)
+      expect(retriedCapture.backgroundSound.segments).toHaveLength(1)
+      expect(retriedCapture.backgroundSound.segments[0]!.durationMillis).toBe(1200)
+      expect(retriedCapture.startedAtMillis).toBe(originalStartedAt)
+    } finally {
+      await act(async () => { root.unmount() })
+      host.remove()
+      await captureOwner.dispose()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('does not reactivate or cancel owner.dispose() when parent deactivates before composer unmount (R2-001)', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    apiMock.callArkme.mockReset()
+    apiMock.callArkme.mockImplementation(async (op: string) => op === 'self-roles.list' ? [] : { items: [], hasMore: false })
+    const draftKey = 'arkme-composer:1:source:send_to_self:self-dispose'
+    arkmeComposerDraftStore.clear(draftKey)
+    arkmeComposerDraftStore.setText(draftKey, 'draft before unmount')
+    const selfSource: ArkmeSourceItem = {
+      sourceRef: 'self-dispose',
+      sourceKey: 'send_to_self:self-dispose',
+      kind: 'send_to_self',
+      displayName: '发给自己',
+      activeAtMillis: 1_700_000_000_000,
+      unreadCount: 0,
+    }
+    const disposeRecorder = vi.fn(async () => {})
+    const unsubscribePreference = vi.fn()
+    const captureOwner = new ArkmeRecordInputCaptureOwner({
+      accountId: 'prod:1',
+      startDelayMillis: 0,
+      recorder: {
+        async start() {},
+        async stop() { return undefined },
+        async cancel() {},
+        dispose: disposeRecorder,
+        subscribeAmplitude() { return () => undefined },
+      },
+      backgroundSoundEnabled: () => true,
+      subscribeBackgroundSoundPreference: () => unsubscribePreference,
+    })
+
+    function Harness() {
+      const composerHandleRef = useRef<ArkmeConversationComposerHandle>(null)
+      const itemsRef = useRef<ArkmeTimelineItem[]>([])
+      const bodyRef = useRef<HTMLDivElement>(null)
+      const composerRef = useRef<HTMLDivElement>(null)
+      const textareaRef = useRef<ArkmeRichComposerHandle>(null)
+      const fileInputRef = useRef<HTMLInputElement>(null)
+      const recordReeditRef = useRef(undefined)
+      const preparationJobsRef = useRef(new Map<string, Promise<boolean>>())
+      const emptySet = useMemo(() => new Set<string>(), [])
+      const emptyMembers = useMemo(() => [], [])
+      const emptyMemberMap = useMemo(() => new Map(), [])
+      const emptyPacks = useMemo(() => ({ accountKey: 'prod:1', items: [] }), [])
+      const emptyPackItems = useMemo(() => ({ accountKey: 'prod:1', itemsById: {} }), [])
+      const directAdmission = useMemo(() => ({ blocked: false, message: '' }), [])
+      const quoteNav = useMemo(() => ({ back: undefined, notice: '', clear: () => {} }), [])
+      const scope = useMemo<ArkmeComposerAsyncScope>(() => ({
+        accountKey: 'prod:1',
+        sourceKey: selfSource.sourceKey!,
+        draftKey,
+        generation: 1,
+      }), [])
+      return (
+        <ArkmeConversationComposer
+          ref={composerHandleRef}
+          active
+          activeConversation
+          activeSelectMode={undefined}
+          archiveReadOnly={false}
+          authenticatedAccountKey="prod:1"
+          authenticatedUserId={1}
+          source={selfSource}
+          selectedSource={selfSource}
+          sourceIsChat={false}
+          conversationKey={selfSource.sourceKey!}
+          conversationOverlayKey={`active:${selfSource.sourceKey}:notification-0`}
+          composerDraftKey={draftKey}
+          recordInputCaptureDraftKey={draftKey}
+          recordInputCaptureOwner={captureOwner}
+          backgroundSoundSupported
+          backgroundSoundEligibilityReason="eligible"
+          markdownQuickNotesEnabled={false}
+          directAdmission={directAdmission}
+          activeRecordReeditComposer={undefined}
+          recordReeditComposerRef={recordReeditRef}
+          setRecordReeditComposer={() => {}}
+          preparingKeys={emptySet}
+          preparationJobsRef={preparationJobsRef}
+          busy={false}
+          selectedSelfRole={undefined}
+          onSelectSelfRole={() => {}}
+          selectedTeamIdentity={undefined}
+          onSelectTeamIdentity={() => {}}
+          onTeamGroupContextChange={() => {}}
+          speakAsPersonalInDelegatedGroup={false}
+          selectedTeamComposition={undefined}
+          selfProfile={undefined}
+          conversationMembers={emptyMembers}
+          conversationMemberByRef={emptyMemberMap}
+          conversationMemberComplete
+          conversationMemberError={undefined}
+          conversationMemberRefreshing={false}
+          conversationMemberReady
+          conversationArrangementRevision={0}
+          conversationMiniAppEligible={false}
+          activeSidebarMiniAppExtensionId={undefined}
+          onOpenConversationSheetApp={() => {}}
+          quoteNavigation={quoteNav}
+          onJumpToQuoteBack={() => {}}
+          subscribedStickerPacks={emptyPacks}
+          stickerPackItemsById={emptyPackItems}
+          itemsRef={itemsRef}
+          bodyRef={bodyRef}
+          composerRef={composerRef}
+          textareaRef={textareaRef}
+          fileInputRef={fileInputRef}
+          composerAsyncScope={scope}
+          captureComposerAsyncScope={() => scope}
+          sameComposerAsyncScope={() => true}
+          onSelectFiles={async () => {}}
+          onSend={async () => {}}
+          onCloseRecordReedit={() => {}}
+          onRecoverRecordReedit={async () => {}}
+          onReturnToLatestTimeline={async () => {}}
+          onCloseMemberMenu={() => {}}
+          onCloseBotMenu={() => {}}
+          onCloseDrawerForThoughtSuggestion={() => {}}
+          onError={() => {}}
+          onBlockingOverlayChange={() => {}}
+        />
+      )
+    }
+
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<Harness />) })
+      const editor = host.querySelector<HTMLElement>('[contenteditable]')!
+      await act(async () => { editor.focus() })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+
+      // Parent deactivates BEFORE composer unmount cleanup runs, matching ArkmeSurface unmount order.
+      captureOwner.deactivate()
+      expect(unsubscribePreference).toHaveBeenCalledTimes(1)
+      await act(async () => { root.unmount() })
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+        await new Promise(resolve => setTimeout(resolve, 10))
+      })
+
+      // Microtask dispose() must NOT have been cancelled by pauseDraft().
+      expect(disposeRecorder).toHaveBeenCalledTimes(1)
+      expect(unsubscribePreference).toHaveBeenCalledTimes(1)
+    } finally {
+      host.remove()
+      await captureOwner.dispose()
+      arkmeComposerDraftStore.clear(draftKey)
+      vi.unstubAllGlobals()
+    }
+  })
 })

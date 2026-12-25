@@ -530,7 +530,10 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
     const observedTargets = new Set<Element>()
     if (panelNode) observedTargets.add(panelNode)
     const explicitAnchor = getAnchorElementRef.current?.() ?? null
-    if (explicitAnchor) observedTargets.add(explicitAnchor)
+    if (explicitAnchor) {
+      observedTargets.add(explicitAnchor)
+      if (explicitAnchor.parentElement) observedTargets.add(explicitAnchor.parentElement)
+    }
     const fallbackAnchor = hostRef.current?.closest<HTMLElement>('[data-arkme-primary-composer], [data-arkme-arko-composer], .arkme-conversation-composer, form') ?? null
     if (fallbackAnchor) observedTargets.add(fallbackAnchor)
     if (panelNode && panelNode.offsetParent instanceof HTMLElement) observedTargets.add(panelNode.offsetParent)
