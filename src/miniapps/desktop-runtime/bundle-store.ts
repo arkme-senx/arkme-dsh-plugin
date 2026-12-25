@@ -24,6 +24,26 @@ export { DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRIES }
 /** Strict allowlist matching only cloud/system unpacked bundle directories created in `cacheDir`. */
 export const CACHE_BUNDLE_DIR_RE = /^(?:sys-[a-z0-9][a-z0-9_-]{1,63}-)?mp-[0-9a-f]{32}-[0-9A-Za-z._-]+-[a-f0-9]{12}$/
 export const CACHE_VERSION_RE = /^[0-9A-Za-z._-]+$/
+export const CACHE_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/
+
+/**
+ * Resolves the host-isolated directory for unpacked reclaimable cloud/system bundles.
+ * Keeps `grants-v1.json` in `cacheDir` while preventing separate host processes
+ * (e.g. `standalone-core` and `dsh-plugin`) from evicting each other's active bundles.
+ */
+export function resolveBundleCacheDir(cacheDir: string, cacheOwner?: string): string {
+  const baseDir = path.resolve(cacheDir)
+  if (cacheOwner === undefined) return baseDir
+  const owner = cacheOwner.trim()
+  if (!CACHE_OWNER_RE.test(owner)) {
+    throw new Error(`无效的小程序缓存宿主标识：${cacheOwner}`)
+  }
+  const resolved = path.resolve(baseDir, `bundles-${owner}`)
+  if (path.dirname(resolved) !== baseDir) {
+    throw new Error(`小程序缓存宿主目录越界：${cacheOwner}`)
+  }
+  return resolved
+}
 
 export function resolveCacheExtractDir(cacheDir: string, dirName: string): string {
   const baseDir = path.resolve(cacheDir)
@@ -46,10 +66,11 @@ export async function touchCacheDirectoryAsync(dirPath: string): Promise<void> {
   }
 }
 
-async function computeDirectorySizeBytes(rootDir: string): Promise<number> {
+async function computeDirectorySizeBytes(rootDir: string, signal?: AbortSignal): Promise<number> {
   let total = 0
   const stack: string[] = [rootDir]
   while (stack.length > 0) {
+    if (signal?.aborted) return total
     const current = stack.pop()!
     let entries: import('node:fs').Dirent[]
     try {
@@ -58,6 +79,7 @@ async function computeDirectorySizeBytes(rootDir: string): Promise<number> {
       continue
     }
     for (const entry of entries) {
+      if (signal?.aborted) return total
       const childPath = path.join(current, entry.name)
       try {
         const stat = await fsp.lstat(childPath)
@@ -95,6 +117,8 @@ export interface PruneCacheDirectoriesResult {
   removed: string[]
   remainingEntries: number
   remainingBytes: number
+  deferredDueToProtection: boolean
+  aborted: boolean
 }
 
 /**
@@ -104,32 +128,42 @@ export interface PruneCacheDirectoriesResult {
  * - Never touches non-directories (e.g. `grants-v1.json`, `.tmp`) or symlinks.
  * - Never deletes directories outside `CACHE_BUNDLE_DIR_RE` (protects staging/user subdirs).
  * - Never follows symlinks or deletes paths outside `realpath(cacheDir)`.
- * - Never evicts active session `rootDir`s or concurrently extracting directories (re-checked right before `rm`).
- * - Best-effort per entry so a transient FS error never aborts pruning or crashes callers.
+ * - Serializes deletion with `withEntryLock` (shared with extraction/open) and re-checks live protection
+ *   set inside the lock right before `rm` to eliminate TOCTOU races.
+ * - Cooperatively aborts when `signal` fires so shutdown never waits unboundedly on GC.
  */
 export async function pruneCacheDirectories(options: {
   cacheDir: string
   maxEntries?: number
   maxBytes?: number
   getProtectedDirs: () => Iterable<string>
+  withEntryLock?: <T>(entryPath: string, work: () => Promise<T>) => Promise<T>
+  signal?: AbortSignal
 }): Promise<PruneCacheDirectoriesResult> {
   const maxEntries = Math.max(0, Math.trunc(options.maxEntries ?? DEFAULT_CACHE_MAX_ENTRIES))
   const maxBytes = Math.max(0, Math.trunc(options.maxBytes ?? DEFAULT_CACHE_MAX_BYTES))
+  const signal = options.signal
+  if (signal?.aborted) {
+    return { removed: [], remainingEntries: 0, remainingBytes: 0, deferredDueToProtection: false, aborted: true }
+  }
   let baseDir: string
   try {
     baseDir = await fsp.realpath(options.cacheDir)
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return { removed: [], remainingEntries: 0, remainingBytes: 0 }
+      return { removed: [], remainingEntries: 0, remainingBytes: 0, deferredDueToProtection: false, aborted: false }
     }
     throw error
+  }
+  if (signal?.aborted) {
+    return { removed: [], remainingEntries: 0, remainingBytes: 0, deferredDueToProtection: false, aborted: true }
   }
   const basePrefix = `${baseDir}${path.sep}`
   let entries: import('node:fs').Dirent[]
   try {
     entries = await fsp.readdir(baseDir, { withFileTypes: true })
   } catch {
-    return { removed: [], remainingEntries: 0, remainingBytes: 0 }
+    return { removed: [], remainingEntries: 0, remainingBytes: 0, deferredDueToProtection: false, aborted: false }
   }
 
   interface CandidateEntry {
@@ -141,6 +175,9 @@ export async function pruneCacheDirectories(options: {
   }
   const managed: CandidateEntry[] = []
   for (const entry of entries) {
+    if (signal?.aborted) {
+      return { removed: [], remainingEntries: managed.length, remainingBytes: managed.reduce((s, i) => s + i.sizeBytes, 0), deferredDueToProtection: false, aborted: true }
+    }
     if (!CACHE_BUNDLE_DIR_RE.test(entry.name)) continue
     const resolvedPath = path.resolve(baseDir, entry.name)
     if (!resolvedPath.startsWith(basePrefix) || path.dirname(resolvedPath) !== baseDir) continue
@@ -158,7 +195,10 @@ export async function pruneCacheDirectories(options: {
       continue
     }
     if (!realPath.startsWith(basePrefix) || path.dirname(realPath) !== baseDir) continue
-    const sizeBytes = await computeDirectorySizeBytes(realPath)
+    const sizeBytes = await computeDirectorySizeBytes(realPath, signal)
+    if (signal?.aborted) {
+      return { removed: [], remainingEntries: managed.length, remainingBytes: managed.reduce((s, i) => s + i.sizeBytes, 0), deferredDueToProtection: false, aborted: true }
+    }
     managed.push({
       name: entry.name,
       resolvedPath,
@@ -171,34 +211,63 @@ export async function pruneCacheDirectories(options: {
   let remainingEntries = managed.length
   let remainingBytes = managed.reduce((sum, item) => sum + item.sizeBytes, 0)
   if (remainingEntries <= maxEntries && remainingBytes <= maxBytes) {
-    return { removed: [], remainingEntries, remainingBytes }
+    return { removed: [], remainingEntries, remainingBytes, deferredDueToProtection: false, aborted: false }
   }
 
   const protectedSnapshot = await normalizeProtectedDirSet(options.getProtectedDirs())
-  const evictable = managed
-    .filter((item) => !protectedSnapshot.has(item.resolvedPath) && !protectedSnapshot.has(item.realPath))
-    .sort((a, b) => (a.mtimeMs !== b.mtimeMs ? a.mtimeMs - b.mtimeMs : a.name.localeCompare(b.name)))
-
-  const removed: string[] = []
-  for (const candidate of evictable) {
-    if (remainingEntries <= maxEntries && remainingBytes <= maxBytes) break
-    // Re-check live protection set right before removal to eliminate TOCTOU races with concurrent openCloud calls.
-    const liveProtected = await normalizeProtectedDirSet(options.getProtectedDirs())
-    if (liveProtected.has(candidate.resolvedPath) || liveProtected.has(candidate.realPath)) {
-      continue
+  const evictable: CandidateEntry[] = []
+  let skippedDueToProtection = false
+  for (const item of managed) {
+    if (protectedSnapshot.has(item.resolvedPath) || protectedSnapshot.has(item.realPath)) {
+      skippedDueToProtection = true
+    } else {
+      evictable.push(item)
     }
+  }
+  evictable.sort((a, b) => (a.mtimeMs !== b.mtimeMs ? a.mtimeMs - b.mtimeMs : a.name.localeCompare(b.name)))
+
+  const runWithLock = options.withEntryLock ?? (async <T>(_p: string, work: () => Promise<T>) => await work())
+  const removed: string[] = []
+  let aborted = false
+  for (const candidate of evictable) {
+    if (signal?.aborted) {
+      aborted = true
+      break
+    }
+    if (remainingEntries <= maxEntries && remainingBytes <= maxBytes) break
     try {
-      const checkStat = await fsp.lstat(candidate.resolvedPath)
-      if (!checkStat.isDirectory() || checkStat.isSymbolicLink()) continue
-      await fsp.rm(candidate.realPath, { recursive: true, force: true })
-      removed.push(candidate.name)
-      remainingEntries -= 1
-      remainingBytes = Math.max(0, remainingBytes - candidate.sizeBytes)
+      await runWithLock(candidate.resolvedPath, async () => {
+        if (signal?.aborted) {
+          aborted = true
+          return
+        }
+        // Re-check live protection set inside the per-entry lock right before removal.
+        const liveProtected = await normalizeProtectedDirSet(options.getProtectedDirs())
+        if (liveProtected.has(candidate.resolvedPath) || liveProtected.has(candidate.realPath)) {
+          skippedDueToProtection = true
+          return
+        }
+        const checkStat = await fsp.lstat(candidate.resolvedPath)
+        if (!checkStat.isDirectory() || checkStat.isSymbolicLink()) return
+        const checkReal = await fsp.realpath(candidate.resolvedPath)
+        if (!checkReal.startsWith(basePrefix) || path.dirname(checkReal) !== baseDir) return
+        await fsp.rm(checkReal, { recursive: true, force: true })
+        removed.push(candidate.name)
+        remainingEntries -= 1
+        remainingBytes = Math.max(0, remainingBytes - candidate.sizeBytes)
+      })
     } catch {
       // Best-effort removal; keep quota accounting accurate and continue with older candidates.
     }
   }
-  return { removed, remainingEntries, remainingBytes }
+  const stillOverQuota = remainingEntries > maxEntries || remainingBytes > maxBytes
+  return {
+    removed,
+    remainingEntries,
+    remainingBytes,
+    deferredDueToProtection: !aborted && skippedDueToProtection && stillOverQuota,
+    aborted,
+  }
 }
 
 export function sanitizeRelativeEntryPath(rawPath: string): string {

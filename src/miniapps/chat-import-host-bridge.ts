@@ -344,14 +344,14 @@ export function createDesktopChatArchiveBridge(
               { op: 'conversations', limit: scanLimit, ...(scanCursor ? { cursor: scanCursor } : {}), includeBound: true },
               signal,
             )) as unknown as { conversations?: Array<Record<string, unknown>>; hasMore?: boolean; nextCursor?: string }
-            const raw = (res.conversations ?? []).map(rewriteMediaFields)
+            const raw = res.conversations ?? []
             for (const c of raw) {
               if (isGroupFilter !== undefined && Boolean(c.isGroup ?? c.is_group) !== isGroupFilter) continue
               if (keyword) {
                 const hay = `${asStr(c.name)} ${asStr(c.remark)} ${asStr(c.nickname)}`.toLowerCase()
                 if (!hay.includes(keyword)) continue
               }
-              matched.push(c)
+              matched.push(rewriteMediaFields(c))
             }
             upstreamHasMore = Boolean(res.hasMore && res.nextCursor)
             scanCursor = res.nextCursor ?? ''
@@ -411,10 +411,10 @@ export function createDesktopChatArchiveBridge(
               },
               signal,
             )) as unknown as { messages?: Array<Record<string, unknown>>; hasMore?: boolean; nextCursor?: string }
-            const raw = (res.messages ?? []).map(rewriteMediaFields)
+            const raw = res.messages ?? []
             for (const m of raw) {
               if (asStr(m.content).toLowerCase().includes(kw) || asStr(m.senderName).toLowerCase().includes(kw)) {
-                matched.push(m)
+                matched.push(rewriteMediaFields(m))
               }
             }
             upstreamHasMore = Boolean(res.hasMore && res.nextCursor)

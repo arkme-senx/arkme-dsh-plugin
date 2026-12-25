@@ -599,6 +599,12 @@ export interface ArkmeDesktopMiniAppRuntimeOptions {
   cacheMaxEntries?: number
   /** Maximum total bytes of unpacked cloud/system MiniApp bundle directories retained in `cacheDirectory` (default 256 MiB). */
   cacheMaxBytes?: number
+  /**
+   * Optional host-role identifier (e.g. `'dsh-plugin'`, `'standalone-core'`) isolating unpacked
+   * reclaimable bundle directories under `<cacheDirectory>/bundles-<cacheOwner>` while keeping
+   * `grants-v1.json` shared in `<cacheDirectory>`.
+   */
+  cacheOwner?: string
 }
 
 export const MIME_BY_EXT: Record<string, string> = {

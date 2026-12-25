@@ -54,6 +54,7 @@ import {
   extractMiniAppZipSafely,
   parseTrustedKeys,
   pruneCacheDirectories,
+  resolveBundleCacheDir,
   resolveCacheExtractDir,
   sanitizeRelativeEntryPath,
   touchCacheDirectoryAsync,
@@ -207,11 +208,16 @@ export class ArkmeDesktopMiniAppRuntime {
   private persistedGrantsLoaded = false
   private latestSessionId: string | undefined
   private readonly cacheDir: string
+  private readonly bundleCacheDir: string
   private readonly cacheMaxEntries: number
   private readonly cacheMaxBytes: number
   private readonly activeExtractDirs = new Map<string, number>()
   private cachePrunePromise: Promise<void> | undefined
   private cachePruneDirty = false
+  private cachePruneDeferred = false
+  private initialCachePruneScheduled = false
+  private cacheProtectionReleaseEpoch = 0
+  private readonly cacheGcAbortController = new AbortController()
   private readonly persistGrantsToDisk: boolean
   private readonly fetchImpl: typeof fetch
   private readonly signingRings: MiniAppTrustedSigningRings
@@ -230,6 +236,7 @@ export class ArkmeDesktopMiniAppRuntime {
   constructor(private readonly options: ArkmeDesktopMiniAppRuntimeOptions) {
     this.persistGrantsToDisk = typeof options.cacheDirectory === 'string' && options.cacheDirectory.trim() !== ''
     this.cacheDir = options.cacheDirectory ?? path.join(os.tmpdir(), 'arkme-miniapp-desktop-preview')
+    this.bundleCacheDir = resolveBundleCacheDir(this.cacheDir, options.cacheOwner)
     this.cacheMaxEntries = typeof options.cacheMaxEntries === 'number' && Number.isFinite(options.cacheMaxEntries) && options.cacheMaxEntries >= 0
       ? Math.trunc(options.cacheMaxEntries)
       : DEFAULT_CACHE_MAX_ENTRIES
@@ -337,6 +344,14 @@ export class ArkmeDesktopMiniAppRuntime {
     }
   }
 
+  private notifyCacheProtectionReleased(): void {
+    this.cacheProtectionReleaseEpoch += 1
+    if (this.cachePruneDeferred && !this.cacheGcAbortController.signal.aborted) {
+      this.cachePruneDeferred = false
+      this.scheduleCachePrune()
+    }
+  }
+
   private retainActiveExtractDir(dirPath: string): () => void {
     const key = path.resolve(dirPath)
     this.activeExtractDirs.set(key, (this.activeExtractDirs.get(key) ?? 0) + 1)
@@ -347,6 +362,7 @@ export class ArkmeDesktopMiniAppRuntime {
       const next = (this.activeExtractDirs.get(key) ?? 1) - 1
       if (next <= 0) {
         this.activeExtractDirs.delete(key)
+        this.notifyCacheProtectionReleased()
       } else {
         this.activeExtractDirs.set(key, next)
       }
@@ -363,22 +379,43 @@ export class ArkmeDesktopMiniAppRuntime {
     return protectedDirs
   }
 
+  private scheduleCachePruneAfterOpen(extractedFresh: boolean): void {
+    if (extractedFresh || !this.initialCachePruneScheduled) {
+      this.initialCachePruneScheduled = true
+      this.scheduleCachePrune()
+    }
+  }
+
   private scheduleCachePrune(): void {
+    if (this.cacheGcAbortController.signal.aborted) return
     if (this.cachePrunePromise) {
       this.cachePruneDirty = true
       return
     }
+    const signal = this.cacheGcAbortController.signal
     const run = async (): Promise<void> => {
       try {
-        do {
+        while (!signal.aborted) {
           this.cachePruneDirty = false
-          await pruneCacheDirectories({
-            cacheDir: this.cacheDir,
+          const releaseEpoch = this.cacheProtectionReleaseEpoch
+          const result = await pruneCacheDirectories({
+            cacheDir: this.bundleCacheDir,
             maxEntries: this.cacheMaxEntries,
             maxBytes: this.cacheMaxBytes,
             getProtectedDirs: () => this.collectProtectedCacheDirs(),
+            withEntryLock: (entryPath, work) => this.withPullDestinationLock(entryPath, work),
+            signal,
           })
-        } while (this.cachePruneDirty)
+          if (result.aborted || signal.aborted) break
+          if (this.cachePruneDirty) continue
+          if (result.deferredDueToProtection) {
+            if (this.cacheProtectionReleaseEpoch !== releaseEpoch) continue
+            this.cachePruneDeferred = true
+          } else {
+            this.cachePruneDeferred = false
+          }
+          break
+        }
       } catch {
         // Cache GC is best-effort and must never fail callers.
       } finally {
@@ -400,7 +437,7 @@ export class ArkmeDesktopMiniAppRuntime {
     shaErrorLabel: string
     signal?: AbortSignal
   }): Promise<{ extractDir: string; manifestPath: string; extractedFresh: boolean; releaseExtractDir: () => void }> {
-    const extractDir = resolveCacheExtractDir(this.cacheDir, input.dirName)
+    const extractDir = resolveCacheExtractDir(this.bundleCacheDir, input.dirName)
     const manifestPath = path.join(extractDir, 'manifest.json')
     const releaseExtractDir = this.retainActiveExtractDir(extractDir)
     let extractedFresh = false
@@ -423,8 +460,8 @@ export class ArkmeDesktopMiniAppRuntime {
         if (sha256Hex(zipBuffer) !== input.artifactSha256) {
           throw new Error(input.shaErrorLabel)
         }
-        await fsp.mkdir(this.cacheDir, { recursive: true })
-        const stagingDir = path.join(this.cacheDir, `.arkme-miniapp-cache-${randomBytes(6).toString('hex')}`)
+        await fsp.mkdir(this.bundleCacheDir, { recursive: true })
+        const stagingDir = path.join(this.bundleCacheDir, `.arkme-miniapp-cache-${randomBytes(6).toString('hex')}`)
         try {
           extractMiniAppZipSafely(zipBuffer, stagingDir)
           await fsp.rm(extractDir, { recursive: true, force: true })
@@ -455,7 +492,9 @@ export class ArkmeDesktopMiniAppRuntime {
     session.destroyed = true
     try { session.lifecycleController.abort(new Error('session_destroyed')) } catch { /* ignore */ }
     this.finalizeOpenActivities(session)
-    this.closeSession({ sessionId: trimmed })
+    for (const visitId of [...session.activeVisits.keys()]) {
+      this.closeSession({ sessionId: trimmed, visitId })
+    }
     this.clearSessionAvatarCaches(session)
     for (const controller of session.archiveMediaControllers) {
       try { controller.abort(new Error('session_destroyed')) } catch { /* ignore */ }
@@ -471,6 +510,7 @@ export class ArkmeDesktopMiniAppRuntime {
     if (this.latestSessionId === trimmed) {
       this.latestSessionId = undefined
     }
+    this.notifyCacheProtectionReleased()
     return { destroyed: true }
   }
 
@@ -627,9 +667,18 @@ export class ArkmeDesktopMiniAppRuntime {
     if (!shaPrefix || !MINIAPP_ID_RE.test(saved.extensionId) || !/^[0-9A-Za-z._-]+$/.test(saved.version)) {
       return undefined
     }
-    const baseDir = path.resolve(this.cacheDir)
-    const cachedManifestPath = path.resolve(baseDir, `${saved.extensionId}-${saved.version}-${shaPrefix}`, 'manifest.json')
-    if (!cachedManifestPath.startsWith(`${baseDir}${path.sep}`) || !existsSync(cachedManifestPath)) {
+    const candidateBaseDirs = this.bundleCacheDir === this.cacheDir
+      ? [path.resolve(this.cacheDir)]
+      : [path.resolve(this.bundleCacheDir), path.resolve(this.cacheDir)]
+    let cachedManifestPath: string | undefined
+    for (const baseDir of candidateBaseDirs) {
+      const candidate = path.resolve(baseDir, `${saved.extensionId}-${saved.version}-${shaPrefix}`, 'manifest.json')
+      if (candidate.startsWith(`${baseDir}${path.sep}`) && existsSync(candidate)) {
+        cachedManifestPath = candidate
+        break
+      }
+    }
+    if (!cachedManifestPath) {
       return undefined
     }
     try {
@@ -829,6 +878,9 @@ export class ArkmeDesktopMiniAppRuntime {
   }
 
   async close(): Promise<void> {
+    this.cachePruneDeferred = false
+    this.cachePruneDirty = false
+    this.cacheGcAbortController.abort()
     for (const session of this.sessions.values()) {
       this.finalizeOpenActivities(session)
       for (const visitId of [...session.activeVisits.keys()]) {
@@ -841,9 +893,6 @@ export class ArkmeDesktopMiniAppRuntime {
     this.pendingConfirmations.clear()
     this.lastSurfaceRefreshAtBySession.clear()
     this.latestSessionId = undefined
-    if (this.cachePrunePromise) {
-      await this.cachePrunePromise.catch(() => undefined)
-    }
     const hasActionFlush = typeof this.options.activityLedger?.flushActivityActions === 'function'
     const hasEventFlush = typeof this.options.activityLedger?.flush === 'function'
     if (hasActionFlush || hasEventFlush) {
@@ -1894,9 +1943,7 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(pendingCapabilityUpgrades !== undefined ? { pendingCapabilityUpgrades } : {}),
       permissions: normalizedPermissions,
     }, input.conversationContext ? { excludeFromLatest: true } : undefined)
-    if (extractedFresh) {
-      this.scheduleCachePrune()
-    }
+    this.scheduleCachePruneAfterOpen(extractedFresh)
     return summary
     } finally {
       releaseExtractDir()
@@ -2066,9 +2113,7 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(launchParams ? { launchParams } : {}),
       permissions: normalizedPermissions,
     }, { excludeFromLatest: true })
-    if (extractedFresh) {
-      this.scheduleCachePrune()
-    }
+    this.scheduleCachePruneAfterOpen(extractedFresh)
     if (!summary.grantsConfirmed) {
       const autoGrants: DesktopMiniAppGrantInput[] = normalizedPermissions
         .filter((p) => p.required || p.scope === expectedScope)

@@ -1630,6 +1630,7 @@ function createArkmeCoreRuntime(params: {
         webPort: boundPort,
         environment,
         stateDirectory,
+        cacheOwner: 'standalone-core',
         trustedSigningKeysInput: ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
         ...(params.openExternalUrl === undefined ? {} : { openExternalUrl: params.openExternalUrl }),
         fetchImpl: fetchImpl as typeof fetch,

@@ -263,7 +263,9 @@ describe('desktop-runtime cacheDir quota LRU GC', () => {
     await new Promise((r) => setTimeout(r, 20))
     const s3 = await runtime.openCloud({ extensionId: b3.extensionId })
 
-    // close() waits for the single-flight async cache prune to settle cleanly
+    await expect
+      .poll(() => readdirSync(cacheDir).filter((name) => name.startsWith('mp-')).length, { timeout: 2_000 })
+      .toBe(2)
     await runtime.close()
     runtimes.pop()
 
@@ -274,6 +276,280 @@ describe('desktop-runtime cacheDir quota LRU GC', () => {
     expect(dirs).not.toContain(`${b1.extensionId}-${b1.version}-${b1.artifactSha256.slice(0, 12)}`)
     expect(existsSync(path.join(cacheDir, 'grants-v1.json'))).toBe(true)
     expect(s2.sessionId).not.toBe(s3.sessionId)
+  })
+
+  it('isolates bundle directories by cacheOwner while sharing grants-v1.json so cross-host GC never evicts active peer bundles', async () => {
+    const sharedCacheDir = makeTempDir('arkme-gc-shared-')
+    const key = makeSignedKeyPair()
+    const b1 = buildSignedBundle(makeExtId(21), '1.0.0', 1024)
+    const b2 = buildSignedBundle(makeExtId(22), '1.0.0', 1024)
+    const b3 = buildSignedBundle(makeExtId(23), '1.0.0', 1024)
+    const bundles = new Map([b1, b2, b3].map((b) => [b.extensionId, b]))
+
+    const makeOwnerRuntime = (cacheOwner: string) => {
+      const rt = new ArkmeDesktopMiniAppRuntime({
+        extensionPost: vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
+          if (endpoint === '/api/v1/extensions/resolve-install') {
+            const b = bundles.get(String(body.extension_id ?? ''))!
+            const publishedAt = 1735000000
+            const envelope = {
+              format_version: 4,
+              artifact_kind: 'arkme-miniapp',
+              extension_id: b.extensionId,
+              version: b.version,
+              execution_model: 'arkme-miniapp-webview',
+              artifact_sha256: b.artifactSha256,
+              manifest_sha256: b.manifestSha256,
+              published_at: publishedAt,
+              signing_key_id: key.keyId,
+            }
+            return {
+              extension_id: b.extensionId,
+              version: b.version,
+              artifact_kind: 'arkme-miniapp',
+              artifact_url: `https://example.invalid/${b.extensionId}.zip`,
+              artifact_sha256: b.artifactSha256,
+              manifest_sha256: b.manifestSha256,
+              published_at: publishedAt,
+              signing_key_id: key.keyId,
+              signature: key.signEnvelope(envelope),
+            } as never
+          }
+          return {} as never
+        }),
+        runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+        currentUserId: async () => 99,
+        webPort: 18999,
+        cacheDirectory: sharedCacheDir,
+        cacheOwner,
+        cacheMaxEntries: 1,
+        trustedSigningKeys: { [key.keyId]: key.pubPem },
+        fetchImpl: vi.fn(async (url: string | URL | Request) => {
+          const b = bundles.get(path.basename(String(url), '.zip'))!
+          return new Response(new Uint8Array(b.zipBuffer), { status: 200 })
+        }) as typeof fetch,
+      })
+      runtimes.push(rt)
+      return rt
+    }
+
+    writeFileSync(path.join(sharedCacheDir, 'grants-v1.json'), '{"version":1,"records":[]}')
+    const coreRt = makeOwnerRuntime('standalone-core')
+    const dshRt = makeOwnerRuntime('dsh-plugin')
+
+    const sCore = await coreRt.openCloud({ extensionId: b1.extensionId })
+    const sDsh1 = await dshRt.openCloud({ extensionId: b2.extensionId })
+    dshRt.destroySession(sDsh1.sessionId)
+    await new Promise((r) => setTimeout(r, 20))
+    await dshRt.openCloud({ extensionId: b3.extensionId })
+
+    await expect
+      .poll(
+        () => readdirSync(path.join(sharedCacheDir, 'bundles-dsh-plugin')).filter((n) => n.startsWith('mp-')),
+        { timeout: 2_000 },
+      )
+      .toEqual([`${b3.extensionId}-${b3.version}-${b3.artifactSha256.slice(0, 12)}`])
+
+    // Standalone Core bundle must remain untouched and lazy asset fetch must still return 200
+    expect(readdirSync(path.join(sharedCacheDir, 'bundles-standalone-core')).filter((n) => n.startsWith('mp-')))
+      .toEqual([`${b1.extensionId}-${b1.version}-${b1.artifactSha256.slice(0, 12)}`])
+    const lazyResp = await fetch(new URL('./data.json', sCore.previewUrl))
+    expect(lazyResp.status).toBe(200)
+    expect(existsSync(path.join(sharedCacheDir, 'grants-v1.json'))).toBe(true)
+  })
+
+  it('prunes pre-existing over-quota cache on initial cache-hit open and defers eviction until active sessions release', async () => {
+    const cacheDir = makeTempDir('arkme-gc-hit-defer-')
+    const key = makeSignedKeyPair()
+    const b1 = buildSignedBundle(makeExtId(31), '1.0.0', 256)
+    const b2 = buildSignedBundle(makeExtId(32), '1.0.0', 256)
+    const b3 = buildSignedBundle(makeExtId(33), '1.0.0', 256)
+    const bundles = new Map([b1, b2, b3].map((b) => [b.extensionId, b]))
+
+    // Pre-seed all 3 unpacked dirs so opening b1/b2/b3 are pure cache hits (extractedFresh = false)
+    const preSeed = async (b: ReturnType<typeof buildSignedBundle>, mtimeSec: number) => {
+      const seedRt = new ArkmeDesktopMiniAppRuntime({
+        extensionPost: vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
+          if (endpoint === '/api/v1/extensions/resolve-install') {
+            const pkg = bundles.get(String(body.extension_id ?? ''))!
+            const publishedAt = 1735000000
+            const envelope = {
+              format_version: 4,
+              artifact_kind: 'arkme-miniapp',
+              extension_id: pkg.extensionId,
+              version: pkg.version,
+              execution_model: 'arkme-miniapp-webview',
+              artifact_sha256: pkg.artifactSha256,
+              manifest_sha256: pkg.manifestSha256,
+              published_at: publishedAt,
+              signing_key_id: key.keyId,
+            }
+            return {
+              extension_id: pkg.extensionId,
+              version: pkg.version,
+              artifact_kind: 'arkme-miniapp',
+              artifact_url: `https://example.invalid/${pkg.extensionId}.zip`,
+              artifact_sha256: pkg.artifactSha256,
+              manifest_sha256: pkg.manifestSha256,
+              published_at: publishedAt,
+              signing_key_id: key.keyId,
+              signature: key.signEnvelope(envelope),
+            } as never
+          }
+          return {} as never
+        }),
+        runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+        currentUserId: async () => 55,
+        webPort: 18999,
+        cacheDirectory: cacheDir,
+        cacheMaxEntries: 10,
+        trustedSigningKeys: { [key.keyId]: key.pubPem },
+        fetchImpl: vi.fn(async () => new Response(new Uint8Array(b.zipBuffer), { status: 200 })) as typeof fetch,
+      })
+      await seedRt.openCloud({ extensionId: b.extensionId })
+      await seedRt.close()
+      const dir = path.join(cacheDir, `${b.extensionId}-${b.version}-${b.artifactSha256.slice(0, 12)}`)
+      utimesSync(dir, new Date(mtimeSec * 1000), new Date(mtimeSec * 1000))
+      return dir
+    }
+
+    const d1 = await preSeed(b1, 100)
+    const d2 = await preSeed(b2, 200)
+    const d3 = await preSeed(b3, 300)
+
+    const makePost = () => vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
+      if (endpoint === '/api/v1/extensions/resolve-install') {
+        const pkg = bundles.get(String(body.extension_id ?? ''))!
+        const publishedAt = 1735000000
+        const envelope = {
+          format_version: 4,
+          artifact_kind: 'arkme-miniapp',
+          extension_id: pkg.extensionId,
+          version: pkg.version,
+          execution_model: 'arkme-miniapp-webview',
+          artifact_sha256: pkg.artifactSha256,
+          manifest_sha256: pkg.manifestSha256,
+          published_at: publishedAt,
+          signing_key_id: key.keyId,
+        }
+        return {
+          extension_id: pkg.extensionId,
+          version: pkg.version,
+          artifact_kind: 'arkme-miniapp',
+          artifact_url: `https://example.invalid/${pkg.extensionId}.zip`,
+          artifact_sha256: pkg.artifactSha256,
+          manifest_sha256: pkg.manifestSha256,
+          published_at: publishedAt,
+          signing_key_id: key.keyId,
+          signature: key.signEnvelope(envelope),
+        } as never
+      }
+      return {} as never
+    })
+
+    // 1. Cache-hit-only runtime with maxEntries=1 must prune pre-existing over-quota dirs on first open
+    const hitRt = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: makePost(),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 55,
+      webPort: 18999,
+      cacheDirectory: cacheDir,
+      cacheMaxEntries: 1,
+      trustedSigningKeys: { [key.keyId]: key.pubPem },
+      fetchImpl: vi.fn(async () => { throw new Error('must not re-download on cache hit') }) as typeof fetch,
+    })
+    runtimes.push(hitRt)
+    await hitRt.openCloud({ extensionId: b3.extensionId })
+    await expect
+      .poll(() => readdirSync(cacheDir).filter((n) => n.startsWith('mp-')).length, { timeout: 2_000 })
+      .toBe(1)
+    expect(existsSync(d1)).toBe(false)
+    expect(existsSync(d2)).toBe(false)
+    expect(existsSync(d3)).toBe(true)
+
+    // 2. Deferred prune: keep BOTH sA (b1) and sB (b2) active with maxEntries=1 -> neither evicted while active,
+    //    then destroying sA triggers deferred prune and removes b1 automatically without opening a new bundle.
+    const deferRt = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: makePost(),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 55,
+      webPort: 18999,
+      cacheDirectory: cacheDir,
+      cacheMaxEntries: 1,
+      trustedSigningKeys: { [key.keyId]: key.pubPem },
+      fetchImpl: vi.fn(async (url: string | URL | Request) => {
+        const pkg = bundles.get(path.basename(String(url), '.zip'))!
+        return new Response(new Uint8Array(pkg.zipBuffer), { status: 200 })
+      }) as typeof fetch,
+    })
+    runtimes.push(deferRt)
+    const sA = await deferRt.openCloud({ extensionId: b1.extensionId })
+    await expect.poll(() => existsSync(d3), { timeout: 2_000 }).toBe(false)
+    await deferRt.openCloud({ extensionId: b2.extensionId })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(existsSync(d1)).toBe(true)
+    expect(existsSync(d2)).toBe(true)
+
+    deferRt.destroySession(sA.sessionId)
+    await expect.poll(() => existsSync(d1), { timeout: 2_000 }).toBe(false)
+    expect(existsSync(d2)).toBe(true)
+  })
+
+  it('serializes pruneCacheDirectories deletion via withEntryLock and cooperates with AbortSignal without blocking close()', async () => {
+    const cacheDir = makeTempDir('arkme-gc-lock-abort-')
+    const d1Name = `${makeExtId(41)}-1.0.0-aaaaaaaaaaaa`
+    const d2Name = `${makeExtId(42)}-1.0.0-bbbbbbbbbbbb`
+    const d1 = makeBundleDir(cacheDir, d1Name, 512, 100)
+    const d2 = makeBundleDir(cacheDir, d2Name, 512, 200)
+
+    const liveProtected = new Set<string>()
+    const lockedPaths: string[] = []
+    const lockRes = await pruneCacheDirectories({
+      cacheDir,
+      maxEntries: 1,
+      maxBytes: 1024 * 1024,
+      getProtectedDirs: () => liveProtected,
+      withEntryLock: async (entryPath, work) => {
+        lockedPaths.push(entryPath)
+        // Simulate a concurrent openCloud winning the per-entry lock right before deletion
+        liveProtected.add(entryPath)
+        return await work()
+      },
+    })
+    expect(lockedPaths.length).toBeGreaterThanOrEqual(1)
+    expect(lockRes.removed).toEqual([])
+    expect(lockRes.deferredDueToProtection).toBe(true)
+    expect(existsSync(d1)).toBe(true)
+    expect(existsSync(d2)).toBe(true)
+
+    // Pre-aborted signal returns immediately with aborted=true and deletes nothing
+    const ac = new AbortController()
+    ac.abort()
+    const abortRes = await pruneCacheDirectories({
+      cacheDir,
+      maxEntries: 0,
+      maxBytes: 0,
+      getProtectedDirs: () => [],
+      signal: ac.signal,
+    })
+    expect(abortRes.aborted).toBe(true)
+    expect(abortRes.removed).toEqual([])
+    expect(existsSync(d1)).toBe(true)
+    expect(existsSync(d2)).toBe(true)
+
+    // runtime.close() aborts GC immediately instead of awaiting a stalled pruneCachePromise
+    const rt = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1,
+      webPort: 18999,
+      cacheDirectory: cacheDir,
+    })
+    ;(rt as unknown as { cachePrunePromise?: Promise<void> }).cachePrunePromise = new Promise<void>(() => {})
+    const start = Date.now()
+    await rt.close()
+    expect(Date.now() - start).toBeLessThan(500)
+    expect((rt as unknown as { cacheGcAbortController: AbortController }).cacheGcAbortController.signal.aborted).toBe(true)
   })
 })
 
@@ -453,6 +729,31 @@ describe('desktop-runtime sessions LRU eviction closure', () => {
     expect(runtime.hasSession(s1.sessionId)).toBe(true)
     expect(runtime.hasSession(s2.sessionId)).toBe(false)
   })
+
+  it('closes every active visitId when destroySession runs on a session with multiple open visits', async () => {
+    const closedVisits: string[] = []
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 7,
+      webPort: 18999,
+      activityLedger: {
+        recordMiniAppOpen: vi.fn(() => true),
+        recordMiniAppClose: vi.fn((input) => {
+          if (input.sessionId) closedVisits.push(input.sessionId)
+          return true
+        }),
+      },
+    })
+    runtimes.push(runtime)
+
+    const dir = makeLocalAppDir()
+    const s = await runtime.openLocal({ distDir: dir, extensionId: makeExtId(350) })
+    runtime.openUsageSession({ sessionId: s.sessionId, visitId: 'visit-a' })
+    runtime.openUsageSession({ sessionId: s.sessionId, visitId: 'visit-b' })
+    runtime.destroySession(s.sessionId)
+    expect(closedVisits).toEqual(['visit-a', 'visit-b'])
+  })
 })
 
 describe('chat-import-host-bridge messages keyword scan paging', () => {
@@ -559,5 +860,83 @@ describe('chat-import-host-bridge messages keyword scan paging', () => {
     expect(res.has_more).toBe(true)
     expect(res.next_cursor).toBe('p10')
     expect(res.truncated).toBe(true)
+  })
+
+  it('registers media refs only for keyword-matched messages and conversations so >512 non-matching rows never evict hit media', async () => {
+    const registeredMsgRefs: string[] = []
+    const registeredConvRefs: string[] = []
+    const bridge = createDesktopChatArchiveBridge({
+      dingTalkArchiveSummary: async () => ({} as never),
+      dingTalkArchiveChats: async () => ({ items: [] } as never),
+      dingTalkArchiveMessages: async () => ({ items: [] } as never),
+      dingTalkArchiveContext: async () => ({ items: [] } as never),
+      dingTalkArchiveHistory: async () => ({ items: [] } as never),
+      dingTalkArchiveRollbackPreview: async () => ({} as never),
+      dingTalkArchiveRollbackExecute: async () => ({} as never),
+      wechatQuery: async (input) => {
+        if (input.op === 'messages') {
+          const pageIdx = input.cursor ? Number(input.cursor.replace('p', '')) : 0
+          const messages = Array.from({ length: 100 }, (_, i) => {
+            const globalIdx = pageIdx * 100 + i
+            const isMatch = globalIdx === 0
+            return {
+              messageRef: `m-${globalIdx}`,
+              senderName: 'Alice',
+              content: isMatch ? 'target-photo' : `noise-${globalIdx}`,
+              imageRef: `img-${globalIdx}`,
+            }
+          })
+          return {
+            messages,
+            hasMore: pageIdx < 9,
+            nextCursor: `p${pageIdx + 1}`,
+          } as never
+        }
+        if (input.op === 'conversations') {
+          const pageIdx = input.cursor ? Number(input.cursor.replace('c', '')) : 0
+          const conversations = Array.from({ length: 50 }, (_, i) => {
+            const globalIdx = pageIdx * 50 + i
+            return {
+              conversationRef: `conv-${globalIdx}`,
+              name: globalIdx === 0 ? 'VIP-Group' : `Other-${globalIdx}`,
+              isGroup: true,
+              avatarRef: `ava-${globalIdx}`,
+            }
+          })
+          return {
+            conversations,
+            hasMore: pageIdx < 12,
+            nextCursor: `c${pageIdx + 1}`,
+          } as never
+        }
+        throw new Error(`unexpected op ${input.op}`)
+      },
+      wechatImportBatches: async () => ({ items: [] } as never),
+      wechatDeleteImportBatch: async () => ({} as never),
+      readImage: async () => ({ data: new Uint8Array(), mediaType: 'image/png' }),
+    })
+
+    const msgRes = await bridge.queryWechatImport(
+      'messages',
+      { conversation_ref: 'conv_1', keyword: 'target-photo', page_size: 100 },
+      (opaqueRef) => {
+        registeredMsgRefs.push(opaqueRef)
+        return `./_media/archive_${opaqueRef}`
+      },
+    )
+    // Only the single matching message may register a media handle across 10 pages x 100 rows (1000 rows scanned).
+    expect(registeredMsgRefs).toEqual(['img-0'])
+    expect((msgRes.items as Array<{ image_url: string }>)[0]?.image_url).toBe('./_media/archive_img-0')
+
+    const convRes = await bridge.queryWechatImport(
+      'conversations',
+      { keyword: 'VIP-Group', page_size: 20 },
+      (opaqueRef) => {
+        registeredConvRefs.push(opaqueRef)
+        return `./_media/archive_${opaqueRef}`
+      },
+    )
+    expect(registeredConvRefs).toEqual(['ava-0'])
+    expect((convRes.items as Array<{ avatar_url: string }>)[0]?.avatar_url).toBe('./_media/archive_ava-0')
   })
 })

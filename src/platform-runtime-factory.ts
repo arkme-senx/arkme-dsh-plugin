@@ -110,6 +110,7 @@ export interface CreateArkmeDesktopMiniAppRuntimeParams {
   readonly webPort: number
   readonly environment: ArkmeEnvironment
   readonly stateDirectory: string
+  readonly cacheOwner?: string
   readonly trustedSigningKeysInput?: string
   readonly openExternalUrl?: (url: string) => void | Promise<void>
   readonly fetchImpl?: typeof fetch
@@ -129,6 +130,7 @@ export function createArkmeDesktopMiniAppRuntime(
     webPort,
     environment,
     stateDirectory,
+    cacheOwner,
     trustedSigningKeysInput = ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
     openExternalUrl,
     fetchImpl,
@@ -159,6 +161,7 @@ export function createArkmeDesktopMiniAppRuntime(
     systemTrustedSigningKeys: resolveSystemTrustedSigningKeys(environment),
     officialTrustedSigningKeys: resolveOfficialTrustedSigningKeys(environment),
     cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
+    ...(cacheOwner === undefined ? {} : { cacheOwner }),
     ...(fetchImpl === undefined ? {} : { fetchImpl }),
     activityLedger: service.activityLedger,
     chatArchiveBridge: createDesktopChatArchiveBridge(service),
