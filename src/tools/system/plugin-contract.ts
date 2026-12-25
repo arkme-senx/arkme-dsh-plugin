@@ -1,4 +1,5 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { ARKME_SDK_PUBLIC_METHODS } from '../../sdk/public-methods.js'
 import type { ArkmeProviderCapabilities } from '../../types.js'
 import { defineArkmeCoreToolModule } from '../contract/module.js'
 import { TEXT_OUTPUT } from '../shared/output.js'
@@ -43,11 +44,7 @@ export function consumerPluginContract(capabilities: ArkmeProviderCapabilities):
         instruction: 'Ask the human to enter credentials in the login UI. Never request, accept, store, or submit passwords through model tools.',
       },
     } : {}),
-    availableMethods: [
-      'beansWallet', 'beansLedger', 'beansTopupProducts', 'createBeansTopupOrder', 'beansTopupOrderStatus', 'beansAiPointsProducts', 'purchaseAiPointsWithBeans', 'beansSpendOrderStatus',
-      'dayReviewState', 'dayReviewMonthStatus', 'createDayReview', 'reconcileDayReview', 'resumeDayReview', 'dayReviewResult', 'dayReviewModels', 'dayReviewPrompts', 'dayReviewEvidence',
-      'capabilities', 'state', 'authStatus', 'profile', 'readImage', 'imageDataUrl', 'listSources', 'readSource', 'sendText', 'callHistory', 'callDetail', 'retryCallSummary', 'snapshot', 'search', 'createText', 'outbox', 'retry', 'subscribe',
-    ],
+    availableMethods: [...ARKME_SDK_PUBLIC_METHODS],
     limits: capabilities.limits,
     securityRules: [
       'Do not read the OS credential store, SQLite files, or tokens directly.',
