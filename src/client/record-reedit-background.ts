@@ -11,7 +11,6 @@ interface BackgroundEdit {
   sourceKey: string
   view: RecordReeditPresentationView
   phase: 'preparing' | 'accepted' | 'failed' | 'uncertain'
-  fenced?: boolean
   acceptedEpoch?: number
   missingHostReads?: number
 }
@@ -71,7 +70,7 @@ export class RecordReeditBackgroundQueue {
     run(isCurrent: () => boolean): Promise<ArkmeRecordReeditSubmissionView>; accepted?(view: RecordReeditPresentationView): void; failed(error: unknown): void }) {
     const key = this.key(input.accountKey, input.view.itemUid)
     const entry: BackgroundEdit = { accountKey: input.accountKey, sourceKey: input.sourceKey, view: input.view, phase: 'preparing' }
-    const isCurrent = () => this.entries.get(key) === entry && entry.fenced !== true
+    const isCurrent = () => this.entries.get(key) === entry && entry.phase === 'preparing'
     this.entries.set(key, entry)
     this.publish()
     void Promise.resolve().then(() => {
@@ -130,20 +129,16 @@ export class RecordReeditBackgroundQueue {
       try { this.persist() } catch { /* The editor now owns recovery. */ }
     }
   }
-  /** Fence in-flight callbacks for the departing account while retaining recovery candidates in memory and storage. */
+  /** Interrupt in-flight preparations for the departing account using the same uncertain reconciliation state as cold-start interruption. */
   clearAccount(accountKey: string) {
     let changed = false
     for (const entry of this.entries.values()) {
       if (entry.accountKey !== accountKey || entry.phase !== 'preparing') continue
-      entry.fenced = true
-      const handedOff = entry.view.state === 'committing' || entry.view.state === 'uncertain'
-      entry.phase = handedOff ? 'uncertain' : 'failed'
+      entry.phase = 'uncertain'
       entry.view = {
         ...entry.view,
-        state: entry.phase,
-        error: handedOff
-          ? '保存被中断，修改内容已保留，请先核对结果'
-          : '登录账号已变化，修改内容已保留，请恢复编辑后重试',
+        state: 'uncertain',
+        error: '保存被中断，修改内容已保留，请先核对结果',
       }
       changed = true
     }
