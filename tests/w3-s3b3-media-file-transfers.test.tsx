@@ -26,24 +26,47 @@ import {
 import { OssClientManager } from '../src/services/media-service/shared.js'
 import { ServiceRuntime, type ArkmeServiceConfig, type PersistedMediaRefRecovery, type StateStore } from '../src/services/service.js'
 
+const fsHook = vi.hoisted(() => ({
+  failNextDownloadClose: undefined as Error | undefined,
+}))
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    open: async (path: Parameters<typeof actual.open>[0], flags?: Parameters<typeof actual.open>[1], mode?: Parameters<typeof actual.open>[2]) => {
+      const handle = await actual.open(path, flags, mode)
+      if (fsHook.failNextDownloadClose !== undefined && String(path).endsWith('.download')) {
+        const failure = fsHook.failNextDownloadClose
+        fsHook.failNextDownloadClose = undefined
+        const realClose = handle.close.bind(handle)
+        Object.defineProperty(handle, 'close', {
+          value: async () => {
+            await realClose()
+            throw failure
+          },
+        })
+      }
+      return handle
+    },
+  }
+})
+
 const ossSpyState = vi.hoisted(() => ({
-  created: [] as Array<{ bucket: string; agentDestroy: ReturnType<typeof vi.fn>; httpsAgentDestroy: ReturnType<typeof vi.fn> }>,
+  sharedAgent: { destroy: vi.fn() },
+  sharedHttpsAgent: { destroy: vi.fn() },
+  created: [] as Array<{ bucket: string; config: Record<string, unknown> }>,
 }))
 
 vi.mock('ali-oss', () => ({
   default: class FakeAliOss {
-    readonly agent: { destroy: ReturnType<typeof vi.fn> }
-    readonly httpsAgent: { destroy: ReturnType<typeof vi.fn> }
+    readonly agent = ossSpyState.sharedAgent
+    readonly httpsAgent = ossSpyState.sharedHttpsAgent
 
     constructor(private readonly config: Record<string, unknown>) {
-      const agentDestroy = vi.fn()
-      const httpsAgentDestroy = vi.fn()
-      this.agent = { destroy: agentDestroy }
-      this.httpsAgent = { destroy: httpsAgentDestroy }
       ossSpyState.created.push({
         bucket: String(config.bucket ?? ''),
-        agentDestroy,
-        httpsAgentDestroy,
+        config,
       })
     }
 
@@ -67,6 +90,9 @@ afterEach(async () => {
   vi.restoreAllMocks()
   vi.clearAllMocks()
   ossSpyState.created.length = 0
+  ossSpyState.sharedAgent.destroy.mockClear()
+  ossSpyState.sharedHttpsAgent.destroy.mockClear()
+  fsHook.failNextDownloadClose = undefined
   for (const dir of tempDirs.splice(0)) {
     await rm(dir, { recursive: true, force: true })
   }
@@ -306,7 +332,7 @@ describe('W3-S3b3 MediaService split, OSS agent lifecycle, and recovery requeue'
     expect(ossSignedUrlExpiresAtMillis('https://example.com/a?Expires=1700000000')).toBe(1_700_000_000_000)
   })
 
-  it('destroys OSS client agents on eviction, ephemeral signing, and dispose()', async () => {
+  it('never destroys shared default ali-oss agents on ephemeral signing, eviction, or dispose() and omits unused STS refresh timers', async () => {
     let generation = 0
     const runtime = {
       config: makeConfig(),
@@ -319,36 +345,38 @@ describe('W3-S3b3 MediaService split, OSS agent lifecycle, and recovery requeue'
     } as unknown as ServiceRuntime
     const manager = new OssClientManager(runtime, () => generation)
 
-    // Ephemeral client must destroy both agents right after callback finishes.
     const creds = await manager.getCredentials({ userId: 1, accessToken: 'a', refreshToken: 'rt-0' })
     await manager.withEphemeralClient({ bucket: 'jotmo-useraudio-test', credentials: creds }, client => {
       return client.signatureUrl('test/path')
     })
-    expect(ossSpyState.created[0]?.agentDestroy).toHaveBeenCalledOnce()
-    expect(ossSpyState.created[0]?.httpsAgentDestroy).toHaveBeenCalledOnce()
+    expect(ossSpyState.created[0]?.config).not.toHaveProperty('refreshSTSToken')
+    expect(ossSpyState.created[0]?.config).not.toHaveProperty('refreshSTSTokenInterval')
+    expect(ossSpyState.sharedAgent.destroy).not.toHaveBeenCalled()
+    expect(ossSpyState.sharedHttpsAgent.destroy).not.toHaveBeenCalled()
 
-    // Fill cache past 16 entries and confirm oldest cached user-files client gets destroyed on eviction.
+    // Evict past 16 entries and confirm LRU bound holds without destroying ali-oss shared default agents.
     for (let i = 1; i <= 17; i += 1) {
       await manager.getUserFilesClient({ userId: i, accessToken: 'a', refreshToken: `rt-${i}` })
     }
-    const firstCached = ossSpyState.created[1]!
-    expect(firstCached.agentDestroy).toHaveBeenCalledOnce()
-    expect(firstCached.httpsAgentDestroy).toHaveBeenCalledOnce()
+    expect(manager.credentialCache.size).toBe(16)
+    expect(ossSpyState.sharedAgent.destroy).not.toHaveBeenCalled()
+    expect(ossSpyState.sharedHttpsAgent.destroy).not.toHaveBeenCalled()
 
-    // Remaining cached clients must stay alive until dispose().
-    const latestCached = ossSpyState.created[17]!
-    expect(latestCached.agentDestroy).not.toHaveBeenCalled()
     generation += 1
     manager.dispose()
-    expect(latestCached.agentDestroy).toHaveBeenCalledOnce()
-    expect(latestCached.httpsAgentDestroy).toHaveBeenCalledOnce()
+    expect(manager.credentialCache.size).toBe(0)
+    expect(ossSpyState.sharedAgent.destroy).not.toHaveBeenCalled()
+    expect(ossSpyState.sharedHttpsAgent.destroy).not.toHaveBeenCalled()
   })
 
-  it('requeues failed media_ref_recovery writes on SQLite error and preserves newer writes for the same ref', async () => {
+  it('bounds failed media_ref_recovery retention to 256 newest without idle timers, draining <=128 per batch on retry', async () => {
+    vi.useFakeTimers()
     vi.spyOn(console, 'warn').mockImplementation(() => {})
     const persisted = new Map<string, PersistedMediaRefRecovery>()
     let failWrites = true
+    const batchSizes: number[] = []
     const saveMediaRefRecoveries = vi.fn(async (_env: 'test' | 'prod', _userId: number, entries: readonly PersistedMediaRefRecovery[]) => {
+      batchSizes.push(entries.length)
       if (failWrites) throw Object.assign(new Error('SQLITE_BUSY'), { code: 'SQLITE_BUSY' })
       for (const entry of entries) persisted.set(entry.mediaRef, entry)
     })
@@ -371,20 +399,27 @@ describe('W3-S3b3 MediaService split, OSS agent lifecycle, and recovery requeue'
       }],
     })
     const refresh = { kind: 'record' as const, recordUid: 'rec-1' }
-    const b1 = media.richContentBlocks(makeRaw('asset-1', 'v1.png'), 11, [], undefined, refresh)[0]!
-    const b2 = media.richContentBlocks(makeRaw('asset-2', 'v2.png'), 11, [], undefined, refresh)[0]!
+    const blocks = Array.from({ length: 300 }, (_, index) =>
+      media.richContentBlocks(makeRaw(`asset-${index}`, `v1-${index}.png`), 11, [], undefined, refresh)[0]!,
+    )
 
     await media.flushPendingMediaRefRecovery()
     expect(saveMediaRefRecoveries).toHaveBeenCalledTimes(1)
     expect(persisted.size).toBe(0)
+    // No idle retry timer may be armed after a SQLite failure.
+    expect(vi.getTimerCount()).toBe(0)
 
-    // Update asset-1 while queued for retry; newer metadata must win when DB recovers.
-    media.richContentBlocks(makeRaw('asset-1', 'v1-updated.png'), 11, [], undefined, refresh)
+    // Update one of the retained newest entries; newer metadata must win when DB recovers.
+    const latestBlock = blocks[299]!
+    media.richContentBlocks(makeRaw('asset-299', 'v2-299.png'), 11, [], undefined, refresh)
     failWrites = false
     await media.flushPendingMediaRefRecovery()
-    expect(saveMediaRefRecoveries).toHaveBeenCalledTimes(2)
-    expect(persisted.get(b1.mediaRef)?.fileName).toBe('v1-updated.png')
-    expect(persisted.get(b2.mediaRef)?.fileName).toBe('v2.png')
+    expect(batchSizes[1]).toBe(128)
+    await vi.runAllTimersAsync()
+    await media.flushPendingMediaRefRecovery()
+    expect(persisted.size).toBe(256)
+    expect(persisted.has(blocks[0]!.mediaRef)).toBe(false)
+    expect(persisted.get(latestBlock.mediaRef)?.fileName).toBe('v2-299.png')
     media.dispose()
   })
 })
@@ -462,6 +497,46 @@ describe('W3-S3b3 FileTransfers split and toolStaging quota lock release', () =>
       })
       expect(committed).toHaveLength(1)
       expect(committed[0]?.fileName).toBe('ok.bin')
+    } finally {
+      transfers.dispose()
+      await transfers.settled()
+    }
+  })
+
+  it('fails reception without publishing local file when FileHandle.close() throws EIO, and succeeds on retry', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-w3-s3b3-eio-'))
+    tempDirs.push(dir)
+    const mediaRef = 'arkme-media-v1.55555555-5555-4555-8555-555555555555'
+    const transfers = new FileTransfers(dir, {
+      currentUser: async () => 42,
+      retainedFileRefs: async () => [],
+      validateSource: async () => 'send_to_self:self',
+      upload: async () => { throw new Error('unused') },
+      send: async () => ({ kind: 'owner_not_accepted', message: 'unused' }),
+      fetchMedia: async () => ({
+        response: new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 200,
+          headers: { 'content-length': '4', 'content-type': 'application/octet-stream' },
+        }),
+        descriptor: { fileName: 'data.bin', mimeType: 'application/octet-stream', size: 4 },
+      }),
+    }, 500 * 1024 * 1024)
+
+    try {
+      fsHook.failNextDownloadClose = Object.assign(new Error('I/O error on close'), { code: 'EIO' })
+      await transfers.reception(mediaRef, true)
+      await transfers.settled()
+      const failed = await transfers.reception(mediaRef, false)
+      expect(failed.state).toBe('failed')
+      expect(await transfers.files()).toEqual([])
+
+      // Retry without close failure succeeds and publishes the original mapping.
+      await transfers.reception(mediaRef, true)
+      await transfers.settled()
+      const ready = await transfers.reception(mediaRef, false)
+      expect(ready.state).toBe('ready')
+      expect(ready.file?.size).toBe(4)
+      expect(await transfers.files()).toHaveLength(1)
     } finally {
       transfers.dispose()
       await transfers.settled()

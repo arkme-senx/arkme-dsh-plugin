@@ -66,6 +66,10 @@ export class FileTransfers {
       assertUser,
       isUploading: (userId, fileRef) => this.coordinator.uploadingRefs.has(`${userId}:${fileRef}`),
       pruneToolStagingSnapshots: userId => this.toolStaging.pruneSnapshots(userId),
+      save: (userId, state) => this.save(userId, state),
+      saveText: (userId, state) => this.saveText(userId, state),
+      saveTask: (userId, state, task) => this.saveTask(userId, state, task),
+      writeState: (userId, name, snapshot, options) => this.writeState(userId, name, snapshot, options),
     })
     this.toolStaging = new ToolStagingStore({
       directory,
@@ -92,8 +96,15 @@ export class FileTransfers {
   private get textWrites(): Promise<void> { return this.repo.textWrites }
   private set textWrites(value: Promise<void>) { this.repo.textWrites = value }
   private state(userId: number): Promise<FileState> { return this.repo.state(userId) }
-  private save(userId: number, state: FileState): Promise<void> { return this.repo.save(userId, state) }
-  private saveText(userId: number, state: FileState): Promise<void> { return this.repo.saveText(userId, state) }
+  private save(userId: number, state: FileState): Promise<void> { return this.repo.saveDirect(userId, state) }
+  private saveText(userId: number, state: FileState): Promise<void> { return this.repo.saveTextDirect(userId, state) }
+  private saveTask(userId: number, state: FileState, task: StoredSendTask): Promise<void> { return this.repo.saveTaskDirect(userId, state, task) }
+  private writeState(
+    userId: number,
+    name: 'state.json' | 'text-sends.json',
+    snapshot: () => object,
+    options?: { beforeWrite?: () => Promise<void>; onCommitted?: () => void },
+  ): Promise<void> { return this.repo.writeStateDirect(userId, name, snapshot, options) }
 
   private async assertUser(userId: number, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted()

@@ -119,6 +119,7 @@ export class MediaService {
       fetchMedia: (mediaRef, range, signal) => this.fetchMedia(mediaRef, range, signal),
       fetchWithSafeCdnRedirect: (url, options) => this.refBroker.fetchWithSafeCdnRedirect(url, options),
       getOssClient: (session, signal) => this.oss.getUserFilesClient(session, signal),
+      downloadSignedImage: (signedUrl, byteLimit, signal, scope) => this.downloadSignedImage(signedUrl, byteLimit, signal, scope),
       queryFileAssetsForSession: (session, uids, signal) => this.queryFileAssetsForSession(session, uids, signal),
       queryFileAssets: (uids, signal) => this.queryFileAssets(uids, signal),
     })

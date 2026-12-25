@@ -17,9 +17,9 @@ import {
   MAX_MEDIA_REFS,
   MAX_PENDING_MEDIA_REF_RECOVERY,
   MEDIA_REF_RECOVERY_BATCH_FLUSH_THRESHOLD,
+  MEDIA_REF_RECOVERY_BATCH_SIZE,
+  MEDIA_REF_RECOVERY_FAILED_RETRY_CAP,
   MEDIA_REF_RECOVERY_FLUSH_DELAY_MS,
-  MEDIA_REF_RECOVERY_RETRY_BASE_MS,
-  MEDIA_REF_RECOVERY_RETRY_MAX_MS,
   RECORD_CONTENT_FILE_ROLE_BACKGROUND_SOUND,
   allowedCdnMediaHost,
   allowedSignedAudioHost,
@@ -61,7 +61,7 @@ export class MediaRefreshBroker {
   private readonly flushingMediaRefRecovery = new Map<string, PendingRecoveryItem>()
   private mediaRefRecoveryTimer: ReturnType<typeof setTimeout> | undefined
   private mediaRefRecoveryFlushing = false
-  private mediaRefRecoveryBackoffMs = 0
+  private hasFailedRecoveryBacklog = false
   private readonly mediaRefreshInFlight = new Map<string, Promise<Map<string, Record<string, unknown>>>>()
   private readonly cdnRedirectCache = new Map<string, { target: URL; expiresAtMillis: number }>()
   private lastMediaRefSweepAtMillis = 0
@@ -79,7 +79,7 @@ export class MediaRefreshBroker {
     this.pendingMediaRefRecovery.clear()
     this.flushingMediaRefRecovery.clear()
     this.mediaRefRecoveryFlushing = false
-    this.mediaRefRecoveryBackoffMs = 0
+    this.hasFailedRecoveryBacklog = false
     this.mediaRefreshInFlight.clear()
     this.cdnRedirectCache.clear()
     this.lastMediaRefSweepAtMillis = 0
@@ -353,8 +353,8 @@ export class MediaRefreshBroker {
     this.mediaRefRecoveryTimer.unref?.()
   }
 
-  private trimPendingRecovery(): void {
-    while (this.pendingMediaRefRecovery.size > MAX_PENDING_MEDIA_REF_RECOVERY) {
+  private trimPendingRecovery(limit = MAX_PENDING_MEDIA_REF_RECOVERY): void {
+    while (this.pendingMediaRefRecovery.size > limit) {
       const oldest = this.pendingMediaRefRecovery.keys().next().value as string | undefined
       if (oldest === undefined) break
       this.pendingMediaRefRecovery.delete(oldest)
@@ -373,7 +373,8 @@ export class MediaRefreshBroker {
       this.pendingMediaRefRecovery.delete(key)
       this.pendingMediaRefRecovery.set(key, item)
     }
-    this.trimPendingRecovery()
+    // Bound retained failed entries so persistent SQLite write contention never builds huge main-thread transactions.
+    this.trimPendingRecovery(MEDIA_REF_RECOVERY_FAILED_RETRY_CAP)
   }
 
   private enqueueMediaRefRecovery(userId: number, entry: PersistedMediaRefRecovery): void {
@@ -383,7 +384,7 @@ export class MediaRefreshBroker {
     this.pendingMediaRefRecovery.set(key, { userId, entry })
     if (this.pendingMediaRefRecovery.size >= MEDIA_REF_RECOVERY_BATCH_FLUSH_THRESHOLD
       && !this.mediaRefRecoveryFlushing
-      && this.mediaRefRecoveryBackoffMs === 0) {
+      && !this.hasFailedRecoveryBacklog) {
       if (this.mediaRefRecoveryTimer !== undefined) {
         clearTimeout(this.mediaRefRecoveryTimer)
         this.mediaRefRecoveryTimer = undefined
@@ -391,11 +392,8 @@ export class MediaRefreshBroker {
       void this.flushPendingRecovery()
       return
     }
-    this.trimPendingRecovery()
-    const delayMs = this.mediaRefRecoveryBackoffMs > 0
-      ? this.mediaRefRecoveryBackoffMs
-      : MEDIA_REF_RECOVERY_FLUSH_DELAY_MS
-    this.scheduleRecoveryFlush(delayMs)
+    this.trimPendingRecovery(this.hasFailedRecoveryBacklog ? MEDIA_REF_RECOVERY_FAILED_RETRY_CAP : MAX_PENDING_MEDIA_REF_RECOVERY)
+    this.scheduleRecoveryFlush(MEDIA_REF_RECOVERY_FLUSH_DELAY_MS)
   }
 
   async flushPendingRecovery(): Promise<void> {
@@ -407,8 +405,13 @@ export class MediaRefreshBroker {
     if (save === undefined || this.pendingMediaRefRecovery.size === 0 || this.mediaRefRecoveryFlushing) return
     this.mediaRefRecoveryFlushing = true
     const generation = this.getGeneration()
-    const drained = [...this.pendingMediaRefRecovery.entries()]
-    this.pendingMediaRefRecovery.clear()
+    const batchLimit = this.hasFailedRecoveryBacklog ? MEDIA_REF_RECOVERY_BATCH_SIZE : this.pendingMediaRefRecovery.size
+    const drained: Array<readonly [string, PendingRecoveryItem]> = []
+    for (const pair of this.pendingMediaRefRecovery.entries()) {
+      if (drained.length >= batchLimit) break
+      drained.push(pair)
+    }
+    for (const [key] of drained) this.pendingMediaRefRecovery.delete(key)
     const byUser = new Map<number, Array<readonly [string, PendingRecoveryItem]>>()
     for (const pair of drained) {
       const [key, item] = pair
@@ -443,12 +446,10 @@ export class MediaRefreshBroker {
       }
       if (this.getGeneration() === generation) {
         if (hadFailure) {
+          this.hasFailedRecoveryBacklog = true
           this.requeueFailedRecoveryItems(failedToRequeue)
-          this.mediaRefRecoveryBackoffMs = this.mediaRefRecoveryBackoffMs > 0
-            ? Math.min(MEDIA_REF_RECOVERY_RETRY_MAX_MS, this.mediaRefRecoveryBackoffMs * 2)
-            : MEDIA_REF_RECOVERY_RETRY_BASE_MS
         } else {
-          this.mediaRefRecoveryBackoffMs = 0
+          this.hasFailedRecoveryBacklog = false
         }
       }
     } finally {
@@ -458,10 +459,9 @@ export class MediaRefreshBroker {
           this.flushingMediaRefRecovery.delete(key)
         }
       }
-      if (this.pendingMediaRefRecovery.size > 0 && this.getGeneration() === generation) {
-        if (hadFailure || this.mediaRefRecoveryBackoffMs > 0) {
-          this.scheduleRecoveryFlush(this.mediaRefRecoveryBackoffMs)
-        } else if (this.pendingMediaRefRecovery.size >= MEDIA_REF_RECOVERY_BATCH_FLUSH_THRESHOLD) {
+      // On failure, do NOT arm an idle retry timer; wait for the next media-ref enqueue or explicit flush.
+      if (!hadFailure && this.pendingMediaRefRecovery.size > 0 && this.getGeneration() === generation) {
+        if (this.pendingMediaRefRecovery.size >= MEDIA_REF_RECOVERY_BATCH_FLUSH_THRESHOLD) {
           void this.flushPendingRecovery()
         } else {
           this.scheduleRecoveryFlush(MEDIA_REF_RECOVERY_FLUSH_DELAY_MS)

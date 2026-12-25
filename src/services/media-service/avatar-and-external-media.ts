@@ -62,6 +62,7 @@ export interface AvatarAndExternalMediaDeps {
     options: { method?: 'GET' | 'HEAD'; headers?: Record<string, string>; signal?: AbortSignal; backgroundPriority?: 'short' | 'bulk' },
   ) => Promise<Response>
   getOssClient: (session: ArkmeSessionCredentials, signal?: AbortSignal) => Promise<OssDefault>
+  downloadSignedImage: (signedUrl: URL, byteLimit: number, signal?: AbortSignal, scope?: string) => Promise<ArkmeImageBytes>
   queryFileAssetsForSession: (session: ArkmeSessionCredentials, fileAssetUids: readonly string[], signal?: AbortSignal) => Promise<ArkmeFileAssetDisplayItem[]>
   queryFileAssets: (fileAssetUids: readonly string[], signal?: AbortSignal) => Promise<ArkmeFileAssetDisplayItem[]>
 }
@@ -663,7 +664,7 @@ export class AvatarAndExternalMedia {
       await this.assertImageAccount(session, generation)
       value = await this.withImageDownloadPermit(async () => {
         await this.assertImageAccount(session, generation)
-        return await this.downloadSignedImage(
+        return await this.deps.downloadSignedImage(
           trustedSignedImageUrl(runtime.config.environment, url), byteLimit, undefined, runtime.requestScope(session.userId),
         )
       })
@@ -773,7 +774,7 @@ export class AvatarAndExternalMedia {
     if (imageRef.trim().startsWith('arkme-bot-image-v1.')) {
       if (botImages === undefined) throw new ArkmePluginError('bot-image-ref-invalid', 'Bot 头像引用不可用', false, 403)
       const reference = await botImages.openBotImageRef(imageRef, session.userId)
-      return await this.downloadSignedImage(
+      return await this.deps.downloadSignedImage(
         trustedSignedImageUrl(runtime.config.environment, reference.sourceUrl),
         byteLimit,
         signal,
@@ -801,7 +802,7 @@ export class AvatarAndExternalMedia {
         throw new ArkmePluginError('image-ref-unavailable', '历史头像快照当前不可用', false, 404)
       }
       try {
-        return await this.downloadSignedImage(
+        return await this.deps.downloadSignedImage(
           trustedSignedImageUrl(runtime.config.environment, signedUrl),
           byteLimit,
           signal,
@@ -822,7 +823,7 @@ export class AvatarAndExternalMedia {
         if (refreshedUrl === undefined || refreshedUrl === '') {
           throw new ArkmePluginError('image-ref-unavailable', '历史头像快照当前不可用', false, 404)
         }
-        return await this.downloadSignedImage(
+        return await this.deps.downloadSignedImage(
           trustedSignedImageUrl(runtime.config.environment, refreshedUrl),
           byteLimit,
           signal,
@@ -850,7 +851,7 @@ export class AvatarAndExternalMedia {
         const ownAvatarUrl = snapshot.profile?.avatarUrl
         if (ownAvatarUrl !== undefined && ownAvatarUrl !== '' && await matchesVersion(ownAvatarUrl)) {
           try {
-            return await this.downloadSignedImage(
+            return await this.deps.downloadSignedImage(
               trustedSignedImageUrl(runtime.config.environment, ownAvatarUrl), byteLimit, signal, runtime.requestScope(session.userId),
             )
           } catch (error) {
@@ -862,7 +863,7 @@ export class AvatarAndExternalMedia {
             const refreshedOwnAvatarUrl = refreshedSnapshot.profile?.avatarUrl
             if (refreshedOwnAvatarUrl === undefined || refreshedOwnAvatarUrl === ''
               || !(await matchesVersion(refreshedOwnAvatarUrl))) throw error
-            return await this.downloadSignedImage(
+            return await this.deps.downloadSignedImage(
               trustedSignedImageUrl(runtime.config.environment, refreshedOwnAvatarUrl), byteLimit, signal, runtime.requestScope(session.userId),
             )
           }
@@ -874,7 +875,7 @@ export class AvatarAndExternalMedia {
             .find(item => item.fileAssetUid === assetMatch[1])
           const assetUrl = asset?.previewUrl ?? asset?.downloadUrl
           if (assetUrl !== undefined) {
-            return await this.downloadSignedImage(
+            return await this.deps.downloadSignedImage(
               trustedSignedImageUrl(runtime.config.environment, assetUrl), byteLimit, signal, runtime.requestScope(session.userId),
             )
           }
@@ -902,7 +903,7 @@ export class AvatarAndExternalMedia {
       if (avatarUrl === undefined) throw new ArkmePluginError('image-ref-unavailable', 'Arkme头像当前不可用', true, 404)
       await profile.assertProfileImageVersion(reference, avatarUrl)
       try {
-        return await this.downloadSignedImage(
+        return await this.deps.downloadSignedImage(
           trustedSignedImageUrl(runtime.config.environment, avatarUrl), byteLimit, signal, runtime.requestScope(session.userId),
         )
       } catch (error) {
@@ -913,7 +914,7 @@ export class AvatarAndExternalMedia {
           .get(reference.targetUserId)?.avatarUrl
         if (refreshedUrl === undefined) throw new ArkmePluginError('image-ref-unavailable', 'Arkme头像当前不可用', false, 404)
         await profile.assertProfileImageVersion(reference, refreshedUrl)
-        return await this.downloadSignedImage(
+        return await this.deps.downloadSignedImage(
           trustedSignedImageUrl(runtime.config.environment, refreshedUrl), byteLimit, signal, runtime.requestScope(session.userId),
         )
       }
@@ -948,7 +949,7 @@ export class AvatarAndExternalMedia {
       || !allowedSignedImageHost(runtime.config.environment, signedUrl.hostname) || signedPath !== objectPath) {
       throw new ArkmePluginError('image-sign-target-rejected', 'Arkme 图片授权目标不受信任', false, 502)
     }
-    return await this.downloadSignedImage(signedUrl, byteLimit, signal, runtime.requestScope(session.userId))
+    return await this.deps.downloadSignedImage(signedUrl, byteLimit, signal, runtime.requestScope(session.userId))
   }
 
   async downloadSignedImage(

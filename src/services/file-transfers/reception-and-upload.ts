@@ -1220,7 +1220,7 @@ export class ReceptionAndUploadCoordinator {
         const hash = createHash('sha256')
         let bytesSinceUserCheck = 0
         let lastUserCheckAt = 0
-        let handle: Awaited<ReturnType<typeof open>>
+        let handle: Awaited<ReturnType<typeof open>> | undefined
         try {
           handle = await open(temporary, 'wx', 0o600)
         } catch (error) {
@@ -1244,9 +1244,13 @@ export class ReceptionAndUploadCoordinator {
             await handle.write(chunk)
           }
           streamFinished = true
+          // Flush/close errors on the normal completion path (e.g. EIO) must fail reception rather than publish corrupt bytes.
+          const completedHandle = handle
+          handle = undefined
+          await completedHandle.close()
         } finally {
           if (!streamFinished) await response.body.cancel().catch(() => undefined)
-          await tryCloseHandle(handle, 'reception-temp-handle')
+          if (handle !== undefined) await tryCloseHandle(handle, 'reception-temp-handle')
         }
         if (!progress.receivedBytes || (declared > 0 && progress.receivedBytes !== declared) || (descriptor.size > 0 && progress.receivedBytes !== descriptor.size)) {
           throw fail('file-download-incomplete', '原文件接收不完整，请重试')

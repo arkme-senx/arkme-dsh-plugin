@@ -176,8 +176,8 @@ export const RECORD_CONTENT_FILE_ROLE_BACKGROUND_SOUND = 4
 export const MAX_MEDIA_REFS = 4_000
 export const MEDIA_REF_RECOVERY_BATCH_FLUSH_THRESHOLD = 500
 export const MEDIA_REF_RECOVERY_FLUSH_DELAY_MS = 25
-export const MEDIA_REF_RECOVERY_RETRY_BASE_MS = 500
-export const MEDIA_REF_RECOVERY_RETRY_MAX_MS = 30_000
+export const MEDIA_REF_RECOVERY_FAILED_RETRY_CAP = 256
+export const MEDIA_REF_RECOVERY_BATCH_SIZE = 128
 export const MAX_PENDING_MEDIA_REF_RECOVERY = 16_000
 export const OSS_CREDENTIAL_CACHE_MAX_ENTRIES = 16
 
@@ -631,36 +631,10 @@ export function isPositiveOwnerId(value: unknown): value is RecordOwnerId {
   return recordOwnerId(value) !== 0
 }
 
-interface DestroyableAgent {
-  destroy?: () => void
-}
-
-interface OssClientWithAgents {
-  agent?: DestroyableAgent
-  httpsAgent?: DestroyableAgent
-}
-
-function collectClientAgents(client: OssDefault | undefined, target: Set<DestroyableAgent>): void {
-  if (client === undefined) return
-  const candidate = client as unknown as OssClientWithAgents
-  if (candidate.agent !== undefined && typeof candidate.agent.destroy === 'function') {
-    target.add(candidate.agent)
-  }
-  if (candidate.httpsAgent !== undefined && typeof candidate.httpsAgent.destroy === 'function') {
-    target.add(candidate.httpsAgent)
-  }
-}
-
-/** Destroy unique HTTP/HTTPS agents owned by one or more OSS clients without throwing. */
-export function destroyOssAgents(agents: Iterable<DestroyableAgent>): void {
-  for (const agent of agents) {
-    try { agent.destroy?.() } catch { /* Best-effort socket pool teardown. */ }
-  }
-}
-
 /**
- * Single owner for STS credential caching and ali-oss client/agent lifecycle.
- * Ensures every cached, replaced, evicted, or ephemeral OSS client releases its agents cleanly.
+ * Single owner for STS credential caching and ali-oss client reuse.
+ * Note: ali-oss@6.23.0 shares module-level default HTTP/HTTPS agents across all clients
+ * when callers do not pass custom agents, so we never destroy those default agents here.
  */
 export class OssClientManager {
   readonly credentialCache = new Map<string, OssClientCacheEntry>()
@@ -672,30 +646,8 @@ export class OssClientManager {
   ) {}
 
   dispose(): void {
-    const agentsToDestroy = new Set<DestroyableAgent>()
-    for (const entry of this.credentialCache.values()) {
-      collectClientAgents(entry.client, agentsToDestroy)
-      collectClientAgents(entry.wechatImportClient, agentsToDestroy)
-    }
     this.credentialCache.clear()
     this.credentialInFlight.clear()
-    destroyOssAgents(agentsToDestroy)
-  }
-
-  private destroyClientsIfUnreferenced(clients: ReadonlyArray<OssDefault | undefined>): void {
-    const candidateAgents = new Set<DestroyableAgent>()
-    for (const client of clients) collectClientAgents(client, candidateAgents)
-    if (candidateAgents.size === 0) return
-    const liveAgents = new Set<DestroyableAgent>()
-    for (const entry of this.credentialCache.values()) {
-      collectClientAgents(entry.client, liveAgents)
-      collectClientAgents(entry.wechatImportClient, liveAgents)
-    }
-    const unreferenced: DestroyableAgent[] = []
-    for (const agent of candidateAgents) {
-      if (!liveAgents.has(agent)) unreferenced.push(agent)
-    }
-    destroyOssAgents(unreferenced)
   }
 
   async getCredentials(
@@ -731,12 +683,7 @@ export class OssClientManager {
         const remaining = parsedExpiry - fetchedAt
         const safetyMargin = Math.min(60_000, Math.max(1_000, Math.floor(remaining / 4)))
         if (generation === this.getGeneration() && remaining > safetyMargin) {
-          const evictedClients: Array<OssDefault | undefined> = []
-          const replaced = this.credentialCache.get(cacheKey)
-          if (replaced !== undefined) {
-            evictedClients.push(replaced.client, replaced.wechatImportClient)
-            this.credentialCache.delete(cacheKey)
-          }
+          this.credentialCache.delete(cacheKey)
           this.credentialCache.set(cacheKey, {
             credentials: normalized,
             expiresAtMillis: parsedExpiry - safetyMargin,
@@ -744,13 +691,8 @@ export class OssClientManager {
           while (this.credentialCache.size > OSS_CREDENTIAL_CACHE_MAX_ENTRIES) {
             const oldestKey = this.credentialCache.keys().next().value as string | undefined
             if (oldestKey === undefined) break
-            const oldest = this.credentialCache.get(oldestKey)
             this.credentialCache.delete(oldestKey)
-            if (oldest !== undefined) {
-              evictedClients.push(oldest.client, oldest.wechatImportClient)
-            }
           }
-          this.destroyClientsIfUnreferenced(evictedClients)
         }
         return normalized
       })().finally(() => {
@@ -791,12 +733,9 @@ export class OssClientManager {
       accessKeyId: credentials.accessKeyId,
       accessKeySecret: credentials.accessKeySecret,
       stsToken: credentials.stsToken,
-      refreshSTSTokenInterval: 10 * 60 * 1000,
     })
     if (generation === this.getGeneration() && refreshedEntry !== undefined && refreshedEntry.credentials === credentials) {
       refreshedEntry.client = client
-    } else {
-      this.destroyClientsIfUnreferenced([client])
     }
     return client
   }
@@ -810,7 +749,6 @@ export class OssClientManager {
     const credCacheKey = `${String(session.userId)}:${session.refreshToken}`
     const cachedEntry = this.credentialCache.get(credCacheKey)
     let client = cachedEntry?.wechatImportClient
-    let ephemeralClient = false
     if (client === undefined) {
       const OSS = await loadOssConstructor()
       const latestEntry = this.credentialCache.get(credCacheKey)
@@ -827,21 +765,13 @@ export class OssClientManager {
         })
         if (latestEntry !== undefined && latestEntry.wechatImportClient === undefined) {
           latestEntry.wechatImportClient = client
-        } else {
-          ephemeralClient = true
         }
       }
     }
-    try {
-      return use(client)
-    } finally {
-      if (ephemeralClient) {
-        this.destroyClientsIfUnreferenced([client])
-      }
-    }
+    return use(client)
   }
 
-  /** Run a synchronous signing operation with a short-lived client and release any client-owned agent immediately. */
+  /** Run a synchronous signing operation with a short-lived client without creating unused STS refresh closures. */
   async withEphemeralClient<T>(
     config: {
       bucket: string
@@ -858,11 +788,7 @@ export class OssClientManager {
       accessKeySecret: config.credentials.accessKeySecret,
       stsToken: config.credentials.stsToken,
     })
-    try {
-      return use(client)
-    } finally {
-      this.destroyClientsIfUnreferenced([client])
-    }
+    return use(client)
   }
 
   async getAudioOssCredentials(

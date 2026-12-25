@@ -38,6 +38,15 @@ export interface LocalFileRepositoryHost {
   assertUser(userId: number, signal?: AbortSignal): Promise<void>
   isUploading(userId: number, fileRef: string): boolean
   pruneToolStagingSnapshots(userId: number): Promise<void>
+  save(userId: number, state: FileState): Promise<void>
+  saveText(userId: number, state: FileState): Promise<void>
+  saveTask(userId: number, state: FileState, task: StoredSendTask): Promise<void>
+  writeState(
+    userId: number,
+    name: 'state.json' | 'text-sends.json',
+    snapshot: () => object,
+    options?: { beforeWrite?: () => Promise<void>; onCommitted?: () => void },
+  ): Promise<void>
 }
 
 /**
@@ -170,6 +179,10 @@ export class LocalFileRepository {
   }
 
   save(userId: number, state: FileState): Promise<void> {
+    return this.host.save(userId, state)
+  }
+
+  saveDirect(userId: number, state: FileState): Promise<void> {
     return this.writeState(userId, 'state.json', () => {
       const { textTasks: _text, ...file } = state
       return file
@@ -177,10 +190,18 @@ export class LocalFileRepository {
   }
 
   saveText(userId: number, state: FileState): Promise<void> {
+    return this.host.saveText(userId, state)
+  }
+
+  saveTextDirect(userId: number, state: FileState): Promise<void> {
     return this.writeState(userId, 'text-sends.json', () => ({ version: 1, tasks: state.textTasks }))
   }
 
   saveTask(userId: number, state: FileState, task: StoredSendTask): Promise<void> {
+    return this.host.saveTask(userId, state, task)
+  }
+
+  saveTaskDirect(userId: number, state: FileState, task: StoredSendTask): Promise<void> {
     const transaction = this.pendingTaskTransactions.get(task)
     if (transaction !== undefined) {
       this.pendingTaskTransactions.delete(task)
@@ -224,6 +245,15 @@ export class LocalFileRepository {
   }
 
   writeState(
+    userId: number,
+    name: 'state.json' | 'text-sends.json',
+    snapshot: () => object,
+    options?: { beforeWrite?: () => Promise<void>; onCommitted?: () => void },
+  ): Promise<void> {
+    return this.host.writeState(userId, name, snapshot, options)
+  }
+
+  writeStateDirect(
     userId: number,
     name: 'state.json' | 'text-sends.json',
     snapshot: () => object,
