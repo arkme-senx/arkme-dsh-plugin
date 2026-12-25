@@ -243,6 +243,102 @@ describe('spreadsheet-parser', () => {
     expect(parsed.sheets[0]?.rows[1]?.[2]?.text).toBe('第一行\n"引用"')
     expect(parsed.sheets[0]?.rows[1]?.[3]?.kind).toBe('number')
   })
+
+  it('rejects local-header-only encryption flag inherited from ooxml-zip', async () => {
+    const archive = buildZip({ 'xl/workbook.xml': '<workbook/>' }, { method: 0, flags: 0 })
+    // Flip encryption bit only in the local file header (offset 6), keeping central directory flags = 0.
+    const view = new DataView(archive.buffer, archive.byteOffset, archive.byteLength)
+    view.setUint16(6, 0x01, true)
+    await expect(parseSpreadsheetBuffer(archive, 'spoofed-local-enc.xlsx')).rejects.toMatchObject({
+      name: 'SpreadsheetParseError',
+      code: 'encrypted',
+    })
+  })
+
+  it('blocks zip-bomb entry whose deflated payload exceeds 25 MB despite lying header size', async () => {
+    const bombPayload = new Uint8Array(26 * 1024 * 1024)
+    const compressed = new Uint8Array(deflateRawSync(bombPayload))
+    const nameBytes = new TextEncoder().encode('xl/workbook.xml')
+    const localHeader = new Uint8Array(30 + nameBytes.length)
+    const lv = new DataView(localHeader.buffer)
+    lv.setUint32(0, 0x04034b50, true)
+    lv.setUint16(4, 20, true)
+    lv.setUint16(8, 8, true)
+    lv.setUint32(18, compressed.length, true)
+    lv.setUint32(22, 128, true) // Lie about uncompressed size in headers.
+    lv.setUint16(26, nameBytes.length, true)
+    localHeader.set(nameBytes, 30)
+
+    const centralHeader = new Uint8Array(46 + nameBytes.length)
+    const cv = new DataView(centralHeader.buffer)
+    cv.setUint32(0, 0x02014b50, true)
+    cv.setUint16(4, 20, true)
+    cv.setUint16(6, 20, true)
+    cv.setUint16(10, 8, true)
+    cv.setUint32(20, compressed.length, true)
+    cv.setUint32(24, 128, true)
+    cv.setUint16(28, nameBytes.length, true)
+    cv.setUint32(42, 0, true)
+    centralHeader.set(nameBytes, 46)
+
+    const cdOffset = localHeader.length + compressed.length
+    const eocd = new Uint8Array(22)
+    const ev = new DataView(eocd.buffer)
+    ev.setUint32(0, 0x06054b50, true)
+    ev.setUint16(8, 1, true)
+    ev.setUint16(10, 1, true)
+    ev.setUint32(12, centralHeader.length, true)
+    ev.setUint32(16, cdOffset, true)
+
+    const out = new Uint8Array(cdOffset + centralHeader.length + eocd.length)
+    out.set(localHeader, 0)
+    out.set(compressed, localHeader.length)
+    out.set(centralHeader, cdOffset)
+    out.set(eocd, cdOffset + centralHeader.length)
+
+    await expect(parseSpreadsheetBuffer(out, 'bomb.xlsx')).rejects.toMatchObject({
+      name: 'SpreadsheetParseError',
+      code: 'too-large',
+    })
+  })
+
+  it('ignores path traversal entries, control-char names, and rejects malformed EOCD', async () => {
+    const traversalZip = buildZip({
+      '../../evil.xml': '<sheetData/>',
+      'xl/bad\u0000name.xml': '<sheetData/>',
+      'xl/workbook.xml': `<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <sheets>
+          <sheet name="Safe" sheetId="1" r:id="rId1"/>
+          <sheet name="Escape" sheetId="2" r:id="rId2"/>
+        </sheets>
+      </workbook>`,
+      'xl/_rels/workbook.xml.rels': `<Relationships>
+        <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+        <Relationship Id="rId2" Target="../../evil.xml"/>
+      </Relationships>`,
+      'xl/worksheets/sheet1.xml': `<?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE worksheet [<!ENTITY xxe "bad>text">]>
+        <worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c></row></sheetData></worksheet>`,
+    })
+    const parsed = await parseSpreadsheetBuffer(traversalZip, 'traversal.xlsx')
+    expect(parsed.sheets).toHaveLength(1)
+    expect(parsed.sheets[0]?.name).toBe('Safe')
+    expect(parsed.sheets[0]?.rows[0]?.[0]?.text).toBe('ok')
+
+    const brokenEocd = buildZip({ 'xl/workbook.xml': '<workbook/>' })
+    const bv = new DataView(brokenEocd.buffer, brokenEocd.byteOffset, brokenEocd.byteLength)
+    bv.setUint16(brokenEocd.length - 2, 123, true) // Invalid EOCD comment length.
+    await expect(parseSpreadsheetBuffer(brokenEocd, 'bad-eocd.xlsx')).rejects.toMatchObject({
+      name: 'SpreadsheetParseError',
+      code: 'invalid-archive',
+    })
+  })
+
+  it('rejects aborted spreadsheet parsing promptly via AbortSignal', async () => {
+    const controller = new AbortController()
+    controller.abort(new Error('cancelled'))
+    await expect(parseSpreadsheetBuffer(buildSampleXlsx(), 'aborted.xlsx', '', controller.signal)).rejects.toThrow('cancelled')
+  })
 })
 
 describe('ArkmeFileViewer spreadsheet integration', () => {

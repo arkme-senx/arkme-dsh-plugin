@@ -1,5 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/unified-market-desktop.md (跨端对齐必读：桌面端统一市集、4类作品回流与老DSH插件强隔离)
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import { ArrowLeft } from '@phosphor-icons/react/dist/icons/ArrowLeft'
 import { ArrowsClockwise } from '@phosphor-icons/react/dist/icons/ArrowsClockwise'
 import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
@@ -61,15 +61,100 @@ import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-d
 import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
 import { useDesktopDshEngine } from './desktop-engine-store.js'
 import { ArkmeExtensionPublishDialog, type ArkmeExtensionPublishFormValue } from './ArkmeExtensionPublishDialog.js'
+import { ArkmeExtensionDetailModal } from './ArkmeExtensionDetailModal.js'
 import {
-  ArkmeMarketplace,
   actionableExtensionUpdates,
   buildMiniAppCapabilityUpgradePrompt,
   type MarketplaceAuthorFilter,
-} from './ArkmeMarketplace.js'
+} from './extension-market-model.js'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
 import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
-import { ArkmeStickerMarketModal } from './ArkmeStickerMarketModal.js'
+import { ArkmeSubscribedStickersModal } from './ArkmeSubscribedStickersModal.js'
+
+function createLazyArkmeMarketplace() {
+  return lazy(async () => ({
+    default: (await import('./ArkmeMarketplace.js')).ArkmeMarketplace,
+  }))
+}
+
+class LegacyDshMarketErrorBoundary extends Component<
+  {
+    onBack: () => void
+    onRetry: () => void
+    children: ReactNode
+  },
+  { hasError: boolean }
+> {
+  override state = { hasError: false }
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true }
+  }
+
+  override render(): ReactNode {
+    if (!this.state.hasError) return this.props.children
+    return (
+      <section
+        role="alert"
+        data-legacy-dsh-load-error="true"
+        style={{
+          width: '100%',
+          height: '100%',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 14,
+          padding: 32,
+          boxSizing: 'border-box',
+          background: arkmeTheme.base,
+          color: arkmeTheme.text,
+        }}
+      >
+        <div style={{ fontSize: 15, fontWeight: 600 }}>{tr('桌面插件市集加载失败')}</div>
+        <div style={{ fontSize: 13, color: arkmeTheme.secondary, textAlign: 'center', maxWidth: 380 }}>
+          {tr('当前网络异常或页面资源已更新，请重试加载或返回统一市集。')}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <button
+            type="button"
+            data-legacy-dsh-retry="true"
+            style={{
+              height: 34,
+              padding: '0 14px',
+              borderRadius: 8,
+              border: 0,
+              background: arkmeTheme.primaryAction,
+              color: arkmeTheme.onPrimaryAction,
+              font: 'inherit',
+              fontSize: 13,
+              fontWeight: 500,
+              cursor: 'pointer',
+            }}
+            onClick={this.props.onRetry}
+          >{tr('重试加载')}</button>
+          <button
+            type="button"
+            data-legacy-dsh-fallback-back="true"
+            style={{
+              height: 34,
+              padding: '0 14px',
+              borderRadius: 8,
+              border: `1px solid ${arkmeTheme.border}`,
+              background: arkmeTheme.layer1,
+              color: arkmeTheme.text,
+              font: 'inherit',
+              fontSize: 13,
+              fontWeight: 500,
+              cursor: 'pointer',
+            }}
+            onClick={this.props.onBack}
+          >{tr('返回统一市集')}</button>
+        </div>
+      </section>
+    )
+  }
+}
 import { ArkmeThemeShareDialog } from './ArkmeThemePreviewCard.js'
 import {
   MyMiniAppCard,
@@ -628,6 +713,8 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
   )
 
   const [legacyDshMode, setLegacyDshMode] = useState(initialResolved.legacyDshMode)
+  const [legacyDshAttempt, setLegacyDshAttempt] = useState(0)
+  const LazyArkmeMarketplace = useMemo(() => createLazyArkmeMarketplace(), [legacyDshAttempt])
   const [legacyDshUpdateCount, setLegacyDshUpdateCount] = useState(0)
   const [section, setSection] = useState<UnifiedMarketSection>(initialResolved.section)
   const [category, setCategory] = useState<UnifiedMarketCategory>(initialResolved.category)
@@ -1735,25 +1822,74 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
         </div>
       </section>
     }
-    return <ArkmeMarketplace
-      displayMode="page"
-      legacyDshIsolated
-      onBackToUnifiedMarket={() => {
-        setLegacyDshMode(false)
-        void refreshLegacyUpdateCount()
+    const backFromLegacy = () => {
+      setLegacyDshMode(false)
+      void refreshLegacyUpdateCount()
+    }
+    return <LegacyDshMarketErrorBoundary
+      key={legacyDshAttempt}
+      onBack={() => {
+        setLegacyDshAttempt(current => current + 1)
+        backFromLegacy()
       }}
-      {...(currentSessionId === undefined ? {} : { currentSessionId })}
-      {...(currentUserId === undefined ? {} : { currentUserId })}
-      {...(currentUserAvatarRef === undefined ? {} : { currentUserAvatarRef })}
-      {...(shareRef === undefined ? {} : { shareRef })}
-      {...(shareAction === undefined ? {} : { shareAction })}
-      {...(initialExtensionId === undefined ? {} : { initialExtensionId })}
-      {...(initialAuthorFilter === undefined ? {} : { initialAuthorFilter })}
-      {...(initialMarketplaceIntent === undefined ? {} : { initialMarketplaceIntent })}
-      {...(onShareResolved === undefined ? {} : { onShareResolved })}
-      {...(onShareExit === undefined ? {} : { onShareExit })}
-      {...(onPrivateChatOpened === undefined ? {} : { onPrivateChatOpened })}
-    />
+      onRetry={() => { setLegacyDshAttempt(current => current + 1) }}
+    >
+      <Suspense fallback={
+        <section
+          role="status"
+          data-legacy-dsh-loading="true"
+          style={{
+            width: '100%',
+            height: '100%',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 12,
+            padding: 32,
+            boxSizing: 'border-box',
+            background: arkmeTheme.base,
+            color: arkmeTheme.secondary,
+            fontSize: 13,
+          }}
+        >
+          <div>{tr('正在加载桌面插件市集…')}</div>
+          <button
+            type="button"
+            data-legacy-dsh-fallback-back="true"
+            style={{
+              height: 32,
+              padding: '0 12px',
+              borderRadius: 8,
+              border: `1px solid ${arkmeTheme.border}`,
+              background: arkmeTheme.layer1,
+              color: arkmeTheme.text,
+              font: 'inherit',
+              fontSize: 12,
+              cursor: 'pointer',
+            }}
+            onClick={backFromLegacy}
+          >{tr('返回统一市集')}</button>
+        </section>
+      }>
+        <LazyArkmeMarketplace
+          displayMode="page"
+          legacyDshIsolated
+          onBackToUnifiedMarket={backFromLegacy}
+          {...(currentSessionId === undefined ? {} : { currentSessionId })}
+          {...(currentUserId === undefined ? {} : { currentUserId })}
+          {...(currentUserAvatarRef === undefined ? {} : { currentUserAvatarRef })}
+          {...(shareRef === undefined ? {} : { shareRef })}
+          {...(shareAction === undefined ? {} : { shareAction })}
+          {...(initialExtensionId === undefined ? {} : { initialExtensionId })}
+          {...(initialAuthorFilter === undefined ? {} : { initialAuthorFilter })}
+          {...(initialMarketplaceIntent === undefined ? {} : { initialMarketplaceIntent })}
+          {...(onShareResolved === undefined ? {} : { onShareResolved })}
+          {...(onShareExit === undefined ? {} : { onShareExit })}
+          {...(onPrivateChatOpened === undefined ? {} : { onPrivateChatOpened })}
+        />
+      </Suspense>
+    </LegacyDshMarketErrorBoundary>
   }
 
   const refreshActiveView = () => {
@@ -2707,16 +2843,14 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     )}
 
     {detailTarget !== undefined && (
-      <ArkmeMarketplace
-        displayMode="dialog"
-        detailOnly
-        initialExtensionId={detailTarget.extensionId}
-        {...(detailTarget.isOwned ? {
-          initialMarketplaceIntent: { revision: 0, tab: 'mine' },
-          ...(dshRuntimeReady
+      <ArkmeExtensionDetailModal
+        extensionId={detailTarget.extensionId}
+        isOwned={detailTarget.isOwned === true}
+        {...(detailTarget.isOwned ? (
+          dshRuntimeReady
             ? { allowDeleteOwnedDetail: true }
-            : { deleteOwnedBlockedReason: tr('请先启动桌面插件引擎后再完全删除') }),
-        } : {})}
+            : { deleteOwnedBlockedReason: tr('请先启动桌面插件引擎后再完全删除') }
+        ) : {})}
         closeOnDetailClose
         {...(currentSessionId === undefined ? {} : { currentSessionId })}
         {...(currentUserId === undefined ? {} : { currentUserId })}
@@ -2762,10 +2896,14 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     )}
 
     {stickerSubModalOpen && (
-      <ArkmeStickerMarketModal
-        initialTab="subscribed"
+      <ArkmeSubscribedStickersModal
         {...(effectiveUserId === undefined ? {} : { currentUserId: effectiveUserId })}
         onClose={() => setStickerSubModalOpen(false)}
+        onGoToDiscover={() => {
+          setStickerSubModalOpen(false)
+          setSection('published')
+          setCategory('sticker')
+        }}
         onLaunchWorkshop={context => {
           setStickerSubModalOpen(false)
           arkmeStickerPackStore.openWorkshop(context)

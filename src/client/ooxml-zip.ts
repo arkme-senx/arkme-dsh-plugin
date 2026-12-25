@@ -450,6 +450,34 @@ function parseXmlAttrMap(attrSource: string): Record<string, string> {
 }
 
 /**
+ * Advances past a `<!...>` declaration (DOCTYPE / ENTITY / ATTLIST) while tracking
+ * nested `[...]` subsets and quotes so entities are never resolved (XXE / billion laughs safe).
+ * `lt` must point at the opening `<` of `<!`.
+ */
+export function skipXmlDeclaration(xml: string, lt: number): number {
+  const len = xml.length
+  let pos = lt + 2
+  let bracketDepth = 0
+  let quote: string | undefined
+  while (pos < len) {
+    const ch = xml[pos]!
+    if (quote !== undefined) {
+      if (ch === quote) quote = undefined
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (ch === '[') {
+      bracketDepth++
+    } else if (ch === ']' && bracketDepth > 0) {
+      bracketDepth--
+    } else if (ch === '>' && bracketDepth === 0) {
+      return pos + 1
+    }
+    pos++
+  }
+  return pos
+}
+
+/**
  * Lightweight zero-dependency XML tree parser for OOXML documents (DOCX/PPTX).
  * Ignores XML declarations, DOCTYPE (XXE-safe), processing instructions, and comments.
  * Enforces strict node-count and depth limits against XML bombs.
@@ -502,27 +530,7 @@ export function parseXmlTree(
       continue
     }
     if (xml.startsWith('<!', lt)) {
-      // Skip DOCTYPE / ENTITY safely without resolving entities (prevents XXE / billion laughs).
-      let pos = lt + 2
-      let bracketDepth = 0
-      let quote: string | undefined
-      while (pos < len) {
-        const ch = xml[pos]!
-        if (quote !== undefined) {
-          if (ch === quote) quote = undefined
-        } else if (ch === '"' || ch === "'") {
-          quote = ch
-        } else if (ch === '[') {
-          bracketDepth++
-        } else if (ch === ']' && bracketDepth > 0) {
-          bracketDepth--
-        } else if (ch === '>' && bracketDepth === 0) {
-          pos++
-          break
-        }
-        pos++
-      }
-      i = pos
+      i = skipXmlDeclaration(xml, lt)
       continue
     }
 
