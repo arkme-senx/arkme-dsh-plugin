@@ -57,10 +57,12 @@ it('owns profile composition and rejects unsupported scopes before migration', a
   expect(patch).toContain(JSON.stringify(join(input.root, 'sessions')))
   expect(patch).not.toMatch(/credentials|stateDirectory/)
   expect(() => localSessionProfilePatch({...input, environment: 'prod'})).toThrow('测试环境')
-  expect(() => localSessionProfilePatch({...input, dshVersion: '0.1.5'})).toThrow('0.2.1-rc.2')
-  expect(() => localSessionProfilePatch({...input, dshVersion: '0.3.0'})).toThrow('0.2.1-rc.2')
-  expect(localSessionProfilePatch({...input, dshVersion: '0.2.2-alpha.2'})).toContain('local-session/index.js')
-  expect(localSessionProfilePatch({...input, dshVersion: '0.2.1'})).toContain('local-session/index.js')
+  for (const bad of ['0.1.5', '0.2.0', '0.2.1-rc.1', '0.3.0-alpha.1', '0.3.0-rc.4', '0.3.0', 'invalid']) {
+    expect(() => localSessionProfilePatch({...input, dshVersion: bad})).toThrow('0.2.1-rc.2')
+  }
+  for (const good of ['0.2.1-rc.2', '0.2.1', '0.2.2-alpha.2']) {
+    expect(localSessionProfilePatch({...input, dshVersion: good})).toContain('local-session/index.js')
+  }
   await expect(prepareLocalSessionStore({...input, environment: 'prod', dshHome: join(input.root, 'unused')})).rejects.toThrow('测试环境')
 })
 

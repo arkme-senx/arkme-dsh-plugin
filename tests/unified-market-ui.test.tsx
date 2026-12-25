@@ -809,7 +809,7 @@ describe('Desktop Unified Market UI', () => {
     expect(startSpy).toHaveBeenCalledTimes(1)
   })
 
-  it('shows delete action in detailOnly mode when caller marks an owned mini-app and triggers deletion callback (B19)', async () => {
+  it('shows honest delete confirmation copy in detailOnly mode and blocks delete with guidance when DSH is not ready (R1-006/R1-010/R1-016)', async () => {
     const { ArkmeMarketplace } = await import('../src/client/ArkmeMarketplace.js')
     const onDeleted = vi.fn()
     const onClose = vi.fn()
@@ -841,6 +841,8 @@ describe('Desktop Unified Market UI', () => {
     const deleteBtn = [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes('删除市集扩展'))
     expect(deleteBtn).toBeDefined()
     await act(async () => { deleteBtn!.click() })
+    expect(document.body.textContent).toContain('完整删除会同时卸载当前设备中的本地安装')
+    expect(document.body.textContent).not.toContain('不会自动卸载当前设备中的本地副本')
     const confirmBtn = [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes('确认删除'))
     expect(confirmBtn).toBeDefined()
     await act(async () => { confirmBtn!.click() })
@@ -848,5 +850,79 @@ describe('Desktop Unified Market UI', () => {
     expect(clientApi.callArkme).toHaveBeenCalledWith('extensions.delete', { extensionId: 'miniapp-owned-1' })
     expect(onDeleted).toHaveBeenCalledWith('miniapp-owned-1')
     expect(onClose).toHaveBeenCalledOnce()
+
+    // When DSH runtime is unavailable, show guidance instead of an always-failing delete button.
+    renderNode(
+      <ArkmeMarketplace
+        displayMode="dialog"
+        detailOnly
+        deleteOwnedBlockedReason="请先启动桌面插件引擎后再完全删除"
+        currentUserId={742}
+        initialExtensionId="miniapp-owned-1"
+        initialMarketplaceIntent={{ revision: 0, tab: 'mine' }}
+      />,
+    )
+    await flushPromises(6)
+    expect([...document.body.querySelectorAll('button')].find(b => b.textContent?.includes('删除市集扩展'))).toBeUndefined()
+    expect(document.body.textContent).toContain('请先启动桌面插件引擎后再完全删除')
+  })
+
+  it('removes deleted mini-app from allMiniApps/miniAppsItems/myMiniApps and ignores stale in-flight fetches (R1-016)', async () => {
+    let resolveStaleAll!: (value: unknown) => void
+    let callNum = 0
+    ;(window as { arkmeDesktopEngine?: unknown }).arkmeDesktopEngine = {
+      getState: () => ({ upright: false, status: 'ready', installed: true, lazy: false, runtimeMode: 'desktop' }),
+      onState: () => () => undefined,
+      start: async () => undefined,
+      installAndStart: async () => undefined,
+      restart: async () => undefined,
+      repairSafeMode: async () => undefined,
+    }
+    const ownedItem = {
+      ownedRef: 'owned-1', name: '待删小程序', description: 'desc',
+      artifactKind: 'arkme-miniapp', publish: { allowed: false },
+      published: { extensionId: 'mp-del-1', version: '1.0.0', visibility: 'public', artifactKind: 'arkme-miniapp' },
+    }
+    const catalogItem = { extension_id: 'mp-del-1', name: '待删小程序', description: 'desc', visibility: 'public', artifact_kind: 'arkme-miniapp' }
+    vi.spyOn(clientApi, 'callArkme').mockImplementation(async (op: string) => {
+      if (op === 'extensions.catalog.list') {
+        callNum += 1
+        if (callNum === 1) return { items: [catalogItem], total: 1 }
+        return await new Promise(resolve => { resolveStaleAll = resolve })
+      }
+      if (op === 'extensions.mine.list') return { items: [ownedItem], warnings: [] }
+      if (op === 'extensions.install.preview') return { extension_id: 'mp-del-1', version: '1.0.0', manifest: { id: 'mp-del-1', name: '待删小程序', description: 'desc', runtime: 'miniapp' } }
+      if (op === 'extensions.delete') return { deleted: true, restart_required: false }
+      return { items: [], hasMore: false, has_more: false }
+    })
+    const el = renderNode(<ArkmeUnifiedMarketPage currentUserId={742} />)
+    await flushPromises(6)
+    expect(el.textContent).toContain('待删小程序')
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-unified-market-section="mine"]')!.click()
+    })
+    await flushPromises(6)
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-unified-market-category="miniapp"]')!.click()
+    })
+    await flushPromises(6)
+    const detailBtn = [...el.querySelectorAll('button')].find(b => b.textContent?.includes('详情'))
+    expect(detailBtn).toBeDefined()
+    await act(async () => { detailBtn!.click() })
+    await flushPromises(6)
+    const deleteBtn = [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes('删除市集扩展'))
+    expect(deleteBtn).toBeDefined()
+    await act(async () => { deleteBtn!.click() })
+    await act(async () => {
+      [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes('确认删除'))!.click()
+    })
+    await flushPromises(6)
+    resolveStaleAll?.({ items: [catalogItem], total: 1 })
+    await flushPromises(4)
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-unified-market-section="published"]')!.click()
+    })
+    await flushPromises(4)
+    expect(el.textContent).not.toContain('待删小程序')
   })
 })

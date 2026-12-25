@@ -51,6 +51,9 @@ it('enables WAL with busy_timeout and reclaims dead peers at the 256 limit witho
   const inspectDb = new DatabaseSync(join(root, 'ownership.sqlite'))
   try {
     expect((inspectDb.prepare('PRAGMA journal_mode').get() as { journal_mode: string }).journal_mode).toBe('wal')
+    // A second handle opened concurrently succeeds under busy_timeout=1000 + WAL retry.
+    const second = new LocalSessionOwnership(root, scope)
+    second.close()
     store.publishPeer({ instance: 'live_keep', port: livePort, token: 'b'.repeat(64) })
     for (let i = 0; i < 255; i += 1) {
       store.publishPeer({ instance: `dead_${i}`, port: deadPort, token: 'a'.repeat(64) })

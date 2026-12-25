@@ -868,9 +868,12 @@ describe('desktop-call runtime resilience behaviors (F2-F8)', () => {
     expect(secondEngine.openMicrophone).toHaveBeenCalledTimes(1)
     expect(secondEngine.closeMicrophone).toHaveBeenCalledTimes(1)
 
-    // 4) IM KICKED_OUT + TUICallEvent KICKED_OUT deduplicates im_kicked and destroys engine.
+    // 4) IM KICKED_OUT + TUICallEvent KICKED_OUT + concurrent host logout deduplicates im_kicked and destroys engine/IM strictly once (R1-005).
     for (const cb of mockChatListeners.get('kickedOut') ?? []) cb()
-    await secondEngine.emitEvent('kickedOut', {})
+    const kickPromise = secondEngine.emitEvent('kickedOut', {})
+    hostQueue.push(JSON.stringify({ type: 'logout', payload: {} }))
+    subscriber?.()
+    await kickPromise
     await flushMicrotasks()
     expect(events.filter(e => e.type === 'im_kicked')).toHaveLength(1)
     expect(secondEngine.destroyInstance).toHaveBeenCalledTimes(1)

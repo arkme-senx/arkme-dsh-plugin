@@ -1107,22 +1107,26 @@ it('serializes stop() against an in-flight syncSession() and keeps connectionFli
   expect(closeLedger).toHaveBeenCalledOnce()
   expect((host as any).ledger).toBeUndefined()
   expect((host as any).connected).toBe(false)
+  expect((host as any).sessionTimer).toBeUndefined()
 
-  // Verify 30s connectHost timeout keeps connectionFlight occupied until aborted connectHost finishes unwinding.
-  let finishAbortCleanup!: () => void
+  // Clear stale timers and verify 30s connectHost timeout releases connectionFlight immediately
+  // without blocking stop/reconnect, and late ACKs cannot clobber the active state (R1-001).
+  let finishStaleConnect!: () => void
   let connectCalls = 0
-  vi.spyOn(host as any, 'connectHost').mockImplementation(async (signal: AbortSignal) => {
+  vi.spyOn(host as any, 'connectHost').mockImplementation(async (signal: AbortSignal, epoch: number) => {
     connectCalls += 1
     if (connectCalls === 1) {
       await new Promise<void>(resolve => {
         signal.addEventListener('abort', () => {
-          void new Promise<void>(r => { finishAbortCleanup = r }).then(resolve)
+          void new Promise<void>(r => { finishStaleConnect = r }).then(resolve)
         }, { once: true })
       })
+      if (epoch !== (host as any).connectionEpoch) return
     }
+    Object.assign(host, { connected: true })
   })
   Object.assign(host, {
-    started: true, accountInitialized: true, accountId: '1',
+    started: true, stopping: false, accountInitialized: true, accountId: '1',
     runtime: { runtimeRef: 'rt-1', profileRef: 'web', accountId: '1', hostGeneration: 1, capabilities: [], updatedAtMillis: 1 },
   })
   const firstOutcome = (host as any).ensureAutomaticConnection().then(
@@ -1131,9 +1135,31 @@ it('serializes stop() against an in-flight syncSession() and keeps connectionFli
   )
   await vi.advanceTimersByTimeAsync(30_001)
   expect(await firstOutcome).toMatchObject({ message: expect.stringContaining('超时') })
-  // connectionFlight MUST still be occupied until finishAbortCleanup resolves!
-  expect((host as any).connectionFlight).toBeDefined()
-  finishAbortCleanup()
-  await (host as any).connectionFlight
   expect((host as any).connectionFlight).toBeUndefined()
+
+  // Clear reconnect timer and establish replacement connection while stale connect is still pending.
+  if ((host as any).reconnectTimer !== undefined) clearTimeout((host as any).reconnectTimer)
+  ;(host as any).reconnectTimer = undefined
+  await (host as any).ensureAutomaticConnection()
+  expect((host as any).connected).toBe(true)
+  finishStaleConnect()
+  await Promise.resolve()
+  expect((host as any).connected).toBe(true)
+
+  // Verify normal stop() drains pending turn/end batch before clearing started (R1-004).
+  const published = vi.fn(async () => undefined)
+  Object.assign(host, {
+    connected: true,
+    channelManager: { publishProjectionEvent: published, close: vi.fn(async () => {}) },
+    sessionOwnership: new MemorySessionOwnership([['session-drain', '1']]),
+    ledger: undefined,
+    sessionLedger: undefined,
+  })
+  await (host as any).publishProjectionEvent({
+    kind: 'session-event', sessionId: 'session-drain',
+    entry: { event: { type: 'turn/end', seq: 1, time: 1_500, data: {} } },
+  })
+  await host.stop()
+  expect(published).toHaveBeenCalled()
+  expect((host as any).started).toBe(false)
 })

@@ -92,6 +92,15 @@ describe('profile editing preserves mobile contract', () => {
     expect(immediatelyAfter.profile?.avatarUrl).toBeUndefined()
     expect(immediatelyAfter.profile?.avatarAssetRef).toBe('file_asset://newasset01234567')
 
+    // Update nickname in between (calls invalidate(42)) and update avatar again (A -> B -> nickname -> C):
+    // stale oldUrl MUST remain suppressed until public endpoint reflects newUrl (R1-011/R1-013/R1-017).
+    await f.service.updateProfile({ field: 'nickname', value: '新昵称', expectedAccountScope: 'test:42' })
+    const secondAvatar = await f.service.updateProfile({
+      field: 'avatar', value: 'file_asset://thirdasset012345', expectedAccountScope: 'test:42',
+    })
+    expect(secondAvatar.profile?.avatarUrl).toBeUndefined()
+    expect(secondAvatar.profile?.avatarAssetRef).toBe('file_asset://thirdasset012345')
+
     // Once public endpoint reflects newUrl -> MUST accept newUrl instead of permanently dropping it.
     publicUrl = newUrl
     const refreshed = await f.service.refreshProfileForSession({ userId: 42, accessToken: 'test', refreshToken: 'test' })

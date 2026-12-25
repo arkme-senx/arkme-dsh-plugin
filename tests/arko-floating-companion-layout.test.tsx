@@ -387,12 +387,19 @@ describe('ArkmeFloatingArkoCompanion quick-window layout & floating header drag'
     }
   })
 
-  it('wires AbortController signal to desktop task turns so clicking 停止 aborts the in-flight request (B19)', async () => {
+  it('isolates desktopTaskAbortRef from activeRunAbortRef so task stop/exit never cancels ordinary Arko turns (R1-014)', async () => {
     const { callArkme } = await import('../src/client/api.js')
     const mockCall = vi.mocked(callArkme)
     const origImpl = mockCall.getMockImplementation()
     let messageSignal: AbortSignal | undefined
+    let askSignal: AbortSignal | undefined
     mockCall.mockImplementation(async (op: string, params?: Record<string, unknown>, signal?: AbortSignal) => {
+      if (op === 'arko.ask') {
+        askSignal = signal
+        return await new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })
+        })
+      }
       if (op === 'arko.task.session' && params?.action === 'startByCode') {
         return {
           instance: { instance_uid: 'inst-1', status: 'COLLECTING', version: 1, collected_fields: {} },
@@ -414,25 +421,41 @@ describe('ArkmeFloatingArkoCompanion quick-window layout & floating header drag'
     root = createRoot(host)
     try {
       await act(async () => {
-        root!.render(<ArkmeFloatingArkoCompanion pendingTaskMount={{ shareCode: 'AbCd1234', nonce: 1 }} />)
+        root!.render(<ArkmeFloatingArkoCompanion />)
+      })
+      const orb = host.querySelector<HTMLButtonElement>('button[aria-label="打开 Arko 随身浮窗"]')!
+      await act(async () => {
+        dispatchPointer(orb, 'pointerdown', { clientX: 380, clientY: 600 })
+        dispatchPointer(orb, 'pointerup', { clientX: 380, clientY: 600 })
       })
       const textarea = host.querySelector<HTMLTextAreaElement>('textarea')!
-      expect(textarea).toBeTruthy()
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
       await act(async () => {
-        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+        setter.call(textarea, '普通对话')
+        textarea.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      await act(async () => {
+        textarea.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      })
+      expect(askSignal?.aborted).toBe(false)
+
+      // Mount task form while ordinary Arko ask is in flight -> ask MUST remain un-aborted.
+      await act(async () => {
+        root!.render(<ArkmeFloatingArkoCompanion pendingTaskMount={{ shareCode: 'AbCd1234', nonce: 1 }} />)
+      })
+      expect(askSignal?.aborted).toBe(false)
+      await act(async () => {
         setter.call(textarea, '填写测试内容')
         textarea.dispatchEvent(new Event('input', { bubbles: true }))
       })
-      const form = textarea.closest('form')!
       await act(async () => {
-        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+        textarea.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
       })
-      expect(messageSignal).toBeDefined()
       expect(messageSignal?.aborted).toBe(false)
       const stopBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === '停止')!
-      expect(stopBtn).toBeTruthy()
       await act(async () => { stopBtn.click() })
       expect(messageSignal?.aborted).toBe(true)
+      expect(askSignal?.aborted).toBe(false)
       expect(host.textContent).toContain('已停止本次等待')
     } finally {
       await act(async () => { root?.unmount() })

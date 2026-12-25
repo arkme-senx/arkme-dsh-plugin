@@ -1977,7 +1977,7 @@ export function ArkmeMarketplace({
   onShareResolved, onShareExit, onClose,
   displayMode = 'dialog', onPrivateChatOpened, sortingEnabled = true, closeOnDetailClose = false,
   legacyDshIsolated = false, onBackToUnifiedMarket, detailOnly = false,
-  allowDeleteOwnedDetail = false, onExtensionDeleted,
+  allowDeleteOwnedDetail = false, deleteOwnedBlockedReason, onExtensionDeleted,
 }: {
   currentSessionId?: string | undefined
   currentUserId?: number | undefined
@@ -1998,6 +1998,7 @@ export function ArkmeMarketplace({
   onBackToUnifiedMarket?: (() => void) | undefined
   detailOnly?: boolean
   allowDeleteOwnedDetail?: boolean | undefined
+  deleteOwnedBlockedReason?: string | undefined
   onExtensionDeleted?: ((extensionId: string) => void) | undefined
 }) {
   useArkmeLocale()
@@ -3463,7 +3464,7 @@ export function ArkmeMarketplace({
                 <div style={styles.detailLabel}>{tr("来源")}</div>
                 <div style={styles.detailValue}><ArkmeExtensionSourceLink source={detail.source} /></div>
               </section>}
-              {(detailInstalled !== undefined || canDeleteDetail) && <div style={styles.detailDangerZone} aria-label={tr("扩展危险操作")}>
+              {(detailInstalled !== undefined || canDeleteDetail || (tab === 'mine' && Boolean(deleteOwnedBlockedReason))) && <div style={styles.detailDangerZone} aria-label={tr("扩展危险操作")}>
                 {detailInstalled !== undefined && (uninstallConfirmExtensionId === detail.extension_id
                   ? <div style={styles.detailConfirm} role="alert">{tr("卸载只删除当前设备中的扩展制品和 Profile 依赖；如果只是暂时不使用，请关闭上方开关。")}<div style={styles.detailConfirmActions}>
                       <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} onClick={() => { setUninstallConfirmExtensionId(undefined) }}>{tr("取消")}</button>
@@ -3474,8 +3475,8 @@ export function ArkmeMarketplace({
                     type="button" style={styles.detailDanger} disabled={actionBusyExtensionId === detail.extension_id}
                     onClick={() => { setDeleteConfirmExtensionId(undefined); setUninstallConfirmExtensionId(detail.extension_id) }}
                   >{tr("卸载本地扩展")}</button>)}
-                {canDeleteDetail && (deleteConfirmExtensionId === detail.extension_id
-                  ? <div style={styles.detailConfirm} role="alert">{tr("删除会将这个扩展从市集中移除，但不会自动卸载当前设备中的本地副本。")}<div style={styles.detailConfirmActions}>
+                {canDeleteDetail ? (deleteConfirmExtensionId === detail.extension_id
+                  ? <div style={styles.detailConfirm} role="alert">{tr("完整删除会同时卸载当前设备中的本地安装、清除关联引用，并从市集中移除该扩展。")}<div style={styles.detailConfirmActions}>
                       <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} onClick={() => { setDeleteConfirmExtensionId(undefined) }}>{tr("取消")}</button>
                       <button data-arkme-feedback="danger" type="button" style={{ ...styles.detailDanger, marginTop: 0 }} disabled={actionBusyExtensionId === detail.extension_id} onClick={() => { void deletePublishedExtension(detail.extension_id) }}>{tr("确认删除")}</button>
                     </div>
@@ -3483,7 +3484,7 @@ export function ArkmeMarketplace({
                   : <button data-arkme-feedback="danger"
                     type="button" style={styles.detailDanger} disabled={actionBusyExtensionId === detail.extension_id}
                     onClick={() => { setUninstallConfirmExtensionId(undefined); setDeleteConfirmExtensionId(detail.extension_id) }}
-                  >{tr("删除市集扩展")}</button>)}
+                  >{tr("删除市集扩展")}</button>) : (tab === 'mine' && deleteOwnedBlockedReason ? <div style={styles.detailValue} data-arkme-delete-blocked-hint="true">{deleteOwnedBlockedReason}</div> : null)}
               </div>}
             </aside>
           </div>

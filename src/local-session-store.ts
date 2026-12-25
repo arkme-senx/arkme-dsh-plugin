@@ -3,17 +3,12 @@ import { createReadStream } from 'node:fs'
 import { lstat, mkdir, readdir, readFile, rename, link } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import semver from 'semver'
 import { securePrivateDirectory } from './private-filesystem.js'
-import { LocalSessionOwnership } from './local-session-ownership.js'
+import { isSupportedDshVersion, LocalSessionOwnership } from './local-session-ownership.js'
 import { parse, stringify } from 'yaml'
 import type { LocalHistoryPersistenceConfig } from './local-session-persistence.js'
 
 type LocalSessionScope = { root: string; accountRef: string; environment: 'test' | 'prod'; dshVersion: string }
-const SUPPORTED_DSH_VERSION_RANGE = '>=0.2.1-rc.2 <0.3.0'
-function isSupportedDshVersion(version: string): boolean {
-  return semver.satisfies(version, SUPPORTED_DSH_VERSION_RANGE, { includePrerelease: true })
-}
 
 /** Automatic history discovery keeps each original journal in place. This
  * composition deliberately does not call the legacy move-based preparation. */

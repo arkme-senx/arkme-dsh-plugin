@@ -2258,6 +2258,7 @@ export function ArkmeFloatingArkoCompanion({
   const turnsRef = useRef<FloatingChatTurn[]>(turns)
   turnsRef.current = turns
   const activeRunAbortRef = useRef<AbortController | null>(null)
+  const desktopTaskAbortRef = useRef<AbortController | null>(null)
   const latestDrawerSizeRef = useRef<{ width: number; height: number } | null>(drawerSize)
   latestDrawerSizeRef.current = drawerSize
   const interactionModeRef = useRef<'idle' | 'pending-drag' | 'dragging' | 'resizing'>('idle')
@@ -2318,6 +2319,7 @@ export function ArkmeFloatingArkoCompanion({
       resizeStateRef.current = null
       interactionModeRef.current = 'idle'
       activeRunAbortRef.current?.abort()
+      desktopTaskAbortRef.current?.abort()
       if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
         attachmentsRef.current.forEach(item => { if (item.previewUrl) URL.revokeObjectURL(item.previewUrl) })
         turnsRef.current.forEach(t => t.attachments?.forEach(a => { if (a.previewUrl) URL.revokeObjectURL(a.previewUrl) }))
@@ -2415,6 +2417,8 @@ export function ArkmeFloatingArkoCompanion({
       accountKeyRef.current = accountKey
       activeRunAbortRef.current?.abort()
       activeRunAbortRef.current = null
+      desktopTaskAbortRef.current?.abort()
+      desktopTaskAbortRef.current = null
       sendingRef.current = false
       if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
         turnsRef.current.forEach(t => t.attachments?.forEach(a => { if (a.previewUrl) URL.revokeObjectURL(a.previewUrl) }))
@@ -2715,8 +2719,8 @@ export function ArkmeFloatingArkoCompanion({
     const isActiveDraft = Boolean(cur && (cur.instance.status === 'COLLECTING' || cur.instance.status === 'AWAITING_CONFIRM'))
     const exitEpoch = ++mountEpochRef.current
     const exitOwner = accountKeyRef.current
-    activeRunAbortRef.current?.abort()
-    activeRunAbortRef.current = null
+    desktopTaskAbortRef.current?.abort()
+    desktopTaskAbortRef.current = null
     setTaskPhase('exiting')
     previewSeqRef.current += 1
     setPendingLinkPreview(null)
@@ -2798,7 +2802,7 @@ export function ArkmeFloatingArkoCompanion({
     const uId = `dtu-${Date.now()}-${seq}`
     const aId = `dta-${Date.now()}-${seq}`
     const controller = new AbortController()
-    activeRunAbortRef.current = controller
+    desktopTaskAbortRef.current = controller
     setDraft('')
     setTaskError(null)
     taskSendingRef.current = true
@@ -2870,8 +2874,8 @@ export function ArkmeFloatingArkoCompanion({
         errorMessage: error instanceof Error ? error.message : tr('发送失败，请稍后重试'),
       } : item))
     } finally {
-      if (activeRunAbortRef.current === controller) {
-        activeRunAbortRef.current = null
+      if (desktopTaskAbortRef.current === controller) {
+        desktopTaskAbortRef.current = null
       }
       if (mountEpochRef.current === epoch) {
         taskSendingRef.current = false
@@ -4891,7 +4895,7 @@ export function ArkmeFloatingArkoCompanion({
               {sending || taskSending ? (
                 <button
                   type="button"
-                  onClick={() => activeRunAbortRef.current?.abort()}
+                  onClick={() => (taskSending ? desktopTaskAbortRef.current : activeRunAbortRef.current)?.abort()}
                   style={{
                     height: 34,
                     padding: '0 13px',

@@ -3618,62 +3618,91 @@ function resetRuntimeState({ preserveBootstrap = false } = {}) {
     preserveBootstrap && state.initialized ? "\u5DF2\u521D\u59CB\u5316\uFF0C\u7B49\u5F85\u6765\u7535\u6216\u53D1\u8D77\u547C\u53EB" : "\u6B63\u5728\u521D\u59CB\u5316\u684C\u9762\u901A\u8BDD..."
   );
 }
+var engineDestroyFlights = new WeakMap();
+var activeDestroyPromise = null;
 async function destroyEngine({ preserveBootstrap = false } = {}) {
-  diagLog("destroy_engine_start", {
-    preserveBootstrap,
-    hasEngine: Boolean(state.engine),
-    initialized: state.initialized
-  });
-  clearTickTimer();
-  pendingHostPermissionRequests.forEach((pending, requestId) => {
-    window.clearTimeout(pending.timeoutId);
-    pending.reject(new Error(`host permission request aborted: ${requestId}`));
-  });
-  pendingHostPermissionRequests.clear();
-  if (state.engine) {
-    unbindTRTCCloudEvents();
-    unbindEngineEvents();
-    try {
-      await withTimeout(
-        state.engine.destroyInstance(),
-        ENGINE_DESTROY_TIMEOUT_MS,
-        `destroyInstance timeout after ${ENGINE_DESTROY_TIMEOUT_MS}ms`
-      );
-    } catch (error) {
-      console.warn("[DesktopCall] destroyInstance failed", error);
+  const targetEngine = state.engine;
+  const targetIM = sharedIM;
+  if (targetEngine && engineDestroyFlights.has(targetEngine)) {
+    return engineDestroyFlights.get(targetEngine);
+  }
+  if (!targetEngine && !targetIM && activeDestroyPromise) {
+    return activeDestroyPromise;
+  }
+  // Claim and clear target references synchronously before the first await so
+  // concurrent KICKED_OUT, host logout, and login-failure paths never double-destroy.
+  state.engine = null;
+  sharedIM = undefined;
+  const run = (async () => {
+    diagLog("destroy_engine_start", {
+      preserveBootstrap,
+      hasEngine: Boolean(targetEngine),
+      initialized: state.initialized
+    });
+    clearTickTimer();
+    pendingHostPermissionRequests.forEach((pending, requestId) => {
+      window.clearTimeout(pending.timeoutId);
+      pending.reject(new Error(`host permission request aborted: ${requestId}`));
+    });
+    pendingHostPermissionRequests.clear();
+    if (targetEngine) {
+      unbindTRTCCloudEvents();
+      unbindEngineEvents();
       try {
         await withTimeout(
-          state.engine.logout(),
+          targetEngine.destroyInstance(),
           ENGINE_DESTROY_TIMEOUT_MS,
-          `logout timeout after ${ENGINE_DESTROY_TIMEOUT_MS}ms`
+          `destroyInstance timeout after ${ENGINE_DESTROY_TIMEOUT_MS}ms`
         );
-      } catch (_) {
+      } catch (error) {
+        console.warn("[DesktopCall] destroyInstance failed", error);
+        try {
+          await withTimeout(
+            targetEngine.logout(),
+            ENGINE_DESTROY_TIMEOUT_MS,
+            `logout timeout after ${ENGINE_DESTROY_TIMEOUT_MS}ms`
+          );
+        } catch (_) {
+        }
       }
     }
-  }
-  diagLog("destroy_engine_done", {
-    preserveBootstrap
+    diagLog("destroy_engine_done", {
+      preserveBootstrap
+    });
+    if (targetIM) {
+      await targetIM.dispose();
+    }
+    // Only reset shared state if no newer bootstrap installed a replacement engine.
+    if (state.engine === null) {
+      state.cameraPipelineTainted = false;
+      state.cameraTaintReason = "";
+      state.cameraUnsupportedClient = false;
+      state.cameraUnsupportedReason = "";
+      state.cameraPermissionGrantedOnce = false;
+      state.cameraOpenInFlight = false;
+      state.cameraCloseInFlight = false;
+      state.cameraOwnerOpId = 0;
+      state.cameraIntentGeneration += 1;
+      state.mediaCleanupInFlight = false;
+      state.initialized = preserveBootstrap && state.initialized;
+      if (!preserveBootstrap) {
+        state.bootstrapPayload = null;
+        state.bootstrapSignature = "";
+        state.imKickedEmitted = false;
+      }
+      resetRuntimeState({ preserveBootstrap });
+      render();
+    }
+  })().finally(() => {
+    if (activeDestroyPromise === run) {
+      activeDestroyPromise = null;
+    }
   });
-  if (sharedIM) { await sharedIM.dispose(); sharedIM = undefined; }
-  state.engine = null;
-  state.cameraPipelineTainted = false;
-  state.cameraTaintReason = "";
-  state.cameraUnsupportedClient = false;
-  state.cameraUnsupportedReason = "";
-  state.cameraPermissionGrantedOnce = false;
-  state.cameraOpenInFlight = false;
-  state.cameraCloseInFlight = false;
-  state.cameraOwnerOpId = 0;
-  state.cameraIntentGeneration += 1;
-  state.mediaCleanupInFlight = false;
-  state.initialized = preserveBootstrap && state.initialized;
-  if (!preserveBootstrap) {
-    state.bootstrapPayload = null;
-    state.bootstrapSignature = "";
-    state.imKickedEmitted = false;
+  if (targetEngine) {
+    engineDestroyFlights.set(targetEngine, run);
   }
-  resetRuntimeState({ preserveBootstrap });
-  render();
+  activeDestroyPromise = run;
+  return run;
 }
 async function updateCallerFromIncoming(eventPayload) {
   const profile = await resolveIncomingCallerProfile(eventPayload);

@@ -303,8 +303,6 @@ export class RecordingCacheStore {
           ON recording_day_snapshots(environment, user_id, date_stamp);
         CREATE INDEX IF NOT EXISTS idx_rec_day_snap_lru
           ON recording_day_snapshots(environment, user_id, accessed_at ASC);
-        CREATE INDEX IF NOT EXISTS idx_rec_day_snap_global_lru
-          ON recording_day_snapshots(accessed_at ASC);
         CREATE TABLE IF NOT EXISTS recording_day_items (
           environment TEXT NOT NULL,
           user_id INTEGER NOT NULL,
@@ -330,6 +328,17 @@ export class RecordingCacheStore {
         );
       `)
       try { db.exec("ALTER TABLE recording_day_snapshots ADD COLUMN prefix_next_cursor TEXT NOT NULL DEFAULT ''") } catch { /* already exists */ }
+      try {
+        db.exec('CREATE INDEX IF NOT EXISTS idx_rec_day_snap_global_lru ON recording_day_snapshots(accessed_at ASC);')
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (/SQLITE_FULL|database or disk is full/i.test(message)) {
+          try {
+            this.evictGlobalLocked(db)
+            db.exec('CREATE INDEX IF NOT EXISTS idx_rec_day_snap_global_lru ON recording_day_snapshots(accessed_at ASC);')
+          } catch { /* optional index must never disable cache on a full legacy database */ }
+        }
+      }
       try { db.exec("ALTER TABLE recording_day_snapshots ADD COLUMN overview_hash TEXT NOT NULL DEFAULT ''") } catch { /* already exists */ }
       try { db.exec('ALTER TABLE recording_day_items ADD COLUMN in_prefix INTEGER NOT NULL DEFAULT 0') } catch { /* already exists */ }
       try { db.exec('ALTER TABLE recording_day_items ADD COLUMN text_complete INTEGER NOT NULL DEFAULT 1') } catch { /* already exists */ }
@@ -460,8 +469,7 @@ export class RecordingCacheStore {
               SELECT item_json FROM recording_day_items
               WHERE environment=? AND user_id=? AND day_key=?
               ORDER BY start_at_ms ASC, sort_order ASC, item_id ASC
-              LIMIT ?
-            `).all(environment, userId, dayKey, maxHydrate) as Array<{ item_json: string }>
+            `).all(environment, userId, dayKey) as Array<{ item_json: string }>
             items = itemRows.map(row => JSON.parse(row.item_json) as ArkmeRecordingWorkbenchItem)
             nextCursor = ''
           } else {
@@ -471,8 +479,7 @@ export class RecordingCacheStore {
               SELECT item_json FROM recording_day_items
               WHERE environment=? AND user_id=? AND day_key=? AND in_prefix=1
               ORDER BY start_at_ms ASC, sort_order ASC, item_id ASC
-              LIMIT ?
-            `).all(environment, userId, dayKey, maxHydrate) as Array<{ item_json: string }>
+            `).all(environment, userId, dayKey) as Array<{ item_json: string }>
             items = prefixRows.map(row => JSON.parse(row.item_json) as ArkmeRecordingWorkbenchItem)
           }
           if (!itemsComplete && items.length === 0 && nextCursor === '' && totalCachedItems > 0) {
@@ -591,12 +598,38 @@ export class RecordingCacheStore {
       const totalItems = Number(countRow?.total ?? 0)
       if (totalItems === 0) return null
 
-      const beforeRow = db.prepare(`
-        SELECT COUNT(*) AS before_count FROM recording_day_items
-        WHERE environment=? AND user_id=? AND day_key=?${rangeClause} AND end_at_ms <= ?
-      `).get(...scopeParams, targetAtMillis) as { before_count?: number } | undefined
-      const rawFocusIdx = Number(beforeRow?.before_count ?? 0)
-      const focusIdx = rawFocusIdx >= totalItems ? totalItems - 1 : rawFocusIdx
+      // Locate the first item with end_at_ms > targetAtMillis under the exact full
+      // ordering key (start_at_ms, sort_order, item_id) so overlapping segments stay exact.
+      const focusKey = db.prepare(`
+        SELECT start_at_ms, sort_order, item_id FROM recording_day_items
+        WHERE environment=? AND user_id=? AND day_key=?${rangeClause} AND end_at_ms > ?
+        ORDER BY start_at_ms ASC, sort_order ASC, item_id ASC
+        LIMIT 1
+      `).get(...scopeParams, targetAtMillis) as {
+        start_at_ms?: number
+        sort_order?: number
+        item_id?: string
+      } | undefined
+      let focusIdx: number
+      if (focusKey?.start_at_ms !== undefined && focusKey.sort_order !== undefined && focusKey.item_id !== undefined) {
+        const beforeRow = db.prepare(`
+          SELECT COUNT(*) AS before_count FROM recording_day_items
+          WHERE environment=? AND user_id=? AND day_key=?${rangeClause}
+            AND (
+              start_at_ms < ?
+              OR (start_at_ms = ? AND sort_order < ?)
+              OR (start_at_ms = ? AND sort_order = ? AND item_id < ?)
+            )
+        `).get(
+          ...scopeParams,
+          focusKey.start_at_ms,
+          focusKey.start_at_ms, focusKey.sort_order,
+          focusKey.start_at_ms, focusKey.sort_order, focusKey.item_id,
+        ) as { before_count?: number } | undefined
+        focusIdx = Math.min(totalItems - 1, Number(beforeRow?.before_count ?? 0))
+      } else {
+        focusIdx = totalItems - 1
+      }
       const { start, end } = selectWindowBounds(totalItems, limit, 0, false, focusIdx, beforeCount)
       const windowRows = db.prepare(`
         SELECT item_json FROM recording_day_items
@@ -1337,6 +1370,10 @@ export class RecordingCacheStore {
       totalBytes -= Number(row.bytes ?? 0)
     }
 
+    this.evictGlobalLocked(db)
+  }
+
+  private evictGlobalLocked(db: DatabaseSync): void {
     // Enforce global byte budget across all accounts and environments so multi-account
     // usage never pushes the database past PRAGMA max_page_count (32768 ~= 128 MiB).
     const maxTotalBytes = this.limits.maxTotalBytes ?? MAX_TOTAL_BYTES

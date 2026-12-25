@@ -2404,5 +2404,83 @@ describe('RecordingService fast overview, unchanged check and instant seek', () 
     } finally {
       seekStore.dispose()
     }
+
+    // Verify overlapping non-monotonic endAtMillis items locate the exact focus item (R1-002).
+    const overlapDir = tempDir()
+    const overlapStore = new RecordingCacheStore(overlapDir)
+    try {
+      const overlapItems: ArkmeRecordingWorkbenchItem[] = [
+        { ...makeItem(0, base, 'long-0'), startAtMillis: base + 0, endAtMillis: base + 50_000 },
+        { ...makeItem(1, base, 'short-1'), startAtMillis: base + 10_000, endAtMillis: base + 15_000 },
+        { ...makeItem(2, base, 'mid-2'), startAtMillis: base + 20_000, endAtMillis: base + 25_000 },
+        { ...makeItem(3, base, 'tail-3'), startAtMillis: base + 30_000, endAtMillis: base + 35_000 },
+      ]
+      overlapStore.writeDayPart('prod', 9, 'local:9', base, {
+        dateStamp: base,
+        totalDurationMillis: 60_000,
+        transcript: {
+          dateStamp: base, transcriptSource: 'system', viewRef: 'v-ov', nextCursor: '',
+          state: 'ready', message: '', totalDurationMillis: 60_000, processingCount: 0, items: overlapItems,
+        },
+      }, { itemsComplete: true })
+      // At base + 16_000, item-0 still has endAtMillis (50_000) > 16_000 even though item-1 already ended at 15_000!
+      const ov = overlapStore.seekDayItems('prod', 9, 'local:9', base + 16_000, 0, 2)
+      expect(ov?.focusItemId).toBe('item-0')
+      expect(ov?.startOffset).toBe(0)
+      expect(ov?.items.map(i => i.itemId)).toEqual(['item-0', 'item-1'])
+      // Past all ends falls back to the last item.
+      const tail = overlapStore.seekDayItems('prod', 9, 'local:9', base + 99_000, 1, 2)
+      expect(tail?.focusItemId).toBe('item-3')
+    } finally {
+      overlapStore.dispose()
+    }
+
+    // Verify readDay does not truncate a contiguous prefix over 2000 items (R1-003).
+    const bigDir = tempDir()
+    const bigStore = new RecordingCacheStore(bigDir)
+    try {
+      const many = Array.from({ length: 2050 }, (_, i) => makeItem(i, base, `s${i}`))
+      bigStore.writeDayPart('prod', 10, 'local:10', base, {
+        dateStamp: base,
+        totalDurationMillis: 200_000_000,
+        transcript: {
+          dateStamp: base, transcriptSource: 'system', viewRef: 'v-big', nextCursor: 'next-p',
+          state: 'ready', message: '', totalDurationMillis: 200_000_000, processingCount: 0, items: many,
+        },
+      })
+      const hydrated = bigStore.readDay('prod', 10, 'local:10', 120)
+      expect(hydrated?.day?.transcript.items).toHaveLength(2050)
+      expect(hydrated?.day?.transcript.nextCursor).toBe('next-p')
+    } finally {
+      bigStore.dispose()
+    }
+
+    // Verify opening a legacy database already at max_page_count does not disable cache when creating optional index (R1-008/R1-015).
+    const fullDir = tempDir()
+    const initStore = new RecordingCacheStore(fullDir, {
+      maxDaysPerAccount: 60, maxBytesPerAccount: 50_000, maxDayBytes: 30_000, maxCalendarMonthsPerAccount: 24, maxTotalBytes: 4_000,
+    })
+    initStore.writeDayPart('prod', 1, 'local:old-1', base, {
+      dateStamp: base, totalDurationMillis: 60_000,
+      transcript: {
+        dateStamp: base, transcriptSource: 'system', viewRef: 'v1', nextCursor: '',
+        state: 'ready', message: '', totalDurationMillis: 60_000, processingCount: 0,
+        items: [makeItem(0, base, 'old-1-' + 'z'.repeat(2_000))],
+      },
+    })
+    initStore.dispose()
+    const legacyDb = new DatabaseSync(join(fullDir, 'recordings', 'recording-cache-v1.sqlite3'))
+    legacyDb.exec('DROP INDEX IF EXISTS idx_rec_day_snap_global_lru;')
+    const pages = (legacyDb.prepare('PRAGMA page_count').get() as { page_count: number }).page_count
+    legacyDb.exec(`PRAGMA max_page_count = ${String(pages)};`)
+    legacyDb.close()
+    const reopened = new RecordingCacheStore(fullDir, {
+      maxDaysPerAccount: 60, maxBytesPerAccount: 50_000, maxDayBytes: 30_000, maxCalendarMonthsPerAccount: 24, maxTotalBytes: 4_000,
+    })
+    try {
+      expect(reopened.readDay('prod', 1, 'local:old-1', 10)?.day?.transcript.items[0]?.itemId).toBe('item-0')
+    } finally {
+      reopened.dispose()
+    }
   })
 })

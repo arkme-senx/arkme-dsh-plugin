@@ -4,11 +4,38 @@ import { mkdirSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import semver from 'semver'
 import { securePrivateDirectorySync, securePrivateFileSync } from './private-filesystem.js'
 
 const MAX_PEERS = 256
 const PEER_PROBE_TIMEOUT_MS = 150
 const PEER_PROBE_CONCURRENCY = 32
+const WAL_BUSY_RETRY_COUNT = 5
+const WAL_BUSY_RETRY_DELAY_MS = 25
+const WAL_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4))
+
+export function isSupportedDshVersion(version: string): boolean {
+  const parsed = semver.parse(version)
+  return parsed !== null
+    && parsed.major === 0
+    && parsed.minor === 2
+    && semver.gte(parsed, '0.2.1-rc.2')
+}
+
+function enableWalWithBusyRetry(db: DatabaseSync): void {
+  db.exec('PRAGMA busy_timeout = 1000;')
+  for (let attempt = 0; attempt < WAL_BUSY_RETRY_COUNT; attempt += 1) {
+    try {
+      db.exec('PRAGMA journal_mode = WAL;')
+      return
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const busy = /SQLITE_BUSY|database is locked/i.test(message)
+      if (!busy || attempt === WAL_BUSY_RETRY_COUNT - 1) throw error
+      Atomics.wait(WAL_SLEEP_BUFFER, 0, 0, WAL_BUSY_RETRY_DELAY_MS)
+    }
+  }
+}
 
 function probeLoopbackRefused(port: number, timeoutMs = PEER_PROBE_TIMEOUT_MS): Promise<boolean> {
   return new Promise(resolve => {
@@ -83,9 +110,9 @@ export class LocalSessionOwnership {
       securePrivateFileSync(path)
       // Only short metadata statements contend; never hold a SQLite transaction
       // while waiting for IPC, a model, or DSH disposal.
-      this.db.exec(`PRAGMA journal_mode = WAL;
-        PRAGMA busy_timeout = 1000;
-        CREATE TABLE IF NOT EXISTS scope (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), environment TEXT NOT NULL, account TEXT NOT NULL);
+      // Configure busy_timeout BEFORE switching journal_mode so concurrent DELETE-mode holders settle cleanly.
+      enableWalWithBusyRetry(this.db)
+      this.db.exec(`CREATE TABLE IF NOT EXISTS scope (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), environment TEXT NOT NULL, account TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS owners (
           sessionId TEXT PRIMARY KEY, conversationRef TEXT NOT NULL UNIQUE,
           owner TEXT NOT NULL, epoch INTEGER NOT NULL, phase TEXT NOT NULL,

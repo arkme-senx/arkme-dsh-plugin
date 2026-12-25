@@ -2711,15 +2711,30 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
         displayMode="dialog"
         detailOnly
         initialExtensionId={detailTarget.extensionId}
-        {...(detailTarget.isOwned ? { initialMarketplaceIntent: { revision: 0, tab: 'mine' }, allowDeleteOwnedDetail: true } : {})}
+        {...(detailTarget.isOwned ? {
+          initialMarketplaceIntent: { revision: 0, tab: 'mine' },
+          ...(dshRuntimeReady
+            ? { allowDeleteOwnedDetail: true }
+            : { deleteOwnedBlockedReason: tr('请先启动桌面插件引擎后再完全删除') }),
+        } : {})}
         closeOnDetailClose
         {...(currentSessionId === undefined ? {} : { currentSessionId })}
         {...(currentUserId === undefined ? {} : { currentUserId })}
         {...(currentUserAvatarRef === undefined ? {} : { currentUserAvatarRef })}
         {...(onPrivateChatOpened === undefined ? {} : { onPrivateChatOpened })}
         onExtensionDeleted={extensionId => {
+          pubAllSeqRef.current += 1
+          pubAllAbortRef.current?.abort()
+          miniAppsSeqRef.current += 1
+          miniAppsAbortRef.current?.abort()
+          mineSeqRef.current += 1
+          mineAbortRef.current?.abort()
+          setPublishedAllLoading(false)
+          setPublishedAllLoadingMore(false)
+          setMiniAppsLoading(false)
           setMyMiniApps(curr => curr.filter(item => item.published?.extensionId !== extensionId))
           setMiniAppsItems(curr => curr.filter(item => item.extension_id !== extensionId))
+          setAllMiniApps(curr => curr.filter(item => item.extension_id !== extensionId))
           void loadMine({ silent: true })
         }}
         onClose={() => setDetailTarget(undefined)}

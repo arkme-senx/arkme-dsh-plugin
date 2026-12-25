@@ -96,15 +96,14 @@ function isTopicPrivacyLockedError(error: unknown): boolean {
 }
 
 function isArchivedRecordAccessRevoked(error: unknown): boolean {
+  const status = errorStatusOf(error)
+  if (status === 401 || status === 403) return true
   const code = errorCodeOf(error)
-  if (code === 'topic-privacy-locked'
+  return code === 'topic-privacy-locked'
     || code === 'record-privacy-locked'
     || code === 'archive-target-invalid'
-    || code === 'archive-account-changed') return true
-  const status = errorStatusOf(error)
-  if (status === 401 || /auth-http-401|unauthorized/iu.test(code)) return false
-  if (status === 403) return true
-  return /privacy-locked|forbidden|auth-http-403/iu.test(code)
+    || code === 'archive-account-changed'
+    || /privacy-locked|forbidden|unauthorized|auth-http-401|auth-http-403/iu.test(code)
 }
 
 function copyableRecordText(item: ArkmeTimelineItem): string {

@@ -184,7 +184,11 @@ export class ProfileService {
   private readonly historicalAvatarUrlCache = new Map<string, { url: string; expiresAtMillis: number }>()
   private readonly historicalAvatarBatches = new Map<string, Promise<void>>()
   private readonly avatarRevisions = new Map<number, number>()
-  private readonly pendingAvatarRefresh = new Map<number, { previousUrlIdentity?: string; updatedAtMillis: number }>()
+  private readonly pendingAvatarRefresh = new Map<number, {
+    stalePublicUrlIdentities: Set<string>
+    avatarAssetRef: string
+    updatedAtMillis: number
+  }>()
   private readonly selfDriftRefreshAt = new Map<number, number>()
   private readonly selfDriftInFlight = new Set<number>()
   private readonly mutations = new Set<number>()
@@ -216,7 +220,8 @@ export class ProfileService {
     void this.runtime.stateStore?.clearPublicPeople?.(this.runtime.config.environment, userId).catch(() => undefined)
     this.profileCache.delete(userId)
     this.profileInFlight.delete(userId)
-    this.pendingAvatarRefresh.delete(userId)
+    // Preserve active pendingAvatarRefresh across per-user invalidations (e.g. nickname edits)
+    // so a known stale publicAvatarUrl cannot resurrect before the new avatar propagates.
     this.selfDriftRefreshAt.delete(userId)
     this.selfDriftInFlight.delete(userId)
     const prefix = `${String(userId)}:`
@@ -616,8 +621,7 @@ export class ProfileService {
       const publicAvatarIdentity = publicAvatarUrl ? imagePresentationIdentity(publicAvatarUrl) : undefined
       const publicAvatarIsStale = pendingGuardActive
         && publicAvatarIdentity !== undefined
-        && pendingAvatar.previousUrlIdentity !== undefined
-        && publicAvatarIdentity === pendingAvatar.previousUrlIdentity
+        && pendingAvatar.stalePublicUrlIdentities.has(publicAvatarIdentity)
       if (pendingGuardActive && publicAvatarUrl !== undefined && !publicAvatarIsStale) {
         this.pendingAvatarRefresh.delete(session.userId)
       }
@@ -733,12 +737,22 @@ export class ProfileService {
       const previousUrlIdentity = previousProfileBeforeMutation?.avatarUrl
         ? imagePresentationIdentity(previousProfileBeforeMutation.avatarUrl)
         : undefined
+      const existingPendingAvatar = input.field === 'avatar'
+        ? this.pendingAvatarRefresh.get(session.userId)
+        : undefined
+      const stalePublicUrlIdentities = new Set<string>(
+        existingPendingAvatar && Date.now() - existingPendingAvatar.updatedAtMillis < PROFILE_CACHE_TTL_MS
+          ? existingPendingAvatar.stalePublicUrlIdentities
+          : [],
+      )
+      if (previousUrlIdentity !== undefined) stalePublicUrlIdentities.add(previousUrlIdentity)
       this.invalidate(session.userId)
       this.runtime.requestCoordinator.invalidateKey(this.runtime.requestScope(session.userId), 'profile:self')
       if (input.field === 'avatar') {
         this.avatarRevisions.set(session.userId, Math.max(Date.now(), (this.avatarRevisions.get(session.userId) ?? 0) + 1))
         this.pendingAvatarRefresh.set(session.userId, {
-          ...(previousUrlIdentity === undefined ? {} : { previousUrlIdentity }),
+          stalePublicUrlIdentities,
+          avatarAssetRef: value,
           updatedAtMillis: Date.now(),
         })
       }
