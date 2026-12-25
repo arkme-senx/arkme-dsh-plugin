@@ -203,4 +203,57 @@ describe('ArkmeKeychainStore macOS JXA session-v2 migration and ACL isolation', 
     await expect(store.read()).rejects.toThrow('无法读取 Arkme 登录凭据')
     expect(execFileMock).not.toHaveBeenCalled()
   })
+
+  it('serializes concurrent cold reads during legacy migration without caching logged-out state (R4-002)', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    const legacySession = { userId: 505, accessToken: 'mig-at', refreshToken: 'mig-rt' }
+    attachInMemoryMacOSKeychain(JSON.stringify(legacySession))
+
+    const store = new ArkmeKeychainStore('cc.jotmo.arkme.concurrent')
+    const siblingStore = new ArkmeKeychainStore('cc.jotmo.arkme.concurrent')
+    const [first, second, sibling] = await Promise.all([store.read(), store.read(), siblingStore.read()])
+
+    expect(first).toEqual(legacySession)
+    expect(second).toEqual(legacySession)
+    expect(sibling).toEqual(legacySession)
+    // Subsequent cached read stays logged in.
+    await expect(store.read()).resolves.toEqual(legacySession)
+  })
+
+  it('deletes legacy item before session-v2 and preserves retryability when legacy cleanup fails (R4-003)', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    const legacySession = { userId: 606, accessToken: 'logout-at', refreshToken: 'logout-rt' }
+    const { jxaStore, legacyStore } = attachInMemoryMacOSKeychain(JSON.stringify(legacySession))
+
+    let legacyDeleteAttempts = 0
+    const baseExecFile = execFileMock.getMockImplementation()!
+    execFileMock.mockImplementation(async (file: string, args: string[]) => {
+      if (args[0] === 'delete-generic-password') {
+        legacyDeleteAttempts += 1
+        if (legacyDeleteAttempts <= 2) {
+          throw Object.assign(new Error('keychain busy'), { code: 1, stderr: 'keychain busy' })
+        }
+      }
+      return await baseExecFile(file, args)
+    })
+
+    const store = new ArkmeKeychainStore('cc.jotmo.arkme.logout-retry')
+    // Attempt 1: migration writes session-v2, legacy delete fails -> cold start still succeeds.
+    await expect(store.read()).resolves.toEqual(legacySession)
+    expect(jxaStore.has('session-v2')).toBe(true)
+    expect(legacyStore.has('session')).toBe(true)
+
+    // Attempt 2: first logout fails removing legacy -> must NOT delete session-v2 or empty cache.
+    await expect(store.delete()).rejects.toThrow('无法删除 Arkme 登录凭据')
+    expect(jxaStore.has('session-v2')).toBe(true)
+    expect(legacyStore.has('session')).toBe(true)
+    await expect(store.read()).resolves.toEqual(legacySession)
+
+    // Attempt 3: retry logout succeeds removing legacy first, then session-v2, then empties cache.
+    await expect(store.delete()).resolves.toBeUndefined()
+    expect(jxaStore.size).toBe(0)
+    expect(legacyStore.size).toBe(0)
+    await expect(store.read()).resolves.toBeUndefined()
+    await expect(new ArkmeKeychainStore('cc.jotmo.arkme.logout-retry').read()).resolves.toBeUndefined()
+  })
 })

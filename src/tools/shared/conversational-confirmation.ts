@@ -14,41 +14,116 @@ const DEFAULT_QUESTION_OR_AMBIGUOUS_RE = /[?？]|(?:发给谁|发到哪|给谁|�
 const DEFAULT_QUESTION_CLAUSE_RE = /(?:发给谁|发到哪|发给哪|给谁看|谁能看|谁会收到|什么意思|为什么|多少钱|会不会|能不能|确认一下|等一下|等等|稍等|我想想|先等等|先别急)/u
 const DEFAULT_GENERIC_APPROVE_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认(?:执行)?|同意(?:执行)?|批准|允许|继续|就按这个来|按这个来|没问题|好(?:的|吧)?|行(?:的|吧)?|可以(?:的|吧)?|执行)(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
 const DEFAULT_APPROVE_EN_RE = /^(?:(?:yes|yep|yeah|ok|okay|sure|please)[,\s]+)?(?:confirm(?:ed)?|approve[d]?|allow|proceed|go\s+ahead|yes|yep|yeah|ok|okay|sure|no\s+problem)(?:[,\s]+(?:please|thanks|thank\s+you|go\s+ahead|proceed|do\s+it|it|this|that))*$/iu
-const DEFAULT_ACTION_PREFIX_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认|同意|批准|允许|请)(?:[，,、\s]+)?(.+?)(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
+const DEFAULT_EXACT_ACTION_APPROVE_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认|同意|批准|允许)[，,、\s]*([\u4e00-\u9fa5]{1,8})(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
 
-function normalizeActionBindingText(text: string): string {
-  return text.replace(/[\s"'`“”‘’「」『』《》【】[\]()（）]/gu, '')
-}
+/**
+ * Derives the exact structured action verbs allowed for a confirmation operation
+ * solely from its canonical `operationKey` and structured `args` — never by
+ * substring-matching the human-facing `question` prose (which may contain
+ * explanatory clauses such as "30天内可恢复", "不会删除", or "不支持退款").
+ */
+export function resolveAllowedConfirmationActions(
+  operationKey: string,
+  args?: unknown,
+): readonly string[] {
+  const key = operationKey.trim().toLowerCase()
+  const argObj = args !== null && typeof args === 'object' && !Array.isArray(args)
+    ? args as Record<string, unknown>
+    : undefined
+  const argAction = typeof argObj?.action === 'string' ? argObj.action.trim().toLowerCase() : ''
+  const argKind = typeof argObj?.kind === 'string' ? argObj.kind.trim().toLowerCase() : ''
 
-function actionSurfaceFromQuestion(question: string): string {
-  // Strip quoted user/content payloads so message text like "确认删除" can never authorize a different action.
-  const withoutQuotedPayloads = question
-    .replace(/“[^”]*”/gu, '')
-    .replace(/"[^"]*"/gu, '')
-    .replace(/‘[^’]*’/gu, '')
-  return normalizeActionBindingText(withoutQuotedPayloads)
-}
+  if (argKind === 'logout') return ['退出', '登出', '下线']
 
-function matchesQuestionAction(suffix: string, question: string | undefined): boolean {
-  if (question === undefined || question.trim() === '') return false
-  const normSuffix = normalizeActionBindingText(suffix)
-  if (normSuffix === '' || normSuffix.length > 40) return false
-  const actionSurface = actionSurfaceFromQuestion(question)
-  if (actionSurface === '') return false
-  if (actionSurface.includes(normSuffix)) return true
-  // Support natural Chinese verb+abbreviated-object phrases (e.g. "确认修改群名" for "将这个群聊的名称修改为…")
-  // only when the leading 2-char verb is verbatim in the question surface and every character stays inside it.
-  if (normSuffix.length >= 3 && normSuffix.length <= 12 && !/[0-9A-Za-z，,。；;：:]/u.test(normSuffix)) {
-    if (!actionSurface.includes(normSuffix.slice(0, 2))) return false
-    const allowedChars = new Set(Array.from(actionSurface))
-    return Array.from(normSuffix).every(ch => allowedChars.has(ch))
+  if (argAction !== '') {
+    if (argAction === 'delete' || argAction === 'purge') return ['删除', '删掉']
+    if (argAction === 'restore' || argAction === 'recover' || argAction === 'resume') return ['恢复', '继续']
+    if (argAction === 'remove' || argAction === 'kick') return ['移除', '移出']
+    if (argAction === 'upload') return ['上传', '导入']
+    if (argAction === 'import') return ['导入', '上传']
+    if (argAction === 'export') return ['导出']
+    if (argAction === 'disable' || argAction === 'pause') return ['关闭', '停用', '禁用']
+    if (argAction === 'enable') return ['开启', '启用', '打开']
+    if (argAction === 'ban' || argAction === 'block' || argAction === 'reject') return ['封禁', '拉黑', '拒收', '屏蔽']
+    if (argAction === 'unban' || argAction === 'unblock') return ['解封', '解除', '取消拉黑', '取消拒收']
+    if (argAction === 'pin') return ['置顶']
+    if (argAction === 'unpin') return ['取消置顶']
+    if (argAction === 'leave' || argAction === 'quit' || argAction === 'exit') return ['退出']
+    if (argAction === 'share') return ['共享', '分享']
+    if (argAction === 'open' || argAction === 'open-local') return ['打开']
+    if (argAction === 'redeem') return ['兑换']
+    if (argAction === 'buy' || argAction === 'purchase' || argAction === 'topup') return ['购买', '充值', '支付', '下单']
+    if (argAction === 'publish') return ['发布', '公开']
+    if (argAction === 'unpublish') return ['下架', '取消发布']
+    if (argAction === 'install') return ['安装']
+    if (argAction === 'uninstall') return ['卸载']
+    if (argAction === 'add') return ['添加', '加入']
+    if (argAction === 'create' || argAction === 'generate') return ['创建', '新建', '生成']
+    if (argAction === 'update' || argAction === 'set' || argAction === 'save') return ['保存', '更新', '修改', '设置']
+    if (argAction === 'confirm') {
+      if (key.includes('login')) return ['登录', '登陆']
+      if (key.includes('redeem')) return ['兑换']
+    }
   }
-  return false
+
+  if (key.includes('group_bot_remove') || /(?:^|[_.-])(?:remove|kick)(?:$|[_.-])/.test(key)) return ['移除', '移出']
+  if (key.includes('unpublish')) return ['下架', '取消发布']
+  if (key.includes('unarchive')) return ['取消归档']
+  if (key.includes('archive')) return ['归档']
+  if (/(?:^|[_.-])(?:delete|purge|clear)(?:$|[_.-])/.test(key)) return ['删除', '删掉', '清除', '清空']
+  if (/(?:^|[_.-])(?:restore|recover|recovery|resume)(?:$|[_.-])/.test(key)) return ['恢复', '继续']
+  if (/(?:^|[_.-])(?:withdraw|revoke)(?:$|[_.-])/.test(key)) return ['撤回', '撤销']
+  if (key.includes('publish')) return ['发布', '公开']
+  if (key.includes('reedit')) return ['提交', '保存', '修改', '更新', '编辑']
+  if (key.includes('stage')) return ['暂存', '上传', '发送']
+  if (key.includes('refusal')) {
+    return argObj?.refused === false ? ['解除', '取消拒收', '设置'] : ['拒收', '拉黑', '屏蔽', '设置']
+  }
+  if (key.includes('set_enabled')) {
+    return argObj?.enabled === false ? ['关闭', '停用', '禁用', '设置'] : ['开启', '启用', '设置']
+  }
+  if (/(?:^|[_.-])(?:send|reply|forward|direct_text)(?:$|[_.-])/.test(key)) return ['发送', '回复', '转发']
+  if (key.includes('invite')) return ['生成', '发送', '邀请']
+  if (key.includes('export')) return ['导出']
+  if (/(?:^|[_.-])(?:upload|import)(?:$|[_.-])/.test(key)) return ['上传', '导入']
+  if (key.includes('uninstall')) return ['卸载']
+  if (/(?:^|[_.-])(?:install|apply)(?:$|[_.-])/.test(key)) return ['安装', '应用']
+  if (key.includes('unlock')) return ['解锁']
+  if (key.includes('lock')) return ['锁定', '上锁']
+  if (key.includes('login')) return ['登录', '登陆']
+  if (/(?:^|[_.-])(?:logout|leave|quit|exit)(?:$|[_.-])/.test(key)) return ['退出', '登出']
+  if (key.includes('redeem')) return ['兑换']
+  if (/(?:^|[_.-])(?:beans|topup|buy|purchase|order)(?:$|[_.-])/.test(key)) return ['购买', '充值', '支付', '下单']
+  if (key.includes('pin')) return ['置顶', '取消置顶']
+  if (/(?:^|[_.-])(?:ban|block|reject)(?:$|[_.-])/.test(key)) return ['封禁', '拉黑', '拒收', '屏蔽']
+  if (key.includes('share')) return ['共享', '分享']
+  if (key.includes('disable')) return ['关闭', '停用', '禁用']
+  if (key.includes('enable')) return ['开启', '启用', '打开']
+  if (key.includes('automatic')) return ['关闭', '停用', '禁用', '开启', '启用']
+  if (key.includes('open')) return ['打开']
+  if (key.includes('call')) return ['呼叫', '拨打', '通话', '发起通话']
+  if (key.includes('extend')) return ['延长', '延期', '续期']
+  if (/(?:^|[_.-])(?:review|digest|video|generate|suggestions?|analyze|calculate|compute|impact|build)(?:$|[_.-])/.test(key)) {
+    return ['生成', '分析', '回顾', '计算', '构建']
+  }
+  if (/(?:^|[_.-])(?:create|add|join|schedule|arrange)(?:$|[_.-])/.test(key)) {
+    return ['创建', '新建', '添加', '加入', '安排', '预约']
+  }
+  if (/(?:^|[_.-])(?:rename|nickname|profile|update|edit|write|set|change|sound|notification|preference|config|permission|policy|member|group|team)(?:$|[_.-])/.test(key)) {
+    return ['保存', '更新', '修改', '设置', '重命名', '调整', '切换', '修改群名', '更新群名', '开启', '关闭']
+  }
+  return []
 }
 
+/**
+ * Default reply verifier accepts either:
+ * 1) an unconditional, action-neutral approval ("确认"/"同意"/"好的"/"yes"), or
+ * 2) an exact action-specific approval ("确认<verb>") where `<verb>` belongs to
+ *    the operation's structured `allowedActions` (never guessed from question prose).
+ */
 export function defaultVerifyConfirmationUserReply(
   messages: readonly ArkmeDirectUserMessage[],
-  question?: string,
+  allowedActions?: readonly string[],
 ): ArkmeConfirmationReplyDecision {
   for (const message of messages) {
     const trimmed = message.text.trim()
@@ -61,8 +136,10 @@ export function defaultVerifyConfirmationUserReply(
   const stripped = single.replace(/^[\s"'`“”‘’【】[\]()（）!！。.,，~～]+|[\s"'`“”‘’【】[\]()（）!！。.,，~～]+$/gu, '')
   if (stripped === '') return 'unrelated'
   if (DEFAULT_GENERIC_APPROVE_ZH_RE.test(stripped) || DEFAULT_APPROVE_EN_RE.test(stripped)) return 'approved'
-  const actionMatch = DEFAULT_ACTION_PREFIX_ZH_RE.exec(stripped)
-  if (actionMatch !== null && matchesQuestionAction(actionMatch[1]!.trim(), question)) return 'approved'
+  if (allowedActions !== undefined && allowedActions.length > 0) {
+    const match = DEFAULT_EXACT_ACTION_APPROVE_ZH_RE.exec(stripped)
+    if (match !== null && allowedActions.includes(match[1]!)) return 'approved'
+  }
   return 'unrelated'
 }
 
@@ -95,6 +172,7 @@ interface PendingConfirmation {
   expiresAtMillis: number
   preparedContext: unknown
   preparedContextFingerprint: string
+  allowedActions: readonly string[]
   verifyPresentedPrompt?: ((assistantTexts: readonly string[], preparedContext: unknown) => boolean) | undefined
   verifyUserReply?: ((messages: readonly ArkmeDirectUserMessage[], preparedContext: unknown) => ArkmeConfirmationReplyDecision) | undefined
   ptcPreparedSucceeded?: boolean | undefined
@@ -196,6 +274,7 @@ export class ArkmeConversationalConfirmation {
     arguments: unknown
     forcePrepare?: boolean
     question: string | ((preparedContext: PreparedContext | undefined) => string | undefined)
+    allowedActions?: readonly string[] | undefined
     prepare?: () => PreparedContext | Promise<PreparedContext>
     verifyPresentedPrompt?: ((assistantTexts: readonly string[], preparedContext: PreparedContext | undefined) => boolean) | undefined
     verifyUserReply?: ((messages: readonly ArkmeDirectUserMessage[], preparedContext: PreparedContext | undefined) => ArkmeConfirmationReplyDecision) | undefined
@@ -210,8 +289,9 @@ export class ArkmeConversationalConfirmation {
 
     this.clearExpired()
     const argumentsFingerprint = fingerprintArguments(operationKey, input.arguments)
+    const allowedActions = input.allowedActions ?? resolveAllowedConfirmationActions(operationKey, input.arguments)
     let existing = this.pending.get(agentId)
-    const effectiveVerifyUserReply = input.verifyUserReply ?? ((messages: readonly ArkmeDirectUserMessage[]) => defaultVerifyConfirmationUserReply(messages, existing?.question))
+    const effectiveVerifyUserReply = input.verifyUserReply ?? ((messages: readonly ArkmeDirectUserMessage[]) => defaultVerifyConfirmationUserReply(messages, existing?.allowedActions ?? allowedActions))
     const verifyPresentedPromptUntyped = input.verifyPresentedPrompt === undefined
       ? undefined
       : (assistantTexts: readonly string[], context: unknown) =>
@@ -252,7 +332,7 @@ export class ArkmeConversationalConfirmation {
         }
         return await this.prepare(
           agentId, input.agent, input.callId, input.rootCallId,
-          operationKey, argumentsFingerprint, question.trim(), preparedContext,
+          operationKey, argumentsFingerprint, question.trim(), preparedContext, allowedActions,
           verifyPresentedPromptUntyped, verifyUserReplyUntyped, onDiscardUntyped,
         )
       } finally {
@@ -374,7 +454,7 @@ export class ArkmeConversationalConfirmation {
         await this.discardPendingEntryAsync(existing)
         throw new ArkmePluginError('confirmation-not-presented', '尚未向用户完整展示本次操作的确认问题，已清理待确认操作，请先向用户展示确认问题后再等待明确确认', false, 409)
       }
-      const decision = defaultVerifyConfirmationUserReply([firstReply], existing.question)
+      const decision = defaultVerifyConfirmationUserReply([firstReply], existing.allowedActions)
       if (decision === 'rejected') {
         this.pending.delete(agentId)
         await this.discardPendingEntryAsync(existing)
@@ -620,6 +700,7 @@ export class ArkmeConversationalConfirmation {
     argumentsFingerprint: string,
     question: string,
     preparedContext: unknown,
+    allowedActions: readonly string[],
     verifyPresentedPrompt?: (assistantTexts: readonly string[], preparedContext: unknown) => boolean,
     verifyUserReply?: (messages: readonly ArkmeDirectUserMessage[], preparedContext: unknown) => ArkmeConfirmationReplyDecision,
     onDiscard?: (preparedContext: unknown) => void | Promise<void>,
@@ -652,6 +733,7 @@ export class ArkmeConversationalConfirmation {
       expiresAtMillis,
       preparedContext: capturedContext,
       preparedContextFingerprint: fingerprintPreparedContext(operationKey, capturedContext),
+      allowedActions,
       ...(verifyPresentedPrompt === undefined ? {} : { verifyPresentedPrompt }),
       ...(verifyUserReply === undefined ? {} : { verifyUserReply }),
       ...(onDiscard === undefined ? {} : { onDiscard }),

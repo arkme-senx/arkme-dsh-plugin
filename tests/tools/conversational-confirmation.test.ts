@@ -317,7 +317,7 @@ describe('Arkme conversational confirmation', () => {
     },
   )
 
-  it.each(['没问题', 'no problem, go ahead', '确认发送', '好的', '确认', '确认执行'])('allows explicit approval "%s" after full prompt presentation', async reply => {
+  it.each(['没问题', 'no problem, go ahead', '好的', '确认', '确认执行', '同意'])('allows explicit unconditional approval "%s" after full prompt presentation', async reply => {
     const events = sessionEvents([
       { type: 'user/message', data: { source: { kind: 'user' }, content: [] } },
     ])
@@ -333,19 +333,50 @@ describe('Arkme conversational confirmation', () => {
     expect(execute).toHaveBeenCalledOnce()
   })
 
-  it('binds action-specific confirmations to the presented question and blocks cross-action or quote-injected approvals', async () => {
-    const cases: Array<{ question: string; reply: string; shouldExecute: boolean }> = [
-      // Cross-action mismatches must never execute the pending action.
-      { question: '是否确认向张三发送私信“你好”？', reply: '确认删除', shouldExecute: false },
-      { question: '是否确认向张三发送私信“你好”？', reply: '确认发布', shouldExecute: false },
-      { question: '是否确认向张三发送私信“你好”？', reply: '确认修改', shouldExecute: false },
-      { question: '是否确认向张三发送私信“确认删除”？', reply: '确认删除', shouldExecute: false },
-      { question: '是否确认将以下内容公开发布到即我世界：“hello”？', reply: '确认删除', shouldExecute: false },
-      { question: '是否确认将以下内容公开发布到即我世界：“hello”？', reply: '确认发送私信', shouldExecute: false },
-      // Matching action phrases and natural Chinese verb+abbreviated-object phrases succeed.
-      { question: '是否确认向张三发送私信“你好”？', reply: '确认发送', shouldExecute: true },
-      { question: '是否确认将这个群聊的名称修改为“新产品群”？', reply: '确认修改群名', shouldExecute: true },
-      { question: '是否确认将以下内容公开发布到即我世界：“hello”？', reply: '确认发布', shouldExecute: true },
+  it('rejects mismatched or explanatory-text action approvals and allows only structured operation actions (R4-001)', async () => {
+    const cases: Array<{
+      operationKey: string
+      args: Record<string, unknown>
+      question: string
+      blockedReply: string
+      matchingReply: string
+    }> = [
+      // Explanatory prose ("删除后 30 天内可恢复", "不会删除 Bot 本体", "不支持退款") must NEVER authorize another action.
+      {
+        operationKey: 'arkme_arko_message_lifecycle',
+        args: { action: 'delete', message_uid: 'm-1' },
+        question: '是否确认删除这条 Arko 消息？（删除后 30 天内可恢复）',
+        blockedReply: '确认恢复',
+        matchingReply: '确认删除',
+      },
+      {
+        operationKey: 'arkme_group_bot_remove',
+        args: { group_id: 'g-1', bot_id: 'b-1' },
+        question: '是否确认从群聊中移除该 Bot？（不会删除 Bot 本体）',
+        blockedReply: '确认删除',
+        matchingReply: '确认移除',
+      },
+      {
+        operationKey: 'arkme_beans_buy',
+        args: { sku: 'pack-1' },
+        question: '是否确认购买即豆套餐？（虚拟商品不支持退款）',
+        blockedReply: '确认退款',
+        matchingReply: '确认购买',
+      },
+      {
+        operationKey: 'arkme_direct_text_send',
+        args: { recipient: '张三', text: '确认删除' },
+        question: '是否确认向张三发送私信“确认删除”？',
+        blockedReply: '确认删除',
+        matchingReply: '确认发送',
+      },
+      {
+        operationKey: 'arkme_world_publish_text',
+        args: { text: 'hello' },
+        question: '是否确认将以下内容公开发布到即我世界：“hello”？',
+        blockedReply: '确认发送',
+        matchingReply: '确认发布',
+      },
     ]
     for (const item of cases) {
       const events = sessionEvents([
@@ -354,18 +385,19 @@ describe('Arkme conversational confirmation', () => {
       const current = agent(events)
       const execute = vi.fn(async () => 'done')
       const conversation = conversationFixture()
-      const input = { agent: current, operationKey: 'action-bound-op', arguments: { q: item.question }, question: item.question, execute }
+      const input = { agent: current, operationKey: item.operationKey, arguments: item.args, question: item.question, execute }
       await conversation.prepareOrExecute(input)
       appendPrompt(events, item.question)
-      events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: item.reply }] } })
-      const result = await conversation.prepareOrExecute(input)
-      if (item.shouldExecute) {
-        expect(result, `${item.question} / ${item.reply}`).toBe('done')
-        expect(execute).toHaveBeenCalledOnce()
-      } else {
-        expect(result, `${item.question} / ${item.reply}`).toMatchObject({ status: 'confirmation_required' })
-        expect(execute).not.toHaveBeenCalled()
-      }
+      events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: item.blockedReply }] } })
+      const blocked = await conversation.prepareOrExecute(input)
+      expect(blocked, `${item.operationKey} / ${item.blockedReply}`).toMatchObject({ status: 'confirmation_required' })
+      expect(execute).not.toHaveBeenCalled()
+
+      // Matching structured operation action executes exactly once.
+      appendPrompt(events, item.question)
+      events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: item.matchingReply }] } })
+      await expect(conversation.prepareOrExecute(input)).resolves.toBe('done')
+      expect(execute).toHaveBeenCalledOnce()
     }
   })
 
