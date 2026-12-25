@@ -311,4 +311,119 @@ describe('Arkme billing client state', () => {
     await vi.advanceTimersByTimeAsync(30_000)
     expect(graceReads).toBe(2)
   })
+
+  it('replays queued refresh for expired crediting orders immediately (both crediting and retryable error) while stopping expired pending (R1-002)', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(10_000)
+    const billing = await import('../src/client/arkme-billing.js')
+
+    // Subcase 1: crediting order returns crediting after expiry -> queued refresh replays immediately.
+    let creditingReads = 0
+    const creditingResolvers: Array<(value: unknown) => void> = []
+    const creditingPoller = new billing.ArkmeBillingOrderPoller({
+      readStatus: async () => {
+        creditingReads += 1
+        return await new Promise(resolve => { creditingResolvers.push(resolve) }) as never
+      },
+      onUpdate: () => undefined,
+      onError: error => { throw error },
+    })
+    creditingPoller.start('ord-credit-1', 9_000, 2_000, 'crediting')
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(creditingReads).toBe(1)
+    creditingPoller.refreshNow()
+    creditingResolvers.shift()?.({ status: 'crediting' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(creditingReads).toBe(2)
+    creditingResolvers.shift()?.({ status: 'paid' })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(creditingReads).toBe(2)
+
+    // Subcase 2: crediting order hits retryable error after expiry -> queued refresh still replays immediately.
+    let errReads = 0
+    const errRejectors: Array<(err: unknown) => void> = []
+    const errResolvers: Array<(value: unknown) => void> = []
+    const creditingErrPoller = new billing.ArkmeBillingOrderPoller({
+      readStatus: async () => {
+        errReads += 1
+        return await new Promise((resolve, reject) => {
+          if (errReads === 1) errRejectors.push(reject)
+          else errResolvers.push(resolve)
+        }) as never
+      },
+      onUpdate: () => undefined,
+      onError: () => undefined,
+    })
+    creditingErrPoller.start('ord-credit-2', 9_000, 2_000, 'crediting')
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(errReads).toBe(1)
+    creditingErrPoller.refreshNow()
+    errRejectors.shift()?.(new Error('transient'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(errReads).toBe(2)
+    errResolvers.shift()?.({ status: 'paid' })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(errReads).toBe(2)
+
+    // Subcase 3: pending order past expiry stops without replaying queued refresh.
+    // Response-driven expiry transitions via billingOrderScreen in onUpdate and stops without firing onExpired.
+    vi.setSystemTime(10_000)
+    let pendingReads = 0
+    let pendingExpired = 0
+    const pendingUpdates: Array<{ status: string }> = []
+    const pendingResolvers: Array<(value: unknown) => void> = []
+    const pendingPoller = new billing.ArkmeBillingOrderPoller({
+      readStatus: async () => {
+        pendingReads += 1
+        return await new Promise(resolve => { pendingResolvers.push(resolve) }) as never
+      },
+      onUpdate: order => { pendingUpdates.push(order) },
+      onError: error => { throw error },
+      onExpired: () => { pendingExpired += 1 },
+    })
+    pendingPoller.start('ord-pend-1', 12_500, 2_000, 'pending')
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(pendingReads).toBe(1)
+    vi.setSystemTime(13_000)
+    pendingPoller.refreshNow()
+    pendingResolvers.shift()?.({ status: 'pending' })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(pendingReads).toBe(1)
+    expect(pendingUpdates).toEqual([{ status: 'pending' }])
+    expect(pendingExpired).toBe(0)
+  })
+
+  it('coalesces in-flight refresh when queueRefreshWhileInFlight is false and honors backoff (R1-005)', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000)
+    const billing = await import('../src/client/arkme-billing.js')
+    let reads = 0
+    const rejectors: Array<(err: unknown) => void> = []
+    const poller = new billing.ArkmeBillingOrderPoller<{ status: string }>({
+      intervalMillis: 2_000,
+      retryBackoffMillis: [1_500, 3_000],
+      queueRefreshWhileInFlight: false,
+      isTerminalStatus: status => status === 'completed' || status === 'refunded',
+      readStatus: async () => {
+        reads += 1
+        if (reads === 1) {
+          return await new Promise((_resolve, reject) => { rejectors.push(reject) })
+        }
+        return { status: 'completed' }
+      },
+      onUpdate: () => undefined,
+      onError: () => undefined,
+    })
+
+    poller.start('spend-1', 120_000, 2_000, 'delivering')
+    poller.refreshNow()
+    poller.refreshNow()
+    await Promise.resolve()
+    expect(reads).toBe(1)
+    rejectors.shift()?.(new Error('temporary error'))
+    await vi.advanceTimersByTimeAsync(1_499)
+    expect(reads).toBe(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(reads).toBe(2)
+  })
 })

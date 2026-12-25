@@ -3988,4 +3988,99 @@ describe('P1 UX Closure: Workshop Job Live Progress Card, Auto-Transition, Dedup
       vi.useRealTimers()
     }
   })
+
+  it('shares a single busyPackIds source across Discover and Subscribed tabs to block duplicate remove and reorder races (R1-003/R1-004)', async () => {
+    const packA = {
+      pack_id: 'stk-race-a',
+      name: '竞态包 A',
+      pack_mode: 'static' as const,
+      sticker_count: 4,
+      subscriber_count: 10,
+      visibility: 'public' as const,
+      is_subscribed: true,
+      preview_thumbs: [],
+    }
+    const packB = {
+      pack_id: 'stk-race-b',
+      name: '竞态包 B',
+      pack_mode: 'static' as const,
+      sticker_count: 3,
+      subscriber_count: 8,
+      visibility: 'public' as const,
+      is_subscribed: true,
+      preview_thumbs: [],
+    }
+    let mutateCalls = 0
+    const pendingMutates: Array<{ packId: string; resolve: (val: unknown) => void }> = []
+    callArkme.mockImplementation(async (operation: string, params?: { pack_id?: string; action?: string }) => {
+      if (operation === 'sticker-packs.market.list') {
+        return { items: [packA, packB], has_more: false }
+      }
+      if (operation === 'sticker-packs.subscriptions.list') {
+        return {
+          items: [
+            { pack_id: packA.pack_id, pack_version: '1.0.0', availability_status: 'available', summary: packA },
+            { pack_id: packB.pack_id, pack_version: '1.0.0', availability_status: 'available', summary: packB },
+          ],
+        }
+      }
+      if (operation === 'sticker-packs.author.list') {
+        return { items: [], has_more: false }
+      }
+      if (operation === 'sticker-packs.subscriptions.mutate') {
+        mutateCalls += 1
+        return await new Promise(resolve => {
+          pendingMutates.push({ packId: String(params?.pack_id ?? ''), resolve })
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerMarketModal initialTab="discover" onClose={() => undefined} />)
+      await Promise.resolve()
+    })
+
+    // Case 1: Start removing packA on Discover, switch to Subscribed -> remove & reorder must be disabled.
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-market-subscribe': packA.pack_id }).props.onClick()
+    })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-market-tab': 'subscribed' }).props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-remove': packA.pack_id }).props.disabled).toBe(true)
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-move-down': packA.pack_id }).props.disabled).toBe(true)
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-move-up': packB.pack_id }).props.disabled).toBe(true)
+    // Different packB remains independently removable in parallel.
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-remove': packB.pack_id }).props.disabled).toBe(false)
+    expect(mutateCalls).toBe(1)
+
+    await act(async () => {
+      pendingMutates.shift()!.resolve({ is_subscribed: false, subscriber_count: 9 })
+      await Promise.resolve()
+    })
+    // After resolve, packA is removed and packB is unlocked.
+    expect(renderer!.root.findAllByProps({ 'data-arkme-subscribed-pack': packA.pack_id })).toHaveLength(0)
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-remove': packB.pack_id }).props.disabled).toBe(false)
+
+    // Case 2: Start removing packB on Subscribed, switch to Discover -> packB button must be busy/disabled.
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-subscribed-remove': packB.pack_id }).props.onClick()
+    })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-market-tab': 'discover' }).props.onClick()
+    })
+    const discoverBtnB = renderer!.root.findByProps({ 'data-arkme-market-subscribe': packB.pack_id })
+    expect(discoverBtnB.props.disabled).toBe(true)
+    expect(discoverBtnB.props.children).toBe('处理中…')
+    expect(mutateCalls).toBe(2)
+
+    await act(async () => {
+      pendingMutates.shift()!.resolve({ is_subscribed: false, subscriber_count: 7 })
+      await Promise.resolve()
+    })
+    const discoverBtnBAfter = renderer!.root.findByProps({ 'data-arkme-market-subscribe': packB.pack_id })
+    expect(discoverBtnBAfter.props.disabled).toBe(false)
+    expect(discoverBtnBAfter.props.children).toBe('添加整套')
+  })
 })

@@ -7,7 +7,6 @@ import {
   type StickerPackAuthorListResponse,
   type StickerPackAuthorView,
   type StickerPackMarketListResponse,
-  type StickerPackSubscriptionMutateResponse,
   type StickerPackSummary,
   type StickerWorkshopStarterContext,
 } from '../sticker-pack-contract.js'
@@ -92,25 +91,23 @@ export function ArkmeStickerMarketModal({
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState('')
-  const [discoverBusyPackIds, setDiscoverBusyPackIds] = useState<Set<string>>(() => new Set())
 
   const {
     subscribedItems,
     subscribedLoaded,
     subscribedLoading,
     subscribedError,
-    busyPackIds: subBusyPackIds,
+    busyPackIds,
     reorderBusy,
-    accountGenRef,
-    mountedRef,
     loadSubscribedList,
+    mutatePackSubscription,
     removeSubscribed,
     moveSubscribed,
   } = useSubscribedStickerPacks({
     effectiveUserId,
     isActiveView: activeTab === 'subscribed',
     onSubscriptionChanged,
-    onRemoved: (packId, res) => {
+    onMutated: (packId, _action, res) => {
       setItems(current => current.map(item => item.pack_id === packId
         ? { ...item, is_subscribed: res.is_subscribed, subscriber_count: res.subscriber_count }
         : item))
@@ -232,7 +229,6 @@ export function ArkmeStickerMarketModal({
     prevEffectiveUserIdRef.current = effectiveUserId
     myAbortRef.current?.abort()
     mySeqRef.current += 1
-    setDiscoverBusyPackIds(new Set())
     setMyItems([])
     setMyLoaded(false)
     setMyLoading(false)
@@ -299,37 +295,8 @@ export function ArkmeStickerMarketModal({
     return () => { document.removeEventListener('keydown', onKeyDown) }
   }, [detailTarget, localWorkshopContext, onClose])
 
-  const toggleSubscribe = async (pack: StickerPackSummary) => {
-    if (discoverBusyPackIds.has(pack.pack_id)) return
-    const writeGen = accountGenRef.current
-    setDiscoverBusyPackIds(current => new Set(current).add(pack.pack_id))
-    setError('')
-    try {
-      const res = await callArkme<StickerPackSubscriptionMutateResponse>('sticker-packs.subscriptions.mutate', {
-        action: pack.is_subscribed ? 'remove' : 'add',
-        pack_id: pack.pack_id,
-      })
-      if (mountedRef.current && writeGen === accountGenRef.current) {
-        setItems(current => current.map(item => item.pack_id === pack.pack_id
-          ? { ...item, is_subscribed: res.is_subscribed, subscriber_count: res.subscriber_count }
-          : item))
-      }
-      arkmeStickerPackStore.notifySubscriptionsChanged()
-      onSubscriptionChanged?.()
-    } catch (caught) {
-      if (mountedRef.current && writeGen === accountGenRef.current) {
-        setError(caught instanceof Error ? caught.message : tr('添加表情包失败，请重试'))
-      }
-    } finally {
-      if (mountedRef.current && writeGen === accountGenRef.current) {
-        setDiscoverBusyPackIds(current => {
-          const next = new Set(current)
-          next.delete(pack.pack_id)
-          return next
-        })
-      }
-    }
-  }
+  const toggleSubscribe = (pack: StickerPackSummary) =>
+    mutatePackSubscription(pack.pack_id, pack.is_subscribed ? 'remove' : 'add', { onError: setError })
 
   const launchScratchWorkshop = () => {
     const context = sanitizeWorkshopLaunchPayload(undefined)
@@ -416,7 +383,7 @@ export function ArkmeStickerMarketModal({
             </div>
               : <div style={styles.grid} data-arkme-sticker-market-grid="true">
                 {items.map(pack => {
-                  const busy = discoverBusyPackIds.has(pack.pack_id)
+                  const busy = busyPackIds.has(pack.pack_id) || reorderBusy
                   const thumbs = (pack.preview_thumbs ?? []).slice(0, 4)
                   return <article key={pack.pack_id} style={styles.card} data-arkme-sticker-market-card={pack.pack_id}>
                     <div style={styles.cardTop}>
@@ -483,7 +450,7 @@ export function ArkmeStickerMarketModal({
             items={subscribedItems}
             loading={subscribedLoading}
             error={subscribedError}
-            busyPackIds={subBusyPackIds}
+            busyPackIds={busyPackIds}
             reorderBusy={reorderBusy}
             onRetry={() => { void loadSubscribedList({ silent: false }) }}
             onOpenDetail={setDetailTarget}

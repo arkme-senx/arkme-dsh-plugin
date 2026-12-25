@@ -714,4 +714,70 @@ describe('ArkmeBeansDialog end-to-end checkout & exchange flows', () => {
     await act(async () => { doneCloseBtn.click() })
     expect(onClose).toHaveBeenCalledTimes(1)
   })
+
+  it('coalesces focus and visibilitychange while AI-points status check is in flight and respects 1.5s retry backoff (R1-005)', async () => {
+    vi.useFakeTimers()
+    try {
+      let statusReads = 0
+      let rejectFirst!: (err: unknown) => void
+      mocks.call.mockImplementation(async (op: string) => {
+        if (op === 'beans.wallet.query') {
+          return { accountScope: 'prod:55', unit: 'jiwo_beans', beansPerCny: 10, pointsPerBean: 10, availableBeans: 100, accountVersion: 1, updatedAt: 1 }
+        }
+        if (op === 'account.points.query') {
+          return { accountScope: 'prod:55', unit: 'ai_points', availablePoints: '0', reservedPoints: '0', grantedPoints: '0', purchasedPoints: '0', observedAt: 1, grants: [] }
+        }
+        if (op === 'beans.aiPoints.products') {
+          return {
+            accountScope: 'prod:55',
+            unit: 'jiwo_beans',
+            pointsPerBean: 10,
+            products: [{ productCode: 'ai_100', title: '100 积分', beanCost: 10, points: 100, creditNanoCny: '1000000000', sortOrder: 10, enabled: true }],
+          }
+        }
+        if (op === 'beans.aiPoints.purchase') {
+          return {
+            accountScope: 'prod:55',
+            order: { orderId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', bizType: 'ai_points', productCode: 'ai_100', title: '100 积分', beanCost: 10, points: 100, creditNanoCny: '1000000000', status: 'delivering', createdAt: 2 },
+            wallet: { accountScope: 'prod:55', unit: 'jiwo_beans', beansPerCny: 10, pointsPerBean: 10, availableBeans: 90, accountVersion: 2, updatedAt: 2 },
+          }
+        }
+        if (op === 'beans.aiPoints.status') {
+          statusReads += 1
+          if (statusReads === 1) {
+            return await new Promise((_resolve, reject) => { rejectFirst = reject })
+          }
+          return { orderId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', bizType: 'ai_points', productCode: 'ai_100', title: '100 积分', beanCost: 10, points: 100, creditNanoCny: '1000000000', status: 'completed', createdAt: 2 }
+        }
+        return {}
+      })
+
+      await act(async () => {
+        root.render(<ArkmeBeansDialog accountScope="prod:55" initialMode="buy-ai-points" onClose={() => {}} />)
+      })
+      const exchangeBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('使用 10 即我豆充值'))!
+      await act(async () => { exchangeBtn.click() })
+      const confirmBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === '确认充值')!
+      await act(async () => { confirmBtn.click() })
+
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'))
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      expect(statusReads).toBe(1)
+
+      await act(async () => {
+        rejectFirst(new Error('temporary network error'))
+        await Promise.resolve()
+      })
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_499) })
+      expect(statusReads).toBe(1)
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      expect(statusReads).toBe(2)
+      expect(document.body.textContent).toContain('充值成功，已增加 100 积分')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

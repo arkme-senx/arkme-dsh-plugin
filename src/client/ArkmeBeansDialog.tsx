@@ -819,6 +819,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
       intervalMillis: 2_000,
       hiddenIntervalMillis: 3_000,
       retryBackoffMillis: POLL_BACKOFF_MILLIS,
+      queueRefreshWhileInFlight: false,
       isTerminalStatus: status => status === 'completed' || status === 'refunded',
       isHidden: isDocumentHidden,
       readStatus: (targetId, signal) => callArkme<ArkmeBeansSpendOrder>('beans.aiPoints.status', {

@@ -121,6 +121,7 @@ export interface ArkmeBillingOrderPollerOptions<T extends { status: string } = A
   postExpiryGraceMillis?: number
   maxPostExpiryPolls?: number
   minPostExpiryIntervalMillis?: number
+  queueRefreshWhileInFlight?: boolean
   intervalMillis?: number
   now?: () => number
 }
@@ -172,6 +173,7 @@ export class ArkmeBillingOrderPoller<T extends { status: string } = ArkmeBilling
     const maxPostExpiryPolls = Math.max(0, this.options.maxPostExpiryPolls ?? 0)
     const minPostExpiryInterval = Math.max(500, this.options.minPostExpiryIntervalMillis ?? 5_000)
     const hasCustomTerminal = this.options.isTerminalStatus !== undefined
+    const queueRefreshWhileInFlight = this.options.queueRefreshWhileInFlight !== false
     let currentStatus = initialStatus
     if (isTerminal(currentStatus)) return
     let inFlight = false
@@ -181,6 +183,7 @@ export class ArkmeBillingOrderPoller<T extends { status: string } = ArkmeBilling
     let postExpirySuccessChecks = 0
     let expiredNotified = false
     let retryAttempt = 0
+    const tracksExpiry = () => hasCustomTerminal || currentStatus === 'pending'
     const notifyExpiredOnce = () => {
       if (expiredNotified) return
       expiredNotified = true
@@ -188,7 +191,7 @@ export class ArkmeBillingOrderPoller<T extends { status: string } = ArkmeBilling
     }
     const schedule = (delayMillis = intervalMillis) => {
       if (generation !== this.generation) return
-      if (hasCustomTerminal || currentStatus === 'pending') {
+      if (tracksExpiry()) {
         const remaining = expiresAtMillis - this.now()
         if (remaining <= 0) {
           notifyExpiredOnce()
@@ -206,7 +209,7 @@ export class ArkmeBillingOrderPoller<T extends { status: string } = ArkmeBilling
     }
     const poll = async (allowExpired = false, fromResume = false) => {
       if (generation !== this.generation) return
-      const isExpiredNow = (hasCustomTerminal || currentStatus === 'pending') && this.now() >= expiresAtMillis
+      const isExpiredNow = tracksExpiry() && this.now() >= expiresAtMillis
       if (isExpiredNow) {
         notifyExpiredOnce()
         if (!allowExpired && graceMillis === 0) {
@@ -221,6 +224,7 @@ export class ArkmeBillingOrderPoller<T extends { status: string } = ArkmeBilling
         return
       }
       if (inFlight) {
+        if (!queueRefreshWhileInFlight) return
         refreshQueued = true
         if (allowExpired) queuedAllowExpired = true
         if (fromResume) queuedFromResume = true
@@ -266,7 +270,7 @@ export class ArkmeBillingOrderPoller<T extends { status: string } = ArkmeBilling
         refreshQueued = false
         queuedAllowExpired = false
         queuedFromResume = false
-        if (this.now() < expiresAtMillis || (nextAllowExpired && (nextFromResume || postExpirySuccessChecks < maxPostExpiryPolls))) {
+        if (!tracksExpiry() || this.now() < expiresAtMillis || (nextAllowExpired && (nextFromResume || postExpirySuccessChecks < maxPostExpiryPolls))) {
           void poll(nextAllowExpired, nextFromResume)
           return
         }
@@ -280,6 +284,7 @@ export class ArkmeBillingOrderPoller<T extends { status: string } = ArkmeBilling
       if (this.timer !== undefined) clearTimeout(this.timer)
       this.timer = undefined
       if (inFlight) {
+        if (!queueRefreshWhileInFlight) return
         refreshQueued = true
         if (allowExpired) queuedAllowExpired = true
         queuedFromResume = true

@@ -113,14 +113,14 @@ export interface UseSubscribedStickerPacksOptions {
   effectiveUserId?: number | undefined
   isActiveView: boolean
   onSubscriptionChanged?: (() => void) | undefined
-  onRemoved?: ((packId: string, res: StickerPackSubscriptionMutateResponse) => void) | undefined
+  onMutated?: ((packId: string, action: 'add' | 'remove', res: StickerPackSubscriptionMutateResponse) => void) | undefined
 }
 
 export function useSubscribedStickerPacks({
   effectiveUserId,
   isActiveView,
   onSubscriptionChanged,
-  onRemoved,
+  onMutated,
 }: UseSubscribedStickerPacksOptions) {
   const stickerPackStoreSnap = useArkmeStickerPackStore()
   const [subscribedItems, setSubscribedItems] = useState<StickerPackSubscriptionItem[]>([])
@@ -135,6 +135,8 @@ export function useSubscribedStickerPacks({
   const mountedRef = useRef(true)
   const accountGenRef = useRef(0)
   const inFlightSubWritesRef = useRef(0)
+  const inFlightPackIdsRef = useRef<Set<string>>(new Set())
+  const reorderBusyRef = useRef(false)
   const batchStartRevRef = useRef(0)
   const localCommitsDuringBatchRef = useRef(0)
   const batchNeedsReplayRef = useRef(false)
@@ -203,6 +205,8 @@ export function useSubscribedStickerPacks({
     prevEffectiveUserIdRef.current = effectiveUserId
     accountGenRef.current += 1
     inFlightSubWritesRef.current = 0
+    inFlightPackIdsRef.current.clear()
+    reorderBusyRef.current = false
     batchStartRevRef.current = 0
     localCommitsDuringBatchRef.current = 0
     batchNeedsReplayRef.current = false
@@ -246,8 +250,12 @@ export function useSubscribedStickerPacks({
     }
   }, [stickerPackStoreSnap.subscriptionsRevision, loadSubscribedList])
 
-  const removeSubscribed = async (packId: string) => {
-    if (busyPackIds.has(packId) || reorderBusy) return
+  const mutatePackSubscription = async (
+    packId: string,
+    action: 'add' | 'remove',
+    options?: { onError?: (message: string) => void },
+  ) => {
+    if (inFlightPackIdsRef.current.has(packId) || reorderBusyRef.current) return
     const writeGen = accountGenRef.current
     if (inFlightSubWritesRef.current === 0) {
       batchStartRevRef.current = arkmeStickerPackStore.getSnapshot().subscriptionsRevision
@@ -255,14 +263,16 @@ export function useSubscribedStickerPacks({
       batchNeedsReplayRef.current = syncedSubRevRef.current < batchStartRevRef.current
     }
     inFlightSubWritesRef.current += 1
+    inFlightPackIdsRef.current.add(packId)
     subAbortRef.current?.abort()
     subSeqRef.current += 1
     setSubscribedLoading(false)
     setBusyPackIds(current => new Set(current).add(packId))
-    setSubscribedError('')
+    if (options?.onError) options.onError('')
+    else setSubscribedError('')
     try {
       const res = await callArkme<StickerPackSubscriptionMutateResponse>('sticker-packs.subscriptions.mutate', {
-        action: 'remove',
+        action,
         pack_id: packId,
       })
       const stillActive = mountedRef.current && writeGen === accountGenRef.current
@@ -270,8 +280,12 @@ export function useSubscribedStickerPacks({
         subAbortRef.current?.abort()
         subSeqRef.current += 1
         setSubscribedLoading(false)
-        setSubscribedItems(current => current.filter(item => item.pack_id !== packId))
-        onRemoved?.(packId, res)
+        if (action === 'remove') {
+          setSubscribedItems(current => current.filter(item => item.pack_id !== packId))
+        } else {
+          batchNeedsReplayRef.current = true
+        }
+        onMutated?.(packId, action, res)
       }
       arkmeStickerPackStore.notifySubscriptionsChanged()
       if (stillActive) {
@@ -288,11 +302,16 @@ export function useSubscribedStickerPacks({
       onSubscriptionChanged?.()
     } catch (caught) {
       if (mountedRef.current && writeGen === accountGenRef.current) {
-        setSubscribedError(caught instanceof Error ? caught.message : tr('移除表情包失败，请重试'))
+        const message = caught instanceof Error
+          ? caught.message
+          : (action === 'remove' ? tr('移除表情包失败，请重试') : tr('添加表情包失败，请重试'))
+        if (options?.onError) options.onError(message)
+        else setSubscribedError(message)
       }
     } finally {
       if (writeGen === accountGenRef.current) {
         inFlightSubWritesRef.current = Math.max(0, inFlightSubWritesRef.current - 1)
+        inFlightPackIdsRef.current.delete(packId)
       }
       if (mountedRef.current && writeGen === accountGenRef.current) {
         setBusyPackIds(current => {
@@ -312,12 +331,14 @@ export function useSubscribedStickerPacks({
     }
   }
 
+  const removeSubscribed = (packId: string) => mutatePackSubscription(packId, 'remove')
+
   const moveSubscribed = async (index: number, delta: -1 | 1) => {
     const targetIndex = index + delta
     if (
-      reorderBusy
+      reorderBusyRef.current
       || inFlightSubWritesRef.current > 0
-      || busyPackIds.size > 0
+      || inFlightPackIdsRef.current.size > 0
       || targetIndex < 0
       || targetIndex >= subscribedItems.length
     ) return
@@ -331,6 +352,7 @@ export function useSubscribedStickerPacks({
     localCommitsDuringBatchRef.current = 0
     batchNeedsReplayRef.current = syncedSubRevRef.current < batchStartRevRef.current
     inFlightSubWritesRef.current += 1
+    reorderBusyRef.current = true
     subAbortRef.current?.abort()
     subSeqRef.current += 1
     setSubscribedLoading(false)
@@ -368,6 +390,7 @@ export function useSubscribedStickerPacks({
     } finally {
       if (writeGen === accountGenRef.current) {
         inFlightSubWritesRef.current = Math.max(0, inFlightSubWritesRef.current - 1)
+        reorderBusyRef.current = false
       }
       if (mountedRef.current && writeGen === accountGenRef.current) {
         setReorderBusy(false)
@@ -393,6 +416,7 @@ export function useSubscribedStickerPacks({
     accountGenRef,
     mountedRef,
     loadSubscribedList,
+    mutatePackSubscription,
     removeSubscribed,
     moveSubscribed,
   }
