@@ -559,27 +559,204 @@ export async function callArkme<T>(
   }
 }
 
+const SNAPSHOT_OUTBOX_POLL_INTERVAL_MS = 30_000
+const SNAPSHOT_OUTBOX_PREFIXES = ['arkme.recording-snapshot.v2:', 'arkme.recording-snapshot-attempt.v2:'] as const
+
 let snapshotOutbox: RecordingSnapshotOutbox | undefined
+let snapshotOutboxInterval: ReturnType<typeof setInterval> | undefined
+let snapshotOutboxBootTimer: ReturnType<typeof setTimeout> | undefined
+let snapshotOutboxAuthUnsubscribe: (() => void) | undefined
+let snapshotOutboxStorageListening = false
+let snapshotOutboxStorageFlushScheduled = false
+
+function currentSnapshotAccountKey(): string | undefined {
+  const auth = arkmeAuthStore.getSnapshot().auth
+  return auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined
+}
+
+function isSnapshotOutboxStorageKey(key: string | null): boolean {
+  return key === null || SNAPSHOT_OUTBOX_PREFIXES.some(prefix => key.startsWith(prefix))
+}
+
+function isSettledSnapshotStorageValue(newValue: string | null): boolean {
+  if (typeof newValue !== 'string' || newValue === '') return false
+  try {
+    const parsed = JSON.parse(newValue) as { sent?: unknown }
+    return parsed?.sent === true
+  } catch {
+    return false
+  }
+}
+
+function hasStoredSnapshotOutboxEntries(storage: Storage): boolean {
+  for (let i = 0; i < storage.length; i += 1) {
+    const key = storage.key(i)
+    if (key !== null && SNAPSHOT_OUTBOX_PREFIXES.some(prefix => key.startsWith(prefix))) {
+      return true
+    }
+  }
+  return false
+}
+
+function stopSnapshotOutboxInterval(): void {
+  if (snapshotOutboxInterval !== undefined) {
+    clearInterval(snapshotOutboxInterval)
+    snapshotOutboxInterval = undefined
+  }
+}
+
+function syncSnapshotOutboxInterval(knownHasPending?: boolean): boolean {
+  const accountKey = currentSnapshotAccountKey()
+  const hasPending = Boolean(
+    snapshotOutbox
+    && accountKey
+    && (knownHasPending ?? snapshotOutbox.hasPendingWork(accountKey)),
+  )
+  if (!hasPending) {
+    stopSnapshotOutboxInterval()
+    return false
+  }
+  if (snapshotOutboxInterval === undefined) {
+    snapshotOutboxInterval = setInterval(() => {
+      void flushAndSyncSnapshotOutbox()
+    }, SNAPSHOT_OUTBOX_POLL_INTERVAL_MS)
+    ;(snapshotOutboxInterval as unknown as { unref?: () => void }).unref?.()
+  }
+  return true
+}
+
+async function flushAndSyncSnapshotOutbox(): Promise<void> {
+  if (!snapshotOutbox) {
+    stopSnapshotOutboxInterval()
+    return
+  }
+  try {
+    await snapshotOutbox.flush()
+  } finally {
+    syncSnapshotOutboxInterval()
+  }
+}
+
+function handleSnapshotOutboxStorageEvent(event: StorageEvent): void {
+  if (!isSnapshotOutboxStorageKey(event.key)) return
+  if (currentSnapshotAccountKey() === undefined) {
+    stopSnapshotOutboxInterval()
+    try {
+      if (!isSettledSnapshotStorageValue(event.newValue) && hasStoredSnapshotOutboxEntries(localStorage)) {
+        ensureSnapshotOutboxAuthListener()
+      }
+    } catch { /* Storage may be disabled. */ }
+    return
+  }
+  const settledOnly = isSettledSnapshotStorageValue(event.newValue)
+  if (settledOnly) {
+    if (snapshotOutbox && snapshotOutboxInterval !== undefined) {
+      syncSnapshotOutboxInterval()
+    }
+    return
+  }
+  if (snapshotOutboxStorageFlushScheduled) return
+  snapshotOutboxStorageFlushScheduled = true
+  queueMicrotask(() => {
+    snapshotOutboxStorageFlushScheduled = false
+    if (currentSnapshotAccountKey() === undefined) {
+      stopSnapshotOutboxInterval()
+      return
+    }
+    try {
+      if (!snapshotOutbox) {
+        if (hasStoredSnapshotOutboxEntries(localStorage)) {
+          recordingSnapshotOutbox()
+        }
+        return
+      }
+      if (syncSnapshotOutboxInterval()) {
+        void flushAndSyncSnapshotOutbox()
+      }
+    } catch { /* Storage may be disabled. */ }
+  })
+}
+
+function ensureSnapshotOutboxStorageListener(): void {
+  if (snapshotOutboxStorageListening || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+  window.addEventListener('storage', handleSnapshotOutboxStorageEvent)
+  snapshotOutboxStorageListening = true
+}
+
+function ensureSnapshotOutboxAuthListener(): void {
+  if (snapshotOutboxAuthUnsubscribe !== undefined) return
+  snapshotOutboxAuthUnsubscribe = arkmeAuthStore.subscribe(() => {
+    const accountKey = currentSnapshotAccountKey()
+    if (accountKey === undefined) {
+      stopSnapshotOutboxInterval()
+      return
+    }
+    if (!snapshotOutbox) {
+      try {
+        if (hasStoredSnapshotOutboxEntries(localStorage)) {
+          recordingSnapshotOutbox()
+        }
+      } catch { /* Storage may be disabled. */ }
+      return
+    }
+    if (syncSnapshotOutboxInterval()) {
+      void flushAndSyncSnapshotOutbox()
+    }
+  })
+}
+
 function recordingSnapshotOutbox(): RecordingSnapshotOutbox | undefined {
   if (snapshotOutbox) return snapshotOutbox
   try {
-    snapshotOutbox = new RecordingSnapshotOutbox({ storage: localStorage,
-      account: () => { const auth = arkmeAuthStore.getSnapshot().auth; return auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined },
+    ensureSnapshotOutboxStorageListener()
+    ensureSnapshotOutboxAuthListener()
+    snapshotOutbox = new RecordingSnapshotOutbox({
+      storage: localStorage,
+      account: currentSnapshotAccountKey,
       capture: async checkpoint => {
         const observed = await captureRecordingUploadLocation()
         await checkpoint(observed)
         return enrichRecordingUploadAddress(observed, arkmeAuthStore.getSnapshot().config?.baiduMapBrowserAk ?? '')
       },
       send: value => callArkme('recordings.snapshot.save', value, AbortSignal.timeout(15_000)),
+      onWorkChange: () => { syncSnapshotOutboxInterval() },
     })
-    arkmeAuthStore.subscribe(() => { void snapshotOutbox?.flush() })
-    setInterval(() => { void snapshotOutbox?.flush() }, 30_000)
-    void snapshotOutbox.flush()
+    if (syncSnapshotOutboxInterval()) {
+      void flushAndSyncSnapshotOutbox()
+    }
   } catch { return undefined }
   return snapshotOutbox
 }
-// Restore metadata independently of whether another recording is uploaded.
-if (typeof window !== 'undefined') setTimeout(() => { recordingSnapshotOutbox() }, 0)
+
+export function stopRecordingSnapshotOutbox(): void {
+  if (snapshotOutboxBootTimer !== undefined) {
+    clearTimeout(snapshotOutboxBootTimer)
+    snapshotOutboxBootTimer = undefined
+  }
+  if (snapshotOutboxStorageListening && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('storage', handleSnapshotOutboxStorageEvent)
+  }
+  snapshotOutboxStorageListening = false
+  snapshotOutboxStorageFlushScheduled = false
+  stopSnapshotOutboxInterval()
+  snapshotOutboxAuthUnsubscribe?.()
+  snapshotOutboxAuthUnsubscribe = undefined
+  snapshotOutbox = undefined
+}
+
+// Restore pending metadata only when durable outbox entries already exist; avoid idle timers when signed out or empty.
+if (typeof window !== 'undefined') {
+  ensureSnapshotOutboxStorageListener()
+  snapshotOutboxBootTimer = setTimeout(() => {
+    snapshotOutboxBootTimer = undefined
+    try {
+      if (hasStoredSnapshotOutboxEntries(localStorage)) {
+        recordingSnapshotOutbox()
+      }
+    } catch { /* Storage may be disabled. */ }
+  }, 0)
+  ;(snapshotOutboxBootTimer as unknown as { unref?: () => void }).unref?.()
+}
 
 export function localRecordingSnapshot(importRef: string, accountKey: string): import('../recording-snapshot.js').RecordingSnapshot | undefined {
   return recordingSnapshotOutbox()?.snapshot(importRef, accountKey)

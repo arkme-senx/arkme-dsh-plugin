@@ -1464,7 +1464,12 @@ function createArkmeCoreRuntime(params: {
   })
 
   const cloudMarketClient = new ArkmeCloudMarketClient(
-    async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
+    async <T>(
+      path: string,
+      body: Record<string, unknown>,
+      signal?: AbortSignal,
+      options?: { expectedUserId?: number },
+    ) => await service.extensionPost<T>(path, body, signal, options),
     fetchImpl as typeof fetch,
   )
   configurePersistentArkmeTrustedSigningKeys(

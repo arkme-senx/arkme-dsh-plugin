@@ -13,9 +13,9 @@ import type { ArkmeExtensionPublishArtifactKind, ArkmeExtensionPublishRoute,
 } from './owned-types.js'
 import type { ArkmeOwnedExtensionRefs } from './owned-refs.js'
 import type { ArkmeOwnedExtensionStore } from './owned-store.js'
-import { scanOwnedProfileExtensions } from './profile-owned-inventory.js'
+import { scanOwnedProfileExtensionsAsync } from './profile-owned-inventory.js'
 import {
-  packLocalNativeBundleDirectoryV3, readNativeBundleTarballV3, type ArkmeNativeBundlePublishSource,
+  packLocalNativeBundleDirectoryV3Async, readNativeBundleTarballV3Async, type ArkmeNativeBundlePublishSource,
 } from './bundle-artifact.js'
 import type { ArkmeOwnedExtensionTarget } from './owned-refs.js'
 
@@ -68,6 +68,7 @@ interface PublishBundleInput {
   changelog?: string
 	githubRepositoryUrl?: string
   idempotencyKey: string
+  expectedUserId?: number
   signal?: AbortSignal
 }
 
@@ -117,12 +118,13 @@ export class ArkmeOwnedExtensionInventory {
     })
     const cloudItems = cloudCatalog.items
     const cloudIds = new Set(cloudItems.map(item => item.extension_id))
-    const profile = scanOwnedProfileExtensions({
+    const profile = await scanOwnedProfileExtensionsAsync({
       profileDirectory: this.options.profileDirectory,
       profileName: this.options.profileName,
       userId,
       cloudOwnedExtensionIds: cloudIds,
       store: this.options.store,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
     if (profile.invalidEntries > 0) warnings.add('profile-entry-invalid')
     const cordisRows = this.options.runner.inventory?.()
@@ -311,13 +313,11 @@ export class ArkmeOwnedExtensionInventory {
         artifactKind: 'dsh-bundle-tgz',
       }
     }
-    if (this.options.store.owner('profile', target.sourceKey) !== userId
-      || this.options.store.specDigest('profile', target.sourceKey) !== target.specDigest) {
-      throw new ArkmePluginError('extension-owner-mismatch', '该本地扩展不属于当前 Arkme 账号', false, 403)
-    }
+    this.assertProfileTargetOwnership(userId, target)
     const source = target.kind === 'profile-tarball'
-      ? readNativeBundleTarballV3(target.sourcePath)
-      : packLocalNativeBundleDirectoryV3(target.sourcePath)
+      ? await readNativeBundleTarballV3Async(target.sourcePath, signal)
+      : await packLocalNativeBundleDirectoryV3Async(target.sourcePath, signal)
+    await this.assertProfileTargetAfterAsync(userId, target, signal)
     if (source.bundle.packageName !== target.packageName) {
       throw new ArkmePluginError('extension-profile-stale', '本地 Bundle package identity 已变化，请刷新列表', false, 409)
     }
@@ -404,13 +404,11 @@ export class ArkmeOwnedExtensionInventory {
     target: Exclude<ArkmeOwnedExtensionTarget, { kind: 'cordis' }>,
     input: ArkmeMyExtensionPublishInput & { signal?: AbortSignal },
   ): Promise<ArkmeExtensionPublishResult> {
-    if (this.options.store.owner('profile', target.sourceKey) !== userId
-      || this.options.store.specDigest('profile', target.sourceKey) !== target.specDigest) {
-      throw new ArkmePluginError('extension-owner-mismatch', '该本地扩展不属于当前 Arkme 账号', false, 403)
-    }
+    this.assertProfileTargetOwnership(userId, target)
     const source = target.kind === 'profile-tarball'
-      ? readNativeBundleTarballV3(target.sourcePath)
-      : packLocalNativeBundleDirectoryV3(target.sourcePath)
+      ? await readNativeBundleTarballV3Async(target.sourcePath, input.signal)
+      : await packLocalNativeBundleDirectoryV3Async(target.sourcePath, input.signal)
+    await this.assertProfileTargetAfterAsync(userId, target, input.signal)
     if (source.bundle.packageName !== target.packageName) {
       throw new ArkmePluginError('extension-profile-stale', '本地 Bundle package identity 已变化，请刷新列表', false, 409)
     }
@@ -424,6 +422,7 @@ export class ArkmeOwnedExtensionInventory {
     const packageName = extensionId === undefined
       ? undefined
       : await this.ownedCloudPackageName(extensionId, input.signal)
+    await this.assertProfileTargetAfterAsync(userId, target, input.signal)
     this.assertUpdatePackageIdentity(source.bundle.packageName, packageName)
     const result = await this.options.publishBundle({
       source,
@@ -436,12 +435,45 @@ export class ArkmeOwnedExtensionInventory {
       idempotencyKey: createHash('sha256')
         .update(`my-extension-bundle-publish\0${String(userId)}\0${target.sourceKey}\0${input.version}\0${input.clientMutationId}`)
         .digest('hex'),
+      expectedUserId: userId,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
     if (result.status === 'published') {
-      this.linkPublishedTarget('profile', target.sourceKey, userId, extensionId, result.extension_id)
+      if (this.options.store.owner('profile', target.sourceKey) === userId
+        && this.options.store.specDigest('profile', target.sourceKey) === target.specDigest) {
+        this.linkPublishedTarget('profile', target.sourceKey, userId, extensionId, result.extension_id)
+      }
     }
     return result
+  }
+
+  private assertProfileTargetOwnership(
+    userId: number,
+    target: Exclude<ArkmeOwnedExtensionTarget, { kind: 'cordis' }>,
+  ): void {
+    if (this.options.store.owner('profile', target.sourceKey) !== userId
+      || this.options.store.specDigest('profile', target.sourceKey) !== target.specDigest) {
+      throw new ArkmePluginError('extension-owner-mismatch', '该本地扩展不属于当前 Arkme 账号', false, 403)
+    }
+  }
+
+  private async assertProfileTargetAfterAsync(
+    userId: number,
+    target: Exclude<ArkmeOwnedExtensionTarget, { kind: 'cordis' }>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted === true) {
+      const reason = signal.reason
+      if (reason instanceof Error && reason.name === 'AbortError') throw reason
+      const error = new Error(typeof reason === 'string' && reason !== '' ? reason : 'The operation was aborted.')
+      error.name = 'AbortError'
+      throw error
+    }
+    const currentUserId = await this.currentUserId()
+    if (currentUserId !== userId) {
+      throw new ArkmePluginError('extension-account-changed', '当前 Arkme 账号已切换，请刷新后重试', false, 409)
+    }
+    this.assertProfileTargetOwnership(userId, target)
   }
 
   private async cloudCatalog(signal?: AbortSignal): Promise<{

@@ -5625,6 +5625,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       ...(stringParam(params, 'changelog').trim() === '' ? {} : { changelog: stringParam(params, 'changelog') }),
 		...(stringParam(params, 'githubRepositoryUrl').trim() === '' ? {} : { githubRepositoryUrl: stringParam(params, 'githubRepositoryUrl') }),
       clientMutationId: stringParam(params, 'clientMutationId'),
+      ...(requestSignal === undefined ? {} : { signal: requestSignal }),
     })
     case 'extensions.enabled-state': return requireExtensionManager(extensionManager).enabledState(
       stringParam(params, 'extensionId'),
