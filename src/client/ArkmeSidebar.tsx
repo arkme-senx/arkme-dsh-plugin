@@ -1678,10 +1678,12 @@ export function ArkmeSurface({
     }
     const releaseReadAvailability = subscribeArkmeReadIntentAvailability(resumeRead)
     window.addEventListener('focus', resumeRead)
+    window.addEventListener('online', resumeRead)
     document.addEventListener('visibilitychange', resumeRead)
     return () => {
       releaseReadAvailability()
       window.removeEventListener('focus', resumeRead)
+      window.removeEventListener('online', resumeRead)
       document.removeEventListener('visibilitychange', resumeRead)
     }
   }, [activeConversation, authenticatedUserId, sourceIsChat])
@@ -3889,6 +3891,15 @@ export function ArkmeSurface({
           const applyLocalTimelinePage = (localPage: ArkmeTimelinePage, isAnchorFallback: boolean) => {
             const localUnified = localPage.unified
             if (!localUnified) return
+            if (localPage.localReadReceipts && (source.kind === 'private_chat' || source.kind === 'group_chat')) {
+              arkmeMessageReadReceipts.hydrateLocalCache({
+                sourceRef: source.sourceRef,
+                sourceKey: source.sourceKey ?? source.sourceRef,
+                ...(source.canonicalChatSourceKey === undefined ? {} : { canonicalSourceKey: source.canonicalChatSourceKey }),
+                ...(source.accessKind === undefined ? {} : { accessKind: source.accessKind }),
+                conversationKind: source.kind,
+              }, localPage.localReadReceipts)
+            }
             const removedKeys = new Set(arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).removedItemKeys)
             const localWindow = removeUnifiedTimelineItems(localUnified, removedKeys)
             const readable = localWindow.events.length > 0
@@ -4367,6 +4378,15 @@ export function ArkmeSurface({
       setBlockedSelfTaskScope(undefined)
     }
     if (!sourceIsChat) recordMutations.observe(page.items, source, recordMutationReadEpoch)
+    if (page.localReadReceipts && (source.kind === 'private_chat' || source.kind === 'group_chat')) {
+      arkmeMessageReadReceipts.hydrateLocalCache({
+        sourceRef: source.sourceRef,
+        sourceKey: source.sourceKey ?? source.sourceRef,
+        ...(source.canonicalChatSourceKey === undefined ? {} : { canonicalSourceKey: source.canonicalChatSourceKey }),
+        ...(source.accessKind === undefined ? {} : { accessKind: source.accessKind }),
+        conversationKind: source.kind,
+      }, page.localReadReceipts)
+    }
     setTimelineError('')
     if (page.unified) {
       const continuation = direction === 'newer' ? page.unified.newerCursor : page.unified.olderCursor
@@ -5360,6 +5380,15 @@ export function ArkmeSurface({
           || windowRevision !== timelineWindowRevisionRef.current
           || cacheAccountKeyRef.current !== authenticatedAccountKey
           || arkmeUi.getSnapshot().conversationTarget?.revision !== target.revision) return
+        if (page.localReadReceipts && (source.kind === 'private_chat' || source.kind === 'group_chat')) {
+          arkmeMessageReadReceipts.hydrateLocalCache({
+            sourceRef: source.sourceRef,
+            sourceKey: source.sourceKey ?? source.sourceRef,
+            ...(source.canonicalChatSourceKey === undefined ? {} : { canonicalSourceKey: source.canonicalChatSourceKey }),
+            ...(source.accessKind === undefined ? {} : { accessKind: source.accessKind }),
+            conversationKind: source.kind,
+          }, page.localReadReceipts)
+        }
         const cached = conversationCacheRef.current.getTimeline(conversationKey)
         const delta = sourceIsChat ? arkmeChatTimelineDelta.getSnapshotForSource(conversationKey) : undefined
         const removedKeys = new Set(delta?.removedItemKeys ?? [])
@@ -7022,6 +7051,10 @@ export function ArkmeSurface({
         rememberSentHashTags(targetAccountKey, result.recordUid, textContent, now, textFormat)
         await Promise.allSettled(pendingFileRefs.map(fileRef => callArkme('files.local.remove', { fileRef })))
         releaseArkmeComposerDraft(pendingDraft)
+        if (sameTargetComposer()) {
+          if (lastReadAckRef.current?.failed) lastReadAckRef.current = undefined
+          measureVisibleRead()
+        }
         arkmeUi.chatChanged()
         return
       }
@@ -7320,6 +7353,8 @@ export function ArkmeSurface({
       }
       releaseArkmeComposerDraft(pendingDraft)
       if (sameTargetComposer()) {
+        if (lastReadAckRef.current?.failed) lastReadAckRef.current = undefined
+        measureVisibleRead()
         if (result.localState === 'failed') setError(result.error ?? '内容已保存在本地，远端同步失败')
         else if (backgroundCaptureFeedback !== '') setError(backgroundCaptureFeedback)
       }

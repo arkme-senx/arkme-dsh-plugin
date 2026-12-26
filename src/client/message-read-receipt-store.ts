@@ -133,6 +133,7 @@ export class ArkmeMessageReadReceiptStore {
   private readonly now: () => number
   private readonly listeners = new Set<() => void>()
   private readonly entries = new Map<string, ArkmeMessageReadReceiptEntry>()
+  private readonly directPeerWatermarks = new Map<string, number>()
   private readonly tracked = new Map<string, TrackedTarget>()
   private readonly visible = new Set<string>()
   private readonly detailCache = new Map<string, DetailCacheEntry>()
@@ -183,6 +184,7 @@ export class ArkmeMessageReadReceiptStore {
     for (const controller of this.detailControllers) controller.abort()
     this.detailControllers.clear()
     this.entries.clear()
+    this.directPeerWatermarks.clear()
     if (preserveMountedTargets) {
       for (const [key, item] of this.tracked) this.entries.set(key, { target: item.target, status: 'unknown' })
     } else {
@@ -207,10 +209,47 @@ export class ArkmeMessageReadReceiptStore {
     tracked.registrations.add(token)
     this.tracked.set(key, tracked)
     const entry = this.entries.get(key)
-    if (entry === undefined) this.entries.set(key, { target: normalized, status: 'unknown' })
-    else if (entry.target.sourceRef !== normalized.sourceRef) {
+    const directWatermark = normalized.conversationKind === 'private_chat'
+      ? Math.max(
+          this.directPeerWatermarks.get(normalized.sourceKey) ?? 0,
+          normalized.canonicalSourceKey ? (this.directPeerWatermarks.get(normalized.canonicalSourceKey) ?? 0) : 0,
+        )
+      : 0
+    if (entry === undefined) {
+      if (directWatermark > 0 && normalized.sequence <= directWatermark) {
+        this.entries.set(key, {
+          target: normalized,
+          status: 'ready',
+          summary: {
+            itemUid: normalized.itemUid,
+            sequence: normalized.sequence,
+            readCount: 1,
+            unreadCount: 0,
+            totalMemberCount: 1,
+            status: 'read',
+          },
+        })
+      } else {
+        this.entries.set(key, { target: normalized, status: 'unknown' })
+      }
+    } else if (entry.target.sourceRef !== normalized.sourceRef) {
       const { nonRetryable: _cleared, ...rest } = entry
-      this.entries.set(key, { ...rest, target: normalized, status: 'stale' })
+      if (directWatermark > 0 && normalized.sequence <= directWatermark) {
+        this.entries.set(key, {
+          target: normalized,
+          status: 'ready',
+          summary: {
+            itemUid: normalized.itemUid,
+            sequence: normalized.sequence,
+            readCount: 1,
+            unreadCount: 0,
+            totalMemberCount: 1,
+            status: 'read',
+          },
+        })
+      } else {
+        this.entries.set(key, { ...rest, target: normalized, status: 'stale' })
+      }
     } else if (entry.target.canonicalSourceKey !== normalized.canonicalSourceKey || entry.target.accessKind !== normalized.accessKind) {
       // Update metadata in place so an in-flight flush response fenced by entry identity is not discarded.
       entry.target = normalized
@@ -265,15 +304,138 @@ export class ArkmeMessageReadReceiptStore {
     if (this.visible.has(key)) this.scheduleFlush(0)
   }
 
-  invalidate(sourceKey: string, throughSequence: number): void {
+  hydrateLocalCache(
+    source: {
+      readonly sourceRef: string
+      readonly sourceKey: string
+      readonly canonicalSourceKey?: string
+      readonly accessKind?: 'personal_membership' | 'team_delegation'
+      readonly conversationKind: 'private_chat' | 'group_chat'
+    },
+    local: {
+      readonly directPeerReadSequence?: number
+      readonly summaries: readonly ArkmeMessageReadReceiptSummary[]
+    } | undefined,
+  ): void {
+    if (!local || this.accountUserId === undefined) return
+    const sourceKey = source.sourceKey.trim()
+    const sourceRef = source.sourceRef.trim()
+    if (sourceKey === '' || sourceRef === '') return
+    let changed = false
+    const peerSeq = source.conversationKind === 'private_chat'
+      && typeof local.directPeerReadSequence === 'number'
+      && Number.isSafeInteger(local.directPeerReadSequence)
+      && local.directPeerReadSequence > 0
+      ? local.directPeerReadSequence
+      : 0
+    if (peerSeq > 0) {
+      const prev = this.directPeerWatermarks.get(sourceKey) ?? 0
+      if (peerSeq > prev) {
+        this.directPeerWatermarks.set(sourceKey, peerSeq)
+        if (source.canonicalSourceKey?.trim()) {
+          const canon = source.canonicalSourceKey.trim()
+          this.directPeerWatermarks.set(canon, Math.max(this.directPeerWatermarks.get(canon) ?? 0, peerSeq))
+        }
+      }
+      // Upgrade any already-mounted/known DM entries covered by the monotonic watermark to ready immediately.
+      for (const [key, entry] of this.entries) {
+        if (entry.target.conversationKind !== 'private_chat') continue
+        if (!matchesInvalidationKey(entry.target, sourceKey)) continue
+        if (entry.target.sequence > peerSeq) continue
+        if (entry.status === 'ready' && entry.summary?.status === 'read' && entry.summary.unreadCount === 0) continue
+        this.entries.set(key, {
+          target: entry.target,
+          status: 'ready',
+          summary: {
+            itemUid: entry.target.itemUid,
+            sequence: entry.target.sequence,
+            readCount: 1,
+            unreadCount: 0,
+            totalMemberCount: 1,
+            status: 'read',
+          },
+        })
+        changed = true
+      }
+    }
+    for (const summary of local.summaries) {
+      const target = normalizeTarget({
+        sourceRef,
+        sourceKey,
+        ...(source.canonicalSourceKey === undefined ? {} : { canonicalSourceKey: source.canonicalSourceKey }),
+        ...(source.accessKind === undefined ? {} : { accessKind: source.accessKind }),
+        conversationKind: source.conversationKind,
+        itemUid: summary.itemUid,
+        sequence: summary.sequence,
+      })
+      if (!validTarget(target)) continue
+      const key = targetKey(target)
+      const current = this.entries.get(key)
+      // Never overwrite fresh server truth or an active in-flight fetch with disk cache.
+      if (current !== undefined && (current.status === 'ready' || current.status === 'loading')) continue
+      if (current?.status === 'error' && current.nonRetryable === true) continue
+      const isDirectTerminalRead = source.conversationKind === 'private_chat'
+        && summary.totalMemberCount === 1 && summary.unreadCount === 0 && summary.readCount === 1
+      if (isDirectTerminalRead) {
+        this.directPeerWatermarks.set(sourceKey, Math.max(this.directPeerWatermarks.get(sourceKey) ?? 0, summary.sequence))
+      }
+      const nextStatus: ArkmeMessageReadReceiptEntryStatus = isDirectTerminalRead ? 'ready' : 'stale'
+      if (current?.status === nextStatus
+        && current.summary?.readCount === summary.readCount
+        && current.summary?.unreadCount === summary.unreadCount
+        && current.summary?.totalMemberCount === summary.totalMemberCount) {
+        continue
+      }
+      this.entries.set(key, {
+        target: current?.target ?? target,
+        status: nextStatus,
+        summary,
+      })
+      changed = true
+    }
+    if (!changed) return
+    this.trimCache()
+    this.publish()
+    if ([...this.visible].some(key => needsRefresh(this.entries.get(key)))) this.scheduleFlush()
+    else this.schedulePoll()
+  }
+
+  invalidate(sourceKey: string, throughSequence: number, directPeerReadSequence?: number): void {
     const normalizedKey = sourceKey.trim()
     if (normalizedKey === '' || !Number.isSafeInteger(throughSequence) || throughSequence <= 0) return
+    const peerSeq = typeof directPeerReadSequence === 'number'
+      && Number.isSafeInteger(directPeerReadSequence)
+      && directPeerReadSequence > 0
+      ? directPeerReadSequence
+      : 0
+    if (peerSeq > 0) {
+      this.directPeerWatermarks.set(normalizedKey, Math.max(this.directPeerWatermarks.get(normalizedKey) ?? 0, peerSeq))
+    }
     let changed = false
+    let needsNetworkFlush = false
     for (const [key, entry] of this.entries) {
       if (!matchesInvalidationKey(entry.target, normalizedKey) || entry.target.sequence > throughSequence) continue
       if (entry.status === 'error' && entry.nonRetryable === true) continue
+      if (peerSeq > 0 && entry.target.conversationKind === 'private_chat' && entry.target.sequence <= peerSeq) {
+        if (entry.status === 'ready' && entry.summary?.status === 'read' && entry.summary.unreadCount === 0) continue
+        this.entries.set(key, {
+          target: entry.target,
+          status: 'ready',
+          summary: {
+            itemUid: entry.target.itemUid,
+            sequence: entry.target.sequence,
+            readCount: 1,
+            unreadCount: 0,
+            totalMemberCount: 1,
+            status: 'read',
+          },
+        })
+        changed = true
+        continue
+      }
       this.entries.set(key, { ...entry, status: 'stale' })
       changed = true
+      needsNetworkFlush = true
     }
     for (const [key, entry] of this.detailCache) {
       if (matchesInvalidationKey(entry.target, normalizedKey) && entry.target.sequence <= throughSequence) {
@@ -285,7 +447,8 @@ export class ArkmeMessageReadReceiptStore {
     }
     if (!changed) return
     this.publish()
-    this.scheduleFlush()
+    if (needsNetworkFlush) this.scheduleFlush()
+    else this.schedulePoll()
   }
 
   reconcile(): void {
@@ -503,6 +666,10 @@ export class ArkmeMessageReadReceiptStore {
                 : (summary.totalMemberCount > 0 || target.accessKind === 'team_delegation')
                   ? { target, status: 'ready', summary }
                   : { ...current, target, status: 'stale', summary: current.summary ?? summary })
+              if (summary !== undefined && target.conversationKind === 'private_chat'
+                && summary.totalMemberCount === 1 && summary.unreadCount === 0 && summary.readCount === 1) {
+                this.directPeerWatermarks.set(target.sourceKey, Math.max(this.directPeerWatermarks.get(target.sourceKey) ?? 0, target.sequence))
+              }
               if (summary !== undefined && item.entry.summary !== undefined
                 && (summary.readCount !== item.entry.summary.readCount || summary.totalMemberCount !== item.entry.summary.totalMemberCount)) {
                 this.invalidateDetail(item.key)

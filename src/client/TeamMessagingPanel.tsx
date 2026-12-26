@@ -74,7 +74,7 @@ import { copyText } from './clipboard-text.js'
 import { AskDshIcon } from './AskDshIcon.js'
 import { Trash } from '@phosphor-icons/react/dist/icons/Trash'
 import { TeamReceiptDetails } from './TeamReadReceipts.js'
-import { TeamReceiptStore, emptyTeamReceipt } from './team-read-receipts.js'
+import { acquireTeamReceiptStore, evictTeamReceiptStore, emptyTeamReceipt } from './team-read-receipts.js'
 import { ArkmeTeamMemberPresenceDot } from './ArkmePresenceDot.js'
 import { useTeamPresenceDemand, type TeamPresenceTarget } from './team-member-presence-store.js'
 import { ArkmeConversationDate } from './ArkmeConversationDate.js'
@@ -441,7 +441,16 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
     merge: mergeTeamMessages,
   }))
   const [receiptEpoch, setReceiptEpoch] = useState(0)
-  const receiptStore = useMemo(() => new TeamReceiptStore(accountKey), [accountKey, conversation.key, receiptEpoch])
+  const receiptStore = useMemo(() => {
+    void receiptEpoch
+    return acquireTeamReceiptStore(accountKey, conversation.key)
+  }, [accountKey, conversation.key, receiptEpoch])
+  useLayoutEffect(() => {
+    const initial = initialCachedTimeline.current?.timeline
+    if (initial?.localReceiptSummaries) {
+      receiptStore.hydrateLocal(initial.localReceiptSummaries, initial.messages)
+    }
+  }, [receiptStore])
   const [receiptMessage, setReceiptMessage] = useState<TeamMessage>()
   const receiptState = useSyncExternalStore(receiptStore.subscribe, () => receiptMessage ? receiptStore.get(receiptMessage.key) : emptyTeamReceipt, () => emptyTeamReceipt)
   useEffect(() => receiptStore.retain(), [receiptStore])
@@ -528,6 +537,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   const revokeAccess = useCallback(() => {
     generation.current++
     evictTeamTimelineCacheEntry(accountKey, conversation.key)
+    evictTeamReceiptStore(accountKey, conversation.key)
     recordCapture.sync({draftKey:recordDraftKey,isActive:false,hasUserContent:false})
     accessLost.current?.(); confirmed.current.clear(); setOutgoing(undefined);
     latest.current = undefined; setTimeline(undefined); receiptRef.current = undefined;
@@ -564,6 +574,9 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
           if (networkSettled || ctrl.current.signal.aborted || token !== generation.current || latest.current) return
           if (cacheGen !== teamTimelineCacheGeneration(accountKey, conversation.key)) return
           const hydratedLocal = withFreshConversationState(localPage, conversation)
+          if (localPage.localReceiptSummaries) {
+            receiptStore.hydrateLocal(localPage.localReceiptSummaries, hydratedLocal.messages)
+          }
           latest.current = hydratedLocal
           setTimeline(hydratedLocal)
           setLoadError('')
@@ -658,6 +671,10 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
           : data.messages.filter(message => !message.own && message.seq > old.conversation.lastSeq).length
         if (count) setNewMessageCount(value => value + count)
       }
+      if (data.localReceiptSummaries) {
+        receiptStore.hydrateLocal(data.localReceiptSummaries, data.messages)
+      }
+      receiptStore.noteConversationRevision(data.conversation.revision)
       latest.current = data
       setTimeline(data)
       setLoadError('')
@@ -762,12 +779,15 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       setRecallPolicyRevision(value => value + 1)
       return
     }
-    if (receiptOnly) { receiptStore.refreshVisible(true); return }
+    if (receiptOnly) {
+      receiptStore.noteConversationRevision(change?.conversationRevision)
+      receiptStore.refreshVisible(true)
+      return
+    }
     sendReadFence.invalidate(change)
     if (change?.kind === 'team.access.revoked') {
       setLoadError(tr('你已无权访问该团队消息，请刷新列表'))
       revokeAccess()
-      receiptStore.dispose()
       return
     }
     generation.current++
@@ -853,6 +873,13 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   }, [timeline, outgoing, delivery.tasks])
   const readQueue = useMemo(() => new ConversationReadAckQueue(), [accountKey, conversation.key])
   useEffect(() => () => readQueue.close(), [readQueue])
+  const loadedTeamTailSequence = useMemo(() => {
+    if (!timeline || historyWindow.current || pendingJump.current) return 0
+    return timeline.messages.reduce((maxSeq, msg) => (
+      (msg.state === 'published' || msg.state === 'recalled') && Number.isSafeInteger(msg.seq) && msg.seq > maxSeq
+        ? msg.seq : maxSeq
+    ), 0)
+  }, [timeline])
   const measureVisibleRead = useVisibleMessageRead(
     timeline && !historyWindow.current && !pendingJump.current
       ? `${accountKey}:${conversation.key}` : undefined,
@@ -877,6 +904,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
         }
       })
     },
+    loadedTeamTailSequence,
   )
   const observedCompletions = useRef(new Set<string>())
   useLayoutEffect(() => {
@@ -911,8 +939,9 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       }
       if (changedKeys.length) invalidateTeamMessageKeys(accountKey, conversation.key, changedKeys)
       else refreshPublishedTeamMessages(accountKey, conversation.key)
+      measureVisibleRead()
     }
-  }, [delivery.tasks, accountKey, conversation.key, sendReadFence])
+  }, [delivery.tasks, accountKey, conversation.key, sendReadFence, measureVisibleRead])
   const recall = async () => {
     if (!recallTarget || busy) return
     const scope=currentScope.current, target=recallTarget

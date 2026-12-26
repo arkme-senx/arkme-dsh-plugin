@@ -531,8 +531,9 @@ export class TeamAppService {
   }
   async changeHint(hint:import('../chat-realtime.js').ArkmeTeamChangeHint,actor:number):Promise<import('../team-app-contract.js').TeamMessageChangeHint>{
     const timelineCache = this.runtime.stateStore.teamTimeline
+    const readReceiptCache = this.runtime.stateStore.readReceipts
+    const env = this.runtime.config.environment
     if (timelineCache) {
-      const env = this.runtime.config.environment
       try {
         if (hint.kind === 'team.access.revoked') {
           if (hint.conversationUid) timelineCache.invalidate(env, actor, hint.conversationUid, undefined, 'deny')
@@ -544,6 +545,15 @@ export class TeamAppService {
           timelineCache.invalidate(env, actor, hint.conversationUid, undefined, 'stale')
         }
       } catch { /* Local cache invalidation is best-effort and must not disrupt realtime delivery. */ }
+    }
+    if (readReceiptCache) {
+      try {
+        if (hint.kind === 'team.access.revoked') {
+          readReceiptCache.denyTeamConversation(env, actor, hint.conversationUid)
+        } else if (hint.kind === 'team.message.changed' && hint.conversationUid) {
+          readReceiptCache.purgeTeamMessages(env, actor, hint.conversationUid, hint.messageUid)
+        }
+      } catch { /* Local read receipt cache invalidation is best-effort. */ }
     }
     return {kind:hint.kind,
       ...(hint.groupUid&&this.contacts?.chatDirectorySourceKey?{canonicalChatSourceKey:await this.contacts.chatDirectorySourceKey(actor,hint.groupUid)}:{}),
@@ -736,7 +746,7 @@ export class TeamAppService {
   private async message(raw: unknown, actor: number, context: Record<string, unknown>): Promise<TeamMessage> {
     const v = obj(raw), content = v.state === 'recalled' ? {} : obj(v.record), uid = str(v.message_uid)
     const messageTeamId = recordOwnerId(context.team_id)
-    const locator = { conversation_uid: context.conversation_uid, side: context.side, message_uid: uid, message_side: v.side, sender_user_id: recordOwnerId(v.actor_user_id), ...(messageTeamId ? { team_id: messageTeamId } : {}), ...(obj(content.content_payload).mention_metadata ? { has_mentions: true } : {}) }
+    const locator = { conversation_uid: context.conversation_uid, side: context.side, message_uid: uid, message_side: v.side, sender_user_id: recordOwnerId(v.actor_user_id), ...(num(v.seq) > 0 ? { seq: num(v.seq) } : {}), ...(messageTeamId ? { team_id: messageTeamId } : {}), ...(obj(content.content_payload).mention_metadata ? { has_mentions: true } : {}) }
     const mentions = []
     if (context.side === 'team') {
       for (const m of list(obj(obj(content.content_payload).mention_metadata).human_mentions).slice(0, 100)) {
@@ -2276,8 +2286,20 @@ export class TeamAppService {
               beforeSeq: sliced[0]?.seq ?? page.beforeSeq,
             }
           }
+          const localReceiptSummaries = await this.readLocalTeamReceiptCache(actor, uid, side).catch(() => undefined)
+          if (localReceiptSummaries && side === 'external' && localReceiptSummaries.teamSeenSeq > 0) {
+            page = {
+              ...page,
+              messages: page.messages.map(m => (
+                m.own && m.seq > 0 && m.seq <= localReceiptSummaries.teamSeenSeq && m.recipientRead !== true
+                  ? { ...m, recipientRead: true }
+                  : m
+              )),
+            }
+          }
           return {
             ...page,
+            ...(localReceiptSummaries ? { localReceiptSummaries } : {}),
             cache: { origin: 'local' as const, stale: true },
           } satisfies TeamTimeline
         }
@@ -2287,6 +2309,7 @@ export class TeamAppService {
         const uid = str(context.conversation_uid)
         const side: TeamSide = context.side === 'external' ? 'external' : 'team'
         const cacheTicket = canPersistHead ? this.runtime.stateStore.teamTimeline?.reserve() : undefined
+        const receiptTicket = uid ? this.runtime.stateStore.readReceipts?.reserveTeamReceiptTicket() : undefined
         let data: Record<string, unknown>
         try {
           data = await post(operation === 'team.app.locate' ? 'conversations/timeline/locate' : 'conversations/timeline/page', { ...context, ...(target ? {message_uid:target.message_uid} : {before_seq:beforeSeq}), limit }, true)
@@ -2296,6 +2319,7 @@ export class TeamAppService {
             || caught instanceof ArkmePluginError && ['team-not_accessible', 'auth-http-401', 'auth-http-403'].includes(caught.code)
           )) {
             try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, uid, side, 'deny') } catch {}
+            try { this.runtime.stateStore.readReceipts?.denyTeamConversation(this.runtime.config.environment, actor, uid, side) } catch {}
           }
           throw caught
         }
@@ -2348,6 +2372,33 @@ export class TeamAppService {
           beforeSeq: num(data.before_seq),
           cache: { origin: 'network', stale: false },
         }
+        if (uid && this.runtime.stateStore.readReceipts) {
+          try {
+            const receiptWrites = rows.flatMap(v => {
+              const messageUid = str(v.message_uid).trim()
+              // Only own messages authored on the active viewer's side have recipient_read meaning counterpart read.
+              if (!messageUid || v.own !== true || v.side !== side || typeof v.recipient_read !== 'boolean') return []
+              const seq = num(v.seq)
+              return [{
+                messageUid,
+                sequence: seq,
+                ...(side === 'external'
+                  ? { teamRead: v.recipient_read, advancesTeamSeen: v.recipient_read }
+                  : { visitorRead: v.recipient_read, advancesVisitorRead: v.recipient_read }),
+              }]
+            })
+            this.runtime.stateStore.readReceipts.writeTeamReceipts(this.runtime.config.environment, actor, uid, side, {
+              lastSeq: current.lastSeq,
+              myReadSeq: current.myReadSeq,
+              unread: current.unread,
+              revision: current.revision,
+              ...(receiptTicket === undefined ? {} : { ticket: receiptTicket }),
+              ...(receiptWrites.length ? { items: receiptWrites } : {}),
+            })
+          } catch {}
+        }
+        const localReceiptSummaries = uid ? await this.readLocalTeamReceiptCache(actor, uid, side).catch(() => undefined) : undefined
+        const hydratedResult: TeamTimeline = localReceiptSummaries ? { ...result, localReceiptSummaries } : result
         if (canPersistHead && cacheTicket !== undefined && uid && limit >= 30) {
           try {
             this.runtime.stateStore.teamTimeline?.write(
@@ -2361,7 +2412,7 @@ export class TeamAppService {
             )
           } catch { /* Local cache write failure must not fail authoritative network read. */ }
         }
-        return result
+        return hydratedResult
       }
       case 'team.app.person.world-target':
       case 'team.app.person.private.open':
@@ -2477,6 +2528,7 @@ export class TeamAppService {
         try {
           const data=await post('conversations/messages/recall',{...context,message_uid:m.message_uid})
           try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
+          try { this.runtime.stateStore.readReceipts?.purgeTeamMessages(this.runtime.config.environment, actor, str(context.conversation_uid), str(m.message_uid), context.side === 'external' ? 'external' : 'team') } catch {}
           return {message:await this.message(data.message,actor,projection),changed:data.changed===true}
         } catch (error) {
           const unavailable = recallUnavailableError(error)
@@ -2485,6 +2537,7 @@ export class TeamAppService {
           const current=await post('conversations/messages/send-status',{message_uid:m.message_uid,side:m.side})
           if (current.state !== 'recalled') throw error
           try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
+          try { this.runtime.stateStore.readReceipts?.purgeTeamMessages(this.runtime.config.environment, actor, str(context.conversation_uid), str(m.message_uid), context.side === 'external' ? 'external' : 'team') } catch {}
           return {message:await this.message(current,actor,projection),changed:false}
         }
       }
@@ -2495,6 +2548,7 @@ export class TeamAppService {
         const changedAtMillis = num(data.deleted_at)
         if (data.conversation_uid !== context.conversation_uid || data.message_uid !== m.message_uid || !Number.isSafeInteger(changedAtMillis) || changedAtMillis <= 0) throw invalid()
         try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
+        try { this.runtime.stateStore.readReceipts?.purgeTeamMessages(this.runtime.config.environment, actor, str(context.conversation_uid), str(m.message_uid), context.side === 'external' ? 'external' : 'team') } catch {}
         return { changedAtMillis }
       }
       case 'team.app.notification-policy.get': {
@@ -2543,33 +2597,97 @@ export class TeamAppService {
           const key = await this.key(`${id}:${str(first.side)}`, actor)
           if (!row.accessible) {
             try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, id, first.side === 'external' ? 'external' : 'team', 'deny') } catch {}
+            try { this.runtime.stateStore.readReceipts?.denyTeamConversation(this.runtime.config.environment, actor, id, first.side === 'external' ? 'external' : 'team') } catch {}
             return {key, accessible: false}
           }
           if (['last_seq', 'my_read_seq', 'unread'].some(k => !Number.isSafeInteger(row[k]) || Number(row[k]) < 0)) throw invalid()
           return {key, accessible: true, notificationPolicy:this.policy(row.notification_policy,actor,id), lastSeq: num(row.last_seq), myReadSeq: num(row.my_read_seq), unread: num(row.unread)}
         }))
       }
+      case 'team.app.receipt-summaries.local-cache': {
+        const context = await conversation()
+        const uid = str(context.conversation_uid)
+        const side: TeamSide = context.side === 'external' ? 'external' : 'team'
+        let messageUids: string[] | undefined
+        if (Array.isArray(p.messageRefs) && p.messageRefs.length > 0) {
+          if (p.messageRefs.length > 50) throw invalid()
+          const opened = await Promise.all(p.messageRefs.map(ref => this.open('message', ref, actor)))
+          if (opened.some(v => v.conversation_uid !== uid || v.side !== side)) throw invalid()
+          messageUids = [...new Set(opened.map(v => str(v.message_uid)).filter(Boolean))]
+        }
+        return await this.readLocalTeamReceiptCache(actor, uid, side, messageUids) ?? {
+          teamSeenSeq: 0,
+          visitorReadSeq: 0,
+          revision: 0,
+          items: [],
+        }
+      }
       case 'team.app.receipt-summaries': {
         if (!Array.isArray(p.messageRefs) || !p.messageRefs.length || p.messageRefs.length > 50) throw invalid()
         const contexts = await Promise.all(p.messageRefs.map(ref => this.open('message', ref, actor)))
         const first = contexts[0]!, ids = contexts.map(v => str(v.message_uid))
         if (new Set(ids).size !== ids.length || contexts.some(v => v.conversation_uid !== first.conversation_uid || v.side !== first.side)) throw invalid()
-        const data = await post('conversations/read-receipts/summary-list', { conversation_uid: first.conversation_uid, side: first.side, message_uids: ids }, true)
+        const uid = str(first.conversation_uid)
+        const side: TeamSide = first.side === 'external' ? 'external' : 'team'
+        const receiptTicket = this.runtime.stateStore.readReceipts?.reserveTeamReceiptTicket()
+        let data: Record<string, unknown>
+        try {
+          data = await post('conversations/read-receipts/summary-list', { conversation_uid: first.conversation_uid, side: first.side, message_uids: ids }, true)
+        } catch (caught) {
+          if (caught instanceof ArkmeUpstreamResponseError && (str(obj(caught.responseData).reason) === 'not_accessible' || caught.httpStatus === 401 || caught.httpStatus === 403)
+            || caught instanceof ArkmePluginError && ['team-not_accessible', 'auth-http-401', 'auth-http-403'].includes(caught.code)) {
+            try { this.runtime.stateStore.readReceipts?.denyTeamConversation(this.runtime.config.environment, actor, uid, side) } catch {}
+          }
+          throw caught
+        }
         const rows = list(data.items), byId = new Map(rows.map(v => [str(v.message_uid), v]))
         if (!Array.isArray(data.items) || rows.length !== ids.length || byId.size !== ids.length || !Number.isSafeInteger(data.last_seq) || num(data.last_seq) < 0 || !Number.isSafeInteger(data.my_read_seq) || num(data.my_read_seq) < 0 || !Number.isSafeInteger(data.unread) || num(data.unread) < 0) throw invalid()
-        return { items: await Promise.all(ids.map(async id => {
+        const seqById = new Map(contexts.map(v => [str(v.message_uid), num(v.seq)]))
+        const msgSideById = new Map(contexts.map(v => [str(v.message_uid), str(v.message_side)]))
+        const revision = Number.isSafeInteger(data.revision) && num(data.revision) >= 0 ? num(data.revision) : undefined
+        const projectedItems = await Promise.all(ids.map(async id => {
           const row = byId.get(id)
           if (!row) throw invalid()
           if (row.unavailable_reason === 'message_recalled') return {key:await this.key(id,actor),unavailableReason:'message_recalled'}
           if (typeof row.team_read !== 'boolean') throw invalid()
           return { key: await this.key(id, actor), teamRead: row.team_read,
             ...(first.side === 'team' ? { summary: receiptCounts(row.summary), ...(typeof row.visitor_read === 'boolean' ? {visitorRead: row.visitor_read} : {}) } : {}) }
-        })), lastSeq: num(data.last_seq), myReadSeq: num(data.my_read_seq), unread: num(data.unread) }
+        }))
+        if (this.runtime.stateStore.readReceipts) {
+          try {
+            this.runtime.stateStore.readReceipts.writeTeamReceipts(this.runtime.config.environment, actor, uid, side, {
+              lastSeq: num(data.last_seq),
+              myReadSeq: num(data.my_read_seq),
+              unread: num(data.unread),
+              ...(revision === undefined ? {} : { revision }),
+              ...(receiptTicket === undefined ? {} : { ticket: receiptTicket }),
+              items: ids.map(id => {
+                const row = byId.get(id)!
+                if (row.unavailable_reason === 'message_recalled') return { messageUid: id, recalled: true }
+                const summary = first.side === 'team' ? receiptCounts(row.summary) : undefined
+                const msgSide = msgSideById.get(id)
+                return {
+                  messageUid: id,
+                  sequence: seqById.get(id) ?? 0,
+                  teamRead: row.team_read === true,
+                  advancesTeamSeen: side === 'external' && msgSide === 'external' && row.team_read === true,
+                  ...(first.side === 'team' && typeof row.visitor_read === 'boolean' ? {
+                    visitorRead: row.visitor_read,
+                    advancesVisitorRead: msgSide === 'team' && row.visitor_read === true,
+                  } : {}),
+                  ...(summary ? { summary } : {}),
+                }
+              }),
+            })
+          } catch {}
+        }
+        return { items: projectedItems, lastSeq: num(data.last_seq), myReadSeq: num(data.my_read_seq), unread: num(data.unread), ...(revision === undefined ? {} : { revision }) }
       }
       case 'team.app.receipts': {
         const context = await this.open('message', p.messageRef, actor)
         const cursor = p.cursor ? await this.open('receipt-cursor', p.cursor, actor) : {}
         if (p.cursor && cursor.message_uid !== context.message_uid) throw invalid()
+        const receiptTicket = !p.cursor ? this.runtime.stateStore.readReceipts?.reserveTeamReceiptTicket() : undefined
         const data = await post('conversations/read-receipts/query', { conversation_uid: context.conversation_uid,
           message_uid: context.message_uid, side: context.side, cursor: str(cursor.cursor), limit: 50 }, true)
         const internal = context.side === 'team', senderId = recordOwnerId(context.sender_user_id)
@@ -2588,9 +2706,31 @@ export class TeamAppService {
             ...(typeof v.read === 'boolean' ? { read: v.read } : {}),
             ...(num(v.read_at) > 0 ? { readAt: num(v.read_at) } : {}) })
         }
+        const summary = internal && data.summary !== undefined ? receiptCounts(data.summary) : undefined
+        if (this.runtime.stateStore.readReceipts && !p.cursor) {
+          try {
+            const side: TeamSide = internal ? 'team' : 'external'
+            this.runtime.stateStore.readReceipts.writeTeamReceipts(this.runtime.config.environment, actor, str(context.conversation_uid), side, {
+              ...(receiptTicket === undefined ? {} : { ticket: receiptTicket }),
+              items: [{
+                messageUid: str(context.message_uid),
+                sequence: num(context.seq),
+                ...(typeof data.team_read === 'boolean' ? {
+                  teamRead: data.team_read,
+                  advancesTeamSeen: !internal && context.message_side === 'external' && data.team_read === true,
+                } : {}),
+                ...(internal && typeof data.visitor_read === 'boolean' ? {
+                  visitorRead: data.visitor_read,
+                  advancesVisitorRead: context.message_side === 'team' && data.visitor_read === true,
+                } : {}),
+                ...(summary ? { summary } : {}),
+              }],
+            })
+          } catch {}
+        }
         return { ...(typeof data.team_read === 'boolean' ? { teamRead: data.team_read } : {}),
           ...(internal && typeof data.visitor_read === 'boolean' ? { visitorRead: data.visitor_read } : {}),
-          ...(internal && data.summary !== undefined ? {summary: receiptCounts(data.summary)} : {}),
+          ...(summary !== undefined ? { summary } : {}),
           senderExcluded: context.message_side === 'external' || !!senderId,
           ...(internal ? { hasMore: data.has_more } : { hasMore: false }),
           ...(internal && data.next_cursor ? { nextCursor: await this.ref('receipt-cursor', { message_uid: context.message_uid, cursor: data.next_cursor }, actor) } : {}), members }
@@ -2901,6 +3041,32 @@ export class TeamAppService {
       this.teamAvatarRevalidations.delete(flightKey)
     })
     this.teamAvatarRevalidations.set(flightKey, task)
+  }
+
+  private async readLocalTeamReceiptCache(
+    actor: number,
+    conversationUid: string,
+    side: TeamSide,
+    messageUids?: readonly string[],
+  ): Promise<import('../team-app-contract.js').TeamLocalReceiptCache | undefined> {
+    const cache = this.runtime.stateStore.readReceipts
+    if (!cache) return undefined
+    const snapshot = cache.readTeamReceipts(this.runtime.config.environment, actor, conversationUid, side, messageUids)
+    if (!snapshot.meta && snapshot.items.length === 0) return undefined
+    const items = await Promise.all(snapshot.items.map(async item => ({
+      key: await this.key(item.messageUid, actor),
+      ...(typeof item.teamRead === 'boolean' ? { teamRead: item.teamRead } : {}),
+      ...(side === 'team' ? {
+        ...(item.summary ? { summary: item.summary } : {}),
+        ...(typeof item.visitorRead === 'boolean' ? { visitorRead: item.visitorRead } : {}),
+      } : {}),
+    })))
+    return {
+      teamSeenSeq: snapshot.meta?.teamSeenSeq ?? 0,
+      visitorReadSeq: snapshot.meta?.visitorReadSeq ?? 0,
+      revision: snapshot.meta?.revision ?? 0,
+      items,
+    }
   }
 
   /**

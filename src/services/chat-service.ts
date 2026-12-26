@@ -268,6 +268,10 @@ export class ChatService {
 
   async setGroupJoinRestriction(sourceRef: string, memberRef: string, restricted: boolean, options: { signal?: AbortSignal } = {}): Promise<ArkmeGroupJoinRestrictionMutationResult> { return await membershipAndReads.setGroupJoinRestriction(ChatService.hostOf(this), sourceRef, memberRef, restricted, options) }
 
+  async messageReadReceiptLocalCache(sourceRef: string, rawItems: readonly ArkmeMessageReadReceiptQueryItem[], options: { signal?: AbortSignal } = {}) { return await membershipAndReads.messageReadReceiptLocalCache(ChatService.hostOf(this), sourceRef, rawItems, options) }
+
+  async readLocalChatReadReceiptsForTimeline(source: import('./source-service.js').ArkmeSourceRefPayload, session: ArkmeSessionCredentials, items: readonly ArkmeTimelineItem[], options?: { readonly cacheOnly?: boolean }) { return await membershipAndReads.readLocalChatReadReceiptsForTimeline(ChatService.hostOf(this), source, session, items, options) }
+
   async messageReadReceiptSummaries(sourceRef: string, rawItems: readonly ArkmeMessageReadReceiptQueryItem[], options: { signal?: AbortSignal } = {}): Promise<ArkmeMessageReadReceiptSummaryList> { return await membershipAndReads.messageReadReceiptSummaries(ChatService.hostOf(this), sourceRef, rawItems, options) }
 
   async messageReadReceiptDetail(sourceRef: string, itemUid: string, sequence: number, options: { signal?: AbortSignal; basicOnly?: boolean } = {}): Promise<ArkmeMessageReadReceiptDetail> { return await membershipAndReads.messageReadReceiptDetail(ChatService.hostOf(this), sourceRef, itemUid, sequence, options) }
