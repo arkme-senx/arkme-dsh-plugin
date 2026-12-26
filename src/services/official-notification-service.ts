@@ -118,10 +118,17 @@ export function officialSummary(
       : { latest: officialNotification(value.latest) }),
   }
 }
+export interface OfficialNotificationServiceOptions {
+  readonly includeGovernanceNotices?: boolean
+}
+
 export class OfficialNotificationService {
   private readonly governanceCache = new Map<string, ArkmeOfficialNotification>()
 
-  constructor(private readonly runtime: ServiceRuntime) {}
+  constructor(
+    private readonly runtime: ServiceRuntime,
+    private readonly options: OfficialNotificationServiceOptions = {},
+  ) {}
 
   private cacheKey(userId: number, id: string): string {
     return `${this.runtime.config.environment}:${userId}:${id}`
@@ -151,11 +158,14 @@ export class OfficialNotificationService {
     body: Record<string, unknown>,
     signal?: AbortSignal,
     accountKey?: string,
+    expectedRefreshToken?: string,
   ): Promise<unknown> {
     const session = await this.runtime.requireSession()
     if (
-      accountKey !== undefined &&
-      accountKey !== `${this.runtime.config.environment}:${session.userId}`
+      (accountKey !== undefined &&
+        accountKey !== `${this.runtime.config.environment}:${session.userId}`) ||
+      (expectedRefreshToken !== undefined &&
+        session.refreshToken !== expectedRefreshToken)
     )
       throw new ArkmePluginError(
         'official-notification-account-changed',
@@ -195,12 +205,20 @@ export class OfficialNotificationService {
     body: Record<string, unknown>,
     signal?: AbortSignal,
     accountKey?: string,
+    expectedRefreshToken?: string,
   ): Promise<{ userId: number; data: Record<string, unknown> } | undefined> {
-    if (typeof this.runtime.authenticatedChatPost !== 'function') return undefined
+    if (
+      this.options.includeGovernanceNotices !== true ||
+      typeof this.runtime.authenticatedChatPost !== 'function'
+    ) {
+      return undefined
+    }
     const session = await this.runtime.requireSession()
     if (
-      accountKey !== undefined &&
-      accountKey !== `${this.runtime.config.environment}:${session.userId}`
+      (accountKey !== undefined &&
+        accountKey !== `${this.runtime.config.environment}:${session.userId}`) ||
+      (expectedRefreshToken !== undefined &&
+        session.refreshToken !== expectedRefreshToken)
     ) {
       throw new ArkmePluginError(
         'official-notification-account-changed',
@@ -246,15 +264,19 @@ export class OfficialNotificationService {
       'official-notifications',
       { cursor },
       async (readSignal) => {
+        if (!this.options.includeGovernanceNotices && cursor.startsWith(COMPOSITE_CURSOR_PREFIX)) {
+          throw invalid()
+        }
         const decoded = decodeCompositeOfficialCursor(cursor)
-        const [officialRaw, governanceResult] = await Promise.all([
-          decoded.queryOfficial
-            ? this.request('query', { cursor: decoded.officialCursor, limit: 50 }, readSignal)
-            : Promise.resolve({ items: [], next_cursor: '' }),
-          decoded.queryGovernance
-            ? this.requestGovernance('list', { cursor: decoded.governanceCursor, limit: 50 }, readSignal)
-            : Promise.resolve(undefined),
-        ])
+        const pinnedSession = this.options.includeGovernanceNotices
+          ? await this.runtime.requireSession()
+          : undefined
+        const pinnedAccountKey = pinnedSession
+          ? `${this.runtime.config.environment}:${pinnedSession.userId}`
+          : undefined
+        const officialRaw = decoded.queryOfficial
+          ? await this.request('query', { cursor: decoded.officialCursor, limit: 50 }, readSignal, pinnedAccountKey, pinnedSession?.refreshToken)
+          : { items: [], next_cursor: '' }
         const value = objectValue(officialRaw)
         if (
           !Array.isArray(value.items) ||
@@ -263,6 +285,9 @@ export class OfficialNotificationService {
         )
           throw invalid()
         const officialItems = value.items.map(officialNotification)
+        const governanceResult = decoded.queryGovernance
+          ? await this.requestGovernance('list', { cursor: decoded.governanceCursor, limit: 50 }, readSignal, pinnedAccountKey, pinnedSession?.refreshToken)
+          : undefined
         const governanceItems: ArkmeOfficialNotification[] = []
         let governanceNextCursor = ''
         if (governanceResult && Array.isArray(governanceResult.data.items)) {
@@ -296,11 +321,22 @@ export class OfficialNotificationService {
   async summary(
     signal?: AbortSignal,
   ): Promise<ArkmeOfficialNotificationSummary> {
-    const [baseRaw, governanceResult] = await Promise.all([
-      this.request('summary', {}, signal),
-      this.requestGovernance('summary', {}, signal),
-    ])
-    const base = officialSummary(baseRaw)
+    const pinnedSession = this.options.includeGovernanceNotices
+      ? await this.runtime.requireSession()
+      : undefined
+    const pinnedAccountKey = pinnedSession
+      ? `${this.runtime.config.environment}:${pinnedSession.userId}`
+      : undefined
+    const base = officialSummary(
+      await this.request('summary', {}, signal, pinnedAccountKey, pinnedSession?.refreshToken),
+    )
+    const governanceResult = await this.requestGovernance(
+      'summary',
+      {},
+      signal,
+      pinnedAccountKey,
+      pinnedSession?.refreshToken,
+    )
     if (!governanceResult) return base
     const govUnread = typeof governanceResult.data.unread_count === 'number'
       && Number.isSafeInteger(governanceResult.data.unread_count)
@@ -325,12 +361,16 @@ export class OfficialNotificationService {
     if (!isGovernanceNoticeId(id)) {
       return officialNotification(await this.request('detail', { id }, signal))
     }
+    if (!this.options.includeGovernanceNotices) {
+      throw new ArkmePluginError('official-notification-not-found', '官方通知不存在或已不可用', false, 404)
+    }
     const session = await this.runtime.requireSession()
+    const pinnedAccountKey = `${this.runtime.config.environment}:${session.userId}`
     const cached = this.governanceCache.get(this.cacheKey(session.userId, id))
     if (cached) return cached
     let cursor = ''
     for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
-      const result = await this.requestGovernance('list', { cursor, limit: 50 }, signal)
+      const result = await this.requestGovernance('list', { cursor, limit: 50 }, signal, pinnedAccountKey, session.refreshToken)
       if (!result || !Array.isArray(result.data.items)) break
       for (const entry of result.data.items) {
         const mapped = governanceNoticeAsOfficialNotification(entry)

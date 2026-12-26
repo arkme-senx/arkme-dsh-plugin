@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/group-anti-spam-governance.md
 import { ConversationRecallOwner, recallChatCodec, recallUnavailableError } from '../conversation-recall-service.js'
 import type { RecallCommand } from '../../conversation-recall.js'
 import { GroupRepresentationCodec } from '../group-representation.js'
@@ -8,7 +9,7 @@ import { recordOwnerId, type RecordOwnerId } from '../../record-owner-id.js'
 import { recordDeletionCapability } from '../../record-deletion-ref.js'
 import { sealRecordTopicAssignmentRef } from '../../record-topic-assignment-ref.js'
 import { arkmeRecordTextFormat } from '../../markdown.js'
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { arkmeEmojiTokenSafePrefix } from '../../arkme-emoji-text.js'
 import type { ArkmeSessionCredentials } from '../../keychain-store.js'
 import type { ArkmeMessageSnapshotDetail, ArkmeMessageReportResult, ArkmeMessageWithdrawalResult, ArkmeRecordLocationCapture, ArkmeSourceSendResult, ArkmeTimelineItem, ArkmeUploadedAsset } from '../../types.js'
@@ -17,7 +18,7 @@ import { arkmePrivacyLockedRecord } from '../privacy-visibility.js'
 import { isAuthoritativeActiveV1Record, isRecordCreateRejection, isRecordStaleVersionError, parsePositiveRecordInt, readPersonalRecordWriteReceipt, reconcileSelfFeedSuperseded, STALE_PERSONAL_SEND_AT_MS, type PersonalRecordWriteReceipt } from '../record-service.js'
 import { ArkmePluginError, objectValue, stringValue } from '../service.js'
 import type { ArkmeSourceRefPayload } from '../source-service.js'
-import { type ChatServiceCore, type ArkmeChatHumanMentionRefPayload, type ArkmeChatMemberRefPayload, type ArkmeJoinRestrictionCursorPayload, type ArkmeMessageActionRefPayload, type ArkmeMessageRefPayload, type ArkmeMessageWithdrawalRefPayload, type ArkmeSentMessageActionInput, CHAT_HUMAN_MENTION_REF_PREFIX, CHAT_MEMBER_REF_PREFIX, JOIN_RESTRICTION_CURSOR_PREFIX, MESSAGE_WITHDRAWAL_REF_PREFIX, arkmeReconcileCreationBackgroundPayload, decodeOpaqueJson, encodeOpaqueJson, firstSnapshotText, firstUsableChatMemberName, listValue, mergeSnapshotLocationContext, nonNegativeNumberValue, normalizedJoinDisplayName, numberValue, parsedObject, projectChatMemberDisplayNames, snapshotBackgroundAmplitudes, snapshotBackgroundMediaAssets, snapshotBackgroundValuesFromChatRaw, snapshotDetailFromChatRaw, snapshotLocationContext, sourceChatPost } from './shared.js'
+import { type ChatServiceCore, type ArkmeChatHumanMentionRefPayload, type ArkmeChatMemberRefPayload, type ArkmeJoinRestrictionCursorPayload, type ArkmeMessageActionRefPayload, type ArkmeMessageRefPayload, type ArkmeMessageWithdrawalRefPayload, type ArkmeModerationLogCursorPayload, type ArkmeRetroactivePurgeRefPayload, type ArkmeSentMessageActionInput, CHAT_HUMAN_MENTION_REF_PREFIX, CHAT_MEMBER_REF_PREFIX, JOIN_RESTRICTION_CURSOR_PREFIX, MESSAGE_WITHDRAWAL_REF_PREFIX, MODERATION_LOG_CURSOR_PREFIX, RETROACTIVE_PURGE_REF_PREFIX, arkmeReconcileCreationBackgroundPayload, decodeOpaqueJson, encodeOpaqueJson, firstSnapshotText, firstUsableChatMemberName, integerLikeValue, listValue, mergeSnapshotLocationContext, nonNegativeNumberValue, normalizePurgeStatus, normalizedJoinDisplayName, numberValue, parsedObject, projectChatMemberDisplayNames, snapshotBackgroundAmplitudes, snapshotBackgroundMediaAssets, snapshotBackgroundValuesFromChatRaw, snapshotDetailFromChatRaw, snapshotLocationContext, sourceChatPost } from './shared.js'
 
 export interface MessageStateAndTokensHost extends ChatServiceCore {
   delegatedMediaSource(source: ArkmeSourceRefPayload, raw: Record<string,unknown>): Promise<ArkmeChatMediaSource|undefined>
@@ -43,6 +44,7 @@ export interface MessageStateAndTokensHost extends ChatServiceCore {
     contentBlocks?: ArkmeTimelineItem['contentBlocks']
     archiveRevision?: number
   }): ArkmeMessageActionRefPayload
+  openChatMemberRef(memberRef: string, expectedViewerUserId: number, expectedChatSessionUid: string, signingKey?: string): Promise<ArkmeChatMemberRefPayload>
   openMessageActionRef(actionRef: string, expectedUserId: number, source: ArkmeSourceRefPayload): Promise<ArkmeMessageActionRefPayload>
   openMessageRef(messageRef: string, expectedUserId: number): Promise<ArkmeMessageRefPayload>
   openSignedOpaquePayload(reference: string, prefix: string, code: string, message: string): Promise<Record<string, unknown>>
@@ -1574,3 +1576,158 @@ export async function openMessageRef(host: MessageStateAndTokensHost, messageRef
       }
       return result
     }
+
+async function sealRetroactivePurgeRef(host: MessageStateAndTokensHost, payload: ArkmeRetroactivePurgeRefPayload): Promise<string> {
+  const encoded = encodeOpaqueJson(payload)
+  const signature = createHmac('sha256', await host.runtime.stateStore.uniqueCode()).update(encoded).digest('base64url')
+  return `${RETROACTIVE_PURGE_REF_PREFIX}.${encoded}.${signature}`
+}
+
+async function openRetroactivePurgeRef(host: MessageStateAndTokensHost, reference: string, expectedUserId: number, expectedChatSessionUid: string): Promise<ArkmeRetroactivePurgeRefPayload> {
+  const parsed = await host.openSignedOpaquePayload(reference, RETROACTIVE_PURGE_REF_PREFIX, 'retroactive-purge-ref-invalid', '补撤回引用无效，请刷新操作记录后重试')
+  const result: ArkmeRetroactivePurgeRefPayload = {
+    version: 1,
+    userId: Math.trunc(numberValue(parsed.userId)),
+    chatSessionUid: stringValue(parsed.chatSessionUid).trim(),
+    targetUserId: Math.trunc(numberValue(parsed.targetUserId)),
+    sourceOperationUid: stringValue(parsed.sourceOperationUid).trim(),
+  }
+  if (parsed.version !== 1 || result.userId !== expectedUserId || result.chatSessionUid !== expectedChatSessionUid
+    || !Number.isSafeInteger(result.targetUserId) || result.targetUserId <= 0 || result.sourceOperationUid === '') {
+    throw new ArkmePluginError('retroactive-purge-ref-invalid', '补撤回引用与当前群聊不匹配', false, 403)
+  }
+  return result
+}
+
+async function sealModerationLogCursor(host: MessageStateAndTokensHost, payload: ArkmeModerationLogCursorPayload): Promise<string> {
+  const encoded = encodeOpaqueJson(payload)
+  const signature = createHmac('sha256', await host.runtime.stateStore.uniqueCode()).update(encoded).digest('base64url')
+  return `${MODERATION_LOG_CURSOR_PREFIX}.${encoded}.${signature}`
+}
+
+async function openModerationLogCursor(host: MessageStateAndTokensHost, cursor: string, expectedUserId: number, expectedChatSessionUid: string): Promise<string> {
+  const parsed = await host.openSignedOpaquePayload(cursor, MODERATION_LOG_CURSOR_PREFIX, 'moderation-log-cursor-invalid', '操作记录游标无效，请重新打开')
+  const userId = Math.trunc(numberValue(parsed.userId))
+  const chatSessionUid = stringValue(parsed.chatSessionUid).trim()
+  const rawCursor = stringValue(parsed.cursor).trim()
+  if (parsed.version !== 1 || userId !== expectedUserId || chatSessionUid !== expectedChatSessionUid || rawCursor === '') {
+    throw new ArkmePluginError('moderation-log-cursor-invalid', '操作记录游标与当前群聊不匹配', false, 403)
+  }
+  return rawCursor
+}
+
+export async function purgeGroupMemberMessages(
+  host: MessageStateAndTokensHost,
+  sourceRef: string,
+  options: { memberRef?: string; retroactivePurgeRef?: string; clientOperationUid?: string; signal?: AbortSignal } = {},
+): Promise<import('../../types.js').ArkmeGroupMemberMessagesPurgeResult> {
+  const session = await host.runtime.requireSession()
+  const normalizedSourceRef = sourceRef.trim()
+  const source = await host.source.openSourceRef(normalizedSourceRef, session.userId)
+  if (source.kind !== 'group_chat') throw new ArkmePluginError('group-source-invalid', '仅支持撤回群聊成员消息', false)
+  const normalizedRetroactiveRef = options.retroactivePurgeRef?.trim() ?? ''
+  const normalizedMemberRef = options.memberRef?.trim() ?? ''
+  let targetUserId: number
+  let sourceOperationUid: string | undefined
+  let resolvedMemberRef: string | undefined
+  if (normalizedRetroactiveRef !== '') {
+    const opened = await openRetroactivePurgeRef(host, normalizedRetroactiveRef, session.userId, source.ownerRef)
+    targetUserId = opened.targetUserId
+    sourceOperationUid = opened.sourceOperationUid
+    resolvedMemberRef = await host.sealChatMemberRef(session.userId, source.ownerRef, targetUserId)
+  } else if (normalizedMemberRef !== '') {
+    const member = await host.openChatMemberRef(normalizedMemberRef, session.userId, source.ownerRef)
+    if (typeof member.targetUserId !== 'number' || !Number.isSafeInteger(member.targetUserId) || member.targetUserId <= 0) {
+      throw new ArkmePluginError('group-member-purge-invalid', '目标成员引用无效', false, 400)
+    }
+    targetUserId = member.targetUserId
+    resolvedMemberRef = normalizedMemberRef
+  } else {
+    throw new ArkmePluginError('group-member-purge-invalid', '缺少目标成员引用', false, 400)
+  }
+  const clientOperationUid = options.clientOperationUid?.trim() || randomUUID()
+  const data = await sourceChatPost<Record<string, unknown>>(host, source, '/api/v1/chats/governance/moderation/purge-member-messages', {
+    chat_session_uid: source.ownerRef,
+    target_user_id: targetUserId,
+    ...(sourceOperationUid === undefined ? {} : { source_operation_uid: sourceOperationUid }),
+    client_operation_uid: clientOperationUid,
+  }, session, options.signal)
+  const operationUid = stringValue(data.operation_uid).trim()
+  const recalledCount = numberValue(data.recalled_message_count)
+  if (stringValue(data.chat_session_uid).trim() !== source.ownerRef || numberValue(data.target_user_id) !== targetUserId
+    || operationUid === '' || !Number.isSafeInteger(recalledCount) || recalledCount < 0 || typeof data.already_purged !== 'boolean') {
+    throw new ArkmePluginError('group-member-purge-invalid-response', '撤回成员消息服务返回无效', true, 502)
+  }
+  if (!source.groupDelegation) host.realtime?.scheduleChatSessionProjection?.(source.ownerRef, 0, undefined, false, true, 0, Date.now())
+  return {
+    sourceRef: normalizedSourceRef,
+    ...(resolvedMemberRef === undefined ? {} : { memberRef: resolvedMemberRef }),
+    operationUid,
+    purgeStatus: normalizePurgeStatus(data.purge_status),
+    recalledMessageCount: recalledCount,
+    alreadyPurged: data.already_purged,
+  }
+}
+
+export async function listGroupModerationLogs(
+  host: MessageStateAndTokensHost,
+  sourceRef: string,
+  options: { cursor?: string; limit?: number; signal?: AbortSignal } = {},
+): Promise<import('../../types.js').ArkmeGroupModerationLogPage> {
+  const session = await host.runtime.requireSession()
+  const normalizedSourceRef = sourceRef.trim()
+  const source = await host.source.openSourceRef(normalizedSourceRef, session.userId)
+  if (source.kind !== 'group_chat') throw new ArkmePluginError('group-source-invalid', '仅支持查看群聊管理操作记录', false)
+  const rawCursor = options.cursor === undefined || options.cursor.trim() === ''
+    ? ''
+    : await openModerationLogCursor(host, options.cursor.trim(), session.userId, source.ownerRef)
+  const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 30)))
+  const data = await sourceChatPost<Record<string, unknown>>(host, source, '/api/v1/chats/governance/moderation/logs', {
+    chat_session_uid: source.ownerRef, cursor: rawCursor, limit,
+  }, session, options.signal)
+  if (stringValue(data.chat_session_uid).trim() !== source.ownerRef || !Array.isArray(data.items) || typeof data.has_more !== 'boolean') {
+    throw new ArkmePluginError('group-moderation-logs-invalid-response', '管理操作记录服务返回无效', true, 502)
+  }
+  const signingKey = await host.runtime.stateStore.uniqueCode()
+  const items: import('../../types.js').ArkmeGroupModerationLogItem[] = []
+  for (const rawEntry of listValue(data.items)) {
+    const raw = objectValue(rawEntry)
+    const operationUid = stringValue(raw.operation_uid).trim()
+    const actionKind = stringValue(raw.action_kind).trim()
+    const occurredAtMillis = numberValue(raw.occurred_at)
+    if (operationUid === '' || actionKind === '' || !Number.isSafeInteger(occurredAtMillis) || occurredAtMillis <= 0) {
+      throw new ArkmePluginError('group-moderation-logs-invalid-response', '管理操作记录服务返回无效', true, 502)
+    }
+    const targetUserId = integerLikeValue(raw.target_user_id)
+    const canRetroactivePurge = raw.can_retroactive_purge === true && targetUserId > 0
+    const memberRef = targetUserId > 0 ? await host.sealChatMemberRef(session.userId, source.ownerRef, targetUserId, signingKey) : undefined
+    const retroactivePurgeRef = canRetroactivePurge
+      ? await sealRetroactivePurgeRef(host, { version: 1, userId: session.userId, chatSessionUid: source.ownerRef, targetUserId, sourceOperationUid: operationUid })
+      : undefined
+    const recalledCount = numberValue(raw.recalled_message_count)
+    items.push({
+      operationUid,
+      actionKind,
+      ...(memberRef === undefined ? {} : { memberRef }),
+      targetDisplayName: firstUsableChatMemberName([raw.target_display_name], targetUserId) || '群成员',
+      actorDisplayName: stringValue(raw.actor_display_name).trim() || '群主',
+      purgeMessages: raw.purge_messages === true,
+      purgeStatus: normalizePurgeStatus(raw.purge_status),
+      recalledMessageCount: Number.isSafeInteger(recalledCount) && recalledCount >= 0 ? recalledCount : 0,
+      preventRejoin: raw.prevent_rejoin === true,
+      canRetroactivePurge,
+      ...(retroactivePurgeRef === undefined ? {} : { retroactivePurgeRef }),
+      occurredAtMillis,
+    })
+  }
+  const nextRawCursor = stringValue(data.next_cursor).trim()
+  const hasMore = data.has_more === true && nextRawCursor !== ''
+  return {
+    sourceRef: normalizedSourceRef,
+    items,
+    hasMore,
+    ...(!hasMore ? {} : {
+      nextCursor: await sealModerationLogCursor(host, { version: 1, userId: session.userId, chatSessionUid: source.ownerRef, cursor: nextRawCursor }),
+    }),
+  }
+}

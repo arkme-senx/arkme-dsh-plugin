@@ -1093,7 +1093,7 @@ export class ArkmeService {
     this.offlineContexts = new OfflineContextService(this.runtime,this.source,this.media, async userId => await this.realtime.invalidateOfflineContextProjection(userId))
     this.recordingFavoriteService = new RecordingFavoriteService(this.runtime, this.media)
     this.recordingWorkflowService = new RecordingWorkflowService(this.runtime)
-    this.officialNotifications = new OfficialNotificationService(this.runtime)
+    this.officialNotifications = new OfficialNotificationService(this.runtime, { includeGovernanceNotices: true })
     this.miniAppNotifications = new MiniAppNotificationService(this.runtime)
     this.docs = new DocsService(this.runtime)
     this.archives = new ArchiveService(this.runtime, this.source)
