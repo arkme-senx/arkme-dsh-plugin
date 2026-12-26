@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.157",
+  "version": "3.0.158",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.157 更新",
-      "summary": "chore(release): sync dev to master (world card avatar profile/menu/presence & full test shard green)",
-      "publishedAt": "2026-12-26T14:27:09.631Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.157"
+      "title": "Arkme 插件 3.0.158 更新",
+      "summary": "chore(release): 群聊反垃圾骚扰治理机制 v1（含 CI 单测与模块门禁修复）",
+      "publishedAt": "2026-12-26T16:56:18.442Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.158"
     },
     "localHistory": {
       "version": 1
