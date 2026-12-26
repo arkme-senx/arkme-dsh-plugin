@@ -1531,6 +1531,7 @@ export class ArkmeDesktopMiniAppRuntime {
     launchSource?: string
     launchParams?: Record<string, unknown>
     conversationContext?: DesktopMiniAppConversationContext
+    bypassLocalCache?: boolean
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
     const expectedAccountEpoch = this.accountEpoch
@@ -1547,6 +1548,7 @@ export class ArkmeDesktopMiniAppRuntime {
     // non-team-restricted MiniApp has verified bundle & confirmed grants on disk, open in 0ms
     // and revalidate/update silently in the background (matching iOS instant-open UX).
     if (
+      !input.bypassLocalCache &&
       this.persistGrantsToDisk &&
       requestedExtensionId !== '' &&
       requestedSystemSlug === '' &&

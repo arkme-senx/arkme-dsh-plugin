@@ -168,7 +168,7 @@ async function fetchSummary(){
 async function load(){status.setAttribute('aria-busy','true');try{
   if(ui&&typeof ui.swr==='function'){
     const res=await ui.swr('insight_summary_v1',fetchSummary,{boot:true,ttlMs:86400000,onCached:(cached)=>renderMetrics(cached,'已展示上次快照，后台更新中…'),onFresh:(fresh)=>renderMetrics(fresh,'刚刚更新')});
-    if(!res.stale)await trackInsight(res.data);else syncHint.textContent='当前展示上次缓存快照（离线或网络波动）';
+    if(!res.stale)await trackInsight(res.data);else syncHint.textContent='当前展示上次缓存快照（'+(res.error&&res.error.message?res.error.message:'离线或网络波动')+'）';
   }else{
     const r=await fetchSummary();renderMetrics(r,'刚刚更新');await trackInsight(r);
   }
