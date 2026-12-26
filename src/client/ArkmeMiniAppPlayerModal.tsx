@@ -75,6 +75,7 @@ import {
   buildLivePlayerAuditSummary,
   buildMiniAppIframeBootUrl,
   createMiniAppVisitId,
+  isStrictIsolatedMiniAppSession,
   miniAppPlayerStyles,
   readHostThemeMode,
   shouldMountMiniAppFloatingArko,
