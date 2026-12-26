@@ -32,8 +32,11 @@ description: 在 DSH 中为用户开发符合即我（Arkme）零外网安全规
 3. **SDK 调用与静态权限对齐规范**：
    - 所有宿主能力必须通过 \`src/sdk/mp.ts\`（\`@arkme/miniapp-sdk\`）提供的具名字面量方法调用（如 \`queryArrangements\` / \`storageGet\` 或注入后的 \`window.mp.data.arrangement.query\`），**禁止动态拼接桥方法名字符串**（例如 \`'mp.' + domain\`），否则静态权限校验会漏检或导致线上拒权。
    - 按需引入 tree-shakeable 方法，不要把未在 \`manifest.json\` 声明权限的方法打包进最终产物。
-4. **数据与存储规范**：
-   - iOS 容器使用 \`nonPersistent\`，严禁依赖 \`localStorage\` / \`cookie\` 持久化；必须使用 \`mp.storage.*\`（单值 ≤ 64 KB，SDK 自动按 ≤ 20 keys 且 ≤ 192 KiB 分片，总配额 1 MB / 500 keys）。
+4. **数据、存档与秒开缓存三桶分离规范**：
+   - iOS 与桌面沙箱均使用 \`nonPersistent\` 容器，严禁依赖 \`localStorage\` / \`cookie\` 持久化。
+   - **跨设备正式数据**：用 \`mp.storage.*\`（1 MB / 500 keys）或 \`mp.collection.*\`（10,000 docs / 20 MB）。
+   - **仅本机不可重建存档**（单机游戏进度、未发草稿）：用无前缀 \`mp.local.*\`（双端落盘 2 MiB，清理缓存时受保护不被误删）。
+   - **可重建首屏/接口快照缓存**（看板、列表、详情类强烈推荐，\`strict_isolated\` 与联机房间除外）：声明可选 \`display.boot_cache: "swr"\`，优先调用 \`window.arkmeUI?.swr(key, fetcher, { boot: true, ttlMs, onCached, onFresh })\`（或探测 \`window.mp?.cache\`，老客户端自动降级至 \`mp.local\` 的 \`__cache__:\` 前缀），有缓存快照时首帧秒出并在后台静默刷新，**严禁二次进入时用全屏转圈挡住已有内容**。
    - 安排数据使用语义主键 \`arrangement_uid\`，支持 6 个操作（\`query\` / \`batchGet\` / \`create\` / \`update\` / \`transition\` / \`delete\`）。
    - 更新必须带观察到的 \`version\` 处理 \`version_conflict\`；删除与 >5 条批量修改会触发原生确认，必须优雅处理 \`confirmation_rejected\`。
    - 订阅 \`data.changed\` 事件，切回前台或主 App 变更时静默重查；遇到 \`rate_limited\` 由 SDK 按 \`meta.retry_after_ms\` 自动退避重试。

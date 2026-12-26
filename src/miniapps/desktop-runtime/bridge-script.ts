@@ -21,7 +21,7 @@ export function buildDesktopBridgeScript(
   sessionId: string,
   launchParams?: Record<string, string>,
   display?: MiniAppDisplayDeclaration,
-  options?: { isSystemApp?: boolean; bootstrap?: Record<string, unknown>; privacyTier?: MiniAppPrivacyTier },
+  options?: { isSystemApp?: boolean; bootstrap?: Record<string, unknown>; privacyTier?: MiniAppPrivacyTier; bootCache?: Record<string, string>; bootCacheEpoch?: number },
 ): string {
   const layoutMode = display?.layout === 'responsive' ? 'responsive' : 'compact'
   const isImmersive = display?.immersive === true
@@ -30,6 +30,15 @@ export function buildDesktopBridgeScript(
   const isStrictIsolated = options?.privacyTier === 'strict_isolated'
   const bootstrapSnippet = options?.bootstrap
     ? `  try { window.__ARKME_BOOTSTRAP__ = ${JSON.stringify(options.bootstrap)}; } catch (_) {}\n`
+    : ''
+  const strictFlagSnippet = isStrictIsolated
+    ? '  try { window.__JOTMO_COMPANION_STRICT_ISOLATED__ = true; } catch (_) {}\n'
+    : ''
+  const bootEpochSnippet = !isStrictIsolated && typeof options?.bootCacheEpoch === 'number' && Number.isFinite(options.bootCacheEpoch)
+    ? `  try { window.__ARKME_BOOT_CACHE_EPOCH__ = ${Math.trunc(options.bootCacheEpoch)}; } catch (_) {}\n`
+    : ''
+  const bootCacheSnippet = !isStrictIsolated && options?.bootCache && Object.keys(options.bootCache).length > 0
+    ? `  try { window.__ARKME_BOOT_CACHE__ = ${JSON.stringify(options.bootCache)}; } catch (_) {}\n`
     : ''
   return `(function () {
   if (typeof window === 'undefined') return;
@@ -41,7 +50,7 @@ export function buildDesktopBridgeScript(
   }
   if (window.__ARKME_DESKTOP_MP_INSTALLED__) return;
   window.__ARKME_DESKTOP_MP_INSTALLED__ = true;
-${bootstrapSnippet}
+${strictFlagSnippet}${bootstrapSnippet}${bootEpochSnippet}${bootCacheSnippet}
 
   var SESSION_ID = ${JSON.stringify(sessionId)};
   var IS_STRICT_ISOLATED = ${isStrictIsolated ? 'true' : 'false'};
@@ -960,6 +969,42 @@ ${bootstrapSnippet}
         getMeta: function () { return call('mp.local.getMeta', {}); },
         clear: function () { return call('mp.local.clear', {}); }
       },
+      cache: (function () {
+        var _epoch = (typeof window.__ARKME_BOOT_CACHE_EPOCH__ === 'number' && isFinite(window.__ARKME_BOOT_CACHE_EPOCH__)) ? window.__ARKME_BOOT_CACHE_EPOCH__ : undefined;
+        function _track(res) { if (res && typeof res.epoch === 'number' && isFinite(res.epoch)) _epoch = res.epoch; return res; }
+        return {
+          get: function (p) {
+            if (IS_STRICT_ISOLATED) return Promise.reject({ code: 'permission_denied', message: 'strict_isolated 禁止访问持久化缓存' });
+            return call('mp.cache.get', Array.isArray(p) ? { keys: p } : (typeof p === 'string' ? { keys: [p] } : (p || {}))).then(_track);
+          },
+          set: function (p) {
+            if (IS_STRICT_ISOLATED) return Promise.reject({ code: 'permission_denied', message: 'strict_isolated 禁止写入持久化缓存' });
+            var req = p && typeof p === 'object' ? Object.assign({}, p) : {};
+            if (req.epoch === undefined && typeof _epoch === 'number') req.epoch = _epoch;
+            return call('mp.cache.set', req).then(_track);
+          },
+          remove: function (p) {
+            if (IS_STRICT_ISOLATED) return Promise.reject({ code: 'permission_denied', message: 'strict_isolated 禁止访问持久化缓存' });
+            return call('mp.cache.remove', Array.isArray(p) ? { keys: p } : (typeof p === 'string' ? { keys: [p] } : (p || {}))).then(_track);
+          },
+          getMeta: function () {
+            if (IS_STRICT_ISOLATED) return Promise.reject({ code: 'permission_denied', message: 'strict_isolated 禁止访问持久化缓存' });
+            return call('mp.cache.getMeta', {}).then(_track);
+          },
+          clear: function () {
+            if (IS_STRICT_ISOLATED) return Promise.reject({ code: 'permission_denied', message: 'strict_isolated 禁止访问持久化缓存' });
+            try { window.__ARKME_BOOT_CACHE__ = {}; } catch (_) {}
+            return call('mp.cache.clear', {}).then(_track);
+          },
+          readBoot: function (key) {
+            if (IS_STRICT_ISOLATED || !key || typeof key !== 'string') return null;
+            try {
+              var b = window.__ARKME_BOOT_CACHE__;
+              return b && Object.prototype.hasOwnProperty.call(b, key) ? b[key] : null;
+            } catch (_) { return null; }
+          }
+        };
+      })(),
       media: {
         pickImage: function () { return call('mp.media.pickImage', {}); },
         takePhoto: function () { return call('mp.media.takePhoto', {}); },

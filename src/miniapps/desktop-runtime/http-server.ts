@@ -36,6 +36,8 @@ export interface IsolatedAssetServerHost {
   readonly extraFrameAncestors: Set<string>
   getIsolatedPort(): number
   hasBoundConversationChatRead(session: DesktopMiniAppSessionInternal): boolean
+  getBootCacheForSession?(session: DesktopMiniAppSessionInternal): Record<string, string>
+  getBootCacheEpochForSession?(session: DesktopMiniAppSessionInternal): number | undefined
 }
 
 const AVATAR_PROXY_MAX_ENTRIES = 128
@@ -1192,10 +1194,14 @@ export async function handleIsolatedAssetRequest(
           ...(convCtx.readingDate && host.hasBoundConversationChatRead(session) ? { reading_date: convCtx.readingDate } : {}),
         }
       : undefined
+    const bootCache = host.getBootCacheForSession?.(session)
+    const bootCacheEpoch = host.getBootCacheEpochForSession?.(session)
     const js = buildDesktopBridgeScript(sessionId, session.launchParams, session.display, {
       isSystemApp: session.trustTier === 'system',
       ...(session.privacyTier ? { privacyTier: session.privacyTier } : {}),
       ...(bootstrap ? { bootstrap } : {}),
+      ...(bootCache && Object.keys(bootCache).length > 0 ? { bootCache } : {}),
+      ...(typeof bootCacheEpoch === 'number' ? { bootCacheEpoch } : {}),
     })
     res.writeHead(200, {
       'Content-Type': 'application/javascript; charset=utf-8',

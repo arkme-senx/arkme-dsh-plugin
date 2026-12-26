@@ -139,7 +139,15 @@ const addBtn=action('添加条目',async()=>{const n=Number(amount.value);if(!la
 const bar=document.createElement('div');bar.className='arkme-toolbar';
 const barTitle=document.createElement('div');barTitle.className='arkme-title';barTitle.textContent='统计洞察';bar.append(barTitle);
 area.append(bar);
+const syncHint=text('','arkme-caption');
 const status=text('正在读取你的统计…','arkme-skeleton');
+const metricDefs=[['记录天数','days','天'],['记录数量','record_count','条'],['累计字数','words_count','字'],['记录时长','record_min','分钟']];
+function renderMetrics(r, hint){
+  const next=document.createDocumentFragment();
+  metricDefs.forEach(([label,key,unit])=>{const card=document.createElement('div');card.className='arkme-card';card.textContent=label+' · '+r[key].toLocaleString()+' '+unit;next.append(card);});
+  status.className='arkme-kpi-grid';status.replaceChildren(next);status.dataset.loaded='true';
+  syncHint.textContent=hint||'';
+}
 async function trackInsight(r){
   if(!mp||!mp.activity)return;
   const summary='查看统计洞察：'+r.days+' 天 · '+r.record_count+' 条';
@@ -151,7 +159,20 @@ async function trackInsight(r){
     if(aid&&mp.activity.end)await mp.activity.end({activity_id:aid,status:'completed',summary,metrics:{days:r.days,record_count:r.record_count}});
   }catch{}
 }
-async function load(){status.setAttribute('aria-busy','true');try{if(!mp.data||!mp.data.stats||typeof mp.data.stats.summary!=='function')throw new Error('当前宿主尚不支持统计聚合，请在支持此能力的手机端打开');const r=await mp.data.stats.summary({}),metrics=[['记录天数','days','天'],['记录数量','record_count','条'],['累计字数','words_count','字'],['记录时长','record_min','分钟']];if(!r||metrics.some(([,key])=>typeof r[key]!=='number'||!Number.isFinite(r[key])||r[key]<0))throw new Error('统计服务返回格式不完整，请稍后重试');const next=document.createDocumentFragment();metrics.forEach(([label,key,unit])=>{const card=document.createElement('div');card.className='arkme-card';card.textContent=label+' · '+r[key].toLocaleString()+' '+unit;next.append(card);});status.className='arkme-kpi-grid';status.replaceChildren(next);status.dataset.loaded='true';await trackInsight(r);}catch(e){if(!status.dataset.loaded){status.className='arkme-empty';status.textContent='统计暂时不可用，请重试';}throw e;}finally{status.setAttribute('aria-busy','false');}}
+async function fetchSummary(){
+  if(!mp.data||!mp.data.stats||typeof mp.data.stats.summary!=='function')throw new Error('当前宿主尚不支持统计聚合，请在支持此能力的手机端打开');
+  const r=await mp.data.stats.summary({});
+  if(!r||metricDefs.some(([,key])=>typeof r[key]!=='number'||!Number.isFinite(r[key])||r[key]<0))throw new Error('统计服务返回格式不完整，请稍后重试');
+  return r;
+}
+async function load(){status.setAttribute('aria-busy','true');try{
+  if(ui&&typeof ui.swr==='function'){
+    const res=await ui.swr('insight_summary_v1',fetchSummary,{boot:true,ttlMs:86400000,onCached:(cached)=>renderMetrics(cached,'已展示上次快照，后台更新中…'),onFresh:(fresh)=>renderMetrics(fresh,'刚刚更新')});
+    if(!res.stale)await trackInsight(res.data);else syncHint.textContent='当前展示上次缓存快照（离线或网络波动）';
+  }else{
+    const r=await fetchSummary();renderMetrics(r,'刚刚更新');await trackInsight(r);
+  }
+}catch(e){if(!status.dataset.loaded){status.className='arkme-empty';status.textContent='统计暂时不可用，请重试';}throw e;}finally{status.setAttribute('aria-busy','false');}}
 const refreshBtn=action('刷新统计',load,true);bar.append(refreshBtn);await load();`,
   'ai-utility': `
 const split=document.createElement('div');split.className='arkme-split-equal';
@@ -262,6 +283,7 @@ export function generateMiniAppBlueprintFiles(options: { blueprint: MiniAppBluep
     display: {
       ui_kit: uiKit,
       ...(isResponsiveBlueprint ? { layout: 'responsive' as const } : {}),
+      ...(kind === 'insight-dashboard' ? { boot_cache: 'swr' as const } : {}),
       ...(kind === 'arcade-game' ? { immersive: true, disable_bounce: true, disable_selection: true } : {}),
     },
     ...(kind === 'ai-utility' ? { ai: { required_slots: ['text.fast'] } } : {}),

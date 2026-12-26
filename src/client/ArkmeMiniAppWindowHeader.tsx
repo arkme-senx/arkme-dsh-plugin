@@ -150,6 +150,7 @@ export interface ArkmeMiniAppWindowHeaderProps {
   onToggleSettings: () => void
   onToggleDevPreview: () => void
   onCopyShareUrl: () => void
+  onClearCache?: (() => void) | undefined
 }
 
 export function ArkmeMiniAppWindowHeader({
@@ -184,6 +185,7 @@ export function ArkmeMiniAppWindowHeader({
   onToggleSettings,
   onToggleDevPreview,
   onCopyShareUrl,
+  onClearCache,
 }: ArkmeMiniAppWindowHeaderProps) {
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
@@ -884,6 +886,23 @@ export function ArkmeMiniAppWindowHeader({
             >
               <span>{settingsOpen ? tr('返回小程序') : tr('权限与通知设置')}</span>
               <span style={{ fontSize: 10.5, color: arkmeTheme.caption }}>{settingsHint}</span>
+            </button>
+          )}
+
+          {!needsConsent && onClearCache && (
+            <button
+              type="button"
+              role="menuitem"
+              className="arkme-miniapp-win-menu-item"
+              data-miniapp-menu-clear-cache="true"
+              disabled={nativeModalBusy}
+              style={menuItemStyle}
+              onClick={() => {
+                onClearCache()
+                onMenuOpenChange(false)
+              }}
+            >
+              <span>{tr('清理临时缓存')}</span>
             </button>
           )}
 

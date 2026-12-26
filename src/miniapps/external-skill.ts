@@ -38,7 +38,7 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
    - \`allowed_external_urls\` 必须为空数组 \`[]\`。
 4. **权限声明与字面量调用严格对齐**：
    - 所有宿主能力必须通过字面量路径调用（如 \`window.mp.storage.get\`、\`window.mp.collection.upsert\`、\`window.mp.data.arrangement.query\`），**严禁动态拼接方法名**，否则静态体检会判漏权或线上拒权。
-   - 严禁依赖 \`localStorage\` / Cookie 持久化（iOS WebView 使用非持久存储）；持久化必须用 \`window.mp.storage.*\` 或 \`window.mp.collection.*\`。
+   - 严禁依赖 \`localStorage\` / Cookie 持久化（iOS WebView 与桌面沙箱使用非持久存储）；按数据生命周期严格三桶分离：① **跨设备正式数据**用 \`window.mp.storage.*\` / \`window.mp.collection.*\`；② **仅本机保留的不可重建存档**（单机游戏进度、未发草稿）用无前缀 \`window.mp.local.*\`（双端落盘 2 MiB，清理缓存时受保护不被误删）；③ **可重建首屏/接口快照缓存**（看板、列表、详情类强烈推荐，\`strict_isolated\` 与联机房间除外）声明可选 \`display.boot_cache: "swr"\` 并优先调用 \`window.arkmeUI.swr(key, fetcher, { boot: true, ttlMs, onCached, onFresh })\`（或探测 \`window.mp.cache.*\`，旧宿主 \`<=2.5.0\` 自动降级至 \`mp.local\` 的 \`__cache__:\` 前缀），二次进入首帧秒出快照并后台静默刷新，**严禁重复进入时全屏转圈挡住内容**。
    - 使用 \`--arkme-*\` 主题 CSS 变量（\`--arkme-page\`, \`--arkme-surface\`, \`--arkme-primary-text\`, \`--arkme-secondary-text\`, \`--arkme-tertiary-text\`, \`--arkme-chip\`, \`--arkme-border\`, \`--arkme-accent\`, \`--arkme-corner-radius\`）与 \`--arkme-safe-*\` / \`--arkme-keyboard-height\` / \`env(safe-area-inset-bottom)\` 适配原生暗黑模式、安全区与软键盘。
 5. **移动端原生 App 手感默认接管与高阶显式解锁（\`manifest.display\`）**：
    - **默认即原生**：iOS 与桌面预览容器默认注入最低层 \`@layer arkme-baseline\` + 零特异度 \`:where(...)\` 基线（不含 \`!important\`），默认锁死整页横向晃动（内部 \`overflow-x: auto\` 横向滚动条/轮播不受影响）、禁浏览器双击/双指缩放、禁卡片/按钮网页长按选字菜单（\`input\`/\`textarea\`/\`[contenteditable]\`/\`[data-selectable]\` 自动放行）、禁链接预览；作者普通 CSS 与 \`@layer\` 分层 CSS（含 Tailwind）均可零阻碍覆盖。
