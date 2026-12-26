@@ -46,6 +46,7 @@ import {
 import { arkmeDesktopNotifications } from './desktop-notification-runtime.js'
 import { forgetNavigationProviderInstance } from './navigation-cache.js'
 import { arkmeMessageReadReceipts } from './message-read-receipt-store.js'
+import { clearAllTeamReceiptStores } from './team-read-receipts.js'
 import { arkmeMessagePreparing } from './message-preparing-store.js'
 import {
   reconcileArkmeProviderInstance, recoverArkmeProviderInstanceDirectory,
@@ -136,6 +137,7 @@ export function useArkmeRealtimeClientEvents(
       arkmeInterwovenInvalidation.activateAccount(undefined)
       arkmeAttentionSummary.activateAccount(undefined)
       arkmeMessageReadReceipts.activateAccount(undefined)
+      clearAllTeamReceiptStores()
       recordingRealtimeSignals.reset()
       if (ownsMessagePreparing) arkmeMessagePreparing.activateAccount(undefined)
       return
@@ -155,6 +157,7 @@ export function useArkmeRealtimeClientEvents(
     arkmeInterwovenInvalidation.activateAccount(authenticatedAccountScope)
     arkmeAttentionSummary.activateAccount(authenticatedUserId, authenticatedAccountScope)
     arkmeMessageReadReceipts.activateAccount(authenticatedUserId, authenticatedAccountScope)
+    clearAllTeamReceiptStores(authenticatedAccountScope)
     // Only the persistent runtime owns transient presence; optional surfaces must not clear it.
     if (ownsMessagePreparing) arkmeMessagePreparing.activateAccount(authenticatedAccountScope)
     let stopped = false
@@ -539,7 +542,7 @@ export function useArkmeRealtimeClientEvents(
           return
         }
         if (update.type === 'read-receipts-invalidated') {
-          arkmeMessageReadReceipts.invalidate(update.sourceKey, update.throughSequence)
+          arkmeMessageReadReceipts.invalidate(update.sourceKey, update.throughSequence, update.directPeerReadSequence)
           return
         }
         if (update.type === 'timeline-items') {

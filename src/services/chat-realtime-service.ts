@@ -696,6 +696,9 @@ export class ChatRealtimeService {
       const activeSession = await this.runtime.sessionStore.read()
       if (activeSession?.userId !== session.userId || connectionAborted() || this.disposed) return
       const kind = this.source.cachedChatSourceByKey?.(`${session.userId}:${hint.chatSessionUid}`)?.kind
+      if (hint.changeKind === 'deleted' || hint.relationTerminal) {
+        try { this.runtime.stateStore.readReceipts?.purgeChatSnapshots(this.runtime.config.environment, session.userId, hint.chatSessionUid) } catch {}
+      }
       this.emitChatClientEvent({
         type: 'timeline-changed',
         ...(kind === 'private_chat' || kind === 'group_chat' ? { sourceKind: kind } : {}),
@@ -732,6 +735,7 @@ export class ChatRealtimeService {
       const session = await this.runtime.sessionStore.read()
       if (session === undefined || (notice.connectionUserId !== undefined && notice.connectionUserId !== session.userId)) return
       this.runtime.invalidateMemberCache?.()
+      try { this.runtime.stateStore.readReceipts?.purgeChatSnapshots(this.runtime.config.environment, session.userId, hint.chatSessionUid) } catch {}
       const sourceKey = await this.source.chatDirectorySourceKey(session.userId, hint.chatSessionUid)
       if (this.disposed || notice.connectionSignal?.aborted || (await this.runtime.sessionStore.read())?.userId !== session.userId) return
       if (notice.memberJoined !== undefined) {
@@ -790,11 +794,25 @@ export class ChatRealtimeService {
         }
         return
       }
+      const kind = this.source.cachedChatSourceByKey?.(`${session.userId}:${hint.chatSessionUid}`)?.kind
+      let directPeerReadSequence: number | undefined
+      if (kind === 'private_chat' && Number.isSafeInteger(hint.readSequence) && hint.readSequence > 0) {
+        directPeerReadSequence = hint.readSequence
+        try {
+          this.runtime.stateStore.readReceipts?.bumpDirectPeerWatermark(
+            this.runtime.config.environment,
+            session.userId,
+            hint.chatSessionUid,
+            hint.readSequence,
+          )
+        } catch {}
+      }
       this.emitChatClientEvent({
         type: 'read-receipts-invalidated',
         revision: this.nextChatClientRevision(),
         sourceKey: await this.source.chatDirectorySourceKey(session.userId, hint.chatSessionUid),
         throughSequence: hint.readSequence,
+        ...(directPeerReadSequence === undefined ? {} : { directPeerReadSequence }),
       })
     } catch (error) {
       console.warn('dsh-arkme: Chat read receipt invalidation failed:', safeFailureMessage(error))

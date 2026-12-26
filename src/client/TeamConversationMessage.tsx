@@ -81,6 +81,7 @@ export function TeamConversationMessage({ message, conversationRef, avatar, writ
   const messageAvatar = <div style={layout.messageAvatar}>{avatar}</div>
   if (message.state === 'recalled') {
     return <article data-arkme-conversation-row={`message:${message.key}`} data-team-message-key={message.key} style={rowStyle}
+      data-arkme-read-sequence={!selecting && message.seq > 0 ? message.seq : undefined}
       data-arkme-message-item-uid={message.key} data-arkme-message-version={message.version} data-arkme-message-sequence={message.seq}>
       <ArkmeRecalledMessage own={message.own} avatar={messageAvatar} header={senderHeader} sentAt={message.createdAt}
         senderLabel={message.own ? undefined : tr('{v0}撤回了一条消息', { v0: message.sender.nickname })}
@@ -90,7 +91,7 @@ export function TeamConversationMessage({ message, conversationRef, avatar, writ
   const openMessage = () => { if (available && !selecting) onDetail?.() }
   return <article data-arkme-message-item-uid={message.key} data-arkme-message-version={message.version} data-arkme-message-sequence={message.seq}
     data-team-selectable={teamMessageSelectable(message) ? message.key : undefined}
-    data-arkme-read-sequence={published && available && message.version > 0 && !selecting ? message.seq : undefined}
+    data-arkme-read-sequence={published && message.seq > 0 && !selecting ? message.seq : undefined}
     onClickCapture={event => { if (selecting) { event.preventDefault(); event.stopPropagation(); if (!busy) onToggle?.() } }}
     data-arkme-conversation-row={`message:${message.key}`} data-team-message-key={message.key} style={{ ...rowStyle, ...(selecting ? { ...messageSelectionStyles.rowSelectAvatarMode, marginBottom: 0 } : {}), ...(selected ? messageSelectionStyles.rowSelectedForAction : {}) }}>
     {selecting && <ArkmeMessageSelectionControl anchor="avatar" checked={selected} disabled={busy || !teamMessageSelectable(message)} onToggle={() => onToggle?.()} />}

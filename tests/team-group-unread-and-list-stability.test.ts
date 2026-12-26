@@ -251,11 +251,28 @@ describe('team-group-read-sync pure invariants', () => {
       knownLatestSequence: 10,
     })).toBe(true)
 
-    // Personal group with unread=0 keeps existing guard.
+    // Personal chat/group with stale unread=0 also advances when an incoming row surpasses confirmed cursor,
+    // while still refusing to re-submit when readSequence <= confirmedReadSequence or idle at confirmed=0.
     expect(shouldAdvanceConversationRead({
       readSequence: 11,
       accessKind: 'personal_membership',
       confirmedReadSequence: 10,
+      unreadCount: 0,
+      hasOptimisticRead: false,
+      knownLatestSequence: 10,
+    })).toBe(true)
+    expect(shouldAdvanceConversationRead({
+      readSequence: 10,
+      accessKind: 'personal_membership',
+      confirmedReadSequence: 10,
+      unreadCount: 0,
+      hasOptimisticRead: false,
+      knownLatestSequence: 10,
+    })).toBe(false)
+    expect(shouldAdvanceConversationRead({
+      readSequence: 10,
+      accessKind: 'personal_membership',
+      confirmedReadSequence: 0,
       unreadCount: 0,
       hasOptimisticRead: false,
       knownLatestSequence: 10,
