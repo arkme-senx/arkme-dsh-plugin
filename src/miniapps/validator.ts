@@ -502,6 +502,14 @@ export function validateMiniAppManifest(
           message: 'privacy_tier="strict_isolated" 禁止配置 activity_spec、ai、pipelines、room 或 conversation',
         })
       }
+      if (obj.display && typeof obj.display === 'object' && !Array.isArray(obj.display) && (obj.display as Record<string, unknown>).boot_cache === 'swr') {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_strict_isolated_cache_forbidden',
+          path: 'manifest.json#display.boot_cache',
+          message: 'privacy_tier="strict_isolated" 禁止启用 display.boot_cache="swr" 持久化首屏缓存',
+        })
+      }
     }
 
     const hasWechatImport = seen.has('wechat_import:read') || seen.has('wechat_import:manage')

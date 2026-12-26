@@ -10,6 +10,7 @@ import {
   MiniAppTeamRangeControls,
   type MiniAppTeamRangeControlsProps,
 } from './ArkmeMiniAppConsentOverlays.js'
+import { ArkmeMiniAppSingleCacheCard } from '../ArkmeMiniAppCachePanel.js'
 import {
   SCOPE_LABELS,
   formatNextFireLabel,
@@ -43,6 +44,7 @@ export interface ArkmeMiniAppSettingsPanelProps {
   onReloadRules: () => void
   onToggleRule: (rule: ArkmeMiniAppNotificationRule, enabled: boolean) => void
   onDeleteRule: (rule: ArkmeMiniAppNotificationRule) => void
+  onCacheCleared?: () => void
 }
 
 export function ArkmeMiniAppSettingsPanel({
@@ -68,6 +70,7 @@ export function ArkmeMiniAppSettingsPanel({
   onReloadRules,
   onToggleRule,
   onDeleteRule,
+  onCacheCleared,
 }: ArkmeMiniAppSettingsPanelProps) {
   return (
     <div
@@ -254,6 +257,12 @@ export function ArkmeMiniAppSettingsPanel({
           })}
         </div>
       )}
+      <ArkmeMiniAppSingleCacheCard
+        extensionId={activeSession.extensionId}
+        isPublishedMiniApp={isPublishedMiniApp}
+        strictIsolated={activeSession.privacyTier === 'strict_isolated'}
+        {...(onCacheCleared ? { onCacheCleared } : {})}
+      />
       {declaresNotification && (
         <div style={{ ...miniAppPlayerStyles.consentCard, gap: 8 }} data-miniapp-notification-rules="true">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>

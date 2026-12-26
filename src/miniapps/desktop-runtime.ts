@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-unified-cache.md (跨端对齐必读：桌面端 Local-First 0ms 秒开、mp.cache 隔离与双入口缓存管理)
 // PARITY_SPEC: docs/feature-parity/miniapp-entity-platform.md
 // PARITY_SPEC: docs/feature-parity/common-groups-miniapp.md (跨端对齐必读：桌面端侧边栏对话上下文、mp.conversation.listCommonGroups 与 open_common_group 不透明令牌)
 // PARITY_SPEC: docs/feature-parity/statistics-miniapp-platform.md (跨端对齐必读：官方即我统计小程序免弹窗授权、mp.data.stats.* 含 keywordRecords 与实时主题桥接)
@@ -118,6 +119,13 @@ import {
   type PendingConfirmation,
   type PersistedDesktopGrantRecord,
 } from './desktop-runtime/types.js'
+import {
+  DesktopMiniAppLocalStorageManager,
+  LOCAL_FIRST_META_MAX_AGE_MS,
+  type DesktopMiniAppStorageItemStats,
+  type DesktopMiniAppStorageSummary,
+  type DesktopResolvedCloudMeta,
+} from './desktop-runtime/local-store.js'
 
 export {
   buildDesktopAppShellBaselineCSS,
@@ -157,6 +165,8 @@ export type {
   DesktopMiniAppSessionSummary,
   DesktopMiniAppActivityReporter,
   ArkmeDesktopMiniAppRuntimeOptions,
+  DesktopMiniAppStorageItemStats,
+  DesktopMiniAppStorageSummary,
 }
 
 export class ArkmeDesktopMiniAppRuntime {
@@ -211,6 +221,8 @@ export class ArkmeDesktopMiniAppRuntime {
   private readonly cacheDir: string
   private readonly bundleCacheOwnerLease: BundleCacheOwnerLease
   private readonly bundleCacheDir: string
+  private readonly localStorageManager: DesktopMiniAppLocalStorageManager
+  private readonly backgroundRefreshInFlight = new Set<string>()
   private readonly cacheMaxEntries: number
   private readonly cacheMaxBytes: number
   private readonly activeExtractDirs = new Map<string, number>()
@@ -242,6 +254,11 @@ export class ArkmeDesktopMiniAppRuntime {
     this.cacheDir = options.cacheDirectory ?? path.join(os.tmpdir(), 'arkme-miniapp-desktop-preview')
     this.bundleCacheOwnerLease = acquireBundleCacheOwner(this.cacheDir, options.cacheOwner)
     this.bundleCacheDir = this.bundleCacheOwnerLease.bundleCacheDir
+    this.localStorageManager = new DesktopMiniAppLocalStorageManager(
+      this.cacheDir,
+      this.bundleCacheDir,
+      this.persistGrantsToDisk,
+    )
     this.cacheMaxEntries = typeof options.cacheMaxEntries === 'number' && Number.isFinite(options.cacheMaxEntries) && options.cacheMaxEntries >= 0
       ? Math.trunc(options.cacheMaxEntries)
       : DEFAULT_CACHE_MAX_ENTRIES
@@ -265,12 +282,20 @@ export class ArkmeDesktopMiniAppRuntime {
       sessions: this.sessions,
       extraFrameAncestors: this.extraFrameAncestors,
       localTeamCollections: this.localTeamCollections,
+      localStorageManager: this.localStorageManager,
+      runtimeEnvironment: this.options.environment ?? 'prod',
       pendingConfirmations: this.pendingConfirmations,
       lastSurfaceRefreshAtBySession: this.lastSurfaceRefreshAtBySession,
       getIsolatedPort: () => this.isolatedPort,
       sessionBaseUrl: (session) => this.sessionBaseUrl(session),
       pruneExpiredConfirmations: () => this.pruneExpiredConfirmations(),
       hasBoundConversationChatRead: (session) => this.hasBoundConversationChatRead(session),
+      getBootCacheForSession: (session) => this.localStorageManager.readBootSnapshotObject(this.options.environment ?? 'prod', session),
+      getBootCacheEpochForSession: (session) => {
+        if (session.privacyTier === 'strict_isolated') return undefined
+        const uid = typeof session.userId === 'number' && session.userId > 0 ? session.userId : 0
+        return this.localStorageManager.getCacheEpoch(this.options.environment ?? 'prod', uid, session.extensionId)
+      },
       hasActivityWriteGrant: (session) => this.hasActivityWriteGrant(session),
       discardTrackedActivities: (session, targetVisitId) => this.discardTrackedActivities(session, targetVisitId),
       authoritativeGrantsForSession: (session) => this.authoritativeGrantsForSession(session),
@@ -1518,6 +1543,27 @@ export class ArkmeDesktopMiniAppRuntime {
       throw new Error(`无效的系统小程序标识：${requestedSystemSlug}`)
     }
 
+    // Safe Local-First Open Fast-Path: when an already-installed, non-strict-isolated,
+    // non-team-restricted MiniApp has verified bundle & confirmed grants on disk, open in 0ms
+    // and revalidate/update silently in the background (matching iOS instant-open UX).
+    if (
+      this.persistGrantsToDisk &&
+      requestedExtensionId !== '' &&
+      requestedSystemSlug === '' &&
+      !input.version?.trim() &&
+      !input.shareRef?.trim() &&
+      !input.conversationContext
+    ) {
+      const fast = await this.tryOpenCloudFromLocalCache({
+        extensionId: requestedExtensionId,
+        expectedAccountEpoch,
+        ...(input.launchSource ? { launchSource: input.launchSource } : {}),
+        ...(input.launchParams ? { launchParams: input.launchParams } : {}),
+        ...(input.signal ? { signal: input.signal } : {}),
+      })
+      if (fast) return fast
+    }
+
     interface ResolveInstallPayload {
       extension_id?: string
       version?: string
@@ -1673,12 +1719,7 @@ export class ArkmeDesktopMiniAppRuntime {
       ? manifest.activity_spec.metric_agg
       : undefined
     const manifestActionMetricAgg = extractManifestActionMetricAgg(manifest.activity_spec)
-    const manifestPrivacyTier: MiniAppPrivacyTier | undefined =
-      manifest.privacy_tier === 'strict_isolated'
-        ? 'strict_isolated'
-        : manifest.privacy_tier === 'standard'
-          ? 'standard'
-          : undefined
+    const manifestPrivacyTier = ArkmeDesktopMiniAppRuntime.resolveEffectivePrivacyTier(manifest.privacy_tier, resolved.privacy_tier)
     let restored = this.restorePersistedGrants(
       installationId,
       extensionId,
@@ -1989,10 +2030,444 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(pendingCapabilityUpgrades !== undefined ? { pendingCapabilityUpgrades } : {}),
       permissions: normalizedPermissions,
     }, input.conversationContext ? { excludeFromLatest: true } : undefined)
+
+    // Persist verified metadata for future Local-First instant opens & storage breakdown UI.
+    if (this.persistGrantsToDisk && userId > 0 && MINIAPP_ID_RE.test(extensionId)) {
+      const hasTeamScopes = normalizedPermissions.some((p) => isDesktopTeamRangeGrantScope(p.scope) || p.scope.startsWith('hardware:'))
+      const nowMs = Date.now()
+      const meta: DesktopResolvedCloudMeta = {
+        extensionId,
+        version,
+        artifactSha256,
+        manifestSha256: resolved.manifest_sha256!.toLowerCase(),
+        dirName: `${extensionId}-${version}-${shaPrefix}`,
+        name: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : extensionId,
+        trustTier: verifiedIdentity.trustTier,
+        ...(verifiedIdentity.systemSlug ? { systemSlug: verifiedIdentity.systemSlug } : {}),
+        ...(resolved.visibility ? { visibility: resolved.visibility } : {}),
+        ...(resolvedFirstPartyOfficial ? { firstPartyOfficial: true } : {}),
+        ...(manifestPrivacyTier ? { privacyTier: manifestPrivacyTier } : {}),
+        ...(resolvedOpenPolicy?.mode ? { openPolicyMode: resolvedOpenPolicy.mode } : {}),
+        hasTeamScopes,
+        savedAt: nowMs,
+        lastOpenedAt: nowMs,
+      }
+      if (manifestPrivacyTier === 'strict_isolated') {
+        this.localStorageManager.deleteResolvedCloudMeta(this.options.environment ?? 'prod', userId, extensionId)
+      } else {
+        try {
+          this.localStorageManager.writeResolvedCloudMeta(this.options.environment ?? 'prod', userId, meta)
+        } catch {
+          // best-effort metadata persistence
+        }
+      }
+    }
     return summary
     } finally {
       releaseExtractDir()
     }
+  }
+
+  private static resolveEffectivePrivacyTier(
+    manifestTier: unknown,
+    resolvedTier: unknown,
+  ): MiniAppPrivacyTier | undefined {
+    if (manifestTier === 'strict_isolated' || resolvedTier === 'strict_isolated') {
+      return 'strict_isolated'
+    }
+    if (manifestTier === 'standard' || resolvedTier === 'standard') {
+      return 'standard'
+    }
+    return undefined
+  }
+
+  private async tryOpenCloudFromLocalCache(input: {
+    extensionId: string
+    expectedAccountEpoch: number
+    launchSource?: string
+    launchParams?: Record<string, unknown>
+    signal?: AbortSignal
+  }): Promise<DesktopMiniAppSessionSummary | undefined> {
+    const env = this.options.environment ?? 'prod'
+    const userId = (await this.options.currentUserId()) ?? 0
+    if (userId <= 0) return undefined
+    const cached = this.localStorageManager.readResolvedCloudMeta(env, userId, input.extensionId)
+    if (!cached || cached.revoked) return undefined
+    if (!Number.isFinite(cached.savedAt) || cached.savedAt <= 0 || Date.now() - cached.savedAt > LOCAL_FIRST_META_MAX_AGE_MS) return undefined
+    // Strict security exemptions: strict_isolated, team-scoped, or non-direct open policies ALWAYS run live resolve-install first.
+    if (cached.privacyTier === 'strict_isolated' || cached.hasTeamScopes) return undefined
+    if (cached.openPolicyMode && cached.openPolicyMode !== 'direct_open' && cached.openPolicyMode !== 'auto_grant') {
+      return undefined
+    }
+    if (cached.visibility === 'public' && !cached.firstPartyOfficial && !this.hasAcknowledgedPublicSocial(userId)) {
+      return undefined
+    }
+    let extractDir: string
+    try {
+      extractDir = resolveCacheExtractDir(this.bundleCacheDir, cached.dirName)
+    } catch {
+      return undefined
+    }
+    const manifestPath = path.join(extractDir, 'manifest.json')
+    let manifestRawBytes: Buffer
+    try {
+      manifestRawBytes = await fsp.readFile(manifestPath)
+    } catch {
+      return undefined
+    }
+    if (sha256Hex(manifestRawBytes) !== cached.manifestSha256.toLowerCase()) {
+      return undefined
+    }
+    let manifest: Partial<MiniAppManifestV0>
+    try {
+      manifest = JSON.parse(manifestRawBytes.toString('utf8')) as Partial<MiniAppManifestV0>
+    } catch {
+      return undefined
+    }
+    if (manifest.privacy_tier === 'strict_isolated') return undefined
+
+    const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
+    const normalizedPermissions = permissions.map((p) => {
+      const scope = String(p.scope ?? '')
+      const isNotification = scope === 'notification:send'
+      const isActivityWrite = scope === 'activity:write'
+      const isAllOnly = isDesktopAllOnlyGrantScope(scope)
+      const isTeamScope = isDesktopTeamRangeGrantScope(scope)
+      const isConversationScope = scope === 'conversation:mount' || scope === 'conversation:state'
+      const fallbackRange =
+        isAllOnly
+          ? 'all'
+          : isDesktopChatReadGrantScope(scope)
+            ? 'all'
+            : isTeamScope
+              ? 'selected_teams'
+              : isConversationScope
+                ? 'conversation'
+                : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
+      return {
+        scope,
+        default_range: isAllOnly
+          ? 'all'
+          : isTeamScope
+            ? (p.default_range === 'all' ? 'all' : 'selected_teams')
+            : isConversationScope
+              ? 'conversation'
+              : String(p.default_range ?? fallbackRange),
+        reason: String(p.reason ?? ''),
+        required: isNotification || isActivityWrite ? false : p.required !== false,
+      }
+    })
+    if (normalizedPermissions.some((p) => isDesktopTeamRangeGrantScope(p.scope) || p.scope.startsWith('hardware:'))) {
+      return undefined
+    }
+
+    const installationId = `dsh-preview-${userId}-${cached.extensionId}`
+    const restored = this.restorePersistedGrants(
+      installationId,
+      cached.extensionId,
+      cached.version,
+      cached.artifactSha256,
+      normalizedPermissions,
+      cached.privacyTier,
+    )
+    if (!restored.grantsConfirmed) return undefined
+
+    const entry = sanitizeRelativeEntryPath(typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry : 'index.html')
+    const port = await this.ensureIsolatedServer()
+    const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
+    const launchParams = sanitizeLaunchParams(input.launchParams)
+    const launchSource = input.launchSource?.trim() || (launchParams?.notification_uid ? 'notification' : 'desktop')
+    const rootDir = await fsp.realpath(extractDir)
+    input.signal?.throwIfAborted()
+    if (this.accountEpoch !== input.expectedAccountEpoch) {
+      throw new Error('账号已切换，已取消打开小程序')
+    }
+    const eventSpecVersion = typeof manifest.activity_spec?.spec_version === 'number' && Number.isInteger(manifest.activity_spec.spec_version) && manifest.activity_spec.spec_version >= 0
+      ? manifest.activity_spec.spec_version
+      : undefined
+    const manifestMetricAgg = manifest.activity_spec?.metric_agg && typeof manifest.activity_spec.metric_agg === 'object' && !Array.isArray(manifest.activity_spec.metric_agg)
+      ? manifest.activity_spec.metric_agg
+      : undefined
+    const manifestActionMetricAgg = extractManifestActionMetricAgg(manifest.activity_spec)
+    void touchCacheDirectoryAsync(extractDir)
+    try {
+      this.localStorageManager.writeResolvedCloudMeta(env, userId, { ...cached, lastOpenedAt: Date.now() })
+    } catch {
+      // best-effort touch
+    }
+
+    const summary = this.registerSession(port, {
+      sourceKind: 'cloud',
+      extensionId: cached.extensionId,
+      trustTier: cached.trustTier,
+      ...(cached.systemSlug ? { systemSlug: cached.systemSlug } : {}),
+      name: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : cached.name,
+      description: typeof manifest.description === 'string' ? manifest.description : '',
+      version: cached.version,
+      entry,
+      rootDir,
+      webSha256: cached.artifactSha256,
+      installationId,
+      ...(cached.privacyTier ? { privacyTier: cached.privacyTier } : {}),
+      ...(cached.firstPartyOfficial ? { firstPartyOfficial: true } : {}),
+      ...(cached.visibility === 'public' ? { isPublic: true } : {}),
+      ...(manifest.display && typeof manifest.display === 'object' ? { display: manifest.display as MiniAppDisplayDeclaration } : {}),
+      storageSchemaVersion,
+      grantsConfirmed: true,
+      grantedPermissions: restored.grantedPermissions,
+      ...(restored.previouslyDeclaredScopes !== undefined ? { previouslyDeclaredScopes: restored.previouslyDeclaredScopes } : {}),
+      ...(restored.priorDeclaredScopesUnknown ? { priorDeclaredScopesUnknown: true } : {}),
+      launchSource,
+      ...(eventSpecVersion === undefined ? {} : { eventSpecVersion }),
+      ...(manifestMetricAgg === undefined ? {} : { manifestMetricAgg }),
+      ...(manifestActionMetricAgg === undefined ? {} : { manifestActionMetricAgg }),
+      userId,
+      ...(launchParams ? { launchParams } : {}),
+      permissions: normalizedPermissions,
+    })
+    this.scheduleCachePruneAfterOpen(true)
+
+    this.refreshCloudInstallInBackground(env, userId, cached, input.expectedAccountEpoch)
+    return summary
+  }
+
+  private refreshCloudInstallInBackground(
+    env: string,
+    userId: number,
+    cached: DesktopResolvedCloudMeta,
+    expectedAccountEpoch: number,
+  ): void {
+    const key = `${env}:${userId}:${cached.extensionId}`
+    if (this.backgroundRefreshInFlight.has(key) || this.closed) return
+    this.backgroundRefreshInFlight.add(key)
+    void (async () => {
+      try {
+        interface BgResolvePayload {
+          extension_id?: string
+          version?: string
+          artifact_url?: string
+          artifact_headers?: Record<string, string>
+          artifact_sha256?: string
+          manifest_sha256?: string
+          published_at?: number
+          signing_key_id?: string
+          signature?: string
+          trust_tier?: string
+          system_slug?: string
+          visibility?: string
+          first_party_official?: boolean
+          privacy_tier?: MiniAppPrivacyTier
+          open_policy?: { mode?: string }
+          revoked?: boolean
+        }
+        const resolved = await this.options.extensionPost<BgResolvePayload>(
+          '/api/v1/extensions/resolve-install',
+          {
+            extension_id: cached.extensionId,
+            client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
+          },
+          this.cacheGcAbortController.signal,
+        )
+        if (this.closed || this.accountEpoch !== expectedAccountEpoch) return
+        if (resolved.extension_id && resolved.extension_id.trim() !== '' && resolved.extension_id.trim() !== cached.extensionId) {
+          this.localStorageManager.deleteResolvedCloudMeta(env, userId, cached.extensionId)
+          return
+        }
+        if (resolved.revoked === true) {
+          this.localStorageManager.bumpCacheEpoch(env, userId, cached.extensionId)
+          // Destroy active sessions for this user BEFORE deleting bundle directories so running iframes never hit partial disk state.
+          for (const [sid, s] of [...this.sessions.entries()]) {
+            if (s.extensionId === cached.extensionId && s.userId === userId) this.destroySession(sid)
+          }
+          this.localStorageManager.deleteResolvedCloudMeta(env, userId, cached.extensionId)
+          const protectedDirs = new Set<string>()
+          for (const s of this.sessions.values()) {
+            if (s.sourceKind === 'cloud') protectedDirs.add(s.rootDir)
+          }
+          for (const dir of this.activeExtractDirs.keys()) protectedDirs.add(dir)
+          await this.localStorageManager.clearRebuildableCache({
+            environment: env,
+            userId,
+            bundleCacheDir: this.bundleCacheDir,
+            extensionId: cached.extensionId,
+            protectedBundleDirs: protectedDirs,
+          })
+          return
+        }
+        const serverTier = ArkmeDesktopMiniAppRuntime.resolveEffectivePrivacyTier(undefined, resolved.privacy_tier)
+        if (serverTier === 'strict_isolated') {
+          this.localStorageManager.bumpCacheEpoch(env, userId, cached.extensionId)
+          for (const [sid, s] of [...this.sessions.entries()]) {
+            if (s.extensionId === cached.extensionId && s.userId === userId) this.destroySession(sid)
+          }
+          this.localStorageManager.deleteResolvedCloudMeta(env, userId, cached.extensionId)
+          await this.localStorageManager.clearRebuildableCache({
+            environment: env,
+            userId,
+            bundleCacheDir: this.bundleCacheDir,
+            extensionId: cached.extensionId,
+            protectedBundleDirs: new Set(this.activeExtractDirs.keys()),
+          })
+          return
+        }
+        const nextVisibility = typeof resolved.visibility === 'string' && resolved.visibility.trim() !== '' ? resolved.visibility.trim() : undefined
+        const nextPolicyMode = typeof resolved.open_policy?.mode === 'string' && resolved.open_policy.mode.trim() !== '' ? resolved.open_policy.mode.trim() : undefined
+        const visibilityChanged = nextVisibility !== undefined && nextVisibility !== cached.visibility
+        const policyChanged = nextPolicyMode !== undefined && nextPolicyMode !== cached.openPolicyMode
+        const isRestrictivePolicy = nextPolicyMode !== undefined && nextPolicyMode !== 'direct_open' && nextPolicyMode !== 'auto_grant'
+        if (visibilityChanged || policyChanged || isRestrictivePolicy) {
+          this.localStorageManager.deleteResolvedCloudMeta(env, userId, cached.extensionId)
+          return
+        }
+        const nextVersion = resolved.version?.trim() || ''
+        const nextArtifactSha = (resolved.artifact_sha256 ?? '').toLowerCase()
+        const nextManifestSha = (resolved.manifest_sha256 ?? '').toLowerCase()
+        if (!nextVersion || !CACHE_VERSION_RE.test(nextVersion) || !resolved.artifact_url || !nextArtifactSha || !nextManifestSha) {
+          return
+        }
+        if (nextVersion === cached.version && nextArtifactSha === cached.artifactSha256 && nextManifestSha === cached.manifestSha256) {
+          const mergedTier = ArkmeDesktopMiniAppRuntime.resolveEffectivePrivacyTier(cached.privacyTier, resolved.privacy_tier)
+          this.localStorageManager.writeResolvedCloudMeta(env, userId, {
+            ...cached,
+            ...(nextVisibility ? { visibility: nextVisibility } : {}),
+            ...(resolved.first_party_official === true ? { firstPartyOfficial: true } : {}),
+            ...(mergedTier ? { privacyTier: mergedTier } : {}),
+            ...(nextPolicyMode ? { openPolicyMode: nextPolicyMode } : {}),
+            savedAt: Date.now(),
+          })
+          return
+        }
+        const resolvedTrustTier: MiniAppTrustTier | undefined =
+          resolved.trust_tier === 'system' || resolved.trust_tier === 'official' || resolved.trust_tier === 'community'
+            ? resolved.trust_tier
+            : undefined
+        const resolvedSystemSlug = typeof resolved.system_slug === 'string' && resolved.system_slug.trim() !== ''
+          ? resolved.system_slug.trim()
+          : undefined
+        const verifiedIdentity = verifyMiniAppResolutionSignature(
+          {
+            extension_id: cached.extensionId,
+            version: nextVersion,
+            artifact_sha256: nextArtifactSha,
+            manifest_sha256: nextManifestSha,
+            published_at: Number(resolved.published_at ?? 0),
+            signing_key_id: resolved.signing_key_id?.trim() || '',
+            signature: resolved.signature?.trim() || '',
+            ...(resolvedTrustTier ? { trust_tier: resolvedTrustTier } : {}),
+            ...(resolvedSystemSlug ? { system_slug: resolvedSystemSlug } : {}),
+          },
+          this.trustedKeys,
+          { systemKeys: this.systemTrustedKeys, officialKeys: this.officialTrustedKeys },
+        )
+        const dirName = `${cached.extensionId}-${nextVersion}-${nextArtifactSha.slice(0, 12)}`
+        const { manifestPath, releaseExtractDir } = await this.ensureCachedBundleExtracted({
+          dirName,
+          artifactUrl: resolved.artifact_url,
+          ...(resolved.artifact_headers ? { artifactHeaders: resolved.artifact_headers } : {}),
+          artifactSha256: nextArtifactSha,
+          downloadErrorLabel: '后台预下载小程序更新失败',
+          shaErrorLabel: '后台小程序更新包校验失败',
+          signal: this.cacheGcAbortController.signal,
+        })
+        try {
+          const manifestRawBytes = await fsp.readFile(manifestPath)
+          if (this.closed || this.accountEpoch !== expectedAccountEpoch) return
+          if (sha256Hex(manifestRawBytes) !== nextManifestSha) return
+          const manifest = JSON.parse(manifestRawBytes.toString('utf8')) as Partial<MiniAppManifestV0>
+          const effectivePrivacyTier = ArkmeDesktopMiniAppRuntime.resolveEffectivePrivacyTier(manifest.privacy_tier, resolved.privacy_tier)
+          if (effectivePrivacyTier === 'strict_isolated') {
+            this.localStorageManager.bumpCacheEpoch(env, userId, cached.extensionId)
+            for (const [sid, s] of [...this.sessions.entries()]) {
+              if (s.extensionId === cached.extensionId && s.userId === userId) this.destroySession(sid)
+            }
+            this.localStorageManager.deleteResolvedCloudMeta(env, userId, cached.extensionId)
+            await this.localStorageManager.clearRebuildableCache({
+              environment: env,
+              userId,
+              bundleCacheDir: this.bundleCacheDir,
+              extensionId: cached.extensionId,
+              protectedBundleDirs: new Set(this.activeExtractDirs.keys()),
+            })
+            return
+          }
+          const perms = Array.isArray(manifest.permissions) ? manifest.permissions : []
+          const hasTeamScopes = perms.some((p) => isDesktopTeamRangeGrantScope(String(p.scope ?? '')) || String(p.scope ?? '').startsWith('hardware:'))
+          this.localStorageManager.writeResolvedCloudMeta(env, userId, {
+            extensionId: cached.extensionId,
+            version: nextVersion,
+            artifactSha256: nextArtifactSha,
+            manifestSha256: nextManifestSha,
+            dirName,
+            name: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : cached.name,
+            trustTier: verifiedIdentity.trustTier,
+            ...(verifiedIdentity.systemSlug ? { systemSlug: verifiedIdentity.systemSlug } : {}),
+            ...(resolved.visibility ? { visibility: resolved.visibility } : {}),
+            ...(resolved.first_party_official === true || verifiedIdentity.trustTier !== 'community' ? { firstPartyOfficial: true } : {}),
+            ...(effectivePrivacyTier ? { privacyTier: effectivePrivacyTier } : {}),
+            ...(nextPolicyMode ? { openPolicyMode: nextPolicyMode } : {}),
+            hasTeamScopes,
+            savedAt: Date.now(),
+            lastOpenedAt: cached.lastOpenedAt,
+          })
+        } finally {
+          releaseExtractDir()
+        }
+      } catch {
+        // Background update check is strictly best-effort; offline or transient errors keep local bundle usable.
+      } finally {
+        this.backgroundRefreshInFlight.delete(key)
+      }
+    })()
+  }
+
+  async getStorageSummary(input?: { extensionId?: string }): Promise<DesktopMiniAppStorageSummary> {
+    const userId = (await this.options.currentUserId()) ?? 0
+    const knownNames = new Map<string, string>()
+    for (const s of this.sessions.values()) {
+      if (MINIAPP_ID_RE.test(s.extensionId) && s.name) knownNames.set(s.extensionId, s.name)
+    }
+    return await this.localStorageManager.inspectStorageSummary({
+      environment: this.options.environment ?? 'prod',
+      userId,
+      bundleCacheDir: this.bundleCacheDir,
+      ...(input?.extensionId ? { extensionId: input.extensionId } : {}),
+      knownNames,
+    })
+  }
+
+  async clearMiniAppCache(input?: { extensionId?: string }): Promise<{ clearedBytes: number; preservedSaveBytes: number; clearedApps: number }> {
+    const userId = (await this.options.currentUserId()) ?? 0
+    const protectedDirs = new Set<string>()
+    for (const s of this.sessions.values()) {
+      if (s.sourceKind === 'cloud') protectedDirs.add(s.rootDir)
+    }
+    for (const dir of this.activeExtractDirs.keys()) protectedDirs.add(dir)
+    return await this.localStorageManager.clearRebuildableCache({
+      environment: this.options.environment ?? 'prod',
+      userId,
+      bundleCacheDir: this.bundleCacheDir,
+      ...(input?.extensionId ? { extensionId: input.extensionId } : {}),
+      protectedBundleDirs: protectedDirs,
+    })
+  }
+
+  async clearMiniAppBundle(input: { extensionId: string }): Promise<{ clearedBytes: number; skippedActive: boolean }> {
+    const userId = (await this.options.currentUserId()) ?? 0
+    const extId = input.extensionId.trim()
+    for (const [sid, s] of [...this.sessions.entries()]) {
+      if (s.extensionId === extId && s.sourceKind === 'cloud') {
+        this.destroySession(sid)
+      }
+    }
+    const protectedDirs = new Set<string>()
+    for (const dir of this.activeExtractDirs.keys()) protectedDirs.add(dir)
+    return await this.localStorageManager.clearBundleForExtension({
+      environment: this.options.environment ?? 'prod',
+      userId,
+      bundleCacheDir: this.bundleCacheDir,
+      extensionId: extId,
+      protectedBundleDirs: protectedDirs,
+    })
   }
 
   /**
@@ -2904,6 +3379,10 @@ export class ArkmeDesktopMiniAppRuntime {
     this.lastSurfaceRefreshAtBySession.clear()
     this.localTeamCollections.clear()
     this.latestSessionId = undefined
+    const env = this.options.environment ?? 'prod'
+    for (const s of this.sessions.values()) {
+      if (typeof s.userId === 'number' && s.userId > 0) this.localStorageManager.bumpAllEpochsForUser(env, s.userId)
+    }
     for (const sid of [...this.sessions.keys()]) {
       this.destroySession(sid)
     }

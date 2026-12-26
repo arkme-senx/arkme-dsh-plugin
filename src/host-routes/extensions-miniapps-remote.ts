@@ -1029,6 +1029,33 @@ if (!miniAppDesktopRuntime) {
         ...(rawDuration === undefined ? {} : { durationMs: rawDuration }),
       })
   },
+  'miniapps.desktop.storage-summary': async (ctx) => {
+const { params, miniAppDesktopRuntime } = ctx
+if (!miniAppDesktopRuntime) {
+        return { cleanableCacheBytes: 0, inactiveBundleBytes: 0, activeBundleBytes: 0, protectedLocalSaveBytes: 0, totalBytes: 0, items: [] }
+      }
+      const extensionId = stringParam(params, 'extensionId').trim()
+      return await miniAppDesktopRuntime.getStorageSummary(extensionId === '' ? undefined : { extensionId })
+  },
+  'miniapps.desktop.clear-cache': async (ctx) => {
+const { params, miniAppDesktopRuntime } = ctx
+if (!miniAppDesktopRuntime) {
+        return { clearedBytes: 0, preservedSaveBytes: 0, clearedApps: 0 }
+      }
+      const extensionId = stringParam(params, 'extensionId').trim()
+      return await miniAppDesktopRuntime.clearMiniAppCache(extensionId === '' ? undefined : { extensionId })
+  },
+  'miniapps.desktop.clear-bundle': async (ctx) => {
+const { params, miniAppDesktopRuntime } = ctx
+if (!miniAppDesktopRuntime) {
+        return { clearedBytes: 0, skippedActive: false }
+      }
+      const extensionId = stringParam(params, 'extensionId').trim()
+      if (extensionId === '') {
+        return { clearedBytes: 0, skippedActive: false }
+      }
+      return await miniAppDesktopRuntime.clearMiniAppBundle({ extensionId })
+  },
   'extensions.metadata.update': async (ctx) => {
 const { params } = ctx
 const marketReader = () => resolveMarketReader(ctx)

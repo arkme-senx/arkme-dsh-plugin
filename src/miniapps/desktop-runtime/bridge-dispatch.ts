@@ -160,6 +160,7 @@ export async function executeHandleBridgeCallWithSession(
       'mp.importJob.list', 'mp.importJob.pause', 'mp.importJob.resume', 'mp.importJob.cancel',
       'mp.conversation.getContext', 'mp.conversation.getMountSettings', 'mp.conversation.listCommonGroups',
       'mp.host.getSupportedActions', 'mp.host.dispatchAction',
+      'mp.cache.get', 'mp.cache.set', 'mp.cache.remove', 'mp.cache.getMeta', 'mp.cache.clear',
       'mp.surface.refresh',
       ...(session.trustTier === 'system'
         ? [
@@ -177,7 +178,7 @@ export async function executeHandleBridgeCallWithSession(
             'mp.systemAccount.openFileTransfer',
           ]
         : []),
-    ].filter((m) => !isStrictIsolated || (!m.startsWith('mp.ai.') && !m.startsWith('mp.activity.') && !m.startsWith('mp.notification.')))
+    ].filter((m) => !isStrictIsolated || (!m.startsWith('mp.ai.') && !m.startsWith('mp.activity.') && !m.startsWith('mp.notification.') && !m.startsWith('mp.cache.')))
   const capabilitiesPayload = {
     platform: 'desktop-preview',
     bridgeVersion: DESKTOP_MINIAPP_BRIDGE_VERSION,
@@ -231,9 +232,10 @@ export async function executeHandleBridgeCallWithSession(
       method.startsWith('mp.ai.') ||
       method.startsWith('mp.pipeline.') ||
       method.startsWith('mp.notification.') ||
-      method.startsWith('mp.room.'))
+      method.startsWith('mp.room.') ||
+      method.startsWith('mp.cache.'))
   ) {
-    return errReply('permission_denied', 'privacy_tier="strict_isolated" 小程序禁止调用活动足迹、AI、管线、通知或多人房间能力')
+    return errReply('permission_denied', 'privacy_tier="strict_isolated" 小程序禁止调用活动足迹、AI、管线、通知、多人房间或持久化缓存能力')
   }
   if (method === 'mp.ui.openPhotoGallery') {
     return okReply({ opened: true })
@@ -689,8 +691,18 @@ export async function executeHandleBridgeCallWithSession(
     return okReply({ opened: false, supported: false, reason: 'desktop_use_my_memory', entity_id: entityId })
   }
   if (method.startsWith('mp.local.')) {
-    const localRes = handleLocalStoreMethod(session, method, params)
+    const localRes = handleLocalStoreMethod(host, session, method, params)
     return localRes.ok ? okReply(localRes.data) : errReply(localRes.code, localRes.message)
+  }
+
+  if (method.startsWith('mp.cache.')) {
+    if (!host.localStorageManager) {
+      return errReply('bridge_unsupported', '当前桌面宿主尚未启用独立缓存存储')
+    }
+    const env = host.runtimeEnvironment ?? 'prod'
+    const capturedEpoch = typeof params.epoch === 'number' && Number.isInteger(params.epoch) ? params.epoch : undefined
+    const cacheRes = host.localStorageManager.handleCacheMethod(env, session, method, params, capturedEpoch)
+    return cacheRes.ok ? okReply(cacheRes.data) : errReply(cacheRes.code, cacheRes.message)
   }
 
   if (method.startsWith('mp.activity.')) {
