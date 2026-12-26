@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/chat-world-update-card.md
 import { Fragment, memo, useSyncExternalStore, type CSSProperties, type MouseEvent, type MutableRefObject, type RefObject } from 'react'
 import { WarningCircleIcon } from '@phosphor-icons/react/dist/csr/WarningCircle'
 import type {
@@ -99,6 +100,51 @@ export type ArkmeConversationDisplayRow =
   | { kind: 'member-event-gap'; id: string; occurredAtMillis: number; gapId: string }
   | { kind: 'world-public'; id: string; occurredAtMillis: number; recordRef: string; authorName: string; isOwn?: boolean; memberRef?: string }
   | { kind: 'offline-context'; id: string; occurredAtMillis: number; entryRef: string; revision: string; title: string; summary: string }
+
+export function collectTimelineGroupPresenceRefs(options: {
+  enabled: boolean
+  displayRows: ReadonlyArray<ArkmeConversationDisplayRow>
+  selfMemberRef?: string | undefined
+  conversationMemberByRef?: ReadonlyMap<string, Pick<ArkmeConversationMemberItem, 'isSelf'>> | undefined
+  mountedRanges?: ReadonlyArray<{ start: number; end: number }> | undefined
+}): string[] {
+  if (!options.enabled || options.displayRows.length === 0) return []
+  const refs: string[] = []
+  const seen = new Set<string>()
+  const isSelfMemberRef = (memberRef: string): boolean =>
+    memberRef === options.selfMemberRef || options.conversationMemberByRef?.get(memberRef)?.isSelf === true
+  const collectRow = (row: ArkmeConversationDisplayRow | undefined) => {
+    if (!row) return
+    if (row.kind === 'message') {
+      const item = row.item
+      if (item.isMe || item.senderKind === 'bot' || item.representation !== undefined || !item.memberRef) return
+      if (isSelfMemberRef(item.memberRef) || seen.has(item.memberRef)) return
+      seen.add(item.memberRef)
+      refs.push(item.memberRef)
+    } else if (row.kind === 'notice' && row.recall && !row.recall.own) {
+      const memberRef = row.recallSender?.memberRef
+      if (!memberRef || isSelfMemberRef(memberRef) || seen.has(memberRef)) return
+      seen.add(memberRef)
+      refs.push(memberRef)
+    } else if (row.kind === 'world-public' && row.isOwn !== true) {
+      const memberRef = row.memberRef
+      if (!memberRef || isSelfMemberRef(memberRef) || seen.has(memberRef)) return
+      seen.add(memberRef)
+      refs.push(memberRef)
+    }
+  }
+  // Prioritize genuinely visible viewport chunks first (before forced tail chunk & history)
+  // so scrolling past >300 senders still fetches visible avatars without truncation.
+  if (options.mountedRanges && options.mountedRanges.length > 0) {
+    for (const range of options.mountedRanges) {
+      const start = Math.max(0, Math.min(options.displayRows.length, range.start))
+      const end = Math.max(start, Math.min(options.displayRows.length, range.end))
+      for (let i = end - 1; i >= start; i -= 1) collectRow(options.displayRows[i])
+    }
+  }
+  for (let i = options.displayRows.length - 1; i >= 0; i -= 1) collectRow(options.displayRows[i])
+  return refs
+}
 
 export interface ConversationRowActions {
   activateSelfSource: (source: ArkmeSourceItem) => void
@@ -218,13 +264,14 @@ const styles: Record<string, CSSProperties> = {
   linkButton: { border: 0, padding: 0, marginLeft: 6, background: 'transparent', color: arkmeTheme.info, cursor: 'pointer', font: 'inherit' },
 }
 
-const WorldPublicTimelineRow = memo(function WorldPublicTimelineRow({
+export const WorldPublicTimelineRow = memo(function WorldPublicTimelineRow({
   row,
   startsDay,
   source,
   selfProfile,
   selfConversationMember,
   conversationMemberByRef,
+  activeSelectMode,
   showMessageAvatars,
   authenticatedAccountKey,
   timelineActions,
@@ -238,6 +285,7 @@ const WorldPublicTimelineRow = memo(function WorldPublicTimelineRow({
   selfProfile: ArkmeUserProfile | undefined
   selfConversationMember: ArkmeConversationMemberItem | undefined
   conversationMemberByRef: ReadonlyMap<string, ArkmeConversationMemberItem>
+  activeSelectMode?: { sourceKey: string; selectedIds: Set<string> } | undefined
   showMessageAvatars: boolean
   authenticatedAccountKey: string | undefined
   timelineActions: MutableRefObject<ConversationRowActions>
@@ -256,6 +304,7 @@ const WorldPublicTimelineRow = memo(function WorldPublicTimelineRow({
   const worldAvatarRef = row.isOwn === true
     ? selfProfile?.avatarRef
     : worldMember?.avatarRef || (source.kind === 'private_chat' ? source.avatarRef : undefined)
+  const useUnifiedChatAvatar = source.kind === 'group_chat' || source.kind === 'private_chat'
   return <Fragment>
     {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
     <li data-arkme-conversation-row={row.id} style={{ listStyle: 'none' }}>
@@ -270,14 +319,89 @@ const WorldPublicTimelineRow = memo(function WorldPublicTimelineRow({
         showAvatar={showMessageAvatars}
         accountKey={authenticatedAccountKey ?? ''}
         selected={selected}
-        {...(source.kind === 'private_chat' && row.isOwn !== true && source.peerUserId !== undefined && source.peerUserId > 0 ? {
-          onOpenAuthor: () => arkmeUi.showUserWorld({
-            userId: source.peerUserId!,
-            displayName: source.displayName || row.authorName || tr('即我用户'),
-            ...(source.avatarRef ? { avatarRef: source.avatarRef } : {}),
-          }),
+        {...(useUnifiedChatAvatar ? {
+          renderAvatar: (defaultAvatarNode, { effectiveIsOwn, resolvedAuthorName }) => {
+            const memberTarget = messageMemberTarget({
+              senderKind: 'human',
+              ...(row.memberRef === undefined ? {} : { memberRef: row.memberRef }),
+              senderName: resolvedAuthorName,
+              isMe: effectiveIsOwn,
+              ...(worldAvatarRef === undefined ? {} : { avatarRef: worldAvatarRef }),
+            }, worldMember)
+            const interactive = activeSelectMode === undefined
+              && memberTarget !== undefined
+              && (source.kind === 'group_chat' || (source.kind === 'private_chat' && !effectiveIsOwn && memberTarget.isSelf !== true))
+            if (memberTarget === undefined) {
+              if (source.kind === 'private_chat' && !effectiveIsOwn && source.peerUserId !== undefined && source.peerUserId > 0) {
+                return (
+                  <div style={arkmeConversationMessageLayout.messageAvatar}>
+                    <button
+                      type="button"
+                      aria-label={tr('进入 {v0} 的世界', { v0: resolvedAuthorName })}
+                      title={tr('进入 {v0} 的世界', { v0: resolvedAuthorName })}
+                      onClick={event => {
+                        event.stopPropagation()
+                        if (activeSelectMode !== undefined) return
+                        arkmeUi.showUserWorld({
+                          userId: source.peerUserId!,
+                          displayName: source.displayName || resolvedAuthorName || tr('即我用户'),
+                          ...(source.avatarRef ? { avatarRef: source.avatarRef } : {}),
+                        })
+                      }}
+                      style={{ padding: 0, border: 0, background: 'transparent', borderRadius: 999, cursor: activeSelectMode === undefined ? 'pointer' : 'default', display: 'inline-flex' }}
+                    >
+                      {defaultAvatarNode}
+                    </button>
+                  </div>
+                )
+              }
+              return (
+                <div style={arkmeConversationMessageLayout.messageAvatar}>
+                  {defaultAvatarNode}
+                </div>
+              )
+            }
+            const avatarNode = (
+              <MessageAvatar
+                senderKind="human"
+                customAvatar={defaultAvatarNode}
+                label={resolvedAuthorName}
+                member={memberTarget}
+                profileEnabled={interactive}
+                hoverEnabled={interactive}
+                onOpen={(...args) => timelineActions.current.openMemberProfile(...args)}
+                onContextMenu={(...args) => {
+                  if (activeSelectMode !== undefined) return
+                  timelineActions.current.openMemberMenu(...args)
+                }}
+                onHover={(...args) => timelineActions.current.openMemberHover(...args)}
+              />
+            )
+            const showGroupWorldPresence = source.kind === 'group_chat'
+              && source.accessKind !== 'team_delegation'
+              && !effectiveIsOwn
+              && !memberTarget.isSelf
+            return showGroupWorldPresence
+              ? (
+                <span style={{ position: 'relative', display: 'inline-flex', alignSelf: 'flex-start', flex: 'none' }}>
+                  {avatarNode}
+                  <ArkmeGroupMemberPresenceDot
+                    account={authenticatedAccountKey}
+                    source={source}
+                    memberRef={memberTarget.memberRef}
+                    size={9}
+                    ringColor={arkmeTheme.base}
+                    style={{ pointerEvents: 'none' }}
+                  />
+                </span>
+              )
+              : avatarNode
+          },
         } : {})}
-        onOpenDetail={(item, timelineRef) => timelineActions.current.openWorldDetail(item, timelineRef)}
+        onOpenDetail={(item, timelineRef) => {
+          if (activeSelectMode !== undefined) return
+          timelineActions.current.openWorldDetail(item, timelineRef)
+        }}
       />
     </li>
   </Fragment>
@@ -849,6 +973,7 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(props
       selfProfile={selfProfile}
       selfConversationMember={selfConversationMember}
       conversationMemberByRef={conversationMemberByRef}
+      activeSelectMode={activeSelectMode}
       showMessageAvatars={showMessageAvatars}
       authenticatedAccountKey={authenticatedAccountKey}
       timelineActions={timelineActions}

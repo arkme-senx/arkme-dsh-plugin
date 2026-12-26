@@ -672,6 +672,7 @@ export {
 import { ConversationRowOverlayStore } from './conversation-row-overlay-store.js'
 import {
   ConversationMessageRow,
+  collectTimelineGroupPresenceRefs,
   type ArkmeConversationDisplayRow,
   type ConversationRowActions,
 } from './ConversationMessageRow.js'
@@ -8414,37 +8415,16 @@ export function ArkmeSurface({
   const timelineGroupPresenceEnabled = activeConversation
     && source?.kind === 'group_chat'
     && source.accessKind !== 'team_delegation'
-  const timelineGroupPresenceRefs = useMemo(() => {
-    if (!timelineGroupPresenceEnabled) return []
-    const refs: string[] = []
-    const seen = new Set<string>()
-    const collectRow = (row: (typeof displayRows)[number] | undefined) => {
-      if (!row) return
-      if (row.kind === 'message') {
-        const item = row.item
-        if (item.isMe || item.senderKind === 'bot' || item.representation !== undefined || !item.memberRef) return
-        if (seen.has(item.memberRef)) return
-        seen.add(item.memberRef)
-        refs.push(item.memberRef)
-      } else if (row.kind === 'notice' && row.recall && !row.recall.own) {
-        const memberRef = row.recallSender?.memberRef
-        if (!memberRef || seen.has(memberRef)) return
-        seen.add(memberRef)
-        refs.push(memberRef)
-      }
-    }
-    // Prioritize genuinely visible viewport chunks first (before forced tail chunk & history)
-    // so scrolling past >300 senders still fetches visible avatars without truncation.
-    if (timelineMountedRanges && timelineMountedRanges.length > 0 && displayRows.length > 0) {
-      for (const range of timelineMountedRanges) {
-        const start = Math.max(0, Math.min(displayRows.length, range.start))
-        const end = Math.max(start, Math.min(displayRows.length, range.end))
-        for (let i = end - 1; i >= start; i -= 1) collectRow(displayRows[i])
-      }
-    }
-    for (let i = displayRows.length - 1; i >= 0; i -= 1) collectRow(displayRows[i])
-    return refs
-  }, [displayRows, timelineGroupPresenceEnabled, timelineMountedRanges])
+  const timelineGroupPresenceRefs = useMemo(
+    () => collectTimelineGroupPresenceRefs({
+      enabled: Boolean(timelineGroupPresenceEnabled),
+      displayRows,
+      selfMemberRef: selfConversationMember?.memberRef,
+      conversationMemberByRef,
+      mountedRanges: timelineMountedRanges,
+    }),
+    [conversationMemberByRef, displayRows, selfConversationMember?.memberRef, timelineGroupPresenceEnabled, timelineMountedRanges],
+  )
   useGroupPresenceDemand(
     authenticatedAccountKey,
     source,

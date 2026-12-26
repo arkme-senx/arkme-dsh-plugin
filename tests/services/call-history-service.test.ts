@@ -96,7 +96,9 @@ describe('CallHistoryService', () => {
     })
     const page = await service(fetchImpl).listCallHistory()
     expect(page.recentContacts).toEqual([
-      { userId: 88, displayName: '同名昵称' }, { userId: 77, displayName: '万宇' }, { userId: 99, displayName: 'Arkme 用户 99' },
+      { userId: 88, displayName: '同名昵称', presenceRef: expect.stringMatching(/^arkme-call-presence-v1\./) },
+      { userId: 77, displayName: '万宇', presenceRef: expect.stringMatching(/^arkme-call-presence-v1\./) },
+      { userId: 99, displayName: 'Arkme 用户 99', presenceRef: expect.stringMatching(/^arkme-call-presence-v1\./) },
     ])
     expect(fetchImpl.mock.calls.some(([input]) => String(input).includes('recent-call-contacts'))).toBe(!aggregateContacts)
   })
@@ -119,8 +121,8 @@ describe('CallHistoryService', () => {
     })
     const page = await service(fetchImpl).listCallHistory()
     expect(page.recentContacts).toEqual([
-      { userId: 77, displayName: failedLookup === 'profiles' ? '万宇' : '公开昵称' },
-      { userId: 88, displayName: '保留名称' },
+      { userId: 77, displayName: failedLookup === 'profiles' ? '万宇' : '公开昵称', presenceRef: expect.stringMatching(/^arkme-call-presence-v1\./) },
+      { userId: 88, displayName: '保留名称', presenceRef: expect.stringMatching(/^arkme-call-presence-v1\./) },
     ])
   })
 

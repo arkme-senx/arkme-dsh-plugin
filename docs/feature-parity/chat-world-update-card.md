@@ -1,6 +1,6 @@
-# 桌面端聊天时间线与团队通道世界更新内容卡片及世界入口 v6
+# 桌面端聊天时间线与团队通道世界更新内容卡片及世界入口 v7
 
-> 最新编辑时间：2026-12-23 23:10 (UTC-08:00)
+> 最新编辑时间：2026-12-26 04:55 (UTC-08:00)
 
 本契约沉淀桌面端（`arkme-dsh-plugin`）在群聊、私聊与**团队通道**时间线中的世界更新内容卡片（对齐移动端 iOS `NativeChatWorldPostCard.swift` / `NativeAboutAuthor.swift`）、批量预览水合、团队通道加载性能修复以及全端世界入口与「团队订阅的」管理的产品红线、接口契约与实测避坑清单。
 
@@ -30,9 +30,10 @@
 - **团队通道世界动态卡片、缓存刷新与只读态**：
   - `TeamAppService` 解析 `timeline/page` 的 `world_posts[]`（用 `TimelineTokenCodec` 以 `'world-record'` 密封 `record_uid`，严禁裸 `record_uid` 入客户端渲染缓存）、`read_only`、`channel_kind`、`peer_team`；`TeamMessagingPanel` 将 `worldPosts` 按时间插排入 `displayedMessages`（不改普通消息相对顺序）、保留 `loadOlder` 后的 `worldPosts`/`readOnly`，`team_subscription` 隐藏发送框并展示只读提示栏与「进入团队的世界」入口；明确区分加载态与空态，严禁长时间白屏。
   - `TeamWorkspaceDirectory` 合并 `rows` 与 `conversations`（LWW 按 key 合并，不得在 `hasPage === true` 时丢弃 `conversations`），且当外层 `privateDirectory.items` 出现严格晚于 `cached.fetchedAt` 的 `updatedAt`/`worldAlertAt` 时主动失效 30s SWR 缓存；`groupSourcesAvatars` 走 `'interactive-read'` 通道并加 1200ms 非阻塞上限，防 59s 长阻塞。
-- **全入口直达「TA 的世界」与「团队订阅的」管理**：
+- **全入口直达「TA 的世界」、统一头像资料卡/在线状态与「团队订阅的」管理**：
+  - 普通群聊与 1v1 私聊世界卡片头像（`WorldPublicTimelineRow` → `ArkmeTimelinePublicNote.renderAvatar`）：复用 `<MessageAvatar customAvatar={defaultAvatarNode}>`（保留 `WorldTimelineAvatar` 的 `nearViewport` 离屏加载门控与 `phone_default` 彩球降级，单击打开统一 `ArkmeMemberProfileCard`、悬停预览、右键弹出成员操作菜单；多选消息态禁用误触）；活跃普通群聊（`kind === 'group_chat' && accessKind !== 'team_delegation'`）非本人世界卡片头像同步纳入 `ArkmeSidebar` 的 `timelineGroupPresenceRefs` 采集并叠加右下角 `9px` `<ArkmeGroupMemberPresenceDot pointerEvents: 'none'>`（即使成员仅同步了世界动态、尚未发普通消息也能正常显示在线圆点与打开名片）。
   - 团队通道：顶栏显式「TA的世界 / 团队的世界」胶囊按钮、`···` 菜单首项、行右键菜单、世界卡片头像/弹窗作者点击、普通消息头像右键菜单末尾「TA的世界」。
-  - 两人私聊：顶栏「TA的世界」胶囊按钮、`···` 菜单、非本人消息/世界卡片头像点击直达个人主页。
+  - 两人私聊：顶栏「TA的世界」胶囊按钮、`···` 菜单、非本人消息/世界卡片头像点击打开名片（含「TA的世界」入口）。
   - 团队订阅管理：团队文件夹顶栏、团队世界页、联系人团队详情页提供「团队订阅」入口，进入 `WorldSubscriptionManager` 的「团队订阅的」Tab（面向所有团队活跃成员），展示 `由 {subscribed_by.name} 订阅` 操作人归属（无昵称兜底 `"即我用户"`）并支持二次确认一键取消订阅（`batch-set`）。
 
 ## 3. 后端接口契约与本仓源码锚点
@@ -42,7 +43,7 @@
 - `POST /api/public/v1/world/read`（详情抽屉重验与旧 Host 回退，上游 HTTP 404 / `arkme-code-404` / `10004` 统一归口 `world-record-unavailable`）：`src/services/world-service.ts`。
 - `POST /api/v1/world/subscriptions/following`（`subscriber.kind="team"` 时返回可选 `subscribed_by` 操作人归属）与 `POST /api/v1/world/subscriptions/batch-set`：`src/world-subscription-contract.ts`、`src/services/world-subscription-service.ts`、`src/client/WorldSubscriptions.tsx`。
 - 客户端单 owner 内存水合 Store（`accountKey` 隔离，50ms 单一共享合批定时器、单批 ≤ 8、并发 ≤ 2 批、15s 独立超时结算屏蔽迟到响应、LRU 128 + 活跃消费保护、高度 LRU 256、撤回清图缓存与事件失效）：`src/client/timeline-world-card-store.ts`。
-- 卡片、团队通道、世界入口与详情抽屉：`src/team-app-contract.ts`、`src/services/team-app-service.ts`、`src/services/source-service.ts`、`src/client/team-workspace-rows.ts`、`src/client/TeamWorkspaceDirectory.tsx`、`src/client/TeamMessagingPanel.tsx`、`src/client/TeamConversationTools.tsx`、`src/client/TeamVisitorActions.tsx`、`src/client/ArkmeTimelinePublicNote.tsx`、`src/client/ArkmeWorldRecordDetail.tsx`、`src/client/ArkmeSidebar.tsx`、`src/client/ArkmeChatPreviewDialog.tsx`、`src/client/locales/actions-en.ts`。
+- 卡片、头像交互、团队通道、世界入口与详情抽屉：`src/team-app-contract.ts`、`src/services/team-app-service.ts`、`src/services/source-service.ts`、`src/client/team-workspace-rows.ts`、`src/client/TeamWorkspaceDirectory.tsx`、`src/client/TeamMessagingPanel.tsx`、`src/client/TeamConversationTools.tsx`、`src/client/TeamVisitorActions.tsx`、`src/client/ArkmeTimelinePublicNote.tsx`、`src/client/ConversationMessageRow.tsx`、`src/client/MessageAvatar.tsx`、`src/client/ArkmeWorldRecordDetail.tsx`、`src/client/ArkmeSidebar.tsx`、`src/client/ArkmeChatPreviewDialog.tsx`、`src/client/locales/actions-en.ts`。
 
 ## 4. 实测与评审避坑清单（Gotchas）
 
@@ -50,7 +51,7 @@
 2. **超时必须独立结算**：`setTimeout(15s)` 回调必须自身置 `settled=true`、释放 `activeBatches`/`inFlight` 槽位、写入超时错误并继续 `pump()`，不得指望底层 Promise 一定响应 `AbortSignal`。
 3. **Host 批量参数不可静默过滤**：`world.record.previews` 禁止使用会静默过滤非字符串的 `stringListParam`，必须先校验数组类型、长度 ≤ 12 且全为字符串，防止结果槽位错位或绕过上限。
 4. **首帧群备注闪烁 & 离屏撤回监听保活**：非团队帖 `seededItem.authorName` 保留群备注；`maybeUnbindGlobals()` 只要 `entries`/`heights` 非空就保持全局监听，`invalidateAll()` 递增 `generation` 并中止在途请求。
-5. **骨架屏兜底头像离屏门控**：`WorldTimelineAvatar` 在 `nearViewport === false` 时不得把 `fallbackAvatarRef` 传给非懒加载 `ArkmeUserAvatar`，避免 903 人大群离屏骨架卡抢占 4 槽回环带宽。
+5. **骨架屏兜底头像离屏门控与 `MessageAvatar` 注入约束**：`WorldTimelineAvatar` 在 `nearViewport === false` 时不得把 `fallbackAvatarRef` 传给非懒加载 `ArkmeUserAvatar`；`WorldPublicTimelineRow` 复用 `MessageAvatar` 时必须通过 `customAvatar={defaultAvatarNode}` 包裹 `WorldTimelineAvatar`，禁止让 `MessageAvatar` 额外挂载非懒加载 `ArkmeUserAvatar` 破坏 903 人大群 4 槽回环带宽门控。
 6. **回环 `image` 车道与交互式读车道隔离（903 人大群实测避坑）**：`src/sdk/browser-request-admission.ts` 须将图片/头像读取（`image.read` / `world.image.read` / `codex.image.read` / `team.codex.image`）归入 `lane: 'image'`（并发上限 2），其余非写读操作归入更高优先级的 `lane: 'interactive-read'`（并发上限 4），两者共享 `service: 'oss'`（总量上限 4，继续严格为 `write` 保留第 5 槽、为 Harness SSE 保留第 6 条 HTTP/1.1 连接）；防止大群 30s 超时的慢头像把 4 槽回环全部占满导致 `world.record.previews` 排队超时。同时 `/api/public/v1/world/previews` 在 `src/services/service.ts` 纳入 `registeredIndependentRead` 支持陈旧长连自动重试。
 7. **团队消息排序与架构白名单**：`TeamMessagingPanel` 插排 `worldPosts` 时不得对普通消息重排序（避免同毫秒/乱序 `createdAt` 破坏 `seq` 顺序）；桌面服务扩展优先复用 `WorldSubscriptionService` 与 `TeamAppService`，满足 `tests/service-architecture.test.ts` 方法与文件白名单。
 
