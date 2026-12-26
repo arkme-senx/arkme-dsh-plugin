@@ -193,6 +193,8 @@ export type ArkmeChatClientEvent = {
   /** Account-bound conversation identity; raw Chat session and reader identities stay in Host memory. */
   sourceKey: string
   throughSequence: number
+  /** Present only for confirmed direct chats when peer's monotonic read cursor advanced (enables 0-RTT read flip). */
+  directPeerReadSequence?: number
 } | {
   type: 'chat-pins-reconciled'
   revision: number
@@ -672,6 +674,7 @@ export type ArkmePluginOperation =
   | 'source.mark-read'
   | 'source.message-preparing.report'
   | 'source.message-preparing.cancel'
+  | 'source.read-receipts.local-cache'
   | 'source.read-receipts.summary-list'
   | 'source.read-receipts.detail'
   | 'source.message-report'
