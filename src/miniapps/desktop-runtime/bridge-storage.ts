@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-unified-cache.md (跨端对齐必读：mp.cache.* 零权限宿主桥与 strict_isolated 硬阻断)
 import {
   MINIAPP_ID_RE,
   isPlainObject,
@@ -7,18 +8,28 @@ import {
   type LocalTeamCollectionDoc,
 } from './types.js'
 import { extractStrictPositiveTeamId } from './open-policy.js'
+import type { DesktopMiniAppLocalStorageManager } from './local-store.js'
 
 export interface BridgeStorageHost {
   readonly options: Pick<ArkmeDesktopMiniAppRuntimeOptions, 'extensionPost'>
   readonly sessions: Map<string, DesktopMiniAppSessionInternal>
   readonly localTeamCollections: Map<string, LocalTeamCollectionBucket>
+  readonly localStorageManager?: DesktopMiniAppLocalStorageManager
+  readonly runtimeEnvironment?: string
 }
 
 export function handleLocalStoreMethod(
-  session: DesktopMiniAppSessionInternal,
-  method: string,
-  params: Record<string, unknown>,
+  hostOrSession: BridgeStorageHost | DesktopMiniAppSessionInternal,
+  sessionOrMethod: DesktopMiniAppSessionInternal | string,
+  methodOrParams: string | Record<string, unknown>,
+  maybeParams?: Record<string, unknown>,
 ): { ok: true; data: unknown } | { ok: false; code: string; message: string } {
+  const hasHost = typeof sessionOrMethod !== 'string'
+  const host = hasHost ? (hostOrSession as BridgeStorageHost) : undefined
+  const session = (hasHost ? sessionOrMethod : hostOrSession) as DesktopMiniAppSessionInternal
+  const method = (hasHost ? methodOrParams : sessionOrMethod) as string
+  const params = ((hasHost ? maybeParams : methodOrParams) ?? {}) as Record<string, unknown>
+
   const MAX_KEY_BYTES = 128
   const MAX_VALUE_BYTES = 64 * 1024
   const MAX_BATCH_KEYS = 20
@@ -26,7 +37,13 @@ export function handleLocalStoreMethod(
   const MAX_TOTAL_KEYS = 500
   const MAX_TOTAL_BYTES = 2 * 1024 * 1024
 
-  const store = session.localOnlyKV
+  const env = host?.runtimeEnvironment ?? 'prod'
+  const store = host?.localStorageManager
+    ? host.localStorageManager.getLocalKVMap(env, session)
+    : session.localOnlyKV
+  const persistStore = (): void => {
+    host?.localStorageManager?.persistLocalKVMap(env, session, store)
+  }
   const isValidKey = (k: string): boolean => {
     if (!k || k.includes('\0')) return false
     const b = Buffer.byteLength(k, 'utf8')
@@ -98,6 +115,7 @@ export function handleLocalStoreMethod(
       return { ok: false, code: 'quota_exceeded', message: '本地离线存储已达上限（2 MiB / 500 键）' }
     }
     for (const [k, v] of validated) store.set(k, v)
+    persistStore()
     return {
       ok: true,
       data: { key_count: store.size, bytes_used: nextBytes, max_bytes: MAX_TOTAL_BYTES, max_keys: MAX_TOTAL_KEYS },
@@ -118,6 +136,7 @@ export function handleLocalStoreMethod(
       validKeys.push(rawKey)
     }
     for (const k of validKeys) store.delete(k)
+    persistStore()
     return { ok: true, data: { key_count: store.size, bytes_used: bytesOfMap(store) } }
   }
   if (method === 'mp.local.listKeys') {
@@ -133,6 +152,7 @@ export function handleLocalStoreMethod(
   }
   if (method === 'mp.local.clear') {
     store.clear()
+    persistStore()
     return { ok: true, data: { cleared: true, key_count: 0, bytes_used: 0 } }
   }
   return { ok: false, code: 'method_not_found', message: `不支持的 local 存储方法: ${method}` }

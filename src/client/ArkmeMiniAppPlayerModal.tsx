@@ -1112,6 +1112,15 @@ export function ArkmeMiniAppPlayerModal({
           onToggleSettings={() => { if (!nativeModalBusy) setSettingsOpen((open) => !open) }}
           onToggleDevPreview={() => { const next = !devPreviewOpen; setDevPreviewOpen(next); if (next) scheduleLiveAudit(180) }}
           onCopyShareUrl={handleCopyShareUrl}
+          onClearCache={
+            activeSession.sourceKind === 'cloud' && !strictIsolated
+              ? () => {
+                  void callArkme<{ clearedBytes: number }>('miniapps.desktop.clear-cache', { extensionId: activeSession.extensionId })
+                    .then(() => { showToast(tr('已清理临时缓存（本机存档与授权已保留）')) })
+                    .catch(() => { showToast(tr('清理临时缓存失败，请稍后重试')) })
+                }
+              : undefined
+          }
         />
       ) : (
         <ArkmeMiniAppInlineHeader
@@ -1247,6 +1256,7 @@ export function ArkmeMiniAppPlayerModal({
                 onReloadRules={() => { void grantsAndRules.loadNotificationRules() }}
                 onToggleRule={(rule, enabled) => { void grantsAndRules.handleRuleAction('toggle', rule, enabled) }}
                 onDeleteRule={(rule) => { void grantsAndRules.handleRuleAction('delete', rule) }}
+                onCacheCleared={() => { showToast(tr('已清理临时缓存')) }}
               />
             )}
             {pendingConfirm && (

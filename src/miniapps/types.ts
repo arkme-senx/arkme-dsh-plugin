@@ -335,6 +335,7 @@ export interface MiniAppDisplayDeclaration {
   presentation?: 'fullscreen' | 'sheet'
   sheet_expandable?: boolean
   layout?: MiniAppDisplayLayout
+  boot_cache?: 'swr' | 'none'
 }
 
 /**
