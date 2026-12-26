@@ -469,14 +469,55 @@ return await service.setGroupSelfNickname(stringParam(params, 'sourceRef').trim(
   },
   'group.member-remove': async (ctx) => {
 const { service, params, requestSignal } = ctx
-if (params.preventRejoin !== undefined && typeof params.preventRejoin !== 'boolean') {
+if ((params.preventRejoin !== undefined && typeof params.preventRejoin !== 'boolean')
+        || (params.purgeMessages !== undefined && typeof params.purgeMessages !== 'boolean')
+        || (params.clientOperationUid !== undefined && typeof params.clientOperationUid !== 'string')) {
         throw new ArkmePluginError('group-member-remove-invalid', '移除成员参数无效', false, 400)
       }
+      const clientOperationUid = stringParam(params, 'clientOperationUid').trim()
       return await service.removeGroupMember(
         stringParam(params, 'sourceRef').trim(),
         stringParam(params, 'memberRef').trim(),
         {
           preventRejoin: params.preventRejoin === true,
+          ...(params.purgeMessages === undefined ? {} : { purgeMessages: params.purgeMessages === true }),
+          ...(clientOperationUid === '' ? {} : { clientOperationUid }),
+          ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        },
+      )
+  },
+  'group.moderation.purge-member-messages': async (ctx) => {
+const { service, params, requestSignal } = ctx
+if ((params.memberRef !== undefined && typeof params.memberRef !== 'string')
+        || (params.retroactivePurgeRef !== undefined && typeof params.retroactivePurgeRef !== 'string')
+        || (params.clientOperationUid !== undefined && typeof params.clientOperationUid !== 'string')) {
+        throw new ArkmePluginError('group-member-purge-invalid', '撤回成员消息参数无效', false, 400)
+      }
+      const memberRef = stringParam(params, 'memberRef').trim()
+      const retroactivePurgeRef = stringParam(params, 'retroactivePurgeRef').trim()
+      const clientOperationUid = stringParam(params, 'clientOperationUid').trim()
+      return await service.purgeGroupMemberMessages(
+        stringParam(params, 'sourceRef').trim(),
+        {
+          ...(memberRef === '' ? {} : { memberRef }),
+          ...(retroactivePurgeRef === '' ? {} : { retroactivePurgeRef }),
+          ...(clientOperationUid === '' ? {} : { clientOperationUid }),
+          ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        },
+      )
+  },
+  'group.moderation.logs': async (ctx) => {
+const { service, params, requestSignal } = ctx
+if ((params.cursor !== undefined && typeof params.cursor !== 'string')
+        || (params.limit !== undefined && (typeof params.limit !== 'number' || !Number.isFinite(params.limit)))) {
+        throw new ArkmePluginError('group-moderation-logs-invalid', '管理操作记录分页参数无效', false, 400)
+      }
+      const cursor = stringParam(params, 'cursor').trim()
+      return await service.listGroupModerationLogs(
+        stringParam(params, 'sourceRef').trim(),
+        {
+          ...(cursor === '' ? {} : { cursor }),
+          limit: numberParam(params, 'limit', 30),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         },
       )

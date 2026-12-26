@@ -719,6 +719,8 @@ export type ArkmePluginOperation =
   | 'group.self-nickname'
   | 'group.self-nickname.set'
   | 'group.member-remove'
+  | 'group.moderation.purge-member-messages'
+  | 'group.moderation.logs'
   | 'group.join-restrictions'
   | 'group.join-restriction.set'
   | 'group.bots'

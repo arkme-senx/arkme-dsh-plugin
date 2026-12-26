@@ -1391,11 +1391,64 @@ export interface ArkmeGroupSelfNickname {
   nickname: string
 }
 
+export type ArkmeGroupModerationPurgeStatus = 'none' | 'completed' | 'purging'
+
 export interface ArkmeGroupMemberRemoveResult {
   sourceRef: string
   memberRef: string
   status: 'removed'
   joinRestricted: boolean
+  operationUid?: string
+  purgeMessages?: boolean
+  purgeStatus?: ArkmeGroupModerationPurgeStatus
+  recalledMessageCount?: number
+}
+
+export interface ArkmeGroupMemberMessagesPurgeResult {
+  sourceRef: string
+  memberRef?: string
+  operationUid: string
+  purgeStatus: ArkmeGroupModerationPurgeStatus
+  recalledMessageCount: number
+  alreadyPurged: boolean
+}
+
+export type ArkmeGroupModerationActionKind =
+  | 'remove_and_purge'
+  | 'remove_only'
+  | 'retroactive_purge'
+  | 'withdraw_single'
+  | (string & {})
+
+export interface ArkmeGroupModerationLogItem {
+  operationUid: string
+  actionKind: ArkmeGroupModerationActionKind
+  memberRef?: string
+  targetDisplayName: string
+  actorDisplayName: string
+  purgeMessages: boolean
+  purgeStatus: ArkmeGroupModerationPurgeStatus
+  recalledMessageCount: number
+  preventRejoin: boolean
+  canRetroactivePurge: boolean
+  retroactivePurgeRef?: string
+  occurredAtMillis: number
+}
+
+export interface ArkmeGroupModerationLogPage {
+  sourceRef: string
+  items: ArkmeGroupModerationLogItem[]
+  hasMore: boolean
+  nextCursor?: string
+}
+
+export interface ArkmeMemberJoinModerationWarning {
+  active: boolean
+  selfView: boolean
+  viewerCanRemove: boolean
+  text: string
+  targetMemberRef?: string
+  targetDisplayName?: string
 }
 
 export interface ArkmeGroupJoinRestrictionItem {
@@ -1434,6 +1487,7 @@ export interface ArkmeConversationMemberJoinEvent {
   occurredAtMillis: number
   inviter: ArkmeConversationMemberJoinPerson
   invitees: ArkmeConversationMemberJoinPerson[]
+  moderationWarning?: ArkmeMemberJoinModerationWarning
 }
 
 export interface ArkmeConversationMemberList {

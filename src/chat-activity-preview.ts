@@ -132,11 +132,17 @@ export function arkmeChatActivityPreview(
       return {}
     }
     const senderId = positive(recalled.sender_user_id ?? recalled.senderUserId)
+    const recalledByRole = text(
+      recalled.recalled_by_role ?? recalled.recalledByRole
+      ?? activity.recalled_by_role ?? activity.recalledByRole,
+    ).toLowerCase()
     const session = object(bundle.session)
     const sessionKind = positive(session.session_kind ?? session.sessionKind)
     const isGroup = sessionKind === 2
     let preview: string
-    if (viewerUserId > 0 && senderId === viewerUserId) {
+    if (recalledByRole === 'owner') {
+      preview = '消息已被群主撤回'
+    } else if (viewerUserId > 0 && senderId === viewerUserId) {
       preview = ARKME_SELF_RECALLED_MESSAGE_PREVIEW
     } else if (!isGroup && (sessionKind === 1 || sessionKind === 3 || senderId > 0)) {
       preview = ARKME_COUNTERPART_RECALLED_MESSAGE_PREVIEW

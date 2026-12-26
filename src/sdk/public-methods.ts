@@ -147,6 +147,8 @@ export const ARKME_SDK_PUBLIC_METHODS = [
   'groupSelfNickname',
   'setGroupSelfNickname',
   'removeGroupMember',
+  'purgeGroupMemberMessages',
+  'listGroupModerationLogs',
   'listGroupJoinRestrictions',
   'setGroupJoinRestriction',
   'listGroupBots',

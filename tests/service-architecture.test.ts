@@ -143,7 +143,7 @@ const expectedPublicMethods = [
   'readGroupAiPolishNotices', 'generateGroupAiPolishRuleForSource', 'generateGroupAiPolishRule',
   'prepareEnableGroupAiPolish', 'prepareEnableGroupAiPolishRuleForSource', 'confirmEnableGroupAiPolish', 'prepareDisableGroupAiPolishForSource', 'prepareDisableGroupAiPolish',
   'confirmDisableGroupAiPolish', 'listGroupMembers', 'listGroupMemberCandidates', 'groupInvitePreview', 'addGroupMembers',
-  'groupSelfNickname', 'setGroupSelfNickname', 'removeGroupMember', 'listGroupJoinRestrictions', 'setGroupJoinRestriction',
+  'groupSelfNickname', 'setGroupSelfNickname', 'removeGroupMember', 'purgeGroupMemberMessages', 'listGroupModerationLogs', 'listGroupJoinRestrictions', 'setGroupJoinRestriction',
   'createGroup', 'groupSettings', 'setGroupMessageDnd', 'conversationNotification',
   'renameGroup', 'leaveGroup', 'dissolveGroup', 'reportGroup', 'userCard',
   'userBanStatus', 'banPrivateChatUser', 'unbanPrivateChatUser',

@@ -342,13 +342,45 @@ export class ArkmeSdkChat extends ArkmeSdkAuthAccount {
   async removeGroupMember(
     sourceRef: string,
     memberRef: string,
-    options: { preventRejoin?: boolean; signal?: AbortSignal } = {},
+    options: { preventRejoin?: boolean; purgeMessages?: boolean; clientOperationUid?: string; signal?: AbortSignal } = {},
   ): Promise<ArkmeGroupMemberRemoveResult> {
     if (sourceRef.trim() === '' || memberRef.trim() === '') {
       throw new TypeError('Arkme group source and member references must not be empty')
     }
     return await this.call<ArkmeGroupMemberRemoveResult>('group.member-remove', {
-      sourceRef: sourceRef.trim(), memberRef: memberRef.trim(), preventRejoin: options.preventRejoin === true,
+      sourceRef: sourceRef.trim(),
+      memberRef: memberRef.trim(),
+      preventRejoin: options.preventRejoin === true,
+      ...(options.purgeMessages === undefined ? {} : { purgeMessages: options.purgeMessages === true }),
+      ...(options.clientOperationUid?.trim() ? { clientOperationUid: options.clientOperationUid.trim() } : {}),
+    }, options.signal)
+  }
+
+  async purgeGroupMemberMessages(
+    sourceRef: string,
+    options: { memberRef?: string; retroactivePurgeRef?: string; clientOperationUid?: string; signal?: AbortSignal } = {},
+  ): Promise<import('../../types.js').ArkmeGroupMemberMessagesPurgeResult> {
+    if (sourceRef.trim() === '') throw new TypeError('Arkme group source reference must not be empty')
+    if (!options.memberRef?.trim() && !options.retroactivePurgeRef?.trim()) {
+      throw new TypeError('Arkme group member or retroactive purge reference must not be empty')
+    }
+    return await this.call<import('../../types.js').ArkmeGroupMemberMessagesPurgeResult>('group.moderation.purge-member-messages', {
+      sourceRef: sourceRef.trim(),
+      ...(options.memberRef?.trim() ? { memberRef: options.memberRef.trim() } : {}),
+      ...(options.retroactivePurgeRef?.trim() ? { retroactivePurgeRef: options.retroactivePurgeRef.trim() } : {}),
+      ...(options.clientOperationUid?.trim() ? { clientOperationUid: options.clientOperationUid.trim() } : {}),
+    }, options.signal)
+  }
+
+  async listGroupModerationLogs(
+    sourceRef: string,
+    options: { cursor?: string; limit?: number; signal?: AbortSignal } = {},
+  ): Promise<import('../../types.js').ArkmeGroupModerationLogPage> {
+    if (sourceRef.trim() === '') throw new TypeError('Arkme group source reference must not be empty')
+    return await this.call<import('../../types.js').ArkmeGroupModerationLogPage>('group.moderation.logs', {
+      sourceRef: sourceRef.trim(),
+      ...(options.cursor === undefined ? {} : { cursor: options.cursor.trim() }),
+      ...(options.limit === undefined ? {} : { limit: options.limit }),
     }, options.signal)
   }
 

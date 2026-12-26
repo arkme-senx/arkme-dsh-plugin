@@ -207,7 +207,25 @@ export class PublicSocialService {
     const items = await Promise.all(page.items.map(async value => {
       const row = objectValue(value)
       if (row.chat_session_uid !== source.ownerRef || row.status !== 1 || typeof row.request_at !== 'number' || typeof row.update_at !== 'number') return invalid()
-      return { requestRef: await this.seal(scope, `approval:${source.ownerRef}`, { uid: uid(row.request_uid), updateAt: row.update_at }), displayName: text(row.display_name), status: 1 as const, requestAt: row.request_at }
+      const topWarning = stringValue(row.moderation_warning_note).trim()
+      const collectNotes = (card: unknown): string[] => {
+        const rawNotes = objectValue(card).platform_notes
+        if (!Array.isArray(rawNotes)) return []
+        return rawNotes.map(item => stringValue(item).trim()).filter(Boolean)
+      }
+      const platformNotes = [...new Set([
+        ...collectNotes(row.ai_summary_card),
+        ...collectNotes(objectValue(row.extra).ai_summary_card),
+      ])]
+      const moderationWarningNote = topWarning || platformNotes[0] || ''
+      return {
+        requestRef: await this.seal(scope, `approval:${source.ownerRef}`, { uid: uid(row.request_uid), updateAt: row.update_at }),
+        displayName: text(row.display_name),
+        status: 1 as const,
+        requestAt: row.request_at,
+        ...(moderationWarningNote ? { moderationWarningNote } : {}),
+        ...(platformNotes.length > 0 ? { platformNotes } : {}),
+      }
     }))
     const next = page.has_more ? objectValue(page.next_cursor) : undefined
     if (next && (items.length === 0 || typeof next.request_at !== 'number' || !stringValue(next.request_uid))) return invalid()

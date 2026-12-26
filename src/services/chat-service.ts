@@ -258,7 +258,11 @@ export class ChatService {
 
   async setGroupSelfNickname(sourceRef: string, nickname: string, signal?: AbortSignal): Promise<ArkmeGroupSelfNickname> { return await membershipAndReads.setGroupSelfNickname(ChatService.hostOf(this), sourceRef, nickname, signal) }
 
-  async removeGroupMember(sourceRef: string, memberRef: string, options: { preventRejoin?: boolean; signal?: AbortSignal } = {}): Promise<ArkmeGroupMemberRemoveResult> { return await membershipAndReads.removeGroupMember(ChatService.hostOf(this), sourceRef, memberRef, options) }
+  async removeGroupMember(sourceRef: string, memberRef: string, options: { preventRejoin?: boolean; purgeMessages?: boolean; clientOperationUid?: string; signal?: AbortSignal } = {}): Promise<ArkmeGroupMemberRemoveResult> { return await membershipAndReads.removeGroupMember(ChatService.hostOf(this), sourceRef, memberRef, options) }
+
+  async purgeGroupMemberMessages(sourceRef: string, options: { memberRef?: string; retroactivePurgeRef?: string; clientOperationUid?: string; signal?: AbortSignal } = {}): Promise<import('../types.js').ArkmeGroupMemberMessagesPurgeResult> { return await membershipAndReads.purgeGroupMemberMessages(ChatService.hostOf(this), sourceRef, options) }
+
+  async listGroupModerationLogs(sourceRef: string, options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}): Promise<import('../types.js').ArkmeGroupModerationLogPage> { return await membershipAndReads.listGroupModerationLogs(ChatService.hostOf(this), sourceRef, options) }
 
   async listGroupJoinRestrictions(sourceRef: string, options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}): Promise<ArkmeGroupJoinRestrictionPage> { return await membershipAndReads.listGroupJoinRestrictions(ChatService.hostOf(this), sourceRef, options) }
 
