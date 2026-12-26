@@ -294,6 +294,39 @@ export class ArkmeUpstreamResponseError extends ArkmePluginError {
   }
 }
 
+const GROUP_MODERATION_RESTRICTION_MESSAGES: Readonly<Record<string, string>> = {
+  GROUP_MODERATION_MENTION_ALL_RESTRICTED: '因近期多次因群内消息违规被移出并撤回，暂不可使用 @所有人',
+  GROUP_MODERATION_APPROVAL_REQUIRED: '因近期多次群聊违规记录，已转为群主审批，请等待审核',
+  GROUP_MODERATION_FEATURE_RESTRICTED: '因近期多次群内违规被移出并撤回，当前账号加群与陌生私聊功能受限',
+}
+
+function resolveGroupModerationRestrictionError(
+  envelope: ArkmeEnvelope<unknown> | undefined,
+  httpStatus: number,
+  retryAfter?: number,
+): ArkmeUpstreamResponseError | undefined {
+  if (!envelope || typeof envelope !== 'object') return undefined
+  const data = objectValue(envelope.data)
+  const reason = stringValue(data.reason).trim()
+    || stringValue(data.error_code).trim()
+    || stringValue((envelope as unknown as Record<string, unknown>).reason).trim()
+  const fallback = GROUP_MODERATION_RESTRICTION_MESSAGES[reason]
+  if (fallback === undefined) return undefined
+  const message = stringValue(data.message).trim() || clippedText(envelope.message, 1_000) || fallback
+  return new ArkmeUpstreamResponseError(
+    reason,
+    message,
+    false,
+    httpStatus,
+    envelope.data,
+    {
+      reason,
+      upstreamStatus: httpStatus,
+      ...(retryAfter === undefined ? {} : { retryAfterMillis: retryAfter }),
+    },
+  )
+}
+
 function stableReadParameters(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableReadParameters).join(',')}]`
   if (value !== null && typeof value === 'object') return `{${Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${stableReadParameters(v)}`).join(',')}}`
@@ -1051,6 +1084,8 @@ export class ServiceRuntime {
           let errorEnvelope: ArkmeEnvelope<unknown> | undefined
           try { errorEnvelope = await response.json() as ArkmeEnvelope<unknown> }
           catch { await response.body?.cancel().catch(() => undefined) /* Non-JSON upstream failures retain the HTTP fallback below. */ }
+          const moderationError = resolveGroupModerationRestrictionError(errorEnvelope, response.status, retryAfter)
+          if (moderationError) throw moderationError
           const serviceCode = typeof errorEnvelope?.code === 'number' && Number.isFinite(errorEnvelope.code)
             ? errorEnvelope.code
             : undefined
@@ -1068,6 +1103,16 @@ export class ServiceRuntime {
               ...(retryAfter === undefined ? {} : { retryAfterMillis: retryAfter }),
             },
           )
+        }
+        if (response.status === 409 || response.status === 403 || response.status === 400) {
+          let errorEnvelope: ArkmeEnvelope<unknown> | undefined
+          try { errorEnvelope = await response.clone().json() as ArkmeEnvelope<unknown> }
+          catch { /* Ignore non-JSON bodies and retain HTTP fallback below. */ }
+          const moderationError = resolveGroupModerationRestrictionError(errorEnvelope, response.status, retryAfter)
+          if (moderationError) {
+            await response.body?.cancel().catch(() => undefined)
+            throw moderationError
+          }
         }
         await response.body?.cancel().catch(() => undefined)
         throw new ArkmePluginError(
@@ -1087,6 +1132,8 @@ export class ServiceRuntime {
         throw new ArkmePluginError('arkme-response-invalid', 'Arkme 服务返回了无效响应', true, 502, { cause: error })
       }
       if (!successCodes.includes(envelope.code)) {
+        const moderationError = resolveGroupModerationRestrictionError(envelope, 409)
+        if (moderationError) throw moderationError
         const errorData = objectValue(envelope.data)
         const serviceErrorCode = preferDataError ? stringValue(errorData.error_code).trim() : ''
         const serviceMessage = preferDataError ? stringValue(errorData.message).trim() : ''
@@ -1212,6 +1259,8 @@ export class ServiceRuntime {
         throw new ArkmePluginError('arkme-response-invalid', 'Arkme 服务返回了无效响应', true, 502, { cause: error })
       }
       if (!successCodes.includes(envelope.code)) {
+        const moderationError = resolveGroupModerationRestrictionError(envelope, 409)
+        if (moderationError) throw moderationError
         const errorData = objectValue(envelope.data)
         const serviceErrorCode = preferDataError ? stringValue(errorData.error_code).trim() : ''
         const serviceMessage = preferDataError ? stringValue(errorData.message).trim() : ''

@@ -51,6 +51,15 @@ export function ArkmeOfficialNotificationDetail({
       })
       .catch((reason) => {
         if (!controller.signal.aborted) {
+          const fallback = id.startsWith('govn_')
+            ? officialNotifications.getSnapshot()?.items?.find(
+              (item) => item.id === id && typeof item.bodyMarkdown === 'string',
+            )
+            : undefined
+          if (fallback) {
+            setNotice(fallback)
+            return
+          }
           setNotice(undefined)
           setError(
             reason instanceof Error ? reason.message : tr('官方通知暂时不可用'),

@@ -83,13 +83,18 @@ const remove = defineArkmeCoreToolModule({
         group_source_ref: { type: 'string', required: true, description: 'Account-bound group_chat source_ref.' },
         member_ref: { type: 'string', required: true, description: 'Account- and group-bound member_ref returned by arkme_source_members.' },
         prevent_rejoin: { type: 'boolean', description: 'Also prevent this person from being invited or added again. Defaults to false.' },
+        purge_messages: { type: 'boolean', description: 'Also recall all messages sent by this member in the group. Defaults to false.' },
       },
       output: TEXT_OUTPUT,
       async execute(args, exec) {
         return taggedJSON('Arkme 群成员移除结果', await ports.removeGroupMember(
           args.group_source_ref,
           args.member_ref,
-          { preventRejoin: args.prevent_rejoin === true, signal: exec.signal },
+          {
+            preventRejoin: args.prevent_rejoin === true,
+            ...(args.purge_messages === undefined ? {} : { purgeMessages: args.purge_messages === true }),
+            signal: exec.signal,
+          },
         ))
       },
     })

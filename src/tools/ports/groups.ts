@@ -36,7 +36,7 @@ export interface ArkmeGroupToolPort {
   removeGroupMember(
     sourceRef: string,
     memberRef: string,
-    options?: { preventRejoin?: boolean; signal?: AbortSignal },
+    options?: { preventRejoin?: boolean; purgeMessages?: boolean; signal?: AbortSignal },
   ): Promise<ArkmeGroupMemberRemoveResult>
   listGroupJoinRestrictions(
     sourceRef: string,

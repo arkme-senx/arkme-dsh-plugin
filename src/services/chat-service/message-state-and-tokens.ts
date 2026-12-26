@@ -158,6 +158,9 @@ export async function withdrawGroupMessage(host: MessageStateAndTokensHost, mess
     const data=source?await sourceChatPost<Record<string,unknown>>(host, source,'/api/v1/chats/messages/withdraw',body,session,options.signal):await host.runtime.authenticatedChatPost<Record<string,unknown>>('/api/v1/chats/messages/withdraw',body,session,options.signal)
     const at=numberValue(data.withdrawn_at)
     if(stringValue(data.chat_session_uid).trim()!==reference.chatSessionUid||stringValue(data.rel_uid).trim()!==reference.relationUid||!Number.isSafeInteger(at)||at<=0||typeof data.already_withdrawn!=='boolean')throw new ArkmePluginError('message-withdraw-invalid-response','撤回服务返回无效',true,502)
+    if (!source?.groupDelegation) {
+      host.realtime?.scheduleChatSessionProjection?.(reference.chatSessionUid, 0, undefined, false, true, 0, at)
+    }
     return {messageWithdrawalRef:normalized,timelineItemKey:await host.source.chatTimelineItemKey(session.userId,reference.chatSessionUid,reference.relationUid),withdrawnAtMillis:at,alreadyWithdrawn:data.already_withdrawn}
   }
 

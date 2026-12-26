@@ -242,10 +242,13 @@ export function ArkmeMemberActionMenu(props: {
 export function ArkmeGroupMemberRemoveDialog(props: {
   sourceRef: string
   member: ArkmeConversationMemberItem
+  canPurgeMessages?: boolean | undefined
   onClose: () => void
   onRemoved: (result: ArkmeGroupMemberRemoveResult) => void
 }) {
   useArkmeLocale()
+  const showPurgeOption = props.canPurgeMessages !== false
+  const [purgeMessages, setPurgeMessages] = useState(false)
   const [preventRejoin, setPreventRejoin] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -280,6 +283,7 @@ export function ArkmeGroupMemberRemoveDialog(props: {
             sourceRef: props.sourceRef,
             memberRef: props.member.memberRef,
             preventRejoin,
+            ...(showPurgeOption ? { purgeMessages } : {}),
           }, controller.signal).then(result => {
             if (mountedRef.current) props.onRemoved(result)
           }).catch(caught => {
@@ -291,15 +295,32 @@ export function ArkmeGroupMemberRemoveDialog(props: {
           })
         }}
   >
-    <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, marginTop: 18, color: arkmeTheme.text, fontSize: 13, lineHeight: '20px', cursor: busy ? 'default' : 'pointer' }}>
+    {showPurgeOption && <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, marginTop: 18, color: arkmeTheme.text, fontSize: 13, lineHeight: '20px', cursor: busy ? 'default' : 'pointer' }}>
       <input
         type="checkbox"
+        data-arkme-remove-purge-messages="true"
+        checked={purgeMessages}
+        disabled={busy}
+        style={{ width: 16, height: 16, flex: 'none', margin: '3px 0 0', accentColor: arkmeTheme.info }}
+        onChange={event => {
+          const checked = event.currentTarget.checked
+          setPurgeMessages(checked)
+          if (checked) setPreventRejoin(true)
+          setError('')
+        }}
+      />
+      <span><strong style={{ display: 'block', fontWeight: 600 }}>{tr("同时撤回其在本群的全部消息")}</strong><span style={{ display: 'block', marginTop: 2, color: arkmeTheme.secondary }}>{tr("撤回后所有群成员不再看到消息内容与头像，原位置仅显示「消息已被群主撤回」。")}</span></span>
+    </label>}
+    <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, marginTop: showPurgeOption ? 14 : 18, color: arkmeTheme.text, fontSize: 13, lineHeight: '20px', cursor: busy ? 'default' : 'pointer' }}>
+      <input
+        type="checkbox"
+        data-arkme-remove-prevent-rejoin="true"
         checked={preventRejoin}
         disabled={busy}
         style={{ width: 16, height: 16, flex: 'none', margin: '3px 0 0', accentColor: arkmeTheme.info }}
         onChange={event => { setPreventRejoin(event.currentTarget.checked); setError('') }}
       />
-      <span><strong style={{ display: 'block', fontWeight: 600 }}>{tr("禁止再次加入此群")}</strong><span style={{ display: 'block', marginTop: 2, color: arkmeTheme.secondary }}>{tr("开启后，后续邀请、添加或入群审批都会被拒绝，可在群聊设置中解除。")}</span></span>
+      <span><strong style={{ display: 'block', fontWeight: 600 }}>{tr("禁止其再次加入本群")}</strong><span style={{ display: 'block', marginTop: 2, color: arkmeTheme.secondary }}>{tr("开启后，后续邀请、添加或入群审批都会被拒绝，可在群聊设置中解除。")}</span></span>
     </label>
   </ArkmeConfirmDialog>
 }

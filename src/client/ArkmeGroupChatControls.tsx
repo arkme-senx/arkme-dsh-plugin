@@ -12,6 +12,7 @@ import { AddMembersDrawer, InviteCollaboratorsDialog } from './ArkmeAddMembersDr
 import { arkmeInvalidateBotAvatarResolution } from './ArkmeBotAvatarActions.js'
 import { GroupAiPolishPanel } from './ArkmeGroupAiPolishPanel.js'
 import { GroupJoinRestrictionsPanel } from './ArkmeGroupJoinRestrictionsPanel.js'
+import { GroupModerationLogsPanel } from './ArkmeGroupModerationLogsPanel.js'
 import { GroupMembersDrawer } from './ArkmeGroupMembersDrawer.js'
 import { ArkmeGroupSelfNicknameDialog } from './ArkmeGroupSelfNicknameDialog.js'
 import { GroupSettingsMenu, RenameDialog } from './ArkmeGroupSettingsMenu.js'
@@ -62,6 +63,8 @@ export function ArkmeGroupChatControls(props: {
   aiPolishSettings?: ArkmeGroupAiPolishSnapshot | undefined
   onAiPolishSettingsChanged?: (settings: ArkmeGroupAiPolishSnapshot) => void
   onStatus?: (message: string) => void
+  onModerationPurged?: () => void
+  onCapabilitiesResolved?: (capabilities: import('../team-group-contract.js').GroupGovernanceCapabilities | undefined) => void
   onError: (message: string) => void
   onExport?: () => void
   onLocation?: () => void
@@ -83,6 +86,7 @@ export function ArkmeGroupChatControls(props: {
   const [publicSettingsOpen, setPublicSettingsOpen] = useState(false)
   const [aiPolishOpen, setAiPolishOpen] = useState(false)
   const [restrictionsOpen, setRestrictionsOpen] = useState(false)
+  const [moderationLogsOpen, setModerationLogsOpen] = useState(false)
   const [internalGroupOpen, setInternalGroupOpen] = useState(false)
   const [selfNicknameOpen, setSelfNicknameOpen] = useState(false)
   const [renameSource, setRenameSource] = useState<ArkmeGroupActionTarget>()
@@ -94,6 +98,7 @@ export function ArkmeGroupChatControls(props: {
   }, [])
   useEffect(() => {
     setRestrictionsOpen(false)
+    setModerationLogsOpen(false)
     setSelfNicknameOpen(false)
     setPublicSettingsOpen(false)
     setInternalGroupOpen(false)
@@ -117,6 +122,7 @@ export function ArkmeGroupChatControls(props: {
     setMembersOpen(false)
     setAiPolishOpen(false)
     setRestrictionsOpen(false)
+    setModerationLogsOpen(false)
     setSettingsOpen(true)
   }, [props.overlayHostRef, settingsOpen])
 
@@ -132,6 +138,16 @@ export function ArkmeGroupChatControls(props: {
 
   const closeRestrictions = useCallback(() => {
     setRestrictionsOpen(false)
+    globalThis.queueMicrotask(() => { settingsButtonRef.current?.focus({ preventScroll: true }) })
+  }, [])
+
+  const openModerationLogs = useCallback(() => {
+    setSettingsOpen(false)
+    setModerationLogsOpen(true)
+  }, [])
+
+  const closeModerationLogs = useCallback(() => {
+    setModerationLogsOpen(false)
     globalThis.queueMicrotask(() => { settingsButtonRef.current?.focus({ preventScroll: true }) })
   }, [])
 
@@ -158,6 +174,8 @@ export function ArkmeGroupChatControls(props: {
         {...(props.accountScope ? { onCopyLink: () => { void copyIdentityShareLink(props.accountScope!, { kind: 'source', sourceRef: props.source.sourceRef }).then(() => props.onStatus?.(tr('链接已复制'))).catch(error => reportError(errorMessage(error))) } } : {})}
         onAiPolishOpen={openAiPolish}
         onRestrictionsOpen={openRestrictions}
+        onModerationLogsOpen={openModerationLogs}
+        {...(props.onCapabilitiesResolved ? { onCapabilitiesResolved: props.onCapabilitiesResolved } : {})}
         {...(props.accountScope ? { onInternalGroupOpen: () => setInternalGroupOpen(true) } : {})}
         onSourceProjectionUpdated={props.onSourceProjectionUpdated}
         onMembershipChanged={props.onMembershipChanged}
@@ -187,6 +205,13 @@ export function ArkmeGroupChatControls(props: {
         open={restrictionsOpen}
         onClose={closeRestrictions}
         onStatus={message => { props.onStatus?.(message) }}
+      />
+      <GroupModerationLogsPanel
+        source={props.source}
+        open={moderationLogsOpen}
+        onClose={closeModerationLogs}
+        onStatus={message => { props.onStatus?.(message) }}
+        {...(props.onModerationPurged ? { onPurged: props.onModerationPurged } : {})}
       />
       {membersOpen && <GroupMembersDrawer
         source={props.source}

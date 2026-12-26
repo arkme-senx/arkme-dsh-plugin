@@ -92,7 +92,7 @@ import { ArkmeWorldRecordDetail } from './ArkmeWorldRecordDetail.js'
 import { WorldAuthorAvatar, WorldCard } from './ArkmeWorldSurface.js'
 import { timelineWorldCardStore } from './timeline-world-card-store.js'
 import type { ArkmeWorldFeedItem } from '../types.js'
-import { mergeUnifiedTimelineWindow, unifiedTimelineEventRowId, type ArkmeTimelineMemberJoinEvent } from '../unified-chat-timeline.js'
+import { collapseConsecutiveOwnerRecallRows, mergeUnifiedTimelineWindow, unifiedTimelineEventRowId, type ArkmeTimelineMemberJoinEvent } from '../unified-chat-timeline.js'
 import { MAX_ACTIVE_TIMELINE_EVENTS, MAX_ACTIVE_TIMELINE_TOKENS, recoverLocalOnlyOlderWindow } from './unified-timeline-window.js'
 import { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
 export { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
@@ -353,8 +353,12 @@ import { ArkmeMessageAuditStatus, ArkmeMessageReadReceiptLine } from './ArkmeMes
 import { ArkmeMessagePreparingIndicator } from './ArkmeMessagePreparingIndicator.js'
 import { useMessagePreparing } from './use-message-preparing.js'
 import {
-  ArkmeMessageWithdrawalDialog, arkmeCanWithdrawTimelineMessage,
+  ArkmeMemberMessagesPurgeDialog,
+  ArkmeMessageWithdrawalDialog,
+  arkmeCanPurgeMemberTimelineMessages,
+  arkmeCanWithdrawTimelineMessage,
 } from './ArkmeMessageWithdrawalDialog.js'
+import { invalidateTeamWorkspace } from './team-messaging-events.js'
 import { ArkmeArkoSurface } from './ArkmeArkoSurface.js'
 import { ArkmeArkoThreadPane } from './ArkmeArkoThreadPane.js'
 import { ArkmePrivateCallMenu } from './ArkmePrivateCallMenu.js'
@@ -2571,6 +2575,39 @@ export function ArkmeSurface({
   const [memberEventProfile, setMemberEventProfile] = useState<{ scope:string; event:ArkmeMemberEvent }>()
   const [memberEventWindowRevision, setMemberEventWindowRevision] = useState(0)
   const [memberRemovalTarget, setMemberRemovalTarget] = useState<ArkmeConversationMemberItem>()
+  const [memberPurgeTarget, setMemberPurgeTarget] = useState<{ item: ArkmeTimelineItem; sourceRef: string }>()
+  const [activeGroupCapabilitiesState, setActiveGroupCapabilitiesState] = useState<{
+    scope: string
+    capabilities: import('../team-group-contract.js').GroupGovernanceCapabilities | undefined
+  }>()
+  const groupCapabilitiesScope = `${authenticatedAccountKey ?? ''}:${source?.sourceRef ?? ''}`
+  useEffect(() => {
+    setMemberPurgeTarget(undefined)
+    if (!activeConversation || !authenticatedAccountKey || source?.kind !== 'group_chat') return
+    const controller = new AbortController()
+    let activeEffect = true
+    void callArkme<import('../types.js').ArkmeGroupSettingsSnapshot>('group.settings', {
+      sourceRef: source.sourceRef,
+    }, controller.signal, { priority: 'background' }).then(snapshot => {
+      if (activeEffect && !controller.signal.aborted) {
+        setActiveGroupCapabilitiesState({ scope: groupCapabilitiesScope, capabilities: snapshot.capabilities })
+      }
+    }).catch(() => undefined)
+    return () => {
+      activeEffect = false
+      controller.abort()
+    }
+  }, [activeConversation, authenticatedAccountKey, groupCapabilitiesScope, source?.kind, source?.sourceRef])
+  const activeGroupCapabilities = activeGroupCapabilitiesState?.scope === groupCapabilitiesScope
+    ? activeGroupCapabilitiesState.capabilities
+    : undefined
+  const canManageGroupMembers = activeGroupCapabilities
+    ? activeGroupCapabilities.canManageMembers
+    : groupSelfRole === 'owner'
+  const canWithdrawGroupOthers = activeGroupCapabilities
+    ? activeGroupCapabilities.canWithdrawOthers
+    : groupSelfRole === 'owner'
+  const canModerateGroupSpam = canManageGroupMembers && canWithdrawGroupOthers
   const [memberRecords, setMemberRecords] = useState<{
     member: MemberActionTarget
     mode: ArkmeConversationMemberRecordMode
@@ -8270,7 +8307,7 @@ export function ArkmeSurface({
       if (displayWindow) {
         const messageByEvent = new Map(displayItems.filter(item => item.timelineEventId !== undefined).map(item => [item.timelineEventId, item]))
         const reeditByOccurrence = new Map([...reeditItems].map(item => [arkmeTimelineOccurrenceKey(item), item]))
-        return [
+        return collapseConsecutiveOwnerRecallRows([
           ...(communityWelcome !== undefined && source !== undefined && welcomeMatchesSource(communityWelcome, authenticatedAccountKey, source)
             && timelineMode !== 'around' ? [{ kind: 'community-welcome' as const, id: `community-welcome:${communityWelcome.occurredAtMillis}`,
               occurredAtMillis: communityWelcome.occurredAtMillis, title: source.displayName }] : []),
@@ -8304,7 +8341,7 @@ export function ArkmeSurface({
             .filter(task => task.state === 'sent' && !fileTasks.activeTaskKeys.has(task.taskRef))
             .map(task => task.result?.itemUid ?? task.recordUid)))
             .map(item => ({ kind: 'message' as const, id: `message:${item.itemUid}`, renderKey: conversationMessageRenderKey(item), occurredAtMillis: item.sendAtMillis, item }))),
-        ]
+        ], (prev, cur) => dayKey(prev.occurredAtMillis) === dayKey(cur.occurredAtMillis))
       }
       return sourceIsChat ? displayItems.map(item => ({ kind: 'message' as const, id: `message:${item.itemUid}`, renderKey: conversationMessageRenderKey(item), occurredAtMillis: item.sendAtMillis, item,
         readSequence: item.status === 1 && !item.awaitingTimelineProjection ? item.sequence : undefined })) : [
@@ -9125,16 +9162,29 @@ export function ArkmeSurface({
   const openMessageWithdrawal = useCallback((item: ArkmeTimelineItem) => {
     if (!activeConversationRef.current) return
     closeMessageMenu()
-    if (!source || unavailableRecalls.has(arkmeTimelineOccurrenceKey(item)) || !arkmeCanWithdrawTimelineMessage(source, item, groupSelfRole)) return
+    if (!source || unavailableRecalls.has(arkmeTimelineOccurrenceKey(item)) || !arkmeCanWithdrawTimelineMessage(source, item, groupSelfRole, canWithdrawGroupOthers)) return
     const event = unifiedWindow?.events.find(event => event.kind === 'message' && item.timelineItemKey && event.item.timelineItemKey === item.timelineItemKey)
     const notice: ChatRecallNotice | undefined = event && item.timelineItemKey ? {
       eventId: event.eventId, source: event.source, occurredAtMillis: event.occurredAtMillis,
-      orderTie: event.orderTie, kind: 'notice', contentStatus: 'available', text: '',
-      recall: { own: item.isMe, timelineItemKey: item.timelineItemKey },
-      recallSender: { isMe: item.isMe, senderName: item.senderName, ...(item.memberRef ? { memberRef: item.memberRef } : {}) },
+      orderTie: event.orderTie, kind: 'notice', contentStatus: 'available', text: item.isMe ? '' : '消息已被群主撤回',
+      recall: { own: item.isMe, timelineItemKey: item.timelineItemKey, ...(item.isMe ? {} : { recalledByRole: 'owner' as const }) },
+      ...(item.isMe ? { recallSender: { isMe: item.isMe, senderName: item.senderName, ...(item.memberRef ? { memberRef: item.memberRef } : {}) } } : {}),
     } : undefined
     setMessageWithdrawalTarget({ item, sourceRef: source.sourceRef, notice })
-  }, [closeMessageMenu, groupSelfRole, source, unavailableRecalls, unifiedWindow])
+  }, [canWithdrawGroupOthers, closeMessageMenu, groupSelfRole, source, unavailableRecalls, unifiedWindow])
+  const openMemberMessagesPurge = useCallback((item: ArkmeTimelineItem) => {
+    if (!activeConversationRef.current) return
+    closeMessageMenu()
+    if (!source || !arkmeCanPurgeMemberTimelineMessages(source, item, groupSelfRole, canModerateGroupSpam)) return
+    setMemberPurgeTarget({ item, sourceRef: source.sourceRef })
+  }, [canModerateGroupSpam, closeMessageMenu, groupSelfRole, source])
+  const refreshGroupAfterModeration = useCallback(() => {
+    timelineRefreshScheduler.request(0)
+    void arkmeChatDirectory.refreshRoot({ force: true, silent: true }).catch(() => {})
+    if (source?.accessKind === 'team_delegation' && authenticatedAccountKey) {
+      invalidateTeamWorkspace(authenticatedAccountKey)
+    }
+  }, [authenticatedAccountKey, source?.accessKind, timelineRefreshScheduler])
   const openMessageMenu = useCallback((item: ArkmeTimelineItem, event: Pick<MouseEvent, 'preventDefault' | 'stopPropagation' | 'clientX' | 'clientY'>, anchor?: HTMLElement) => {
     const point = captureMessageContextMenu(event, anchor)
     const host = panelRef.current
@@ -10513,6 +10563,22 @@ export function ArkmeSurface({
     refreshTimelineAfterOfflineContext: () => { void loadTimeline(undefined, true, 40, 'refresh').catch(() => {}) },
     retryTimelineNotice: () => { timelineRefreshScheduler.request(0) },
     openRecallDetail: target => { setRecallDetail({ scope: recallScope, target }) },
+    openMemberRemovalFromWarning: (targetMemberRef, displayName) => {
+      if (source?.kind !== 'group_chat') return
+      const existing = conversationMemberByRef.get(targetMemberRef)
+      setMemberRemovalTarget(existing ?? {
+        statsKnown: false,
+        memberRef: targetMemberRef,
+        displayName: displayName || '群成员',
+        role: 'member',
+        status: 'active',
+        isSelf: false,
+        isOwner: false,
+        joinedAtMillis: 0,
+        recordCount: 0,
+        mentionCount: 0,
+      })
+    },
     setReactionMenuRequest,
     onLongArticleUpdated: detail => {
       setItems(current => current.map(candidate => candidate.itemUid === detail.itemUid
@@ -10973,6 +11039,10 @@ export function ArkmeSurface({
             onBotContextMenu={openBotMenu}
             onBotHover={openBotHover}
             onStatus={showMessageActionStatus}
+            onModerationPurged={refreshGroupAfterModeration}
+            onCapabilitiesResolved={capabilities => {
+              setActiveGroupCapabilitiesState({ scope: groupCapabilitiesScope, capabilities })
+            }}
             onError={setError}
             onExport={() => { startConversationExport(source) }}
             onLocation={() => { setConversationLocationOpen(true) }}
@@ -11592,10 +11662,17 @@ export function ArkmeSurface({
                 onSelect: () => { void archiveTimelineRecord(messageMenuItem) },
               },
             arkmeCanOpenMessageSnapshot(messageMenuItem) && { id: 'detail', onSelect: () => openMessageSnapshot(messageMenuItem) },
-            ...(!unavailableRecalls.has(arkmeTimelineOccurrenceKey(messageMenuItem)) &&
-              arkmeCanWithdrawTimelineMessage(source, messageMenuItem, groupSelfRole) ? [
+            ...(((!unavailableRecalls.has(arkmeTimelineOccurrenceKey(messageMenuItem))
+              && arkmeCanWithdrawTimelineMessage(source, messageMenuItem, groupSelfRole, canWithdrawGroupOthers))
+              || arkmeCanPurgeMemberTimelineMessages(source, messageMenuItem, groupSelfRole, canModerateGroupSpam)) ? [
                 { type: 'separator' as const, id: 'withdraw-divider' },
-                { id: 'withdraw', label: '撤回', icon: <ArkmeMessageActionIcon kind="withdraw" />, danger: true, onSelect: () => openMessageWithdrawal(messageMenuItem) },
+                ...(!unavailableRecalls.has(arkmeTimelineOccurrenceKey(messageMenuItem))
+                  && arkmeCanWithdrawTimelineMessage(source, messageMenuItem, groupSelfRole, canWithdrawGroupOthers)
+                  ? [{ id: 'withdraw', label: '撤回', icon: <ArkmeMessageActionIcon kind="withdraw" />, danger: true, onSelect: () => openMessageWithdrawal(messageMenuItem) }]
+                  : []),
+                ...(arkmeCanPurgeMemberTimelineMessages(source, messageMenuItem, groupSelfRole, canModerateGroupSpam)
+                  ? [{ id: 'purge-member-messages', label: '撤回该成员本群全部消息', icon: <ArkmeMessageActionIcon kind="withdraw" />, danger: true, onSelect: () => openMemberMessagesPurge(messageMenuItem) }]
+                  : []),
               ] : []),
           ])}
         />}
@@ -11645,7 +11722,21 @@ export function ArkmeSurface({
             })
             setMessageWithdrawalTarget(undefined)
             showMessageActionStatus(result.alreadyWithdrawn ? '消息已撤回' : '已撤回')
-            timelineRefreshScheduler.request(0)
+            refreshGroupAfterModeration()
+          }}
+        />}
+        {activeConversation && !hideSyncWindow && memberPurgeTarget && memberPurgeTarget.sourceRef === source?.sourceRef && <ArkmeMemberMessagesPurgeDialog
+          item={memberPurgeTarget.item}
+          sourceRef={memberPurgeTarget.sourceRef}
+          onClose={() => { setMemberPurgeTarget(undefined) }}
+          onPurged={result => {
+            setMemberPurgeTarget(undefined)
+            showMessageActionStatus(result.alreadyPurged
+              ? '该成员本群消息此前已撤回'
+              : result.purgeStatus === 'purging'
+                ? '已启动撤回该成员本群全部消息'
+                : `已撤回该成员本群 ${result.recalledMessageCount} 条消息`)
+            refreshGroupAfterModeration()
           }}
         />}
         {activeConversation && snapshot !== undefined && <ArkmeMessageSnapshotDialog
@@ -11699,7 +11790,7 @@ export function ArkmeSurface({
           onPrivateChat={() => { openPrivateChatForMember(visibleMemberMenu) }}
           onWorld={() => { openWorldForMember(visibleMemberMenu) }}
           onRecords={mode => { openMemberRecords(visibleMemberMenu, mode) }}
-          canRemove={source.kind === 'group_chat' && groupSelfRole === 'owner' && memberInteraction.member?.status === 'active' && !visibleMemberMenu.isSelf && memberInteraction.member?.isOwner === false}
+          canRemove={source.kind === 'group_chat' && canManageGroupMembers && memberInteraction.member?.status === 'active' && !visibleMemberMenu.isSelf && memberInteraction.member?.isOwner === false}
           onRemove={() => { if (memberInteraction.member) setMemberRemovalTarget(memberInteraction.member); closeMemberMenu() }}
           canMention={composerDraftKey !== undefined && composerMentionsEnabled}
           loading={memberInteraction.loading} error={memberInteraction.error} onRetry={memberInteraction.retry}
@@ -11735,12 +11826,18 @@ export function ArkmeSurface({
         {activeConversation && source?.kind === 'group_chat' && memberRemovalTarget !== undefined && <ArkmeGroupMemberRemoveDialog
           sourceRef={source.sourceRef}
           member={memberRemovalTarget}
+          canPurgeMessages={canModerateGroupSpam}
           onClose={() => { setMemberRemovalTarget(undefined) }}
           onRemoved={result => {
             setMemberRemovalTarget(undefined)
             arkmeConversationMembers.remove(authenticatedAccountKey, source, result.memberRef)
             arkmeGroupMemberPresence.removeMember(authenticatedAccountKey, source, result.memberRef)
-            showMessageActionStatus(result.joinRestricted ? '已移出群聊，并禁止再次加入' : '已移出群聊')
+            refreshGroupAfterModeration()
+            showMessageActionStatus(result.purgeMessages
+              ? (result.purgeStatus === 'purging'
+                ? (result.joinRestricted ? '已移出群聊并禁止再次加入，消息撤回清理中' : '已移出群聊，消息撤回清理中')
+                : (result.joinRestricted ? '已移出群聊、撤回全部消息并禁止再次加入' : '已移出群聊并撤回全部消息'))
+              : (result.joinRestricted ? '已移出群聊，并禁止再次加入' : '已移出群聊'))
           }}
         />}
         {activeConversation && visibleMemberProfile !== undefined && <ArkmeMemberProfileCard
