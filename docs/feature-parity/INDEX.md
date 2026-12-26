@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v126
+# 跨端功能契约与避坑索引 v127
 
-> 最新编辑时间：2026-12-26 04:55 (UTC-08:00)
+> 最新编辑时间：2026-12-26 07:10 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **群聊反垃圾骚扰治理机制（移除连带撤回全部消息、残留消息事后补撤回、`消息已被群主撤回` 无头像连续折叠、入群双视角警戒、管理操作记录与定向治理通知并入官方通知）** | 🧪 专项单测、`preflight` 与跨模型交叉评审验证中（`feat/c20261226-group-anti-spam-governance`） | v1 | [group-anti-spam-governance.md](./group-anti-spam-governance.md) | `src/services/chat-service/membership-and-reads.ts`, `src/services/{unified-chat-timeline-service,official-notification-service,public-social-service,service}.ts`, `src/client/{ArkmeChatMemberActions,ArkmeMessageWithdrawalDialog,ArkmeGroupModerationLogsPanel,ConversationMessageRow,conversation-row-helpers,PublicGroupJoinRequests,ArkmeSidebar}.tsx` | 2026-12-26 06:05 |
 | **Arko 语音/视频拨打电话（`call_start.v1` / `client.call.start.v1`）与通话板块联系人在线/可收通知状态（`calls.presence.batch` 不透明令牌）** | 🧪 开发自测与交叉评审中（`feat/c20261225-arko-call-and-presence`） | v1 | [arko-call-and-call-hub-presence.md](./arko-call-and-call-hub-presence.md) | `src/services/{outgoing-call-service,call-history-service}.ts`, `src/client/{arko-call-start-action,call-presence-store,ArkmeCallSurface}.ts(x)` | 2026-12-25 09:10 |
 | **团队通道群聊（`team_delegation`）消息级已读/未读回执、规范群键实时失效与零个人成员终态** | 🧪 开发自测与评审中（`feat/c20261224-team-group-read-receipts`） | v1 | [team-group-read-receipts.md](./team-group-read-receipts.md) | `src/services/chat-service.ts`, `src/client/{message-read-receipt-store,ArkmeMessageReadReceipt,ArkmeSidebar}.ts(x)` | 2026-12-24 21:20 |
 | **桌面端视频通话信令优先、摄像头死锁隔离与 macOS 原生权限桥（`media_tainted` 脏引擎重建 + 旧壳≤3.0.50 跳本地采集保视频呼叫）** | 🔧 开发自测与发布推进中（`codex/c20261224-desktop-video-call-deadlock`） | v2 | [desktop-video-call-resilience.md](./desktop-video-call-resilience.md) | `tools/desktop-call/src/index.js`, `src/client/{outgoing-call-bridge,outgoing-call-runtime,native-call-window}.ts` | 2026-12-24 22:55 |

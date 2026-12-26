@@ -176,6 +176,7 @@ export interface ConversationRowActions {
   refreshTimelineAfterOfflineContext: () => void
   retryTimelineNotice: () => void
   openRecallDetail: (target: RecallSnapshotTarget) => void
+  openMemberRemovalFromWarning?: (memberRef: string, displayName: string) => void
   setReactionMenuRequest: (request: ConversationRowReactionMenuRequest | undefined) => void
   onLongArticleUpdated: (detail: ArkmeLongArticleDetail) => void
   setError: (message: string) => void
@@ -946,6 +947,7 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(props
       membersByRef={conversationMemberByRef}
       startsGroup={previous?.kind !== 'member-join'}
       onOpenMember={(...args) => timelineActions.current.openMemberProfile(...args)}
+      onRemoveMember={(memberRef, displayName) => timelineActions.current.openMemberRemovalFromWarning?.(memberRef, displayName)}
     />
   }
   if (row.kind === 'offline-context') {
@@ -979,6 +981,16 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(props
       locale={locale}
       timeZone={timeZone}
     />
+  }
+  if (row.kind === 'notice' && row.recall?.recalledByRole === 'owner') {
+    return <Fragment>
+      {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
+      <li
+        data-arkme-conversation-row={row.id}
+        data-arkme-owner-recall-notice="true"
+        style={arkmeConversationMessageLayout.notice}
+      >{tr('消息已被群主撤回')}</li>
+    </Fragment>
   }
   if (row.kind === 'notice' && row.recall) {
     const detailRef = row.recall.snapshotRef

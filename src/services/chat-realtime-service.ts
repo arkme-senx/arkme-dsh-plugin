@@ -525,7 +525,11 @@ export class ChatRealtimeService {
       }).catch(() => undefined)
       return
     }
-    if (notice.cause === 'projection-invalidation' && notice.projectionInvalidation?.projection === 'official_notification') {
+    if (notice.cause === 'projection-invalidation' && (
+      notice.projectionInvalidation?.projection === 'official_notification'
+      || notice.projectionInvalidation?.projection === 'governance_notice'
+      || notice.projectionInvalidation?.projection === 'chat_governance_notice'
+    )) {
       void this.runtime.sessionStore.read().then(session => {
         if (!session || notice.connectionSignal?.aborted || (notice.connectionUserId !== undefined && notice.connectionUserId !== session.userId)) return
         this.runtime.invalidateKey(this.runtime.requestScope(session.userId), 'owner-read:official-notifications:')

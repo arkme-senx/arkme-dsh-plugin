@@ -240,6 +240,7 @@ export function ArkmeMemberJoinNotice(props: {
   membersByRef: ReadonlyMap<string, ArkmeConversationMemberItem>
   startsGroup?: boolean
   onOpenMember: (member: ArkmeConversationMemberItem) => void
+  onRemoveMember?: ((memberRef: string, displayName: string) => void) | undefined
 }) {
   const visibleInvitees = arkmeVisibleMemberJoinInvitees(props.event)
   const inviteeMaxCount = visibleInvitees.length > 1 ? 10 : 14
@@ -258,6 +259,11 @@ export function ArkmeMemberJoinNotice(props: {
       : <button key={key} type="button" style={rowHelperStyles.memberJoinLink}
         aria-label={tr('查看 {v0}', { v0: label })} onClick={() => { props.onOpenMember(member) }}>{label}</button>
   }
+  const warning = props.event.moderationWarning?.active === true ? props.event.moderationWarning : undefined
+  const warningText = warning === undefined
+    ? ''
+    : (warning.text.trim().startsWith('⚠️') ? warning.text.trim() : `⚠️ ${warning.text.trim()}`)
+  const canQuickRemove = Boolean(warning?.viewerCanRemove && warning.targetMemberRef && props.onRemoveMember)
   return <li
     data-arkme-conversation-row={props.rowId}
     data-arkme-system-anchor-ref={props.systemRef}
@@ -278,6 +284,46 @@ export function ArkmeMemberJoinNotice(props: {
       {props.event.invitees.length > 2 && <span>{`等${String(props.event.invitees.length)}人`}</span>}
       <span> {tr('加入群聊')}</span>
     </div>
+    {warning !== undefined && <div
+      data-arkme-member-join-moderation-warning="true"
+      data-self-view={warning.selfView ? 'true' : 'false'}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        flexWrap: 'wrap',
+        gap: 8,
+        maxWidth: 520,
+        marginTop: 6,
+        padding: '5px 10px',
+        borderRadius: 8,
+        border: `1px solid ${arkmeTheme.border}`,
+        background: arkmeTheme.hover,
+        color: arkmeTheme.secondary,
+        fontSize: 12,
+        lineHeight: '18px',
+        textAlign: 'left',
+      }}
+    >
+      <span>{warningText}</span>
+      {canQuickRemove && <button
+        type="button"
+        data-arkme-member-join-quick-remove="true"
+        style={{
+          border: 0,
+          background: 'transparent',
+          color: arkmeTheme.danger,
+          fontSize: 12,
+          fontWeight: 600,
+          padding: '0 4px',
+          cursor: 'pointer',
+          flexShrink: 0,
+        }}
+        onClick={() => {
+          props.onRemoveMember?.(warning.targetMemberRef!, warning.targetDisplayName || tr('群成员'))
+        }}
+      >{tr('移出')}</button>}
+    </div>}
   </li>
 }
 

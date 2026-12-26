@@ -864,15 +864,23 @@ export class UnifiedChatTimelineService {
           entryRef: await this.offlineContexts.timelineReference(String(payload.association_id), source.ownerRef, source.kind as 'private_chat' | 'group_chat', source.displayName),
           revision: String(payload.revision), title: stringValue(payload.title), summary: stringValue(payload.summary) })
       } else if (event.source === 'messages' && event.kind === 'message_recalled') {
-        const recallSender = source.kind === 'group_chat' && recordOwnerId(payload.sender_user_id)
+        const isOwnerRecall = stringValue(payload.recalled_by_role).trim() === 'owner'
+        const governanceOperationId = stringValue(payload.governance_operation_id).trim()
+        const recallSender = !isOwnerRecall && source.kind === 'group_chat' && recordOwnerId(payload.sender_user_id)
           ? await this.chat.projectChatRecallSender(payload, source, session, key) : undefined
-        const own = payload.own === true
+        const own = !isOwnerRecall && payload.own === true
         const timelineItemKey = recallRelation ? await this.source.chatTimelineItemKey(session.userId, source.ownerRef, recallRelation, key) : undefined
-        const snapshotRef = own && payload.can_view_snapshot === true && recallRelation && recallCodec
+        const snapshotRef = !isOwnerRecall && own && payload.can_view_snapshot === true && recallRelation && recallCodec
           && String(recordOwnerId(payload.sender_user_id)) === String(session.userId) ? recallCodec.seal(recallRelation, 'snapshot') : undefined
         projected.push({ ...order, kind: 'notice',
-          recall: { own, ...(timelineItemKey ? { timelineItemKey } : {}), ...(snapshotRef ? { snapshotRef } : {}) },
-          text: payload.own === true ? '你撤回了一条消息' : recallSender ? `${recallSender.senderName}撤回了一条消息` : '对方撤回了一条消息',
+          recall: {
+            own,
+            ...(timelineItemKey ? { timelineItemKey } : {}),
+            ...(snapshotRef ? { snapshotRef } : {}),
+            ...(isOwnerRecall ? { recalledByRole: 'owner' as const } : {}),
+            ...(governanceOperationId ? { governanceOperationId } : {}),
+          },
+          text: isOwnerRecall ? '消息已被群主撤回' : payload.own === true ? '你撤回了一条消息' : recallSender ? `${recallSender.senderName}撤回了一条消息` : '对方撤回了一条消息',
           ...(recallSender ? { recallSender } : {}) })
       } else if (event.source === 'group_metadata' && event.kind === 'recall_policy') {
         if (recallCodec) projected.push({ ...order, kind: 'notice', text: '',

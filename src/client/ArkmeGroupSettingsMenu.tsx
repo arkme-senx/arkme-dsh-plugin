@@ -92,6 +92,8 @@ export function GroupSettingsMenu(props: {
   onAiPolishSettingsChanged: (settings: ArkmeGroupAiPolishSnapshot) => void
   onAiPolishOpen: () => void
   onRestrictionsOpen: () => void
+  onModerationLogsOpen?: () => void
+  onCapabilitiesResolved?: (capabilities: import('../team-group-contract.js').GroupGovernanceCapabilities | undefined) => void
   onInternalGroupOpen?: () => void
   onSourceProjectionUpdated: (source: ArkmeSourceItem) => void
   onMembershipChanged: (target: ArkmeGroupActionTarget) => void
@@ -161,6 +163,7 @@ export function GroupSettingsMenu(props: {
       .then(value => {
         if (!active) return
         setSnapshot(value)
+        props.onCapabilitiesResolved?.(value.capabilities)
         setNotification(current => current.chatNotificationPolicyUpdatedAtMillis > (value.chatNotificationPolicyUpdatedAtMillis ?? 0)
           ? current : { messageDnd: value.messageDnd, chatNotificationPolicyUpdatedAtMillis: value.chatNotificationPolicyUpdatedAtMillis ?? 0 })
       })
@@ -411,6 +414,9 @@ export function GroupSettingsMenu(props: {
     icon: <MagicWandIcon />,
   })
   const canManage = effective.capabilities ? effective.capabilities.hasGovernanceAccess : (effective.selfRole === 'owner' && effective.selfStatus === 'active')
+  const canModerateSpam = effective.capabilities
+    ? (effective.capabilities.canManageMembers && effective.capabilities.canWithdrawOthers)
+    : (effective.selfRole === 'owner' && effective.selfStatus === 'active')
   const canTransferOwner = effective.canTransferOwner === true || effective.capabilities?.canTransferOwner === true || (!effective.capabilities && effective.selfRole === 'owner' && effective.selfStatus === 'active')
   const canManageRecall = props.source.accessKind !== 'team_delegation' && (snapshot ? canManage
     : props.selfRole && props.selfRole !== 'unknown' ? props.selfRole === 'owner' : props.source.viewerIsGroupOwner === true)
@@ -424,6 +430,7 @@ export function GroupSettingsMenu(props: {
     { type: 'separator', id: 'management-separator' },
     { id: 'rename', label: '修改群名称', icon: <ClientIcon src={icons.rename} size={16} />, disabled: !effective.canRename },
     { id: 'restrictions', label: '禁止加入名单', icon: <Prohibit size={16} aria-hidden />, disabled: !canManage },
+    ...(props.onModerationLogsOpen ? [{ id: 'moderation-logs', label: '管理操作记录', icon: <ClientIcon src={icons.members} size={16} />, disabled: !canModerateSpam }] : []),
     ...(canTransferOwner ? [{ id: 'transfer-owner', label: tr(effective.ownerDisplay?.kind === 'team' ? '转回给我个人' : '转让给我的团队'), icon: <ClientIcon src={icons.members} size={16} /> }] : []),
     ...(props.onInternalGroupOpen ? [{ id: 'internal-group', label: '关联为团队内部群', icon: <ClientIcon src={icons.members} size={16} />, disabled: !canManage }] : []),
   ]
@@ -478,6 +485,10 @@ export function GroupSettingsMenu(props: {
       }
       if (id === 'restrictions') {
         if (canManage) { close(); props.onRestrictionsOpen() }
+        return
+      }
+      if (id === 'moderation-logs') {
+        if (canModerateSpam) { close(); props.onModerationLogsOpen?.() }
         return
       }
       if (id === 'internal-group') {
