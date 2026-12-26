@@ -1616,3 +1616,26 @@ export function sourceMessageCreation<T>(host: Pick<ChatServiceCore, 'runtime'>,
       throw error
     })
   }
+
+export const RETROACTIVE_PURGE_REF_PREFIX = 'arkme-retroactive-purge-v1'
+export const MODERATION_LOG_CURSOR_PREFIX = 'arkme-moderation-log-cursor-v1'
+
+export interface ArkmeRetroactivePurgeRefPayload {
+  version: 1
+  userId: number
+  chatSessionUid: string
+  targetUserId: number
+  sourceOperationUid: string
+}
+
+export interface ArkmeModerationLogCursorPayload {
+  version: 1
+  userId: number
+  chatSessionUid: string
+  cursor: string
+}
+
+export function normalizePurgeStatus(value: unknown): import('../../types.js').ArkmeGroupModerationPurgeStatus {
+  const status = stringValue(value).trim()
+  return status === 'completed' || status === 'purging' || status === 'none' ? status : 'none'
+}

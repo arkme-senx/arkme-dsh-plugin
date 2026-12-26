@@ -7,11 +7,13 @@ import { OfficialNotificationService } from '../src/services/official-notificati
 import { PublicSocialService } from '../src/services/public-social-service.js'
 import { ServiceRuntime } from '../src/services/service.js'
 import {
-  listGroupModerationLogs,
   projectUnifiedMemberJoins,
-  purgeGroupMemberMessages,
   removeGroupMember,
 } from '../src/services/chat-service/membership-and-reads.js'
+import {
+  listGroupModerationLogs,
+  purgeGroupMemberMessages,
+} from '../src/services/chat-service/message-state-and-tokens.js'
 import { createHmac } from 'node:crypto'
 
 const mocks = vi.hoisted(() => ({ callArkme: vi.fn() }))
@@ -484,7 +486,7 @@ describe('Group Anti-Spam Governance v1 (Desktop)', () => {
         }
         return { unread_count: 0 }
       },
-    } as never)
+    } as never, { includeGovernanceNotices: true })
 
     const summary = await service.summary()
     expect(summary.unreadCount).toBe(2)
@@ -625,7 +627,7 @@ describe('Group Anti-Spam Governance v1 (Desktop)', () => {
           next_cursor: '',
         }
       },
-    } as never)
+    } as never, { includeGovernanceNotices: true })
     const p1 = await notifService.list('')
     expect(p1.items.map(i => i.id)).toEqual(['govn_gov-p1-uuid'])
     expect(p1.nextCursor).toMatch(/^govcursor1:/)
@@ -634,5 +636,73 @@ describe('Group Anti-Spam Governance v1 (Desktop)', () => {
     expect(p2.nextCursor).toBe('')
     expect(officialQueryCalls).toEqual([''])
     expect(govListCalls).toEqual(['', 'gov-cursor-2'])
+
+    // 4. client_operation_uid conditional payload branches on removeGroupMember
+    const updateBodies: Array<Record<string, unknown>> = []
+    const { host: bodyHost } = createMockMembershipHost(async (path, body) => {
+      if (path === '/api/v1/chats/members/update') updateBodies.push(body)
+      return {
+        chat_session_uid: 'group_session_1',
+        item: { user_id: 12345, status: 3, join_restricted: false },
+      }
+    })
+    await removeGroupMember(bodyHost, 'group-source-ref', targetRef)
+    expect(updateBodies[0]).not.toHaveProperty('client_operation_uid')
+    expect(updateBodies[0]).not.toHaveProperty('purge_messages')
+    await removeGroupMember(bodyHost, 'group-source-ref', targetRef, { purgeMessages: false })
+    expect(updateBodies[1]).not.toHaveProperty('client_operation_uid')
+    expect(updateBodies[1]).toMatchObject({ purge_messages: false })
+    await removeGroupMember(bodyHost, 'group-source-ref', targetRef, { purgeMessages: true })
+    expect(typeof updateBodies[2]?.client_operation_uid).toBe('string')
+    expect(String(updateBodies[2]?.client_operation_uid).length).toBeGreaterThan(8)
+    await removeGroupMember(bodyHost, 'group-source-ref', targetRef, { clientOperationUid: 'explicit-op-uid-9' })
+    expect(updateBodies[3]).toMatchObject({ client_operation_uid: 'explicit-op-uid-9' })
+
+    // 5. Default standalone OfficialNotificationService does not call governance transport and rejects composite cursor
+    const unexpectedChatPost = vi.fn()
+    const defaultNotifService = new OfficialNotificationService({
+      config: { environment: 'test' },
+      requireSession: async () => session,
+      accountScopedSession: async () => session,
+      requestScope: () => 'test:100',
+      invalidateKey: vi.fn(),
+      runCompositeOwnerRead: async (_k: string, _p: unknown, fn: (s: AbortSignal) => Promise<unknown>) => await fn(new AbortController().signal),
+      authenticatedPost: async (path: string) =>
+        path.endsWith('/summary') ? { total: 1, unread_count: 0 } : { items: [], next_cursor: '' },
+      authenticatedChatPost: unexpectedChatPost,
+    } as never)
+    await expect(defaultNotifService.summary()).resolves.toEqual({ total: 1, unreadCount: 0 })
+    await expect(defaultNotifService.list('')).resolves.toEqual({ items: [], nextCursor: '' })
+    await expect(defaultNotifService.list(p1.nextCursor)).rejects.toMatchObject({ code: 'official-notification-invalid' })
+    await expect(defaultNotifService.detail('govn_gov-p1-uuid')).rejects.toMatchObject({ code: 'official-notification-not-found' })
+    expect(unexpectedChatPost).not.toHaveBeenCalled()
+
+    // 6. Account switch between Phase 1 (after Record post-check passes) and Phase 2 (Chat governance entry) rejects cleanly
+    let activeSession = { userId: 100, accessToken: 'tok-100', refreshToken: 'ref-100' }
+    let requireCalls = 0
+    const crossAccountChatPost = vi.fn()
+    const pinnedNotifService = new OfficialNotificationService({
+      config: { environment: 'test' },
+      requireSession: async () => {
+        requireCalls += 1
+        if (requireCalls === 3) {
+          // 1st call: pinnedSession; 2nd call: Phase 1 request(); 3rd call: Phase 2 requestGovernance() after Phase 1 post-check passed!
+          activeSession = { userId: 202, accessToken: 'tok-202', refreshToken: 'ref-202' }
+        }
+        return activeSession
+      },
+      accountScopedSession: async () => activeSession,
+      requestScope: (uid: number) => `test:${uid}`,
+      invalidateKey: vi.fn(),
+      runCompositeOwnerRead: async (_k: string, _p: unknown, fn: (s: AbortSignal) => Promise<unknown>) => await fn(new AbortController().signal),
+      authenticatedPost: async (path: string) =>
+        path.endsWith('/summary') ? { total: 2, unread_count: 1 } : { items: [], next_cursor: '' },
+      authenticatedChatPost: crossAccountChatPost,
+    } as never, { includeGovernanceNotices: true })
+    await expect(pinnedNotifService.list('')).rejects.toMatchObject({ code: 'official-notification-account-changed' })
+    activeSession = { userId: 100, accessToken: 'tok-100', refreshToken: 'ref-100' }
+    requireCalls = 0
+    await expect(pinnedNotifService.summary()).rejects.toMatchObject({ code: 'official-notification-account-changed' })
+    expect(crossAccountChatPost).not.toHaveBeenCalled()
   })
 })
