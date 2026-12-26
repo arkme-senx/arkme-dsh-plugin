@@ -4,7 +4,12 @@ import { describe, expect, it } from 'vitest'
 
 describe('group member add UI', () => {
   it('matches the pre-release collaborator list and invite flow', () => {
-    const source = readUiSource(join(process.cwd(), 'src/client/ArkmeGroupChatControls.tsx'), 'utf8')
+    const source = [
+      'src/client/group-chat-controls-shared.tsx',
+      'src/client/ArkmeGroupMembersDrawer.tsx',
+      'src/client/ArkmeAddMembersDrawer.tsx',
+      'src/client/ArkmeGroupChatControls.tsx',
+    ].map(file => readUiSource(join(process.cwd(), file), 'utf8')).join('\n')
     expect(source).toContain("callArkme<ArkmeGroupMemberCandidateList>('group.member-candidates'")
     expect(source).toContain("sourceRef: props.source.sourceRef, query: '', limit: 50")
     expect(source).toContain('setSnapshot(undefined)')

@@ -41,7 +41,7 @@ import {
   buildInitialSelectedGrants,
 } from '../../src/client/ArkmeMiniAppPlayerModal.js'
 import { createMiniAppSDK, createNodeMockTransport } from '../../src/miniapps/sdk-runtime.js'
-import { MockMiniAppBridge } from '../../src/miniapps/mock-bridge.js'
+import { MockMiniAppBridge } from '../helpers/miniapps-mock-bridge.js'
 import { dispatchArkmeHostOperation } from '../../src/host-api.js'
 import type { MiniAppManifestV0 } from '../../src/miniapps/types.js'
 

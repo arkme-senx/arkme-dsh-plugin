@@ -102,7 +102,7 @@ import { useRecordingOriginFilter } from './recordings/useRecordingOriginFilter.
 import { RecordingDayArrangements } from './recordings/RecordingDayArrangements.js'
 import { recordingEmptyIllustration } from './recordings/recording-empty-illustration.js'
 import { recordingSpeakerColor, recordingTranscriptContinuesSpeaker } from './recordings/recording-speaker-presentation.js'
-import { recordingItemPlaybackRef, useRecordingPlayback } from './recordings/useRecordingPlayback.js'
+import { recordingItemPlaybackRef, useRecordingPlayback, type RecordingPlaybackPositionStore } from './recordings/useRecordingPlayback.js'
 import { ClockCounterClockwise } from '@phosphor-icons/react/dist/icons/ClockCounterClockwise'
 import { RecordingTranscriptHistoryDialog } from './recordings/RecordingTranscriptHistoryDialog.js'
 import { useRecordingTranscriptVersions } from './recordings/useRecordingTranscriptVersions.js'
@@ -425,7 +425,7 @@ const OriginHoverStyle = memo(function OriginHoverStyle({ slotCount }: { slotCou
   return css === '' ? null : <style>{css}</style>
 })
 
-export function ArkmeRecordingTranscriptRow({ item, selected, isPlaying = false, isPlaybackActive = isPlaying, playbackLoading = false, onTogglePlayback, searchHighlighted = false, repeatedSpeaker = false, speakerEditing = false, speakerUpdated = false, onEditSpeaker, onSelect, text, originSlot, originBadge, selectionControl, onToggleSelection, onContextMenu, readOnly = false, stableLayout = false }: {
+export interface ArkmeRecordingTranscriptRowProps {
   item: ArkmeRecordingWorkbenchItem
   selected: boolean
   isPlaying?: boolean
@@ -446,7 +446,9 @@ export function ArkmeRecordingTranscriptRow({ item, selected, isPlaying = false,
   selectionControl?: ReactNode
   onToggleSelection?(): void
   onContextMenu?(event: MouseEvent): void
-}) {
+}
+
+export function ArkmeRecordingTranscriptRow({ item, selected, isPlaying = false, isPlaybackActive = isPlaying, playbackLoading = false, onTogglePlayback, searchHighlighted = false, repeatedSpeaker = false, speakerEditing = false, speakerUpdated = false, onEditSpeaker, onSelect, text, originSlot, originBadge, selectionControl, onToggleSelection, onContextMenu, readOnly = false, stableLayout = false }: ArkmeRecordingTranscriptRowProps) {
   const speakerStyle: CSSProperties = {
     ...styles.transcriptSpeaker,
     marginTop: 6,
@@ -545,6 +547,32 @@ export function ArkmeRecordingTranscriptRow({ item, selected, isPlaying = false,
     </div>
   </li>
 }
+
+const EMPTY_RECORDING_POSITION_STORE: RecordingPlaybackPositionStore = {
+  getSnapshot: () => undefined,
+  subscribe: () => () => undefined,
+}
+
+/** Subscribes a single transcript row to boolean playhead containment so 4Hz ticks only flip boundary rows. */
+export const PlaybackSubscribedRecordingTranscriptRow = memo(function PlaybackSubscribedRecordingTranscriptRow({
+  positionStore,
+  baseSelected,
+  ...props
+}: Omit<ArkmeRecordingTranscriptRowProps, 'selected'> & {
+  positionStore?: RecordingPlaybackPositionStore | undefined
+  baseSelected: boolean
+}) {
+  const store = positionStore ?? EMPTY_RECORDING_POSITION_STORE
+  const startAtMillis = props.item.startAtMillis
+  const endAtMillis = props.item.endAtMillis
+  const getSelected = useCallback(() => {
+    if (baseSelected) return true
+    const value = store.getSnapshot()
+    return value !== undefined && value >= startAtMillis && value < endAtMillis
+  }, [baseSelected, endAtMillis, startAtMillis, store])
+  const selected = useSyncExternalStore(store.subscribe, getSelected, () => baseSelected)
+  return <ArkmeRecordingTranscriptRow {...props} selected={selected} />
+})
 
 function ArkmeRecordingTranscriptLoading({ reading = false }: { reading?: boolean }) {
   return <ul style={styles.transcriptLoadingList} aria-label={tr("转写加载中")} data-recording-loading={reading ? 'reading' : 'processing'} aria-busy="true">
@@ -1317,16 +1345,19 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     ...(serverFilteredPage ? { serverFilteredPage } : {}),
     retryOriginFilter,
   }
-  const [showOriginIndicators, setShowOriginIndicators] = useState<boolean>(() => readOriginIndicatorsPreference())
+  const [showOriginIndicators, setShowOriginIndicators] = useState<boolean>(() => readOriginIndicatorsPreference(watchAccountScope))
+  useEffect(() => {
+    setShowOriginIndicators(readOriginIndicatorsPreference(watchAccountScope))
+  }, [watchAccountScope])
   const setOriginIndicatorsVisible = useCallback((visible: boolean) => {
     setShowOriginIndicators(visible)
-    writeOriginIndicatorsPreference(visible)
+    writeOriginIndicatorsPreference(visible, watchAccountScope)
     if (!visible) {
       handleHoverOriginSlot(null)
       setOriginPopover(undefined)
       if (activeOriginKeys !== null) handleResetOrigins()
     }
-  }, [activeOriginKeys, handleHoverOriginSlot, handleResetOrigins])
+  }, [activeOriginKeys, handleHoverOriginSlot, handleResetOrigins, watchAccountScope])
   useEffect(() => {
     if (!showOriginIndicators && activeOriginKeys !== null) {
       handleResetOrigins()
@@ -1575,8 +1606,8 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     },
     playbackTranscriptItems,
     playbackDetachedPolicy,
+    { isolatePositionState: true },
   )
-  const selectedTimelineMillis = playback.positionAtMillis
   playbackRef.current = playback
   // Distinguish an overview verified for the EXACT current version key (including both viewRef and
   // presentationRef / speaker identity hash) from a stale lastComplete visual fallback retained across errors.
@@ -3253,13 +3284,14 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       {seeked.error !== '' && <div role="alert" style={{ ...styles.error, margin: '8px 12px 0' }}>{seeked.error} <button type="button" style={{ border: 0, background: 'transparent', color: 'inherit', textDecoration: 'underline', cursor: 'pointer', marginLeft: 8 }} onClick={seekWindow.retry}>{tr('重试')}</button></div>}
       {renderSeekEdge('before')}
       <ul style={{ ...styles.transcriptList, paddingTop: 0 }}>{items.map((item, index) => {
-        const selected = selectedTimelineMillis !== undefined && selectedTimelineMillis >= item.startAtMillis && selectedTimelineMillis < item.endAtMillis
         const focused = item.itemId === seeked.focusItemId
         const visual = item.originKey ? originVisuals.byKey.get(item.originKey) : undefined
         const showDivider = showInlineOriginMarkers && visual !== undefined && isOriginTransitionBoundary(items, index)
         return <Fragment key={item.itemId}>
           {showDivider && <RecordingOriginTransitionDivider label={visual.pillLabel} />}
-          <ArkmeRecordingTranscriptRow
+          <PlaybackSubscribedRecordingTranscriptRow
+            positionStore={playback.positionStore}
+            baseSelected={focused}
             item={item}
             originSlot={visual?.slot}
             originBadge={renderOriginBadge(item, visual)}
@@ -3272,7 +3304,6 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
             isPlaybackActive={!!recordingItemPlaybackRef(item) && playback.activeItemRef === recordingItemPlaybackRef(item)}
             playbackLoading={playback.isLoading && playback.activeItemRef === recordingItemPlaybackRef(item)}
             onTogglePlayback={() => { void playback.toggle(item) }}
-            selected={focused || selected}
             searchHighlighted={focused || entityItem?.itemId === item.itemId}
             selectionControl={selectionMode && !!item.itemRef && <input type="checkbox" aria-label={`选择录音片段 ${recordingTranscriptTimeLabel(item.startAtMillis)}`} checked={selectedForwardItems.some(candidate => candidate.itemId === item.itemId)} disabled={item.textEndOffset < item.textTotalLength} title={item.textEndOffset < item.textTotalLength ? '正文读取完整后可选择' : undefined} onClick={event => { event.stopPropagation() }} onChange={() => { toggleTranscriptSelection(item) }} />}
             {...(selectionMode && item.itemRef ? { onToggleSelection: () => { toggleTranscriptSelection(item) } } : {})}
@@ -3365,12 +3396,13 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       </div>}
       {section.processingCount > 0 && <ArkmeRecordingTranscriptLoading />}
       <ul style={styles.transcriptList}>{section.items.map((item, index) => {
-        const selected = selectedTimelineMillis !== undefined && selectedTimelineMillis >= item.startAtMillis && selectedTimelineMillis < item.endAtMillis
         const visual = item.originKey ? originVisuals.byKey.get(item.originKey) : undefined
         const showDivider = showInlineOriginMarkers && visual !== undefined && isOriginTransitionBoundary(section.items, index)
         return <Fragment key={item.itemId}>
           {showDivider && <RecordingOriginTransitionDivider label={visual.pillLabel} />}
-          <ArkmeRecordingTranscriptRow
+          <PlaybackSubscribedRecordingTranscriptRow
+            positionStore={playback.positionStore}
+            baseSelected={preciseItem?.itemId === item.itemId}
             item={item}
             originSlot={visual?.slot}
             originBadge={renderOriginBadge(item, visual)}
@@ -3382,7 +3414,6 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
             isPlaybackActive={!!recordingItemPlaybackRef(item) && playback.activeItemRef === recordingItemPlaybackRef(item)}
             playbackLoading={playback.isLoading && playback.activeItemRef === recordingItemPlaybackRef(item)}
             onTogglePlayback={() => { void playback.toggle(item) }}
-            selected={preciseItem?.itemId === item.itemId || selected}
             searchHighlighted={preciseItem?.itemId === item.itemId || entityItem?.itemId === item.itemId}
             selectionControl={selectionMode && !!item.itemRef && <input type="checkbox" aria-label={`选择录音片段 ${recordingTranscriptTimeLabel(item.startAtMillis)}`} checked={selectedForwardItems.some(selected => selected.itemId === item.itemId)} disabled={item.textEndOffset < item.textTotalLength} title={item.textEndOffset < item.textTotalLength ? '正文读取完整后可选择' : undefined} onClick={event => { event.stopPropagation() }} onChange={() => { toggleTranscriptSelection(item) }} />}
             {...(selectionMode && item.itemRef ? { onToggleSelection: () => { toggleTranscriptSelection(item) } } : {})}
@@ -3654,7 +3685,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       {cleanEmptyDay ? <div role="status" aria-label={tr('当天暂无录音')} style={{ display: 'grid', placeContent: 'center', justifyItems: 'center', gap: 10, minHeight: 160, color: colors.tertiary, fontSize: 13 }}>
         <span>{tr('当天暂无录音')}</span>
       </div> : <>
-      {!selectionMode && <div style={styles.dayTimeline} data-recording-day-overview>{workbenchEnabled && <RecordingTranscriptTimeline key={dayScope} transcriptRoot={transcriptRootRef} readingItems={visibleTranscriptItems} followTranscript={active && activeTab === 'transcript' && !tour.sample && !dayLoading} onNavigateAtMillis={navigateTranscript} arrangementEntry={!tour.sample && <RecordingDayArrangements dateStamp={selectedDate.getTime()} timeZone={timeZone} accountScope={auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${auth.auth.userId}` : ''} active={active && ui.mode === 'recordings' && !dayLoading} refreshRevision={`${recordingRefreshRevision}:${fileRefreshRevision}`} />} items={overview.value?.items ?? (activeOriginKeys === null ? transcriptItems : rawTranscriptItems)} coverage={coverage} visibleOriginKeys={showOriginIndicators ? activeOriginKeys : null} {...(showOriginIndicators ? { originSlotByKey, originVisualByKey: originVisuals.byKey } : {})} dailyMetrics={displayedMetrics} metricsLoading={!parts?.metrics && !day?.metrics && dayLoading} textCountLoading={dayLoading || (!!day?.transcript.nextCursor && !overview.value)} coverageState={dayCoverage?.state ?? 'partial'} dayStartMillis={dayWindow?.dateStamp ?? selectedDate.getTime()} {...(dayWindow ? { dayEndMillis: dayWindow.endStamp } : {})} loading={dayLoading || (overview.loading && !overview.value)} emptyState={emptyDay} onEditSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, false) }} onReviewSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, true) }} onImportAudio={() => { tour.finish(false); onOpenRecordingImport(selectedDate.getTime()) }} {...(selectedTimelineMillis === undefined ? {} : { playheadMillis: selectedTimelineMillis })} isPlaying={playback.isPlaying} hasActivePlayback={!!playback.activeItemRef} playbackLoading={playback.isLoading} onSelectAtMillis={value => { tour.finish(false); void navigateTranscript(value, true) }} onTogglePlayback={() => { tour.finish(false); if (playback.activeItemRef || playback.isLoading) void playback.toggle(); else { const targetMillis = selectedTimelineMillis ?? visibleTranscriptItems[0]?.startAtMillis; if (targetMillis !== undefined) void selectTranscriptTime(targetMillis, true) } }} />}{workbenchEnabled && playback.isLoading && <div role="status" style={{ color: colors.secondary, fontSize: 12 }}>{tr("录音加载中…")}</div>}{workbenchEnabled && playback.error !== '' && <div style={styles.error} role="alert">{playback.error}</div>}
+      {!selectionMode && <div style={styles.dayTimeline} data-recording-day-overview>{workbenchEnabled && <RecordingTranscriptTimeline key={dayScope} transcriptRoot={transcriptRootRef} readingItems={visibleTranscriptItems} followTranscript={active && activeTab === 'transcript' && !tour.sample && !dayLoading} onNavigateAtMillis={navigateTranscript} arrangementEntry={!tour.sample && <RecordingDayArrangements dateStamp={selectedDate.getTime()} timeZone={timeZone} accountScope={auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${auth.auth.userId}` : ''} active={active && ui.mode === 'recordings' && !dayLoading} refreshRevision={`${recordingRefreshRevision}:${fileRefreshRevision}`} />} items={overview.value?.items ?? (activeOriginKeys === null ? transcriptItems : rawTranscriptItems)} coverage={coverage} visibleOriginKeys={showOriginIndicators ? activeOriginKeys : null} {...(showOriginIndicators ? { originSlotByKey, originVisualByKey: originVisuals.byKey } : {})} dailyMetrics={displayedMetrics} metricsLoading={!parts?.metrics && !day?.metrics && dayLoading} textCountLoading={dayLoading || (!!day?.transcript.nextCursor && !overview.value)} coverageState={dayCoverage?.state ?? 'partial'} dayStartMillis={dayWindow?.dateStamp ?? selectedDate.getTime()} {...(dayWindow ? { dayEndMillis: dayWindow.endStamp } : {})} loading={dayLoading || (overview.loading && !overview.value)} emptyState={emptyDay} onEditSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, false) }} onReviewSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, true) }} onImportAudio={() => { tour.finish(false); onOpenRecordingImport(selectedDate.getTime()) }} playheadStore={playback.positionStore} isPlaying={playback.isPlaying} hasActivePlayback={!!playback.activeItemRef} playbackLoading={playback.isLoading} onSelectAtMillis={value => { tour.finish(false); void navigateTranscript(value, true) }} onTogglePlayback={() => { tour.finish(false); if (playback.activeItemRef || playback.isLoading) void playback.toggle(); else { const targetMillis = playback.positionStore.getSnapshot() ?? visibleTranscriptItems[0]?.startAtMillis; if (targetMillis !== undefined) void selectTranscriptTime(targetMillis, true) } }} />}{workbenchEnabled && playback.isLoading && <div role="status" style={{ color: colors.secondary, fontSize: 12 }}>{tr("录音加载中…")}</div>}{workbenchEnabled && playback.error !== '' && <div style={styles.error} role="alert">{playback.error}</div>}
       <div style={styles.overviewNotices} data-recording-overview-notices>
       {!tour.sample && (overview.loading || overview.staleUpdating) && !dayLoading && <div role="status" style={styles.overviewStatus}><CircleNotch size={12} className="arkme-icon-spin" aria-hidden />{tr(overview.staleUpdating ? '转写持续更新中，正在同步最新内容…' : '正在读取全天时间轴与说话人…')}</div>}
       {!tour.sample && !overview.error && overview.staleNotice && <div role="status" style={styles.overviewStatus}>{tr(overview.staleNotice)} <button type="button" onClick={() => { overview.prepareManualSync(); pendingStaleOverviewSyncRef.current = { scope: dayScope, token: ++staleOverviewSyncSeqRef.current }; setTranscriptSyncRevision(value => value + 1) }}>{tr('重新读取全天概览')}</button></div>}

@@ -106,6 +106,11 @@ export function forgetFileSendAdmissions(scope: string, recordUids: ReadonlySet<
   if (next.length !== entries.length) publish(next)
 }
 
+/** Only drop account-scoped capability policy cache; durable admissions stay isolated by [accountKey, sourceKey]. */
+export function clearFileSendAdmissionsForAccount(accountKey: string): void {
+  if (filePolicy?.accountKey === accountKey) filePolicy = undefined
+}
+
 export async function retryFileSendAdmission(entry: Admission, accountKey: string): Promise<ArkmeFileSendTask> {
   const policy = await fileSendPolicy(accountKey)
   if (policy?.admissionRecoveryVersion !== 1) throw new Error('当前插件无法安全核对原消息，请更新插件后重试')

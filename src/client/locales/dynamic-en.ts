@@ -27,7 +27,6 @@ export const dynamicEnglish: Record<string, string> = Object.fromEntries(`
 {v0}和{v1}的快记|Notes between {v0} and {v1}
 {v0}和{v1}的{v2}条快记|{v2} notes between {v0} and {v1}
 {v0}条快记|{v0} notes
-{v0} 条快记|{v0} notes
 {v0} 条相关快记|{v0} related notes
 {v0} 条原始记录|{v0} original records
 {v0} 条评论|{v0} comments
@@ -39,9 +38,7 @@ export const dynamicEnglish: Record<string, string> = Object.fromEntries(`
 {v0}秒|{v0}s
 {v0} 分钟|{v0} min
 {v0}分钟|{v0}min
-{v0}小时|{v0}h
 {v0}分{v1}秒|{v0}m {v1}s
-{v0}小时{v1}分|{v0}h {v1}m
 {v0} 分 {v1} 秒|{v0}m {v1}s
 {v0} 分钟前|{v0} min ago
 {v0} 小时前|{v0} h ago
@@ -55,7 +52,6 @@ export const dynamicEnglish: Record<string, string> = Object.fromEntries(`
 {v0}月{v1}日|{v0}/{v1}
 跳转月份：{v0}|Jump to month: {v0}
 {v0} 像素|{v0} px
-来源：{v0}|Source: {v0}
 私聊 {v0} 条|{v0} direct messages
 多来源活动|Activity from multiple sources
 群聊互动 {v0} 条|{v0} group interactions
@@ -99,7 +95,6 @@ Bot 已创建，但无法打开私聊：{v0}|Bot created, but the conversation c
 即我号：{v0} · |Arkme ID: {v0} ·
 昵称：{v0}|Nickname: {v0}
 即我号：{v0}|Arkme ID: {v0}
-备注：{v0}|Remark: {v0}
 {v0}，{v1} 条未读|{v0}, {v1} unread
 {v0}，有未读消息，已免打扰|{v0}, unread messages, muted
 {v0} 条未读|{v0} unread
@@ -134,7 +129,6 @@ AI 摘要：{v0}|AI summary: {v0}
 {v0}，时长 {v1}|{v0}, duration {v1}
 {v0}的群聊头像|Group avatar of {v0}
 {v0}的机器人头像|Bot avatar of {v0}
-{v0}的说话人头像|Speaker avatar of {v0}
 {v0}的团队头像|Team avatar of {v0}
 {v0}的成员|Members of {v0}
 {v0}暂时无法加载|Unable to load {v0}
@@ -264,7 +258,6 @@ Arkme 用户 {v0}|Arkme user {v0}
 {v0}；录音仍保留在本机，可重试或下载|{v0}; recording remains on this device. Retry or download it.
 参与者: {v0}|Participants: {v0}
 说话人 {v0}|Speaker {v0}
-
 AI 额度|AI allowance
 积分|points
 赠送积分|Granted points

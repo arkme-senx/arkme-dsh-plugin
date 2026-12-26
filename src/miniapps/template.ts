@@ -45,7 +45,10 @@ description: 在 DSH 中为用户开发符合即我（Arkme）零外网安全规
 7. **应用内活动足迹（\`activity:write\` + \`activity_spec\`，非严格隔离小程序默认必接）**：
    - 在 \`manifest.json#permissions\` 声明可选权限 \`{ "scope": "activity:write", "required": false, "default_range": "all", "reason": "..." }\`（**必须 \`required: false\`**，运行时为平台基础常开能力，仅本人与私密 Arko 可见；仅 \`privacy_tier: "strict_isolated"\` 豁免且禁止声明）。
    - 在 \`manifest.json#activity_spec\` 声明 \`{ "spec_version": 1, "mode": "semantic", "activities": [...], "actions": [...] }\`，并在真实业务结果处通过 \`window.mp && window.mp.activity && typeof window.mp.activity.emit === 'function'\` + \`try/catch\` 上报结构化动作与非敏感摘要（兼容旧宿主且防压缩混淆改名，严禁上报聊天正文/手机号/密码/token/secret 等敏感字段，不自建离线补发队列）。
-8. **自愈交付与预览边界**：
+8. **浮窗 Arko 界面感知增强（\`window.mp.companion\` + \`data-arko-context\`，推荐可选，非发布阻断）**：
+   - 非 \`privacy_tier: "strict_isolated"\` 小程序在多视图/筛选/图表/详情页建议接入 \`window.mp && window.mp.companion && typeof window.mp.companion.setState === 'function'\`（整份原子替换 \`{ view?, summary?, state? }\`，切离时调 \`clearState()\`），并在关键摘要容器挂 \`data-arko-context\`；对私密原文/聊天/邮件正文区域挂 \`data-arko-ignore\` 硬屏蔽。
+   - 该能力为 **optional / recommended**（独立于 \`activity_semantic_v1\` 门禁，不影响 \`pending_capability_upgrades\`），严禁写入密码/token/手机号/聊天原文；\`strict_isolated\` 小程序严禁调用。
+9. **自愈交付与预览边界**：
    - 每次改动后依次执行 \`tsc --noEmit\` → \`vite build\` → \`npm run verify\`（校验 \`dist/\`），0 报错通过后再进入 WebKit 预览。
    - 注意：\`preview:webkit\` 跑在 \`http://127.0.0.1\`，仅用于验证**布局、主题变量、CSP 响应头与 Mock 桥数据流**；真正的零外网防线（\`arkme-mp://\` scheme、\`WKContentRuleList\`、WebRTC 移除、导航与顶层 SVG 拦截）由 iOS \`MiniAppContainer\` 负责并在 iOS 真机红队回归中验证。
 `
@@ -527,6 +530,26 @@ export function activityEmit(params: { activity_id?: string; action_key?: string
 
 export function activityEnd(params: { activity_id: string; status?: string; summary?: string; duration_ms?: number; metrics?: Record<string, string | number | boolean>; metric_agg?: Record<string, 'delta_sum' | 'count' | 'max' | 'last' | 'none'>; tags?: string[] }): Promise<{ ok: boolean; activity_id: string; queued: boolean; total_actions?: number; granted: boolean; reason?: string }> {
   return defaultClient.call('mp.activity.end', params)
+}
+
+export function companionSetState(payload: { view?: string; summary?: string; state?: Record<string, string | number | boolean> }): Promise<{ ok: boolean; reason?: string }> {
+  try {
+    const mp = (globalThis as { mp?: { companion?: { setState?: (p: typeof payload) => Promise<{ ok: boolean; reason?: string }> } } }).mp
+    if (mp?.companion && typeof mp.companion.setState === 'function') {
+      return Promise.resolve(mp.companion.setState(payload))
+    }
+  } catch { /* ignore */ }
+  return Promise.resolve({ ok: false, reason: 'unsupported' })
+}
+
+export function companionClearState(): Promise<{ ok: boolean; reason?: string }> {
+  try {
+    const mp = (globalThis as { mp?: { companion?: { clearState?: () => Promise<{ ok: boolean; reason?: string }> } } }).mp
+    if (mp?.companion && typeof mp.companion.clearState === 'function') {
+      return Promise.resolve(mp.companion.clearState())
+    }
+  } catch { /* ignore */ }
+  return Promise.resolve({ ok: false, reason: 'unsupported' })
 }
 `
 

@@ -1,4 +1,3 @@
-import { atomicToolModules } from '../atomic/index.js'
 import { businessToolModules } from '../business/index.js'
 import type { ArkmeToolModule, ArkmeToolPhase, ArkmeToolProfile } from '../contract/module.js'
 import { systemToolModules } from '../system/index.js'
@@ -58,5 +57,4 @@ export function defineArkmeToolCatalog(modules: readonly ArkmeToolModule[]): Ark
 export const arkmeToolCatalog = defineArkmeToolCatalog([
   ...systemToolModules,
   ...businessToolModules,
-  ...atomicToolModules,
 ])

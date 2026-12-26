@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-custom-topbar.md (跨端对齐必读：display.scroll_policy 校验与下拉刷新告警豁免)
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
@@ -8,6 +9,7 @@ import {
   ARKME_MINIAPP_FORMAT,
   ARKME_MINIAPP_LIMITS,
   ARKME_MINIAPP_PIPELINE_STEP_KINDS,
+  isMiniAppPullToRefreshEffective,
   isValidMiniAppGrantRangeForScope,
   type MiniAppManifestV0,
   type MiniAppPermissionScope,
@@ -1142,6 +1144,9 @@ export function validateMiniAppManifest(
       if (disp.layout !== undefined && disp.layout !== 'compact' && disp.layout !== 'responsive') {
         errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.layout', message: 'display.layout 仅支持 compact / responsive' })
       }
+      if (disp.scroll_policy !== undefined && disp.scroll_policy !== 'explicit') {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.scroll_policy', message: 'display.scroll_policy 仅支持 explicit' })
+      }
       for (const boolKey of ['immersive', 'disable_bounce', 'disable_selection', 'allow_zoom', 'horizontal_scroll', 'allow_selection', 'pull_to_refresh', 'sheet_expandable'] as const) {
         if (disp[boolKey] !== undefined && typeof disp[boolKey] !== 'boolean') {
           errors.push({ severity: 'error', code: 'manifest_display_invalid', path: `manifest.json#display.${boolKey}`, message: `display.${boolKey} 必须为布尔值` })
@@ -2091,9 +2096,18 @@ export function verifyMiniAppDirectory(
     })
   }
 
-  const pullRefreshIgnored = Boolean(manifest?.display?.immersive || manifest?.display?.orientation === 'landscape' || manifest?.display?.horizontal_scroll || manifest?.display?.disable_bounce)
-  if (manifest?.display?.pull_to_refresh === true && pullRefreshIgnored) {
-    warnings.push({ severity: 'warning', code: 'mobile_pull_refresh_ignored', path: 'manifest.json#display.pull_to_refresh', message: '沉浸、横屏、横滚或禁回弹页面不会接管下拉刷新手势；请确认该显式配置符合交互预期' })
+  if (manifest?.display?.scroll_policy === 'explicit' && manifest?.display?.immersive !== true) {
+    warnings.push({
+      severity: 'warning',
+      code: 'scroll_policy_redundant_without_immersive',
+      path: 'manifest.json#display.scroll_policy',
+      message: 'display.scroll_policy:"explicit" 仅在 display.immersive:true 自定义顶栏模式下起作用，非沉浸模式可省略',
+    })
+  }
+
+  const pullRefreshIgnored = manifest?.display?.pull_to_refresh === true && !isMiniAppPullToRefreshEffective(manifest.display)
+  if (pullRefreshIgnored) {
+    warnings.push({ severity: 'warning', code: 'mobile_pull_refresh_ignored', path: 'manifest.json#display.pull_to_refresh', message: '未声明 scroll_policy:"explicit" 的沉浸页，或横屏/横滚/禁回弹页面不会接管下拉刷新手势；自定义顶栏如需保留原生下拉刷新与弹性滚动请同时声明 display.scroll_policy:"explicit"' })
   } else if (manifest?.display?.pull_to_refresh === true && nonCommentJsSources.length > 0 && !/\bstopPullRefresh\b/.test(combinedNonCommentJs)) {
     warnings.push({
       severity: 'warning',

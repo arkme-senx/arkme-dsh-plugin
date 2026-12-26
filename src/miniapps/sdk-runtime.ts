@@ -24,7 +24,11 @@ import {
   type MiniAppNotificationScheduleSpec,
   type MiniAppThemeTokensV1,
 } from './types.js'
-import type { MockMiniAppBridge } from './mock-bridge.js'
+
+/** Minimal receiver interface for connecting a mock or in-memory bridge to `createNodeMockTransport`. */
+export interface MiniAppMockBridgeReceiver {
+  receive(envelope: MiniAppBridgeRequestEnvelope): MiniAppBridgeResponseEnvelope
+}
 
 export class MiniAppSDKError extends Error {
   public readonly code: MiniAppBridgeErrorCode | 'timeout'
@@ -617,6 +621,38 @@ export function activityEnd(
   return client.request('mp.activity.end', params as unknown as Record<string, unknown>)
 }
 
+export interface MiniAppCompanionStateInput {
+  view?: string
+  summary?: string
+  state?: Record<string, string | number | boolean>
+}
+
+export function companionSetState(
+  payload: MiniAppCompanionStateInput,
+): Promise<{ ok: boolean; reason?: string }> {
+  const g = typeof window !== 'undefined' ? (window as unknown as { mp?: { companion?: { setState?: (p: MiniAppCompanionStateInput) => Promise<{ ok: boolean; reason?: string }> } } }) : undefined
+  if (g?.mp?.companion && typeof g.mp.companion.setState === 'function') {
+    try {
+      return Promise.resolve(g.mp.companion.setState(payload))
+    } catch {
+      return Promise.resolve({ ok: false, reason: 'error' })
+    }
+  }
+  return Promise.resolve({ ok: false, reason: 'unsupported' })
+}
+
+export function companionClearState(): Promise<{ ok: boolean; reason?: string }> {
+  const g = typeof window !== 'undefined' ? (window as unknown as { mp?: { companion?: { clearState?: () => Promise<{ ok: boolean; reason?: string }> } } }) : undefined
+  if (g?.mp?.companion && typeof g.mp.companion.clearState === 'function') {
+    try {
+      return Promise.resolve(g.mp.companion.clearState())
+    } catch {
+      return Promise.resolve({ ok: false, reason: 'error' })
+    }
+  }
+  return Promise.resolve({ ok: false, reason: 'unsupported' })
+}
+
 export function queryTeamAgent(
   client: MiniAppBridgeClient,
   params: { action: string; payload?: Record<string, unknown> },
@@ -744,9 +780,9 @@ export function manageDingtalkArchive(
 }
 
 /**
- * Convenience Node/test adapter connecting `MockMiniAppBridge` to `MiniAppBridgeClient`.
+ * Convenience Node/test adapter connecting a mock bridge to `MiniAppBridgeClient`.
  */
-export function createNodeMockTransport(bridge: MockMiniAppBridge): MiniAppBridgeTransport & {
+export function createNodeMockTransport(bridge: MiniAppMockBridgeReceiver): MiniAppBridgeTransport & {
   emitHostEvent(method: string, params: Record<string, unknown>): void
 } {
   const listeners = new Set<(message: MiniAppBridgeResponseEnvelope) => void>()
@@ -852,6 +888,10 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       begin: (params: MiniAppActivityBeginInput) => activityBegin(client, params),
       emit: (params: MiniAppActivityEmitInput) => activityEmit(client, params),
       end: (params: MiniAppActivityEndInput) => activityEnd(client, params),
+    },
+    companion: {
+      setState: (payload: MiniAppCompanionStateInput) => companionSetState(payload),
+      clearState: () => companionClearState(),
     },
     device: {
       haptic: (params?: { style?: 'light' | 'medium' | 'heavy' | 'selection' | 'success' | 'warning' | 'error' } | string) =>

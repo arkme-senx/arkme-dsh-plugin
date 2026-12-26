@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/chat-world-update-card.md
 import { useState, type ReactNode } from 'react'
 import type { ArkmeGroupAvatarFallback } from '../types.js'
 import type { MemberActionTarget } from './member-interaction.js'
@@ -35,6 +36,7 @@ export function MessageAvatar(props: {
   senderKind?: 'human' | 'bot' | undefined
   avatarRef?: string
   fallback?: ArkmeGroupAvatarFallback
+  customAvatar?: ReactNode | undefined
   label?: string
   member?: MemberActionTarget
   profileEnabled: boolean
@@ -48,7 +50,7 @@ export function MessageAvatar(props: {
   onBotOpen?: ((bot: ArkmeBotAvatarIdentity) => void) | undefined
 }) {
   const member = props.member
-  const avatar = <ArkmeUserAvatar senderKind={props.senderKind} {...(props.avatarRef === undefined ? {} : { avatarRef: props.avatarRef })}
+  const avatar = props.customAvatar ?? <ArkmeUserAvatar senderKind={props.senderKind} {...(props.avatarRef === undefined ? {} : { avatarRef: props.avatarRef })}
     {...(props.fallback === undefined ? {} : { fallback: props.fallback })}
     size={ARKME_MESSAGE_AVATAR_SIZE} label={props.label ?? tr("消息头像")} />
   if (member === undefined) {

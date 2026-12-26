@@ -2,8 +2,61 @@ import { createHash } from 'node:crypto'
 import {
   existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync,
 } from 'node:fs'
+import { lstat, readFile } from 'node:fs/promises'
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
-import { gunzipSync, gzipSync } from 'node:zlib'
+import { promisify } from 'node:util'
+import { gunzip, gunzipSync, gzip, gzipSync } from 'node:zlib'
+
+const gzipAsync = promisify(gzip)
+const gunzipAsync = promisify(gunzip)
+
+export const ASYNC_NATIVE_BUNDLE_V3_CONCURRENCY = 2
+let activeAsyncNativeBundleOps = 0
+const asyncNativeBundleWaiters: Array<() => void> = []
+
+function createAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason
+  if (reason instanceof Error && reason.name === 'AbortError') return reason
+  const error = new Error(typeof reason === 'string' && reason !== '' ? reason : 'The operation was aborted.')
+  error.name = 'AbortError'
+  return error
+}
+
+function throwIfBundleAborted(signal?: AbortSignal): void {
+  if (signal?.aborted === true) throw createAbortError(signal)
+}
+
+async function withAsyncNativeBundleSlot<T>(signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
+  throwIfBundleAborted(signal)
+  if (activeAsyncNativeBundleOps >= ASYNC_NATIVE_BUNDLE_V3_CONCURRENCY) {
+    await new Promise<void>((resolve, reject) => {
+      const entry = () => {
+        signal?.removeEventListener('abort', onAbort)
+        resolve()
+      }
+      const onAbort = () => {
+        const index = asyncNativeBundleWaiters.indexOf(entry)
+        if (index >= 0) asyncNativeBundleWaiters.splice(index, 1)
+        reject(createAbortError(signal))
+      }
+      asyncNativeBundleWaiters.push(entry)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+  if (signal?.aborted === true) {
+    const next = asyncNativeBundleWaiters.shift()
+    if (next !== undefined) next()
+    throw createAbortError(signal)
+  }
+  activeAsyncNativeBundleOps += 1
+  try {
+    return await work()
+  } finally {
+    activeAsyncNativeBundleOps -= 1
+    const next = asyncNativeBundleWaiters.shift()
+    if (next !== undefined) next()
+  }
+}
 import { parseDocument } from 'yaml'
 import type { ArkmeNativeCapability } from './types.js'
 export type { ArkmeNativeCapability } from './types.js'
@@ -444,12 +497,7 @@ function inspectNativeManifest(
   return { patchPath, capabilities: [...capabilities].sort() }
 }
 
-export function inspectNativeBundleArtifactV3(bytes: Uint8Array): InspectedNativeBundleArtifact {
-  assertArchiveSize(bytes.byteLength, 'Bundle')
-  let tar: Buffer
-  try { tar = gunzipSync(bytes, { maxOutputLength: ARKME_BUNDLE_MAX_BYTES + MAX_TAR_OVERHEAD_BYTES }) } catch {
-    throw new ArkmeBundleArtifactError('bundle-gzip-invalid', 'Bundle 不是有效 gzip')
-  }
+function buildNativeBundleArtifactV3(bytes: Uint8Array, tar: Buffer): InspectedNativeBundleArtifact {
   const files = readTar(tar)
   const packageJSON = files.get('package/package.json')
   if (packageJSON === undefined) throw new ArkmeBundleArtifactError('bundle-package-json-missing', 'Bundle 缺少 package.json')
@@ -468,6 +516,31 @@ export function inspectNativeBundleArtifactV3(bytes: Uint8Array): InspectedNativ
     files,
     patchIds: patch.patchIds,
   }
+}
+
+export function inspectNativeBundleArtifactV3(bytes: Uint8Array): InspectedNativeBundleArtifact {
+  assertArchiveSize(bytes.byteLength, 'Bundle')
+  let tar: Buffer
+  try { tar = gunzipSync(bytes, { maxOutputLength: ARKME_BUNDLE_MAX_BYTES + MAX_TAR_OVERHEAD_BYTES }) } catch {
+    throw new ArkmeBundleArtifactError('bundle-gzip-invalid', 'Bundle 不是有效 gzip')
+  }
+  return buildNativeBundleArtifactV3(bytes, tar)
+}
+
+export async function inspectNativeBundleArtifactV3Async(
+  bytes: Uint8Array,
+  signal?: AbortSignal,
+): Promise<InspectedNativeBundleArtifact> {
+  throwIfBundleAborted(signal)
+  assertArchiveSize(bytes.byteLength, 'Bundle')
+  let tar: Buffer
+  try {
+    tar = await gunzipAsync(bytes, { maxOutputLength: ARKME_BUNDLE_MAX_BYTES + MAX_TAR_OVERHEAD_BYTES })
+  } catch {
+    throw new ArkmeBundleArtifactError('bundle-gzip-invalid', 'Bundle 不是有效 gzip')
+  }
+  throwIfBundleAborted(signal)
+  return buildNativeBundleArtifactV3(bytes, tar)
 }
 
 export function inspectBundleArtifact(bytes: Uint8Array): InspectedBundleArtifact {
@@ -657,10 +730,38 @@ function packNativeBundleFiles(files: ReadonlyMap<string, Buffer>): ArkmeNativeB
   }
 }
 
+async function packNativeBundleFilesAsync(
+  files: ReadonlyMap<string, Buffer>,
+  signal?: AbortSignal,
+): Promise<ArkmeNativeBundlePublishSource> {
+  throwIfBundleAborted(signal)
+  const bytes = await gzipAsync(createTar(files), { level: 9 })
+  throwIfBundleAborted(signal)
+  assertArchiveSize(bytes.byteLength, 'Bundle')
+  const inspected = await inspectNativeBundleArtifactV3Async(bytes, signal)
+  return {
+    bundle: inspected,
+    source: { bytes: Buffer.from(bytes), sourceSha256: bundleSha256(bytes) },
+  }
+}
+
 export function packLocalNativeBundleDirectoryV3(directory: string): ArkmeNativeBundlePublishSource {
   const packageJSON = readFileSync(join(directory, 'package.json'))
   const manifest = readManifest(packageJSON)
   return packNativeBundleFiles(collectPackageFiles(directory, manifest, true))
+}
+
+export async function packLocalNativeBundleDirectoryV3Async(
+  directory: string,
+  signal?: AbortSignal,
+): Promise<ArkmeNativeBundlePublishSource> {
+  return await withAsyncNativeBundleSlot(signal, async () => {
+    throwIfBundleAborted(signal)
+    const packageJSON = await readFile(join(directory, 'package.json'))
+    throwIfBundleAborted(signal)
+    const manifest = readManifest(packageJSON)
+    return await packNativeBundleFilesAsync(collectPackageFiles(directory, manifest, true), signal)
+  })
 }
 
 export function readNativeBundleTarballV3(path: string): ArkmeNativeBundlePublishSource {
@@ -671,6 +772,24 @@ export function readNativeBundleTarballV3(path: string): ArkmeNativeBundlePublis
     bundle: inspected,
     source: { bytes: Buffer.from(bytes), sourceSha256: bundleSha256(bytes) },
   }
+}
+
+export async function readNativeBundleTarballV3Async(
+  path: string,
+  signal?: AbortSignal,
+): Promise<ArkmeNativeBundlePublishSource> {
+  return await withAsyncNativeBundleSlot(signal, async () => {
+    throwIfBundleAborted(signal)
+    if (!(await lstat(path)).isFile()) throw new ArkmeBundleArtifactError('bundle-tarball-invalid', '本地 Bundle tgz 必须是普通文件')
+    throwIfBundleAborted(signal)
+    const bytes = await readFile(path)
+    throwIfBundleAborted(signal)
+    const inspected = await inspectNativeBundleArtifactV3Async(bytes, signal)
+    return {
+      bundle: inspected,
+      source: { bytes: Buffer.from(bytes), sourceSha256: bundleSha256(bytes) },
+    }
+  })
 }
 
 export function canonicalBundleJson(value: unknown): string {

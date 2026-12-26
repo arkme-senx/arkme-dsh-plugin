@@ -16,6 +16,7 @@ import {
   isCommonGroupsShortcutDismissed,
   isOfficialCommonGroupsMiniAppId,
   resolveCommonGroupsMiniAppExtensionId,
+  type CommonGroupsMiniAppChangedDetail,
 } from './common-groups-miniapp-config.js'
 import {
   arkmeConversationCalendarMiniAppPref,
@@ -31,6 +32,7 @@ import { tr } from './locale.js'
 import {
   cancelStaleMiniAppWindowSession,
   openMiniAppInWindowOrFallback,
+  subscribeMiniAppHostEvents,
   type DesktopMiniAppOpenConversationContext,
 } from './miniapp-window.js'
 import { arkmeUi } from './ui-controller.js'
@@ -267,6 +269,7 @@ export function ArkmeConversationMiniAppStrip({
   }, [cacheKey])
 
   useEffect(() => {
+    const normalizedAccountKey = accountKey.trim()
     const bump = () => {
       for (const key of Array.from(stripCache.keys())) {
         if (key.startsWith(`${accountKey}:`)) {
@@ -275,17 +278,28 @@ export function ArkmeConversationMiniAppStrip({
       }
       setRevision((r) => r + 1)
     }
+    const onDomChanged = (event: Event) => {
+      const detail = (event as CustomEvent<CommonGroupsMiniAppChangedDetail | undefined>).detail
+      if (detail?.accountKey && detail.accountKey.trim() !== normalizedAccountKey) return
+      bump()
+    }
     const unsubCal = arkmeConversationCalendarMiniAppPref.subscribe(bump)
     const unsubStats = arkmeConversationStatisticsMiniAppPref.subscribe(bump)
+    const unsubHost = subscribeMiniAppHostEvents((event) => {
+      if (event.type !== 'conversation-miniapps-changed') return
+      if (event.accountKey.trim() !== normalizedAccountKey) return
+      bump()
+    })
     const hasWindowEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function'
     if (hasWindowEvents) {
-      window.addEventListener(COMMON_GROUPS_MINIAPP_CHANGED_EVENT, bump)
+      window.addEventListener(COMMON_GROUPS_MINIAPP_CHANGED_EVENT, onDomChanged)
     }
     return () => {
       unsubCal()
       unsubStats()
+      unsubHost()
       if (hasWindowEvents) {
-        window.removeEventListener(COMMON_GROUPS_MINIAPP_CHANGED_EVENT, bump)
+        window.removeEventListener(COMMON_GROUPS_MINIAPP_CHANGED_EVENT, onDomChanged)
       }
     }
   }, [accountKey])
@@ -588,12 +602,15 @@ export function ArkmeConversationMiniAppStrip({
     })
   }, [accountKey, env, kind, targetRef, teamSide, cacheKey, onOpenSidebar])
 
-  if (!active || !targetRef || chips.length === 0) return null
+  const showStrip = active && Boolean(targetRef) && chips.length > 0
+  if (!showStrip && !fallbackModalSession) return null
 
   const hasActiveOverflow = overflowChips.some((item) => activeExtensionId === item.extensionId)
 
   return (
-    <div ref={containerRef} style={styles.strip} data-arkme-conversation-miniapps="true" data-conversation-kind={kind}>
+    <>
+      {showStrip && (
+        <div ref={containerRef} style={styles.strip} data-arkme-conversation-miniapps="true" data-conversation-kind={kind}>
       {/* Hidden non-interactive measurement mirror prevents ResizeObserver fold/unfold oscillation. */}
       <div ref={measureRowRef} aria-hidden="true" style={styles.measureRow}>
         {chips.map((item) => {
@@ -703,6 +720,8 @@ export function ArkmeConversationMiniAppStrip({
         </div>,
         document.body,
       )}
+        </div>
+      )}
 
       {fallbackModalSession && (
         <ArkmeMiniAppPlayerModal
@@ -733,6 +752,6 @@ export function ArkmeConversationMiniAppStrip({
           }}
         />
       )}
-    </div>
+    </>
   )
 }

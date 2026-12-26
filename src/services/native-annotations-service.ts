@@ -17,9 +17,16 @@ export class NativeAnnotationsService {
   sourceRuntime: (() => string | undefined) | undefined
   resolveTarget?: (target: NativeAnnotationTarget, signal: AbortSignal) => Promise<NativeAnnotationTarget>
   publishSource?: (body: Record<string, unknown>, signal: AbortSignal) => Promise<Record<string, unknown>>
+  private epoch = 0
   private flights = new Map<string, Promise<unknown>>()
   private contexts = new Map<string, NativeAnnotationContext>()
   constructor(private runtime: ServiceRuntime) {}
+
+  clearAccountState(): void {
+    this.epoch += 1
+    this.flights.clear()
+    this.contexts.clear()
+  }
   async excerptSource(raw:unknown,signal?:AbortSignal):Promise<import('../record-excerpt.js').RecordExcerptSource|undefined> {
     const target=raw as NativeAnnotationTarget
     if(!target||!underlineId(target.sessionRef)||!Number.isSafeInteger(target.eventSeq)||target.eventSeq<0||!['user','assistant'].includes(target.role))throw invalid()
@@ -32,6 +39,7 @@ export class NativeAnnotationsService {
   }
   async execute(request: NativeAnnotationRequest, signal?: AbortSignal): Promise<unknown> {
     if (!request || typeof request !== 'object') throw invalid()
+    const epoch = this.epoch
     const session = await this.runtime.requireSession()
     const scope = JSON.stringify([this.runtime.config.environment, session.userId])
     const cache = this.runtime.stateStore.messageMarks
@@ -39,8 +47,9 @@ export class NativeAnnotationsService {
     const scopedSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000)
     const assertAccount = async () => {
       scopedSignal.throwIfAborted()
+      if (epoch !== this.epoch) throw new ArkmePluginError('native-annotation-account-changed', '账号已变化，请重新打开会话', false, 403)
       const current = await this.runtime.accountScopedSession()
-      if (!current || current.userId !== session.userId || current.refreshToken !== session.refreshToken) throw new ArkmePluginError('native-annotation-account-changed', '账号已变化，请重新打开会话', false, 403)
+      if (epoch !== this.epoch || !current || current.userId !== session.userId || current.refreshToken !== session.refreshToken) throw new ArkmePluginError('native-annotation-account-changed', '账号已变化，请重新打开会话', false, 403)
     }
     const post = async <T>(path: string, body: Record<string, unknown>): Promise<T> => {
       await assertAccount()
@@ -178,6 +187,7 @@ export class NativeAnnotationsService {
           if (raw.projection !== 'dsh-selection-v1' || typeof raw.message_ref !== 'string' || typeof raw.canonical_text !== 'string' || typeof raw.source_digest !== 'string' || raw.event_seq !== target.eventSeq || raw.role !== target.role || raw.session_ref !== target.sessionRef || typeof raw.runtime_ref !== 'string' || target.runtimeRef !== undefined && raw.runtime_ref !== target.runtimeRef) throw invalid()
           const context: NativeAnnotationContext = { ...target, runtimeRef: raw.runtime_ref, messageRef: raw.message_ref, canonicalText: raw.canonical_text, sourceDigest: raw.source_digest }
           if (cached && (cached.messageRef !== context.messageRef || cached.sourceDigest !== context.sourceDigest)) throw new ArkmePluginError('REMOTE_PROJECTION_CONFLICT', '来源正文已变化，待同步标记仍保留', false, 409)
+          if (epoch !== this.epoch) throw new ArkmePluginError('native-annotation-account-changed', '账号已变化，请重新打开会话', false, 403)
           if (this.contexts.size >= 500) this.contexts.delete(this.contexts.keys().next().value!)
           cache?.writeCloudCache(scope, `context:${JSON.stringify([target, runtimeKey])}`, context)
           cache?.writeCloudCache(scope, `message:${context.messageRef}`, context)
@@ -194,7 +204,7 @@ export class NativeAnnotationsService {
           const rows = new Map<string, NativeAnnotationSnapshot>()
           if (ready.length) {
             try {
-              await this.resume(scope, ready, post)
+              await this.resume(scope, ready, post, epoch)
               const value = await post<{ items: unknown[] }>('annotations/list', { message_refs: ready })
               if (value.items?.length !== ready.length) throw invalid()
               for (const raw of value.items) {
@@ -207,7 +217,7 @@ export class NativeAnnotationsService {
           return request.messageRefs.map(ref => rows.get(ref) ?? pendingSnapshot(ref))
         }
         try {
-          await this.resume(scope, request.messageRefs, post)
+          await this.resume(scope, request.messageRefs, post, epoch)
           const value = await post<{ items: unknown[] }>('annotations/list', { message_refs: request.messageRefs })
           if (!Array.isArray(value.items) || value.items.length !== request.messageRefs.length) throw invalid()
           const rows = value.items.map(snapshot)
@@ -223,7 +233,7 @@ export class NativeAnnotationsService {
         if (!Array.isArray(request.watches) || !request.watches.length || request.watches.length > 40 || request.watches.some(w => !Number.isSafeInteger(w.revision) || w.revision < 0)) throw invalid()
         if (this.resolveTarget) return this.execute({ action: 'list', messageRefs: request.watches.map(w => w.messageRef) }, scopedSignal)
         try {
-          await this.resume(scope, request.watches.map(w => w.messageRef), post)
+          await this.resume(scope, request.watches.map(w => w.messageRef), post, epoch)
           const value = await post<{ items: unknown[]; complete?: boolean }>('annotations/changes', { watches: request.watches.map(w => ({ message_ref: w.messageRef, revision: w.revision })) })
           if (!value.complete || !Array.isArray(value.items)) throw invalid()
           const rows = value.items.map(snapshot); for (const row of rows) cache?.writeCloudCache(scope, `snapshot:${row.messageRef}`, row); return rows
@@ -241,13 +251,13 @@ export class NativeAnnotationsService {
         if (local && request.action === 'add' && (local.sourceDigest !== request.anchor.sourceDigest || !quoteMatchesCanonical(request.anchor, local.canonicalText))) throw invalid()
         let deferred = local?.syncState === 'pending'
         if (!deferred) {
-          try { await this.resume(scope, [request.messageRef], post) }
+          try { await this.resume(scope, [request.messageRef], post, epoch) }
           catch (error) { if (!local || !offline(error)) throw error; deferred = true }
         }
         marks.stageCloudOperation(scope, key, { path, body, ...(local ? { context: local } : {}), ...(pendingAnchor ? { pendingAnchor } : {}) })
         if (deferred) return pendingSnapshot(request.messageRef)
         let raw: unknown
-        try { raw = await this.submit(scope, key, marks.cloudOperations(scope).find(row => row.key === key)!.value, post) }
+        try { raw = await this.submit(scope, key, marks.cloudOperations(scope).find(row => row.key === key)!.value, post, epoch) }
         catch (error) { if (!local || !offline(error)) throw error; return pendingSnapshot(request.messageRef) }
         const value = snapshot(raw); cache?.writeCloudCache(scope, `snapshot:${value.messageRef}`, value)
         return value
@@ -255,7 +265,7 @@ export class NativeAnnotationsService {
       default: throw invalid()
     }
   }
-  private async submit(scope: string, key: string, operation: NativeAnnotationOperation, post: <T>(path: string, body: Record<string, unknown>) => Promise<T>) {
+  private async submit(scope: string, key: string, operation: NativeAnnotationOperation, post: <T>(path: string, body: Record<string, unknown>) => Promise<T>, epoch: number) {
     const active = this.flights.get(key); if (active) return active
     const flight = (async () => {
       if (operation.pendingAnchor && !operation.prepared) {
@@ -266,11 +276,16 @@ export class NativeAnnotationsService {
         const anchor = operation.pendingAnchor
         const match = current.items.find(item => item.anchor?.sourceDigest === anchor.sourceDigest && item.anchor.start === anchor.start && item.anchor.end === anchor.end)
         operation = { ...operation, prepared: true, requestedAnnotationId: operation.body.annotation_id, body: { ...operation.body, annotation_id: match?.id ?? operation.body.annotation_id } }
+        if (epoch !== this.epoch) throw new ArkmePluginError('native-annotation-account-changed', '账号已变化，请重新打开会话', false, 403)
         this.runtime.stateStore.messageMarks!.prepareCloudOperation(scope, key, operation)
         this.runtime.stateStore.messageMarks!.writeCloudCache(scope, `snapshot:${operation.body.message_ref}`, { ...current, messageRef: operation.body.message_ref })
       }
       return post(operation.path, operation.body)
-    })().then(value => { this.runtime.stateStore.messageMarks!.completeCloudOperation(scope, key); return value }).catch(error => {
+    })().then(value => {
+      if (epoch === this.epoch) this.runtime.stateStore.messageMarks!.completeCloudOperation(scope, key)
+      return value
+    }).catch(error => {
+      if (epoch !== this.epoch) throw error
       // A definitive rejection has no remote effect. Unknown outcomes keep their original key.
       if (error instanceof ArkmePluginError && !error.retryable && !error.writeOutcomeUnknown) {
         this.runtime.stateStore.messageMarks!.completeCloudOperation(scope, key)
@@ -281,11 +296,11 @@ export class NativeAnnotationsService {
     this.flights.set(key, flight)
     try { return await flight } finally { if (this.flights.get(key) === flight) this.flights.delete(key) }
   }
-  private async resume(scope: string, refs: string[], post: <T>(path: string, body: Record<string, unknown>) => Promise<T>) {
+  private async resume(scope: string, refs: string[], post: <T>(path: string, body: Record<string, unknown>) => Promise<T>, epoch: number) {
     const pending = this.runtime.stateStore.messageMarks?.cloudOperations(scope) ?? []
     for (const operation of pending.filter(item => refs.includes(String(item.value.body.message_ref))).slice(0, 20)) {
       // Server receipts are retained with the document, so replay remains safe after long offline periods.
-      await this.submit(scope, operation.key, operation.value, post)
+      await this.submit(scope, operation.key, operation.value, post, epoch)
     }
     if (this.runtime.stateStore.messageMarks?.cloudOperations(scope).some(item => refs.includes(String(item.value.body.message_ref)))) {
       throw new ArkmePluginError('native-annotation-pending', '标记正在分批同步，操作已保留', true, 503)

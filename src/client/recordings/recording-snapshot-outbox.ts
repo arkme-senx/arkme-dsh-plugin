@@ -11,6 +11,7 @@ export interface SnapshotOutboxDependencies {
   send(entry: { accountKey: string; importRef: string; recording_device?: RecordingDevice; upload_location?: RecordingUploadLocation }): Promise<unknown>
   locks?: SnapshotLocks | null
   now?: () => number
+  onWorkChange?: () => void
 }
 const storagePrefix = 'arkme.recording-snapshot.v2:'
 const attemptPrefix = 'arkme.recording-snapshot-attempt.v2:'
@@ -49,7 +50,47 @@ export class RecordingSnapshotOutbox {
     this.memory.set(id, entry)
     try { this.deps.storage.setItem(id, JSON.stringify(entry)) } catch { /* Audio remains independent. */ }
   }
-  private save(entry: Entry): void { this.persist(this.id(entry.key, entry.accountKey), entry) }
+  private save(entry: Entry, notify = true): void {
+    this.persist(this.id(entry.key, entry.accountKey), entry)
+    if (notify) this.deps.onWorkChange?.()
+  }
+  private isFlushable(entry: Entry): boolean {
+    return !entry.sent && (entry.pending || Boolean(entry.importRef))
+  }
+  hasPendingWork(accountKey?: string): boolean {
+    const authPrefix = accountKey === undefined ? storagePrefix : `${storagePrefix}[${JSON.stringify(accountKey)},`
+    const attPrefix = accountKey === undefined ? attemptPrefix : `${attemptPrefix}[${JSON.stringify(accountKey)},`
+    const checked = new Set<string>()
+    const checkKey = (id: string): boolean => {
+      if (checked.has(id)) return false
+      checked.add(id)
+      if (id.startsWith(authPrefix)) {
+        const entry = this.read(id)
+        return Boolean(entry && (accountKey === undefined || entry.accountKey === accountKey) && this.isFlushable(entry))
+      }
+      if (id.startsWith(attPrefix)) {
+        const attempt = this.read(id)
+        if (!attempt || (accountKey !== undefined && attempt.accountKey !== accountKey)) return false
+        const authId = this.id(attempt.key, attempt.accountKey)
+        if (this.memory.has(authId)) return false
+        try {
+          if (this.deps.storage.getItem(authId) !== null) return false
+        } catch { /* Storage may be disabled. */ }
+        return this.isFlushable(attempt)
+      }
+      return false
+    }
+    for (const id of this.memory.keys()) {
+      if (checkKey(id)) return true
+    }
+    try {
+      for (let i = 0; i < this.deps.storage.length; i++) {
+        const key = this.deps.storage.key(i)
+        if (key && checkKey(key)) return true
+      }
+    } catch { /* Storage may be disabled. */ }
+    return false
+  }
   private async locked(entry: Entry, ifAvailable: boolean, operation: () => Promise<void>): Promise<void> {
     if (this.locks) { await this.locks.request(this.id(entry.key, entry.accountKey), { ifAvailable }, async lock => { if (lock) await operation() }); return }
     // Without a cross-window owner, never recover or mutate another window's entry.
@@ -59,7 +100,9 @@ export class RecordingSnapshotOutbox {
     await this.locks?.request(this.id(entry.key, entry.accountKey) + ':capture', { ifAvailable }, async lock => { if (lock) await operation() })
   }
   private scheduleRecovery(entry: Entry): void {
-    const timer = setTimeout(() => { void this.flush() }, Math.max(1, entry.recoverAfter - this.now() + 1))
+    const timer = setTimeout(() => {
+      void this.flush().finally(() => { this.deps.onWorkChange?.() })
+    }, Math.max(1, entry.recoverAfter - this.now() + 1))
     ;(timer as unknown as { unref?: () => void }).unref?.()
   }
   begin(key: string, accountKey: string, device?: RecordingDevice): void {
@@ -113,7 +156,10 @@ export class RecordingSnapshotOutbox {
     return entry ? { ...(entry.device ? { recording_device: { ...entry.device } } : {}), ...(entry.location ? { upload_location: { ...entry.location } } : {}) } : undefined
   }
   async flush(): Promise<void> {
-    await Promise.all(this.entries().filter(entry => entry.accountKey === this.deps.account()).map(async entry => {
+    const activeAccount = this.deps.account()
+    const candidates = this.entries().filter(entry => entry.accountKey === activeAccount && this.isFlushable(entry))
+    if (candidates.length === 0) return
+    await Promise.all(candidates.map(async entry => {
       await this.locked(entry, true, async () => {
         const current = this.current(entry.key, entry.accountKey)
         if (!current || current.accountKey !== this.deps.account()) return
@@ -121,19 +167,19 @@ export class RecordingSnapshotOutbox {
           if (!this.locks || current.recoverAfter > this.now()) return
           let recovered = false
           await this.captureLease(current, true, async () => {
-            current.pending = false; current.location ??= { status: 'interrupted', coordinate_system: 'wgs84' }; this.save(current); recovered = true
+            current.pending = false; current.location ??= { status: 'interrupted', coordinate_system: 'wgs84' }; this.save(current, false); recovered = true
           })
           if (!recovered) return
         }
         if (!current.importRef || current.sent) return
         try {
           await this.deps.send({ accountKey: current.accountKey, importRef: current.importRef, ...(current.device ? { recording_device: current.device } : {}), ...(current.location ? { upload_location: current.location } : {}) })
-          current.sent = true; this.save(current)
+          current.sent = true; this.save(current, false)
         } catch (error) {
           // Terminal server rejection (e.g., deleted/trashed session, invalid payload, or immutable conflict)
           // will never succeed on replay; settle the entry instead of retrying every 30 s forever.
           if (isPermanentSnapshotRejection(error)) {
-            current.sent = true; this.save(current)
+            current.sent = true; this.save(current, false)
           }
           /* Otherwise retry exact facts, never request a new location. */
         }

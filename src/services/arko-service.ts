@@ -90,6 +90,7 @@ const ARKO_RUN_STATUSES = new Set([
   'failed', 'cancelled', 'expired',
 ])
 const ARKO_PROFILE_DISPLAY_NAME_CACHE_TTL_MS = 10 * 60_000
+const ARKO_MAX_SSE_BUFFER_CHARS = 4 << 20
 
 function numberValue(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
@@ -1214,7 +1215,7 @@ export class ArkoService {
       } : {}),
       client_capabilities: [
         'dsh.arko.v1',
-        ...(options.delegated === undefined ? ['screen_screenshot_share.v1'] : []),
+        ...(options.delegated === undefined ? ['screen_screenshot_share.v1', 'call_start.v1'] : []),
         ...(attachments.length ? ['dsh.arko.images.v1'] : []),
         ...(uploadedInputFile ? ['dsh.arko.input-attachment.v1'] : []),
       ],
@@ -1862,6 +1863,7 @@ export class ArkoService {
     const dataLines: string[] = []
     const decoder = new TextDecoder()
     let buffer = ''
+    let dataChars = 0
     let timedOut = false
     const controller = new AbortController()
     const abort = (): void => controller.abort(signal?.reason)
@@ -1875,17 +1877,35 @@ export class ArkoService {
       if (dataLines.length === 0) return
       events.push(dataLines.join('\n'))
       dataLines.length = 0
+      dataChars = 0
     }
     const pushText = (chunk: string): void => {
       buffer += chunk
       let newlineIndex = buffer.indexOf('\n')
       while (newlineIndex >= 0) {
+        if (newlineIndex > ARKO_MAX_SSE_BUFFER_CHARS) {
+          controller.abort()
+          throw new ArkmePluginError('arko-stream-too-large', 'Arko 流响应超出大小上限', false, 502)
+        }
         const rawLine = buffer.slice(0, newlineIndex)
         buffer = buffer.slice(newlineIndex + 1)
         const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
         if (line === '') flushEvent()
-        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+        else if (line.startsWith('data:')) {
+          const value = line.slice(5).trimStart()
+          const separatorChars = dataLines.length === 0 ? 0 : 1
+          if (value.length > ARKO_MAX_SSE_BUFFER_CHARS - dataChars - separatorChars) {
+            controller.abort()
+            throw new ArkmePluginError('arko-stream-too-large', 'Arko 流响应超出大小上限', false, 502)
+          }
+          dataLines.push(value)
+          dataChars += separatorChars + value.length
+        }
         newlineIndex = buffer.indexOf('\n')
+      }
+      if (buffer.length > ARKO_MAX_SSE_BUFFER_CHARS) {
+        controller.abort()
+        throw new ArkmePluginError('arko-stream-too-large', 'Arko 流响应超出大小上限', false, 502)
       }
     }
     try {

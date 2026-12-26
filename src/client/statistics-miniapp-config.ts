@@ -6,18 +6,23 @@
  *   `arkme.statisticsMiniApp.overrideExtensionId.<prod|test>`
  */
 
+import {
+  BUILTIN_MINIAPP_EXTENSION_ID_RE,
+  resolveBuiltinMiniAppEnvironment,
+  resolveBuiltinMiniAppExtensionId,
+  type BuiltinMiniAppEnvironment,
+} from './builtin-miniapp-config-helper.js'
+
 // Published official "即我统计" MiniApp ID (team_id=2 "即我", visibility=public, audit_status=approved).
 export const STATISTICS_MINIAPP_PROD_EXTENSION_ID = 'mp-9988b4abbde24a98abe4bf97c6403b73'
 export const STATISTICS_MINIAPP_TEST_EXTENSION_ID = 'mp-9988b4abbde24a98abe4bf97c6403b73'
 
-export const STATISTICS_MINIAPP_EXTENSION_ID_RE = /^mp-[0-9a-f]{32}$/
+export const STATISTICS_MINIAPP_EXTENSION_ID_RE = BUILTIN_MINIAPP_EXTENSION_ID_RE
 
-export type StatisticsMiniAppEnvironment = 'prod' | 'test'
+export type StatisticsMiniAppEnvironment = BuiltinMiniAppEnvironment
 
 export function statisticsMiniAppEnvironment(accountKey?: string): StatisticsMiniAppEnvironment {
-  const normalized = (accountKey ?? '').trim().toLowerCase()
-  if (normalized.startsWith('test:')) return 'test'
-  return 'prod'
+  return resolveBuiltinMiniAppEnvironment(accountKey, 'prod')
 }
 
 export function statisticsMiniAppOverrideStorageKey(env: StatisticsMiniAppEnvironment): string {
@@ -29,22 +34,17 @@ export function resolveStatisticsMiniAppExtensionId(
   storage?: Pick<Storage, 'getItem'>,
 ): string {
   const env = statisticsMiniAppEnvironment(accountKey)
-  try {
-    const store = storage ?? (typeof window === 'undefined' ? undefined : window.localStorage)
-    const override = store?.getItem(statisticsMiniAppOverrideStorageKey(env))?.trim().toLowerCase() ?? ''
-    if (STATISTICS_MINIAPP_EXTENSION_ID_RE.test(override)) {
-      return override
-    }
-    if (!accountKey) {
-      const altOverride = store?.getItem(statisticsMiniAppOverrideStorageKey('test'))?.trim().toLowerCase() ?? ''
-      if (STATISTICS_MINIAPP_EXTENSION_ID_RE.test(altOverride)) {
-        return altOverride
-      }
-    }
-  } catch {
-    // Restricted environments may block localStorage access.
-  }
-  return env === 'prod' ? STATISTICS_MINIAPP_PROD_EXTENSION_ID : STATISTICS_MINIAPP_TEST_EXTENSION_ID
+  return resolveBuiltinMiniAppExtensionId({
+    accountKey,
+    storage,
+    defaultEnv: 'prod',
+    overrideStorageKey: statisticsMiniAppOverrideStorageKey,
+    prodExtensionId: STATISTICS_MINIAPP_PROD_EXTENSION_ID,
+    testExtensionId: STATISTICS_MINIAPP_TEST_EXTENSION_ID,
+    lowercase: true,
+    pattern: STATISTICS_MINIAPP_EXTENSION_ID_RE,
+    fallbackTestOverrideWhenNoAccountKey: true,
+  }) ?? (env === 'prod' ? STATISTICS_MINIAPP_PROD_EXTENSION_ID : STATISTICS_MINIAPP_TEST_EXTENSION_ID)
 }
 
 export function isOfficialStatisticsMiniAppId(

@@ -21,12 +21,13 @@ import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { callArkme } from './api.js'
 import billingCss from './arkme-billing.css?inline'
 import {
+  ArkmeBillingOrderPoller,
   activateBillingPaymentAction,
   billingQrDataUrl,
   createBillingClientRequestId,
   createBillingOrderWithProcessingRetry,
 } from './arkme-billing.js'
-import { AlipayIcon, WechatIcon, formatArkmeBillingPrice } from './ArkmeBillingSettings.js'
+import { AlipayIcon, WechatIcon, formatArkmeBillingPrice } from './arkme-payment-primitives.js'
 import { useArkmeEffectiveTimeZone } from './display-time-zone.js'
 import { arkmeIntlLocale, tr, useArkmeLocale } from './locale.js'
 import { unifiedModelStore } from './use-unified-models.js'
@@ -173,10 +174,8 @@ function errorCodeOf(error: unknown): string {
   return ''
 }
 
-function isRetryablePollError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null || !('body' in error)) return true
-  const body = (error as { body?: unknown }).body
-  return !(typeof body === 'object' && body !== null && 'retryable' in body && (body as { retryable?: unknown }).retryable === false)
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden'
 }
 
 function countdownText(remainingMillis: number): string {
@@ -736,98 +735,27 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     const orderId = activeTopupOrder.orderId
     const hasExplicitExpiry = activeTopupOrder.expiresAtMillis !== undefined
     const expiresAt = activeTopupOrder.expiresAtMillis ?? (Date.now() + 5 * 60_000)
-    const graceDeadline = expiresAt + POST_EXPIRY_GRACE_MILLIS
     const baseInterval = Math.max(1_000, Math.min(10_000, activeTopupOrder.pollIntervalMillis ?? 2_000))
-    let disposed = false
-    let stopped = false
-    let inFlight = false
-    let queued = false
-    let queuedExpiredCheck = false
-    let queuedFromResume = false
-    let postExpirySuccessChecks = 0
-    let retryAttempt = 0
-    let timeoutId: number | undefined
-    let activeAbort: AbortController | undefined
+    let expiryCheckSent = false
 
-    const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
-    const clearNextTimeout = () => {
-      if (timeoutId !== undefined) {
-        window.clearTimeout(timeoutId)
-        timeoutId = undefined
-      }
-    }
-    const setNextTimeout = (fn: () => void, delay: number) => {
-      clearNextTimeout()
-      timeoutId = window.setTimeout(() => {
-        timeoutId = undefined
-        fn()
-      }, delay)
+    const markExpired = () => {
+      topupClientIdRef.current = null
+      if (!hasExplicitExpiry) setTopupFallbackExpired(true)
     }
 
-    let clock: number | undefined
-    if (Date.now() < expiresAt) {
-      clock = window.setInterval(() => {
-        const now = Date.now()
-        setNowMillis(now)
-        if (now >= expiresAt) {
-          topupClientIdRef.current = null
-          if (!hasExplicitExpiry) setTopupFallbackExpired(true)
-          if (clock !== undefined) {
-            window.clearInterval(clock)
-            clock = undefined
-          }
-          if (!isHidden() && postExpirySuccessChecks === 0 && !stopped) {
-            clearNextTimeout()
-            void poll(true, false)
-          }
-        }
-      }, 1_000)
-    }
-
-    const schedule = (delay = baseInterval) => {
-      if (disposed || stopped) return
-      const now = Date.now()
-      const remaining = expiresAt - now
-      if (remaining <= 0) {
-        topupClientIdRef.current = null
-        if (!hasExplicitExpiry) setTopupFallbackExpired(true)
-        if (now < graceDeadline && postExpirySuccessChecks < MAX_POST_EXPIRY_POLLS && !isHidden()) {
-          setNextTimeout(() => { void poll(true, false) }, Math.max(5_000, delay))
-        }
-        return
-      }
-      setNextTimeout(() => { void poll(false, false) }, Math.min(delay, remaining))
-    }
-
-    const poll = async (allowExpiredFinalCheck = false, fromResume = false) => {
-      if (disposed || stopped) return
-      const isExpiredNow = Date.now() >= expiresAt
-      if (isExpiredNow) {
-        topupClientIdRef.current = null
-        if (!hasExplicitExpiry) setTopupFallbackExpired(true)
-        if (!allowExpiredFinalCheck) return
-        if (!fromResume && postExpirySuccessChecks >= MAX_POST_EXPIRY_POLLS) return
-      }
-      if (isHidden()) {
-        if (!isExpiredNow) schedule(baseInterval)
-        return
-      }
-      if (inFlight) {
-        queued = true
-        if (allowExpiredFinalCheck) queuedExpiredCheck = true
-        if (fromResume) queuedFromResume = true
-        return
-      }
-      inFlight = true
-      activeAbort = new AbortController()
-      let nextDelay = baseInterval
-      try {
-        const updated = await callArkme<ArkmeBeansTopupOrder>('beans.topup.status', {
-          expectedAccountScope: props.accountScope,
-          orderId,
-        }, activeAbort.signal)
-        if (disposed) return
-        retryAttempt = 0
+    const poller = new ArkmeBillingOrderPoller<ArkmeBeansTopupOrder>({
+      intervalMillis: baseInterval,
+      retryBackoffMillis: POLL_BACKOFF_MILLIS,
+      postExpiryGraceMillis: POST_EXPIRY_GRACE_MILLIS,
+      maxPostExpiryPolls: MAX_POST_EXPIRY_POLLS,
+      minPostExpiryIntervalMillis: 5_000,
+      isTerminalStatus: status => status !== 'pending',
+      isHidden: isDocumentHidden,
+      readStatus: (targetId, signal) => callArkme<ArkmeBeansTopupOrder>('beans.topup.status', {
+        expectedAccountScope: props.accountScope,
+        orderId: targetId,
+      }, signal),
+      onUpdate: updated => {
         setTopupStatusError('')
         setActiveTopupOrder(updated)
         if (updated.status !== 'pending') {
@@ -836,59 +764,44 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
           if (updated.status === 'paid') {
             applyPaidTopupOptimistic(updated.orderId, updated.beanAmount)
           }
-          return
         }
-        if (Date.now() >= expiresAt) {
-          postExpirySuccessChecks += 1
-        }
-      } catch (error) {
-        if (disposed || activeAbort.signal.aborted) return
+      },
+      onError: error => {
         setTopupStatusError(errorMessage(error))
-        if (!isRetryablePollError(error)) {
-          stopped = true
-          return
+      },
+      onExpired: markExpired,
+    })
+
+    let clock: number | undefined
+    if (Date.now() < expiresAt) {
+      clock = window.setInterval(() => {
+        const now = Date.now()
+        setNowMillis(now)
+        if (now >= expiresAt) {
+          markExpired()
+          if (clock !== undefined) {
+            window.clearInterval(clock)
+            clock = undefined
+          }
+          if (!expiryCheckSent) {
+            expiryCheckSent = true
+            poller.refreshNow({ allowExpired: true })
+          }
         }
-        nextDelay = POLL_BACKOFF_MILLIS[Math.min(retryAttempt, POLL_BACKOFF_MILLIS.length - 1)] ?? 10_000
-        retryAttempt += 1
-      } finally {
-        inFlight = false
-      }
-      if (disposed || stopped) return
-      if (queued) {
-        const allowExpired = queuedExpiredCheck
-        const resume = queuedFromResume
-        queued = false
-        queuedExpiredCheck = false
-        queuedFromResume = false
-        if (Date.now() < expiresAt || (allowExpired && (resume || postExpirySuccessChecks < MAX_POST_EXPIRY_POLLS))) {
-          void poll(allowExpired, resume)
-          return
-        }
-      }
-      if (Date.now() >= expiresAt) {
-        if (Date.now() < graceDeadline && postExpirySuccessChecks < MAX_POST_EXPIRY_POLLS && !isHidden()) {
-          setNextTimeout(() => { void poll(true, false) }, Math.max(5_000, nextDelay))
-        }
-        return
-      }
-      schedule(nextDelay)
+      }, 1_000)
     }
 
     const onResume = () => {
-      if (disposed || stopped) return
-      if (isHidden()) return
-      clearNextTimeout()
-      void poll(Date.now() >= expiresAt, true)
+      if (isDocumentHidden()) return
+      poller.refreshNow({ allowExpired: Date.now() >= expiresAt })
     }
 
-    schedule(baseInterval)
+    poller.start(orderId, expiresAt, baseInterval, activeTopupOrder.status)
     window.addEventListener('focus', onResume)
     document.addEventListener('visibilitychange', onResume)
     return () => {
-      disposed = true
-      activeAbort?.abort()
+      poller.stop()
       if (clock !== undefined) window.clearInterval(clock)
-      clearNextTimeout()
       window.removeEventListener('focus', onResume)
       document.removeEventListener('visibilitychange', onResume)
     }
@@ -899,83 +812,48 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     if (!spendOrder || spendOrder.status !== 'delivering') return
     const orderId = spendOrder.orderId
     const deadline = Date.now() + 120_000
-    let disposed = false
-    let stopped = false
-    let inFlight = false
-    let retryAttempt = 0
-    let timeoutId: number | undefined
-    let activeAbort: AbortController | undefined
     setSpendPollTimedOut(false)
     setSpendPollError('')
 
-    const schedule = (delay = 2_000) => {
-      if (disposed || stopped) return
-      if (Date.now() >= deadline) {
-        setSpendPollTimedOut(true)
-        return
-      }
-      timeoutId = window.setTimeout(() => { void poll() }, delay)
-    }
-
-    const poll = async () => {
-      if (disposed || stopped || inFlight) return
-      if (Date.now() >= deadline) {
-        setSpendPollTimedOut(true)
-        return
-      }
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        schedule(3_000)
-        return
-      }
-      inFlight = true
-      activeAbort = new AbortController()
-      let nextDelay = 2_000
-      try {
-        const updated = await callArkme<ArkmeBeansSpendOrder>('beans.aiPoints.status', {
-          expectedAccountScope: props.accountScope,
-          orderId,
-        }, activeAbort.signal)
-        if (disposed) return
-        retryAttempt = 0
+    const poller = new ArkmeBillingOrderPoller<ArkmeBeansSpendOrder>({
+      intervalMillis: 2_000,
+      hiddenIntervalMillis: 3_000,
+      retryBackoffMillis: POLL_BACKOFF_MILLIS,
+      queueRefreshWhileInFlight: false,
+      isTerminalStatus: status => status === 'completed' || status === 'refunded',
+      isHidden: isDocumentHidden,
+      readStatus: (targetId, signal) => callArkme<ArkmeBeansSpendOrder>('beans.aiPoints.status', {
+        expectedAccountScope: props.accountScope,
+        orderId: targetId,
+      }, signal),
+      onUpdate: updated => {
         setSpendPollError('')
         setSpendOrder(updated)
         if (updated.status === 'completed' || updated.status === 'refunded') {
           buyClientIdRef.current = null
           setSpendPollTimedOut(false)
           notifySpendSettledOnce(updated.orderId, opScopeAbortRef.current?.signal)
-          return
         }
-      } catch (error) {
-        if (disposed || activeAbort.signal.aborted) return
+      },
+      onError: (error, retry) => {
         setSpendPollError(errorMessage(error))
-        if (!isRetryablePollError(error)) {
-          stopped = true
-          setSpendPollTimedOut(true)
-          return
-        }
-        nextDelay = POLL_BACKOFF_MILLIS[Math.min(retryAttempt, POLL_BACKOFF_MILLIS.length - 1)] ?? 10_000
-        retryAttempt += 1
-      } finally {
-        inFlight = false
-      }
-      schedule(nextDelay)
-    }
+        if (!retry.willRetry) setSpendPollTimedOut(true)
+      },
+      onExpired: () => {
+        setSpendPollTimedOut(true)
+      },
+    })
 
     const onResume = () => {
-      if (disposed || stopped) return
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      if (timeoutId !== undefined) window.clearTimeout(timeoutId)
-      timeoutId = undefined
-      void poll()
+      if (isDocumentHidden()) return
+      poller.refreshNow()
     }
 
-    schedule(2_000)
+    poller.start(orderId, deadline, 2_000, spendOrder.status)
     window.addEventListener('focus', onResume)
     document.addEventListener('visibilitychange', onResume)
     return () => {
-      disposed = true
-      activeAbort?.abort()
-      if (timeoutId !== undefined) window.clearTimeout(timeoutId)
+      poller.stop()
       window.removeEventListener('focus', onResume)
       document.removeEventListener('visibilitychange', onResume)
     }

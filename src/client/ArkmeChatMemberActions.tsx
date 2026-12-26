@@ -587,7 +587,8 @@ function MemberRecordsWindow(props: MemberRecordsPanelProps & { onlyCurrent: boo
   const total = !props.onlyCurrent || props.member.statsKnown === false ? undefined : arkmeMemberRecordTotal(props.member, props.mode)
   const compactPerson = props.mode === 'owner'
   const originName = (item: PersonRecordItem) => item.personSource?.kind === 'private_chat' ? tr('与TA的私聊') : item.personSource?.displayName ?? props.sourceName ?? ''
-  const timeline = useMemo(() => arkmeMemberRecordTimeline(visibleItems.map(item => props.mode === 'owner' && (!props.onlyCurrent || item.memberRef === props.member.memberRef) ? { ...item, senderName: props.member.displayName, ...(props.member.avatarRef ? { avatarRef: props.member.avatarRef } : {}) } : item), Date.now(), compactPerson), [visibleItems, props.mode, props.member, props.onlyCurrent])
+  const [anchorNowMillis] = useState(() => Date.now())
+  const timeline = useMemo(() => arkmeMemberRecordTimeline(visibleItems.map(item => props.mode === 'owner' && (!props.onlyCurrent || item.memberRef === props.member.memberRef) ? { ...item, senderName: props.member.displayName, ...(props.member.avatarRef ? { avatarRef: props.member.avatarRef } : {}) } : item), anchorNowMillis, compactPerson), [visibleItems, props.mode, props.member, props.onlyCurrent, anchorNowMillis, compactPerson])
   const effectiveWidth = availableWidth === undefined
     ? preferredWidth
     : clampArkmeMemberRecordsWidth(preferredWidth, availableWidth)

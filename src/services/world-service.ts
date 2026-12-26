@@ -976,6 +976,7 @@ export class WorldService {
   async listMyWorldFeed(
     options: { limit?: number; offset?: number; signal?: AbortSignal } = {},
   ): Promise<ArkmeWorldFeedPage> {
+    const epoch = this.epoch
     const session = await this.runtime.requireSession()
     const limit = Math.min(20, Math.max(1, Math.trunc(options.limit ?? 20)))
     let offset = Math.max(0, Math.trunc(options.offset ?? 0))
@@ -988,6 +989,9 @@ export class WorldService {
       const data = await this.runtime.authenticatedWorldPost<Record<string, unknown>>(
         '/api/v1/public-record/my-list', { limit, offset }, session, options.signal,
       )
+      if (epoch !== this.epoch) {
+        throw new ArkmePluginError('world-account-changed', '账号已变化', false, 409)
+      }
       const rawItems = listValue(data.list)
       const rootItems = rawItems.filter(isTopLevelWorldRecord)
       const resolvedAvatars = await this.resolveWorldAvatarUrls(rootItems, session, options.signal)
@@ -1005,6 +1009,11 @@ export class WorldService {
       hasMore = rawItems.length > 0 && offset < total
       attempts += 1
     } while (items.length === 0 && hasMore && attempts < 4)
+
+    options.signal?.throwIfAborted()
+    if (epoch !== this.epoch || (await this.runtime.requireSession()).userId !== session.userId) {
+      throw new ArkmePluginError('world-account-changed', '账号已变化', false, 409)
+    }
 
     return { items, total, hasMore, ...(hasMore ? { nextOffset: offset } : {}) }
   }
@@ -1311,6 +1320,7 @@ export class WorldService {
             controller.abort(new DOMException('World voiceprint social source timed out', 'TimeoutError'))
             resolve({ succeeded: false, relations: [] })
           }, ARKME_VOICEPRINT_SOCIAL_SOURCE_TIMEOUT_MILLIS)
+          timeout.unref?.()
         }),
       ])
     } catch {
@@ -2508,6 +2518,7 @@ export class WorldService {
       const controller = new AbortController()
       this.authorMembershipRequests.add(controller)
       const timeout = setTimeout(() => controller.abort(), 4_000)
+      timeout.unref?.()
       const request = (async () => {
         const values = new Map<number, ReturnType<typeof arkmePeerMemberType>>()
         try {

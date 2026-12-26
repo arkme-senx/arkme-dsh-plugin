@@ -109,11 +109,19 @@ export function billingQrDataUrl(content: string | undefined): string {
   return qr.createDataURL(6, 12)
 }
 
-interface ArkmeBillingOrderPollerOptions {
-  readStatus(orderId: string): Promise<ArkmeBillingOrderSnapshot>
-  onUpdate(order: ArkmeBillingOrderSnapshot): void
+export interface ArkmeBillingOrderPollerOptions<T extends { status: string } = ArkmeBillingOrderSnapshot> {
+  readStatus(orderId: string, signal?: AbortSignal): Promise<T>
+  onUpdate(order: T): void
   onError(error: unknown, retry: ArkmeBillingPollRetry): void
   onExpired?(): void
+  isTerminalStatus?(status: string): boolean
+  isHidden?(): boolean
+  hiddenIntervalMillis?: number
+  retryBackoffMillis?: readonly number[]
+  postExpiryGraceMillis?: number
+  maxPostExpiryPolls?: number
+  minPostExpiryIntervalMillis?: number
+  queueRefreshWhileInFlight?: boolean
   intervalMillis?: number
   now?: () => number
 }
@@ -132,14 +140,15 @@ function billingPollErrorRetryable(error: unknown): boolean {
   return !(typeof body === 'object' && body !== null && 'retryable' in body && body.retryable === false)
 }
 
-export class ArkmeBillingOrderPoller {
+export class ArkmeBillingOrderPoller<T extends { status: string } = ArkmeBillingOrderSnapshot> {
   private timer: ReturnType<typeof setTimeout> | undefined
+  private activeAbort: AbortController | undefined
   private generation = 0
-  private refresh: (() => void) | undefined
+  private refresh: ((options?: { allowExpired?: boolean }) => void) | undefined
   private readonly intervalMillis: number
   private readonly now: () => number
 
-  constructor(private readonly options: ArkmeBillingOrderPollerOptions) {
+  constructor(private readonly options: ArkmeBillingOrderPollerOptions<T>) {
     this.intervalMillis = options.intervalMillis ?? 2_000
     this.now = options.now ?? Date.now
   }
@@ -148,7 +157,7 @@ export class ArkmeBillingOrderPoller {
     orderId: string,
     expiresAtMillis: number,
     requestedIntervalMillis?: number,
-    initialStatus: ArkmeBillingOrderStatus = 'pending',
+    initialStatus: string = 'pending',
   ): void {
     this.stop()
     const generation = this.generation
@@ -156,85 +165,144 @@ export class ArkmeBillingOrderPoller {
       && Number.isFinite(requestedIntervalMillis) && requestedIntervalMillis > 0
       ? Math.min(10_000, Math.max(500, Math.trunc(requestedIntervalMillis)))
       : this.intervalMillis
+    const backoff = this.options.retryBackoffMillis ?? POLL_RETRY_BACKOFF_MILLIS
+    const isTerminal = this.options.isTerminalStatus
+      ?? ((status: string) => TERMINAL_ORDER_STATUSES.has(status as ArkmeBillingOrderStatus))
+    const graceMillis = Math.max(0, this.options.postExpiryGraceMillis ?? 0)
+    const graceDeadline = expiresAtMillis + graceMillis
+    const maxPostExpiryPolls = Math.max(0, this.options.maxPostExpiryPolls ?? 0)
+    const minPostExpiryInterval = Math.max(500, this.options.minPostExpiryIntervalMillis ?? 5_000)
+    const hasCustomTerminal = this.options.isTerminalStatus !== undefined
+    const queueRefreshWhileInFlight = this.options.queueRefreshWhileInFlight !== false
     let currentStatus = initialStatus
-    if (TERMINAL_ORDER_STATUSES.has(currentStatus)) return
+    if (isTerminal(currentStatus)) return
     let inFlight = false
     let refreshQueued = false
+    let queuedAllowExpired = false
+    let queuedFromResume = false
+    let postExpirySuccessChecks = 0
+    let expiredNotified = false
     let retryAttempt = 0
+    const tracksExpiry = () => hasCustomTerminal || currentStatus === 'pending'
+    const notifyExpiredOnce = () => {
+      if (expiredNotified) return
+      expiredNotified = true
+      this.options.onExpired?.()
+    }
     const schedule = (delayMillis = intervalMillis) => {
       if (generation !== this.generation) return
-      if (currentStatus === 'pending') {
+      if (tracksExpiry()) {
         const remaining = expiresAtMillis - this.now()
         if (remaining <= 0) {
-          this.options.onExpired?.()
+          notifyExpiredOnce()
+          if (graceMillis > 0 && this.now() < graceDeadline && postExpirySuccessChecks < maxPostExpiryPolls && !this.options.isHidden?.()) {
+            this.timer = setTimeout(() => { void poll(true, false) }, Math.max(minPostExpiryInterval, delayMillis))
+            return
+          }
+          if (graceMillis === 0) this.stop()
+          return
+        }
+        this.timer = setTimeout(() => { void poll(false, false) }, Math.min(delayMillis, remaining))
+      } else {
+        this.timer = setTimeout(() => { void poll(false, false) }, delayMillis)
+      }
+    }
+    const poll = async (allowExpired = false, fromResume = false) => {
+      if (generation !== this.generation) return
+      const isExpiredNow = tracksExpiry() && this.now() >= expiresAtMillis
+      if (isExpiredNow) {
+        notifyExpiredOnce()
+        if (!allowExpired && graceMillis === 0) {
           this.stop()
           return
         }
-        this.timer = setTimeout(() => { void poll() }, Math.min(delayMillis, remaining))
-      } else {
-        this.timer = setTimeout(() => { void poll() }, delayMillis)
+        if (!allowExpired) return
+        if (!fromResume && postExpirySuccessChecks >= maxPostExpiryPolls) return
       }
-    }
-    const poll = async () => {
-      if (generation !== this.generation) return
-      if (inFlight) {
-        refreshQueued = true
+      if (this.options.isHidden?.()) {
+        if (!isExpiredNow) schedule(this.options.hiddenIntervalMillis ?? intervalMillis)
         return
       }
-      if (currentStatus === 'pending' && this.now() >= expiresAtMillis) {
-        this.options.onExpired?.()
-        this.stop()
+      if (inFlight) {
+        if (!queueRefreshWhileInFlight) return
+        refreshQueued = true
+        if (allowExpired) queuedAllowExpired = true
+        if (fromResume) queuedFromResume = true
         return
       }
       inFlight = true
+      const controller = new AbortController()
+      this.activeAbort = controller
       let nextDelayMillis = intervalMillis
       try {
-        const order = await this.options.readStatus(orderId)
-        if (generation !== this.generation) return
+        const order = await this.options.readStatus(orderId, controller.signal)
+        if (generation !== this.generation || controller.signal.aborted) return
         retryAttempt = 0
         this.options.onUpdate(order)
-        currentStatus = billingOrderScreen({ ...order, expiresAtMillis }, this.now())
-        if (TERMINAL_ORDER_STATUSES.has(currentStatus)) this.stop()
+        currentStatus = hasCustomTerminal
+          ? order.status
+          : billingOrderScreen({ status: order.status as ArkmeBillingOrderStatus, expiresAtMillis }, this.now())
+        if (isTerminal(currentStatus)) {
+          this.stop()
+          return
+        }
+        if (graceMillis > 0 && this.now() >= expiresAtMillis) {
+          postExpirySuccessChecks += 1
+        }
       } catch (error) {
-        if (generation !== this.generation) return
+        if (generation !== this.generation || controller.signal.aborted) return
         if (!billingPollErrorRetryable(error)) {
           this.options.onError(error, { willRetry: false })
           this.stop()
           return
         }
-        nextDelayMillis = POLL_RETRY_BACKOFF_MILLIS[Math.min(retryAttempt, POLL_RETRY_BACKOFF_MILLIS.length - 1)] ?? 10_000
+        nextDelayMillis = backoff[Math.min(retryAttempt, backoff.length - 1)] ?? 10_000
         retryAttempt += 1
         this.options.onError(error, { willRetry: true, retryInMillis: nextDelayMillis })
       } finally {
+        if (this.activeAbort === controller) this.activeAbort = undefined
         inFlight = false
       }
       if (generation !== this.generation) return
       if (refreshQueued) {
+        const nextAllowExpired = queuedAllowExpired
+        const nextFromResume = queuedFromResume
         refreshQueued = false
-        void poll()
-        return
+        queuedAllowExpired = false
+        queuedFromResume = false
+        if (!tracksExpiry() || this.now() < expiresAtMillis || (nextAllowExpired && (nextFromResume || postExpirySuccessChecks < maxPostExpiryPolls))) {
+          void poll(nextAllowExpired, nextFromResume)
+          return
+        }
       }
       schedule(nextDelayMillis)
     }
-    this.refresh = () => {
+    this.refresh = options => {
       if (generation !== this.generation) return
+      if (this.options.isHidden?.()) return
+      const allowExpired = options?.allowExpired === true
       if (this.timer !== undefined) clearTimeout(this.timer)
       this.timer = undefined
       if (inFlight) {
+        if (!queueRefreshWhileInFlight) return
         refreshQueued = true
+        if (allowExpired) queuedAllowExpired = true
+        queuedFromResume = true
         return
       }
-      void poll()
+      void poll(allowExpired, true)
     }
     schedule()
   }
 
-  refreshNow(): void {
-    this.refresh?.()
+  refreshNow(options?: { allowExpired?: boolean }): void {
+    this.refresh?.(options)
   }
 
   stop(): void {
     this.generation += 1
+    this.activeAbort?.abort()
+    this.activeAbort = undefined
     if (this.timer !== undefined) clearTimeout(this.timer)
     this.timer = undefined
     this.refresh = undefined

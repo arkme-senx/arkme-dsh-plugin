@@ -1,7 +1,9 @@
+// PARITY_SPEC: docs/feature-parity/arko-call-and-call-hub-presence.md
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
   ArkmeCallDetail,
+  ArkmeCallPresenceBatch,
   ArkmeCallShareLink,
   ArkmeCallShareViewers,
   ArkmeCallHistoryItem,
@@ -16,6 +18,12 @@ import type {
   ArkmeCallVideoPerspective,
   ArkmeCallVideoRecord,
 } from '../types.js'
+import {
+  ARKME_GROUP_MEMBER_PRESENCE_MAX_TARGETS,
+  ARKME_PRESENCE_BATCH_CHUNK_SIZE,
+  isArkmePresenceDisplayModeActive,
+  parseArkmeCounterpartPresence,
+} from '../presence.js'
 import { ArkmePluginError, ServiceRuntime, clippedText, objectValue, stringValue } from './service.js'
 import { ProfileService } from './profile-service.js'
 import type { MediaService } from './media-service.js'
@@ -616,6 +624,9 @@ export class CallHistoryService {
       } else if (displayName !== '' && /^Arkme 用户 \d+$/.test(item.peerDisplayName.trim())) {
         item.peerDisplayName = displayName
       }
+      if (peerUserId > 0 && peerUserId !== session.userId) {
+        item.peerPresenceRef = await this.sealPresenceRef(session.userId, peerUserId)
+      }
       if (profile?.avatarUrl === undefined) return
       item.peerAvatarRef = await this.profile.sealProfileImageRef(session.userId, peerUserId)
     }))
@@ -637,7 +648,11 @@ export class CallHistoryService {
       const profile = profiles.get(contact.userId)
       const displayName = remarks.get(contact.userId)?.trim() || profile?.displayName?.trim()
         || contact.displayName.trim() || `Arkme 用户 ${String(contact.userId)}`
+      const presenceRef = contact.userId > 0 && contact.userId !== session.userId
+        ? await this.sealPresenceRef(session.userId, contact.userId)
+        : undefined
       return { ...contact, displayName,
+        ...(presenceRef === undefined ? {} : { presenceRef }),
         ...(profile?.avatarUrl === undefined ? {} : { avatarRef: await this.profile.sealProfileImageRef(session.userId, contact.userId) }) }
     }))
   }
@@ -870,6 +885,160 @@ export class CallHistoryService {
       throw new ArkmePluginError('call-ref-invalid', '通话记录引用无效，请重新查询通话记录', false, 400)
     }
     return parsed as ArkmeCallRefPayload
+  }
+
+  /**
+   * Ephemeral call-hub contact online/reachability lookup via POST /api/v1/chats/presence/batch-get.
+   * Accepts opaque account-bound presenceRefs only (never raw user_id from renderer), chunks <=100,
+   * respects display_mode=off and viewer privacy reciprocity, and never persists to SQLite.
+   */
+  async callsPresenceBatch(
+    presenceRefs: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<ArkmeCallPresenceBatch> {
+    signal?.throwIfAborted()
+    const session = await this.runtime.requireSession()
+    if (!Array.isArray(presenceRefs) || presenceRefs.length < 1 || presenceRefs.length > ARKME_GROUP_MEMBER_PRESENCE_MAX_TARGETS) {
+      throw new ArkmePluginError(
+        'call-presence-invalid',
+        `每次需要 1 至 ${String(ARKME_GROUP_MEMBER_PRESENCE_MAX_TARGETS)} 个联系人状态引用`,
+        false,
+        400,
+      )
+    }
+    const uniqueRefs: string[] = []
+    const seen = new Set<string>()
+    for (const ref of presenceRefs) {
+      if (typeof ref !== 'string' || ref.trim() === '') {
+        throw new ArkmePluginError('call-presence-invalid', '联系人状态引用无效', false, 400)
+      }
+      if (!seen.has(ref)) {
+        seen.add(ref)
+        uniqueRefs.push(ref)
+      }
+    }
+    const refsByUserId = new Map<number, string[]>()
+    const orderedUserIds: number[] = []
+    const invalidRefs: string[] = []
+    let firstInvalidError: unknown
+    for (const ref of uniqueRefs) {
+      signal?.throwIfAborted()
+      let targetUserId: number
+      try {
+        targetUserId = await this.openPresenceRef(ref, session.userId)
+      } catch (error) {
+        if (firstInvalidError === undefined) firstInvalidError = error
+        invalidRefs.push(ref)
+        continue
+      }
+      if (!Number.isSafeInteger(targetUserId) || targetUserId <= 0 || targetUserId === session.userId) continue
+      const existing = refsByUserId.get(targetUserId)
+      if (existing === undefined) {
+        refsByUserId.set(targetUserId, [ref])
+        orderedUserIds.push(targetUserId)
+      } else {
+        existing.push(ref)
+      }
+    }
+    if (orderedUserIds.length === 0) {
+      if (invalidRefs.length > 0 && firstInvalidError !== undefined) throw firstInvalidError
+      return { displayMode: 'full', items: {}, failedRefs: [] }
+    }
+    const items: ArkmeCallPresenceBatch['items'] = {}
+    const failedRefs: string[] = [...invalidRefs]
+    let resolvedDisplayMode = 'full'
+    let succeededChunks = 0
+    let firstError: unknown
+    for (let offset = 0; offset < orderedUserIds.length; offset += ARKME_PRESENCE_BATCH_CHUNK_SIZE) {
+      signal?.throwIfAborted()
+      const chunkUserIds = orderedUserIds.slice(offset, offset + ARKME_PRESENCE_BATCH_CHUNK_SIZE)
+      const chunkRefs = chunkUserIds.flatMap(uid => refsByUserId.get(uid) ?? [])
+      try {
+        const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+          '/api/v1/chats/presence/batch-get',
+          { user_ids: chunkUserIds },
+          session,
+          signal,
+          {
+            lane: 'background-read',
+            key: `calls:presence:${String(session.userId)}:${String(offset)}`,
+            failureCooldownMs: 2_000,
+            bypassCache: true,
+            bypassInFlight: true,
+          },
+        )
+        signal?.throwIfAborted()
+        succeededChunks += 1
+        const displayMode = stringValue(data.display_mode).trim() || 'full'
+        resolvedDisplayMode = displayMode
+        if (!isArkmePresenceDisplayModeActive(displayMode)) {
+          return { displayMode, items: {}, failedRefs: [] }
+        }
+        for (const rawItem of listValue(data.items)) {
+          const entry = objectValue(rawItem)
+          const uid = Math.trunc(numberValue(entry.user_id))
+          if (!Number.isSafeInteger(uid) || uid <= 0) continue
+          const parsed = parseArkmeCounterpartPresence(entry)
+          if (parsed === undefined || (parsed.tier !== 'online' && parsed.tier !== 'push_reachable')) continue
+          for (const ref of refsByUserId.get(uid) ?? []) {
+            items[ref] = parsed
+          }
+        }
+      } catch (error) {
+        if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error
+        if (error instanceof ArkmePluginError && (error.upstreamStatus === 401 || error.upstreamStatus === 403 || error.code === 'auth-required')) {
+          throw error
+        }
+        if (firstError === undefined) firstError = error
+        failedRefs.push(...chunkRefs)
+      }
+    }
+    if (succeededChunks === 0 && firstError !== undefined) throw firstError
+    return { displayMode: resolvedDisplayMode, items, failedRefs }
+  }
+
+  private async sealPresenceRef(viewerUserId: number, targetUserId: number): Promise<string> {
+    const iv = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', await this.presenceRefKey(), iv)
+    const encrypted = Buffer.concat([
+      cipher.update(encodeJson({ version: 1, viewerUserId, targetUserId }), 'utf8'),
+      cipher.final(),
+    ])
+    const tag = cipher.getAuthTag()
+    return `arkme-call-presence-v1.${iv.toString('base64url')}.${encrypted.toString('base64url')}.${tag.toString('base64url')}`
+  }
+
+  private async openPresenceRef(presenceRef: string, expectedViewerUserId: number): Promise<number> {
+    const parts = presenceRef.trim().split('.')
+    if (parts.length !== 4 || parts[0] !== 'arkme-call-presence-v1') {
+      throw new ArkmePluginError('call-presence-ref-invalid', '联系人状态引用无效', false, 400)
+    }
+    let payload: unknown
+    try {
+      const iv = Buffer.from(parts[1] ?? '', 'base64url')
+      const encrypted = Buffer.from(parts[2] ?? '', 'base64url')
+      const tag = Buffer.from(parts[3] ?? '', 'base64url')
+      const decipher = createDecipheriv('aes-256-gcm', await this.presenceRefKey(), iv)
+      decipher.setAuthTag(tag)
+      payload = decodeJson(Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8'))
+    } catch (error) {
+      throw new ArkmePluginError('call-presence-ref-invalid', '联系人状态引用无效', false, 400, { cause: error })
+    }
+    const value = objectValue(payload)
+    const version = numberValue(value.version)
+    const viewerUserId = Math.trunc(numberValue(value.viewerUserId))
+    const targetUserId = Math.trunc(numberValue(value.targetUserId))
+    if (version !== 1 || viewerUserId !== expectedViewerUserId || !Number.isSafeInteger(targetUserId) || targetUserId <= 0) {
+      throw new ArkmePluginError('call-presence-ref-invalid', '联系人状态引用无效', false, 400)
+    }
+    return targetUserId
+  }
+
+  private async presenceRefKey(): Promise<Buffer> {
+    return createHash('sha256')
+      .update(await this.runtime.stateStore.uniqueCode())
+      .update('\0arkme-call-presence-ref-v1')
+      .digest()
   }
 
   private async callRefKey(): Promise<Buffer> {

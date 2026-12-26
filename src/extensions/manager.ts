@@ -617,6 +617,7 @@ export class ArkmeExtensionManager {
     changelog?: string
     githubRepositoryUrl?: string
     idempotencyKey: string
+    expectedUserId?: number
     signal?: AbortSignal
   }): Promise<ArkmeExtensionPublishResult> {
     let githubRepositoryUrl: string | undefined
@@ -635,17 +636,18 @@ export class ArkmeExtensionManager {
       bundle: input.source.bundle,
       source: input.source.source,
       ...(githubRepositoryUrl === undefined ? {} : { listingSource: { type: 'github_repository' as const, url: githubRepositoryUrl } }),
+      ...(input.expectedUserId === undefined ? {} : { expectedUserId: input.expectedUserId }),
     }, input.signal)
     const completed = completedPublishSession(session, input.source.bundle.version)
     if (completed !== undefined) return completed
     try {
       if (session.status === 'validating') {
-        return await this.client.completePublishSession(session.publish_session_id, input.signal)
+        return await this.client.completePublishSession(session.publish_session_id, input.signal, input.expectedUserId)
       }
       const slots = requireBundleUploadSlots(session)
       await this.client.uploadNativeBundle(slots.bundle, input.source.bundle, input.signal)
       await this.client.uploadSource(slots.source, input.source.source, input.signal)
-      return await this.client.completePublishSession(session.publish_session_id, input.signal)
+      return await this.client.completePublishSession(session.publish_session_id, input.signal, input.expectedUserId)
     } catch (error) {
       if (input.signal?.aborted === true) throw error
       let receipt: ArkmeExtensionPublishResult = {
@@ -654,7 +656,7 @@ export class ArkmeExtensionManager {
         version: session.version ?? input.source.bundle.version,
       }
       try {
-        receipt = await this.client.publishStatus(session.publish_session_id, input.signal)
+        receipt = await this.client.publishStatus(session.publish_session_id, input.signal, input.expectedUserId)
         if (receipt.status === 'published') return receipt
       } catch { /* Keep the original failure and durable receipt if status is unavailable. */ }
       throw publishFailure(error, receipt)

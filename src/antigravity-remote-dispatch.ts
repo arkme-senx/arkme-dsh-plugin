@@ -10,8 +10,10 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
+import { open as fsOpen, stat as fsStat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import WebSocket from 'ws'
 import { ArkmePluginError } from './services/service-error.js'
 import type {
@@ -78,6 +80,10 @@ interface AllowlistedConversationSyncCursor {
   lastSyncedLineCount: number
   nextSeq: number
   completed?: boolean
+  lastSyncedByteOffset?: number
+  lastSyncedInode?: string
+  lastSyncedMtimeMs?: number
+  lastSyncedFileSize?: number
 }
 
 interface ScopedIngestChannel {
@@ -198,6 +204,197 @@ export interface AntigravityRemoteDispatchOptions {
 
 const HEARTBEAT_INTERVAL_MS = 20_000
 const ALLOWLIST_SYNC_INTERVAL_MS = 6_000
+const TRANSCRIPT_STREAM_CHUNK_BYTES = 256 * 1024
+const MAX_TRANSCRIPT_LINE_BYTES = 4 * 1024 * 1024
+const STREAMING_FIELD_LIMITS = {
+  type: 64,
+  created_at: 64,
+  model: 128,
+  content: 8_192,
+} as const
+type StreamingFieldName = keyof typeof STREAMING_FIELD_LIMITS
+
+/** O(1)-memory streaming extractor for top-level transcript fields on >4 MiB JSONL lines. */
+class StreamingStepFieldExtractor {
+  private readonly decoder = new StringDecoder('utf8')
+  private depth = 0
+  private inString = false
+  private escaped = false
+  private unicodeDigits: string | null = null
+  private pendingHighSurrogate: number | null = null
+  private phase: 'expect_key' | 'key' | 'expect_colon' | 'expect_value' | 'string_value' | 'skip_string' | 'skip_primitive' | 'expect_comma_or_end' = 'expect_key'
+  private keyBuf = ''
+  private keyTooLong = false
+  private currentKey: StreamingFieldName | null = null
+  private valueBuf = ''
+  readonly fields: Partial<Record<StreamingFieldName, string>> = {}
+  sawRootClose = false
+  invalid = false
+
+  feed(chunk: Buffer): void {
+    if (this.invalid || chunk.length === 0) return
+    this.consumeText(this.decoder.write(chunk))
+  }
+
+  finish(): string | undefined {
+    if (!this.invalid) this.consumeText(this.decoder.end())
+    this.flushHighSurrogate()
+    if (this.invalid || !this.sawRootClose || typeof this.fields.type !== 'string') return undefined
+    return JSON.stringify(this.fields)
+  }
+
+  private flushHighSurrogate(): void {
+    if (this.pendingHighSurrogate === null) return
+    this.appendDecodedChar(String.fromCharCode(this.pendingHighSurrogate))
+    this.pendingHighSurrogate = null
+  }
+
+  private appendDecodedChar(ch: string): void {
+    if (this.depth !== 1) return
+    if (this.phase === 'key') {
+      if (this.keyTooLong) return
+      if (this.keyBuf.length + ch.length > 32) {
+        this.keyTooLong = true
+        this.keyBuf = ''
+      } else {
+        this.keyBuf += ch
+      }
+      return
+    }
+    if (this.phase !== 'string_value' || this.currentKey === null) return
+    const limit = STREAMING_FIELD_LIMITS[this.currentKey]
+    if (this.valueBuf.length >= limit) return
+    if (this.currentKey === 'content' && this.valueBuf.length === 0 && /^\s+$/.test(ch)) return
+    const remaining = limit - this.valueBuf.length
+    this.valueBuf += ch.length > remaining ? ch.slice(0, remaining) : ch
+  }
+
+  private consumeText(text: string): void {
+    for (let i = 0; i < text.length; i += 1) {
+      if (this.invalid) return
+      const ch = text[i]!
+      if (this.inString) {
+        if (this.unicodeDigits !== null) {
+          this.unicodeDigits += ch
+          if (this.unicodeDigits.length === 4) {
+            const codeUnit = Number.parseInt(this.unicodeDigits, 16)
+            if (Number.isNaN(codeUnit)) { this.invalid = true; return }
+            this.unicodeDigits = null
+            if (this.pendingHighSurrogate !== null) {
+              if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+                const combined = 0x10000 + ((this.pendingHighSurrogate - 0xd800) << 10) + (codeUnit - 0xdc00)
+                this.pendingHighSurrogate = null
+                this.appendDecodedChar(String.fromCodePoint(combined))
+              } else {
+                this.flushHighSurrogate()
+                if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) this.pendingHighSurrogate = codeUnit
+                else this.appendDecodedChar(String.fromCharCode(codeUnit))
+              }
+            } else if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+              this.pendingHighSurrogate = codeUnit
+            } else {
+              this.appendDecodedChar(String.fromCharCode(codeUnit))
+            }
+          }
+          continue
+        }
+        if (this.escaped) {
+          this.escaped = false
+          this.flushHighSurrogate()
+          switch (ch) {
+            case '"': this.appendDecodedChar('"'); break
+            case '\\': this.appendDecodedChar('\\'); break
+            case '/': this.appendDecodedChar('/'); break
+            case 'b': this.appendDecodedChar('\b'); break
+            case 'f': this.appendDecodedChar('\f'); break
+            case 'n': this.appendDecodedChar('\n'); break
+            case 'r': this.appendDecodedChar('\r'); break
+            case 't': this.appendDecodedChar('\t'); break
+            case 'u': this.unicodeDigits = ''; break
+            default: this.invalid = true; return
+          }
+          continue
+        }
+        if (ch === '\\') {
+          this.escaped = true
+          continue
+        }
+        this.flushHighSurrogate()
+        if (ch === '"') {
+          this.inString = false
+          if (this.depth === 1 && this.phase === 'key') {
+            this.currentKey = !this.keyTooLong && Object.prototype.hasOwnProperty.call(STREAMING_FIELD_LIMITS, this.keyBuf)
+              ? (this.keyBuf as StreamingFieldName)
+              : null
+            this.keyBuf = ''
+            this.keyTooLong = false
+            this.phase = 'expect_colon'
+          } else if (this.depth === 1 && this.phase === 'string_value') {
+            if (this.currentKey !== null) this.fields[this.currentKey] = this.valueBuf
+            this.currentKey = null
+            this.valueBuf = ''
+            this.phase = 'expect_comma_or_end'
+          } else if (this.depth === 1 && this.phase === 'skip_string') {
+            this.currentKey = null
+            this.phase = 'expect_comma_or_end'
+          }
+          continue
+        }
+        this.appendDecodedChar(ch)
+        continue
+      }
+
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') continue
+      if (this.depth === 0) {
+        if (this.sawRootClose || ch !== '{') { this.invalid = true; return }
+        this.depth = 1
+        this.phase = 'expect_key'
+        continue
+      }
+      if (this.depth >= 2) {
+        if (ch === '"') this.inString = true
+        else if (ch === '{' || ch === '[') this.depth += 1
+        else if (ch === '}' || ch === ']') this.depth -= 1
+        continue
+      }
+      // depth === 1
+      switch (this.phase) {
+        case 'expect_key':
+          if (ch === '"') { this.inString = true; this.phase = 'key'; this.keyBuf = ''; this.keyTooLong = false }
+          else if (ch === '}') { this.depth = 0; this.sawRootClose = true }
+          else { this.invalid = true }
+          break
+        case 'expect_colon':
+          if (ch === ':') this.phase = 'expect_value'
+          else this.invalid = true
+          break
+        case 'expect_value':
+          if (ch === '"') {
+            this.inString = true
+            if (this.currentKey !== null) { this.phase = 'string_value'; this.valueBuf = '' }
+            else { this.phase = 'skip_string' }
+          } else if (ch === '{' || ch === '[') {
+            this.currentKey = null
+            this.depth = 2
+            this.phase = 'expect_comma_or_end'
+          } else {
+            this.currentKey = null
+            this.phase = 'skip_primitive'
+          }
+          break
+        case 'skip_primitive':
+          if (ch === ',') this.phase = 'expect_key'
+          else if (ch === '}') { this.depth = 0; this.sawRootClose = true }
+          break
+        case 'expect_comma_or_end':
+          if (ch === ',') this.phase = 'expect_key'
+          else if (ch === '}') { this.depth = 0; this.sawRootClose = true }
+          else { this.invalid = true }
+          break
+      }
+    }
+  }
+}
 const RECONNECT_BASE_MS = 2_000
 const RECONNECT_MAX_MS = 30_000
 const MAX_IDEMPOTENCY_ENTRIES = 128
@@ -688,14 +885,244 @@ export class AntigravityRemoteDispatchController {
     }
   }
 
+  private async readTranscriptIncrement(
+    transcriptPath: string,
+    cursor: AllowlistedConversationSyncCursor,
+    signal?: AbortSignal,
+  ): Promise<{
+    unchanged: boolean
+    lines: string[]
+    nextByteOffset: number
+    nextLineCount: number
+    fileSize: number
+    mtimeMs: number
+    inode: string
+  } | undefined> {
+    let quickStat: Awaited<ReturnType<typeof fsStat>>
+    try {
+      quickStat = await fsStat(transcriptPath)
+    } catch {
+      return undefined
+    }
+    if (!quickStat.isFile()) return undefined
+    const quickInode = quickStat.ino > 0 ? `${quickStat.dev}:${quickStat.ino}` : ''
+    const hasCursorOffset = cursor.lastSyncedByteOffset !== undefined
+      && Number.isFinite(cursor.lastSyncedByteOffset)
+      && cursor.lastSyncedByteOffset >= 0
+    const quickInodeChanged = quickInode !== ''
+      && cursor.lastSyncedInode !== undefined
+      && cursor.lastSyncedInode !== ''
+      && cursor.lastSyncedInode !== quickInode
+    const quickTruncated = hasCursorOffset && quickStat.size < cursor.lastSyncedByteOffset!
+    if (
+      hasCursorOffset
+      && !quickInodeChanged
+      && !quickTruncated
+      && cursor.lastSyncedFileSize === quickStat.size
+      && cursor.lastSyncedMtimeMs === quickStat.mtimeMs
+      && (!quickInode || cursor.lastSyncedInode === quickInode)
+    ) {
+      return {
+        unchanged: true,
+        lines: [],
+        nextByteOffset: cursor.lastSyncedByteOffset!,
+        nextLineCount: cursor.lastSyncedLineCount,
+        fileSize: quickStat.size,
+        mtimeMs: quickStat.mtimeMs,
+        inode: quickInode,
+      }
+    }
+
+    const handle = await fsOpen(transcriptPath, 'r')
+    try {
+      // Read identity from the opened fd so stat/open rotation cannot mix two files.
+      const info = await handle.stat()
+      if (!info.isFile()) return undefined
+      const inode = info.ino > 0 ? `${info.dev}:${info.ino}` : ''
+      const hasByteCursor = hasCursorOffset
+      const inodeChanged = inode !== ''
+        && cursor.lastSyncedInode !== undefined
+        && cursor.lastSyncedInode !== ''
+        && cursor.lastSyncedInode !== inode
+      const truncated = hasByteCursor && info.size < cursor.lastSyncedByteOffset!
+      const fileReplaced = !hasByteCursor || inodeChanged || truncated
+
+      if (
+        !fileReplaced
+        && cursor.lastSyncedFileSize === info.size
+        && cursor.lastSyncedMtimeMs === info.mtimeMs
+        && (!inode || cursor.lastSyncedInode === inode)
+      ) {
+        return {
+          unchanged: true,
+          lines: [],
+          nextByteOffset: cursor.lastSyncedByteOffset!,
+          nextLineCount: cursor.lastSyncedLineCount,
+          fileSize: info.size,
+          mtimeMs: info.mtimeMs,
+          inode,
+        }
+      }
+
+      const startOffset = fileReplaced ? 0 : cursor.lastSyncedByteOffset!
+      if (info.size === startOffset) {
+        return {
+          unchanged: !fileReplaced,
+          lines: [],
+          nextByteOffset: startOffset,
+          nextLineCount: fileReplaced ? 0 : cursor.lastSyncedLineCount,
+          fileSize: info.size,
+          mtimeMs: info.mtimeMs,
+          inode,
+        }
+      }
+
+      const legacySkip = !hasByteCursor && cursor.lastSyncedLineCount > 0 ? cursor.lastSyncedLineCount : 0
+      const chunk = Buffer.allocUnsafe(TRANSCRIPT_STREAM_CHUNK_BYTES)
+      let readPos = startOffset
+      let lineStartOffset = startOffset
+      let pendingChunks: Buffer[] = []
+      let pendingBytes = 0
+      let oversizedExtractor: StreamingStepFieldExtractor | undefined
+      let skippedLegacyLines = 0
+      let lineCount = !hasByteCursor ? 0 : (fileReplaced ? 0 : cursor.lastSyncedLineCount)
+      const lines: string[] = []
+
+      const beginOversized = (tail?: Buffer): void => {
+        this.options.logger?.warn?.(`[antigravity-remote] 流式提取超长 transcript 行 (> ${MAX_TRANSCRIPT_LINE_BYTES} bytes): ${transcriptPath}`)
+        const extractor = new StreamingStepFieldExtractor()
+        for (const prev of pendingChunks) extractor.feed(prev)
+        pendingChunks = []
+        pendingBytes = 0
+        if (tail && tail.length > 0) extractor.feed(tail)
+        oversizedExtractor = extractor
+      }
+
+      const consumeCompleteLine = (segment: Buffer): void => {
+        let trimmed = ''
+        if (oversizedExtractor) {
+          oversizedExtractor.feed(segment)
+          const extracted = oversizedExtractor.finish()
+          oversizedExtractor = undefined
+          if (extracted) trimmed = extracted
+          else {
+            if (skippedLegacyLines < legacySkip) skippedLegacyLines += 1
+            else lineCount += 1
+            return
+          }
+        } else {
+          const totalBytes = pendingBytes + segment.length
+          if (totalBytes > MAX_TRANSCRIPT_LINE_BYTES) {
+            beginOversized(segment)
+            const extracted = oversizedExtractor!.finish()
+            oversizedExtractor = undefined
+            if (extracted) trimmed = extracted
+            else {
+              if (skippedLegacyLines < legacySkip) skippedLegacyLines += 1
+              else lineCount += 1
+              return
+            }
+          } else {
+            const combined = pendingBytes > 0
+              ? (segment.length > 0 ? Buffer.concat([...pendingChunks, segment], totalBytes) : Buffer.concat(pendingChunks, pendingBytes))
+              : segment
+            trimmed = combined.toString('utf8').trim()
+          }
+        }
+        if (!trimmed) return
+        if (skippedLegacyLines < legacySkip) {
+          skippedLegacyLines += 1
+          lineCount += 1
+          return
+        }
+        lines.push(trimmed)
+        lineCount += 1
+      }
+
+      while (true) {
+        if (this.disposed || signal?.aborted) return undefined
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, readPos)
+        if (bytesRead === 0) break
+        const chunkStartOffset = readPos
+        readPos += bytesRead
+        const view = chunk.subarray(0, bytesRead)
+        let scanPos = 0
+        while (scanPos < view.length) {
+          const nl = view.indexOf(0x0a, scanPos)
+          if (nl === -1) {
+            const tail = view.subarray(scanPos)
+            if (oversizedExtractor) {
+              oversizedExtractor.feed(tail)
+            } else if (pendingBytes + tail.length > MAX_TRANSCRIPT_LINE_BYTES) {
+              beginOversized(tail)
+            } else if (tail.length > 0) {
+              pendingChunks.push(Buffer.from(tail))
+              pendingBytes += tail.length
+            }
+            break
+          }
+          consumeCompleteLine(view.subarray(scanPos, nl))
+          pendingChunks = []
+          pendingBytes = 0
+          lineStartOffset = chunkStartOffset + nl + 1
+          scanPos = nl + 1
+        }
+      }
+
+      // Hold offset at lineStartOffset while an oversized or partial line still awaits '\n'.
+      let nextByteOffset = lineStartOffset
+      if (oversizedExtractor) {
+        const extracted = oversizedExtractor.finish()
+        oversizedExtractor = undefined
+        if (extracted && skippedLegacyLines >= legacySkip) {
+          lines.push(extracted)
+          lineCount += 1
+          nextByteOffset = readPos
+        }
+      } else if (pendingBytes > 0 && skippedLegacyLines >= legacySkip) {
+        const trailingText = Buffer.concat(pendingChunks, pendingBytes).toString('utf8').trim()
+        if (trailingText.endsWith('}') && !trailingText.includes('\uFFFD')) {
+          try {
+            JSON.parse(trailingText)
+            lines.push(trailingText)
+            lineCount += 1
+            nextByteOffset = readPos
+          } catch {
+            // Incomplete trailing JSON line; retry on the next poll once flushed.
+          }
+        }
+      }
+      // Never commit a byte cursor before the legacy line count has been fully skipped.
+      if (skippedLegacyLines < legacySkip) return undefined
+      return {
+        unchanged: false,
+        lines,
+        nextByteOffset,
+        nextLineCount: lineCount,
+        fileSize: info.size,
+        mtimeMs: info.mtimeMs,
+        inode,
+      }
+    } finally {
+      await handle.close()
+    }
+  }
+
+  private cursorsMatchStart(a: AllowlistedConversationSyncCursor, b: AllowlistedConversationSyncCursor): boolean {
+    return a.lastSyncedLineCount === b.lastSyncedLineCount
+      && a.lastSyncedByteOffset === b.lastSyncedByteOffset
+      && a.lastSyncedInode === b.lastSyncedInode
+      && a.nextSeq === b.nextSeq
+  }
+
   async syncAllowlistedConversations(scope: string, signal?: AbortSignal): Promise<void> {
-    if (this.disposed || this.yieldedToPeer || this.options.allowNonLoopback) return
+    if (this.disposed || this.yieldedToPeer || this.options.allowNonLoopback || signal?.aborted) return
     const existingFlight = this.syncInFlightByScope.get(scope)
     if (existingFlight) return await existingFlight
 
     const run = (async () => {
       const currentAccount = await this.options.service.currentAccountScope().catch(() => undefined)
-      if (!currentAccount || currentAccount.scope !== scope) return
+      if (!currentAccount || currentAccount.scope !== scope || this.disposed || signal?.aborted) return
       const saved = this.readAccountRecord(scope)
       const channel = this.extractVerifiedScopedIngest(saved, currentAccount.userId)
       if (!channel) return
@@ -705,35 +1132,43 @@ export class AntigravityRemoteDispatchController {
       if (allowlist.length === 0) return
 
       const brainRoot = path.resolve(this.homeDir, '.gemini', 'antigravity', 'brain')
-      const updatedCursors: AllowlistedConversationSyncCursor[] = []
-      let anyChanged = false
+      const cursorUpdates = new Map<string, { expected: AllowlistedConversationSyncCursor; next: AllowlistedConversationSyncCursor }>()
 
       for (const cursor of allowlist) {
+        if (this.disposed || signal?.aborted) return
         const convDir = path.resolve(brainRoot, cursor.conversationId)
         if (!convDir.startsWith(`${brainRoot}${path.sep}`)) {
           continue
         }
         const transcriptPath = path.join(convDir, '.system_generated', 'logs', 'transcript.jsonl')
-        if (!existsSync(transcriptPath)) {
-          updatedCursors.push(cursor)
-          continue
-        }
-        let rawLines: string[] = []
+        let increment: Awaited<ReturnType<typeof this.readTranscriptIncrement>>
         try {
-          rawLines = readFileSync(transcriptPath, 'utf8')
-            .split('\n')
-            .map(l => l.trim())
-            .filter(Boolean)
-        } catch {
-          updatedCursors.push(cursor)
+          increment = await this.readTranscriptIncrement(transcriptPath, cursor, signal)
+        } catch (error) {
+          if (this.disposed || signal?.aborted) return
+          const code = (error as NodeJS.ErrnoException)?.code
+          if (code !== 'ENOENT') {
+            this.options.logger?.warn?.(`[antigravity-remote] 读取 transcript 失败 (${cursor.conversationId}): ${String(error)}`)
+          }
           continue
         }
-        if (rawLines.length <= cursor.lastSyncedLineCount) {
-          updatedCursors.push(cursor)
+        if (this.disposed || signal?.aborted) return
+        if (!increment || increment.unchanged) {
+          continue
+        }
+        const nextCursorMeta = {
+          lastSyncedByteOffset: increment.nextByteOffset,
+          lastSyncedLineCount: increment.nextLineCount,
+          lastSyncedFileSize: increment.fileSize,
+          lastSyncedMtimeMs: increment.mtimeMs,
+          ...(increment.inode ? { lastSyncedInode: increment.inode } : {}),
+        }
+        if (increment.lines.length === 0) {
+          cursorUpdates.set(cursor.conversationId, { expected: cursor, next: { ...cursor, ...nextCursorMeta } })
           continue
         }
 
-        const newLines = rawLines.slice(cursor.lastSyncedLineCount)
+        const newLines = increment.lines
         let seq = Math.max(2, cursor.nextSeq || 2)
         const events: Array<Record<string, unknown>> = []
         let toolCallCount = 0
@@ -790,32 +1225,39 @@ export class AntigravityRemoteDispatchController {
         }
 
         if (events.length === 0) {
-          updatedCursors.push({ ...cursor, lastSyncedLineCount: rawLines.length, nextSeq: seq })
-          anyChanged = true
+          cursorUpdates.set(cursor.conversationId, { expected: cursor, next: { ...cursor, ...nextCursorMeta, nextSeq: seq } })
           continue
         }
 
         const posted = await this.postScopedIngestEvents(channel, events, signal)
+        if (this.disposed || signal?.aborted) return
         if (posted) {
-          updatedCursors.push({
-            ...cursor,
-            lastSyncedLineCount: rawLines.length,
-            nextSeq: seq,
-            completed: Boolean(latestReply),
+          cursorUpdates.set(cursor.conversationId, {
+            expected: cursor,
+            next: {
+              ...cursor,
+              ...nextCursorMeta,
+              nextSeq: seq,
+              completed: Boolean(latestReply),
+            },
           })
-          anyChanged = true
-        } else {
-          updatedCursors.push(cursor)
         }
       }
 
-      if (anyChanged) {
+      if (cursorUpdates.size > 0 && !this.disposed && !signal?.aborted) {
         const verifiedAfter = await this.options.service.currentAccountScope().catch(() => undefined)
-        if (verifiedAfter && verifiedAfter.scope === scope) {
-          this.updateAccountRecord(scope, prev => ({
-            ...prev,
-            dispatchedConversations: updatedCursors.slice(-MAX_ALLOWLISTED_CONVERSATIONS),
-          }))
+        if (verifiedAfter && verifiedAfter.scope === scope && !this.disposed && !signal?.aborted) {
+          this.updateAccountRecord(scope, prev => {
+            const latestList = prev.dispatchedConversations ?? []
+            let changed = false
+            const merged = latestList.map(item => {
+              const update = cursorUpdates.get(item.conversationId)
+              if (!update || !this.cursorsMatchStart(item, update.expected)) return item
+              changed = true
+              return update.next
+            })
+            return changed ? { ...prev, dispatchedConversations: merged } : prev
+          })
         }
       }
     })()

@@ -32,6 +32,7 @@ import type {
   ArkmeEnvironment,
   ArkmeLongArticleDraft,
   ArkmePendingWrite,
+  ArkmeProviderCapabilities,
   ArkmeRecordReeditDraft,
   ArkmeRecordCursor,
   ArkmeSelfRecordList,
@@ -240,6 +241,7 @@ export interface ArkmeServiceConfig {
   recordingImportDirectory?: string
   fileStateDirectory?: string
   recordManifestImportEnabled?: boolean
+  runtimeCapabilities?: () => Partial<ArkmeProviderCapabilities['features']>
 }
 
 export type FetchLike = typeof fetch
@@ -281,6 +283,8 @@ export interface ArkmeRemoteRequestOptions {
   publishServiceCooldown?: boolean
   /** Mark only transport outcomes where a mutation may have reached its owner without a usable acknowledgement. */
   trackWriteOutcome?: boolean
+  /** Optional account guard verified after reading or refreshing session tokens before dispatch. */
+  expectedUserId?: number
 }
 
 /** Opaque upstream body, for the owning business adapter only. Never serialize this error wholesale. */
@@ -1564,6 +1568,7 @@ export class ServiceRuntime {
           const abort = () => controller.abort(coordinatedSignal.reason)
           if (coordinatedSignal.aborted) abort(); else coordinatedSignal.addEventListener('abort', abort, { once: true })
           const timer = setTimeout(() => controller.abort(), this.config.requestTimeoutMs)
+          timer.unref?.()
           let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
           try {
             let session = first.session
@@ -2426,6 +2431,12 @@ export class ServiceRuntime {
       throw new ArkmePluginError('extension-service-disabled', '市集服务尚未配置', false, 503)
     }
     let session = await this.requireSession()
+    const assertExpectedUser = () => {
+      if (options.expectedUserId !== undefined && session.userId !== options.expectedUserId) {
+        throw new ArkmePluginError('extension-account-changed', '当前 Arkme 账号已切换，请刷新后重试', false, 409)
+      }
+    }
+    assertExpectedUser()
     const requestOptions = (): ArkmeRemoteRequestOptions => ({
       ...options,
       scope: this.requestScope(session.userId),
@@ -2437,6 +2448,7 @@ export class ServiceRuntime {
     } catch (error) {
       if (!(error instanceof ArkmePluginError) || !['auth-http-401', 'auth-http-403'].includes(error.code)) throw error
       session = await this.refreshAccessToken(session)
+      assertExpectedUser()
       return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
     }
   }

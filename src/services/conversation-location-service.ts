@@ -38,6 +38,9 @@ export class ConversationLocationService {
   private cursors = new Map<string, Continuation>()
   constructor(private runtime: ServiceRuntime, private source: SourceService, private privacy: ArkmePrivacyVisibilityService,
     private ownSnapshot: (recordUid: string, signal?: AbortSignal) => Promise<{ locationCapture?: ArkmeRecordLocationCapture; locationLabel?: string }>) {}
+  clearAccountState(): void {
+    this.cursors.clear()
+  }
   private origin() { return JSON.stringify([this.runtime.config?.recordBaseUrl, this.runtime.config?.chatBaseUrl]) }
   private async identity(source: ArkmeSourceRefPayload) { return source.groupDelegation ? await this.source.sourceScopeKey(source) : `${source.kind}:${source.ownerRef}` }
   private invalidCursor(): never { throw new ArkmePluginError('conversation-location-cursor-invalid', '位置读取进度已过期，请刷新后重试', true, 409) }

@@ -309,6 +309,7 @@ interface ArkmeEmojiPickerBaseProps {
   onLaunchWorkshop?: (context: StickerWorkshopStarterContext) => void
   getCaretGeometry?: () => ArkmeComposerCaretGeometry | undefined
   getEditorGeometry?: () => ArkmeComposerCaretGeometry | undefined
+  getAnchorElement?: () => HTMLElement | null
   onBeforeToggle?: () => void
   /** Return false when the editor rejects insertion; rejected choices are not recorded as recent. */
   onSelect(emoji: ArkmeEmoji): boolean | void
@@ -371,10 +372,12 @@ export type ArkmeEmojiPickerProps = ArkmeEmojiPickerBaseProps & ({
 
 type EmojiPickerTab = 'emoji' | 'favorite' | `pack:${string}`
 
-export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey, sourceRef, stickerPacksEnabled, onOpenStickerMarket, onOpenStickerDetail, onOpenAuthorProfile, onLaunchWorkshop, representation, speakAsPersonal, getCaretGeometry, getEditorGeometry, onBeforeToggle, onSelect, onUploadSticker, onStickerSent, onError }: ArkmeEmojiPickerProps) {
+export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey, sourceRef, stickerPacksEnabled, onOpenStickerMarket, onOpenStickerDetail, onOpenAuthorProfile, onLaunchWorkshop, representation, speakAsPersonal, getCaretGeometry, getEditorGeometry, getAnchorElement, onBeforeToggle, onSelect, onUploadSticker, onStickerSent, onError }: ArkmeEmojiPickerProps) {
   useArkmeLocale()
   const hostRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLElement>(null)
+  const getAnchorElementRef = useRef(getAnchorElement)
+  getAnchorElementRef.current = getAnchorElement
   const stickerInputRef = useRef<HTMLInputElement>(null)
   const pointerSelectionCaptured = useRef(false)
   const [open, setOpen] = useState(false)
@@ -505,7 +508,10 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
   const updatePanelGeometryRef = useRef(updatePanelGeometry)
   updatePanelGeometryRef.current = updatePanelGeometry
 
-  useLayoutEffect(() => { updatePanelGeometry() })
+  useLayoutEffect(() => {
+    if (!open) return
+    updatePanelGeometryRef.current()
+  }, [open, tab, scopeKey, recentIds.length, stickers.length, pendingStickers.length, subscribedPacks.length, loadPhase, pickerNotice])
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return
@@ -520,8 +526,26 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
     document.addEventListener('selectionchange', update)
     window.addEventListener('resize', update)
     window.addEventListener('scroll', update, true)
+    const panelNode = panelRef.current
+    const observedTargets = new Set<Element>()
+    if (panelNode) observedTargets.add(panelNode)
+    const explicitAnchor = getAnchorElementRef.current?.() ?? null
+    if (explicitAnchor) {
+      observedTargets.add(explicitAnchor)
+      if (explicitAnchor.parentElement) observedTargets.add(explicitAnchor.parentElement)
+    }
+    const fallbackAnchor = hostRef.current?.closest<HTMLElement>('[data-arkme-primary-composer], [data-arkme-arko-composer], .arkme-conversation-composer, form') ?? null
+    if (fallbackAnchor) observedTargets.add(fallbackAnchor)
+    if (panelNode && panelNode.offsetParent instanceof HTMLElement) observedTargets.add(panelNode.offsetParent)
+    const resizeObserver = observedTargets.size > 0 && typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(update)
+      : undefined
+    if (resizeObserver) {
+      for (const target of observedTargets) resizeObserver.observe(target)
+    }
     return () => {
       if (frame) cancelAnimationFrame(frame)
+      resizeObserver?.disconnect()
       document.removeEventListener('selectionchange', update)
       window.removeEventListener('resize', update)
       window.removeEventListener('scroll', update, true)

@@ -896,8 +896,15 @@ export class ArrangementService {
     })
   }
 
-  async markAllArrangementRemindersRead(signal?: AbortSignal): Promise<ArkmeArrangementReminderWriteResult> {
+  async markAllArrangementRemindersRead(
+    signal?: AbortSignal,
+    expectedAccountScope?: string,
+  ): Promise<ArkmeArrangementReminderWriteResult> {
     const session = await this.runtime.requireSession()
+    const currentAccountScope = `${this.runtime.config.environment}:${String(session.userId)}`
+    if (expectedAccountScope !== undefined && expectedAccountScope !== currentAccountScope) {
+      throw new ArkmePluginError('arrangement-account-changed', '账号已变化，请重新确认', false, 409)
+    }
     return await this.withArrangementWrite('reminders', session.userId, async () => {
       try {
         const data = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(

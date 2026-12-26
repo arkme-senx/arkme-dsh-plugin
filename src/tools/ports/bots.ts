@@ -1,6 +1,20 @@
 import type { SecretValue } from '../../secret-value.js'
-import type { ArkmeBotList, ArkmeBotProvider, ArkmeBotSummary } from '../../types.js'
-import type { ArkmeSourceItem } from '../../types.js'
+import type {
+  ArkmeBotList,
+  ArkmeBotManageProfile,
+  ArkmeBotProvider,
+  ArkmeBotSummary,
+  ArkmeBotWebhookSecurity,
+  ArkmeSourceItem,
+} from '../../types.js'
+
+export interface ArkmeBotManageUpdatePortInput {
+  name: string
+  description: string
+  avatar?: string
+  mentionEntryEnabled?: boolean
+  webhookSecurity?: ArkmeBotWebhookSecurity
+}
 
 export interface ArkmeBotCreateInput {
   name: string
@@ -42,4 +56,7 @@ export interface ArkmeBotToolPort {
   listGroupBots(groupSourceRef: string, options?: { signal?: AbortSignal }): Promise<ArkmeGroupBotList>
   addGroupBot(groupSourceRef: string, botRef: string, options?: { signal?: AbortSignal }): Promise<ArkmeGroupBotMutationResult>
   removeGroupBot(groupSourceRef: string, botRef: string, options?: { signal?: AbortSignal }): Promise<ArkmeGroupBotMutationResult>
+  manageBotProfile(botRef: string, options?: { signal?: AbortSignal }): Promise<ArkmeBotManageProfile>
+  updateManagedBot(botRef: string, input: ArkmeBotManageUpdatePortInput, options?: { signal?: AbortSignal }): Promise<ArkmeBotManageProfile>
+  deleteManagedBot(botRef: string, confirmationName: string, options?: { signal?: AbortSignal }): Promise<void>
 }

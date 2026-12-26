@@ -69,10 +69,15 @@ export interface ConversationListPreferencePort {
 
 /** HTTP/CAS adapter. Only revision hints are cached; owner snapshots stay server-owned. */
 export class ConversationListPreferenceService implements ConversationListPreferencePort {
-  private revisionOwnerUserId?: number
+  private revisionOwnerUserId: number | undefined
   private readonly revisionHints = new Map<string, number>()
 
   constructor(private readonly runtime: ServiceRuntime) {}
+
+  clearAccountState(): void {
+    this.revisionOwnerUserId = undefined
+    this.revisionHints.clear()
+  }
 
   async query(
     refs: readonly ConversationListPreferenceRef[],

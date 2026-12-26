@@ -163,7 +163,7 @@ export class BackupDirectoryStore {
         const db = new DatabaseSync(file);
         try {
             await chmod(file, 0o600);
-            db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS metadata(id INTEGER PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS records(uid TEXT PRIMARY KEY,send_at INTEGER NOT NULL,payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS record_date ON records(send_at,uid); CREATE TABLE IF NOT EXISTS staged(job TEXT NOT NULL,uid TEXT NOT NULL,send_at INTEGER NOT NULL,payload TEXT,PRIMARY KEY(job,uid)); CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,size INTEGER NOT NULL,sha256 TEXT NOT NULL);');
+            db.exec('PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS metadata(id INTEGER PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS records(uid TEXT PRIMARY KEY,send_at INTEGER NOT NULL,payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS record_date ON records(send_at,uid); CREATE TABLE IF NOT EXISTS staged(job TEXT NOT NULL,uid TEXT NOT NULL,send_at INTEGER NOT NULL,payload TEXT,PRIMARY KEY(job,uid)); CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,size INTEGER NOT NULL,sha256 TEXT NOT NULL);');
         }
         catch (error) {
             db.close();
@@ -275,22 +275,54 @@ export class BackupDirectoryStore {
         timeZone: string;
     }) {
         const formatter = dates ? new Intl.DateTimeFormat('en-CA', { timeZone: dates.timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }) : undefined;
+        const startAnchor = dates && /^\d{4}-\d{2}-\d{2}$/.test(dates.start) ? Date.parse(`${dates.start}T00:00:00Z`) : NaN;
+        const endAnchor = dates && /^\d{4}-\d{2}-\d{2}$/.test(dates.end) ? Date.parse(`${dates.end}T23:59:59.999Z`) : NaN;
+        const padMs = 26 * 60 * 60 * 1000;
+        const hasRange = Boolean(dates && Number.isFinite(startAnchor) && Number.isFinite(endAnchor));
+        // Extract only $.file_refs (never full record text) and yield at most 1 row per record.
+        const stmt = this.db!.prepare(
+            hasRange
+                ? "SELECT send_at, json_type(payload,'$.file_refs') AS refs_type, json_extract(payload,'$.file_refs') AS refs_json FROM records WHERE send_at>=? AND send_at<=?"
+                : "SELECT send_at, json_type(payload,'$.file_refs') AS refs_type, json_extract(payload,'$.file_refs') AS refs_json FROM records",
+        );
+        const rows = hasRange ? stmt.iterate(startAnchor - padMs, endAnchor + padMs) : stmt.iterate();
         let recordCount = 0, imageCount = 0, voiceCount = 0;
-        for (const item of this.records(1)) {
-            if (formatter && dates) {
-                const parts = formatter.formatToParts(Number(item.send_at));
-                const date = ['year', 'month', 'day'].map(k => parts.find(p => p.type === k)?.value).join('-');
-                if (date < dates.start || date > dates.end)
+        let lastSendAt: number | undefined;
+        let lastInRange = false;
+        for (const row of rows) {
+            if (dates && formatter) {
+                const sendAt = Number(row.send_at);
+                let inRange: boolean;
+                if (sendAt === lastSendAt) {
+                    inRange = lastInRange;
+                } else {
+                    const parts = formatter.formatToParts(sendAt);
+                    const date = ['year', 'month', 'day'].map(k => parts.find(p => p.type === k)?.value).join('-');
+                    inRange = date >= dates.start && date <= dates.end;
+                    lastSendAt = sendAt;
+                    lastInRange = inRange;
+                }
+                if (!inRange)
                     continue;
             }
-            recordCount++;
-            for (const raw of item.file_refs ?? []) {
-                const file = object(raw);
-                if (file.file_kind === 1)
-                    imageCount++;
-                if (file.file_kind === 2)
-                    voiceCount++;
+            const refsType = row.refs_type;
+            if (refsType !== null && refsType !== undefined && refsType !== 'null') {
+                if (refsType !== 'array')
+                    throw backupFailure('备份数据无效');
+                const refs = JSON.parse(String(row.refs_json)) as unknown;
+                if (!Array.isArray(refs))
+                    throw backupFailure('备份数据无效');
+                for (const ref of refs) {
+                    if (!ref || typeof ref !== 'object' || Array.isArray(ref))
+                        throw backupFailure('备份数据无效');
+                    const kind = (ref as { file_kind?: unknown }).file_kind;
+                    if (kind === 1)
+                        imageCount++;
+                    else if (kind === 2)
+                        voiceCount++;
+                }
             }
+            recordCount++;
         }
         return { recordCount, imageCount, voiceCount };
     }

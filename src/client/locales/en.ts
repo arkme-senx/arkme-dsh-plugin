@@ -5,7 +5,6 @@ export const arkmeEnglish: Record<string, string> = Object.fromEntries(`
 来源时区 {v0}|Source timezone: {v0}
 确认所选时间与时区|Confirm selected times and timezone
 确认时间与时区|Confirm time and timezone
-中国（北京时间 UTC+08:00）|China (Beijing UTC+08:00)
 日历与归档时区：{v0}|Calendar and archive timezone: {v0}
 请选择 UTC 偏移|Choose UTC offset
 UTC 偏移 {v0}|UTC offset: {v0}
@@ -19,7 +18,6 @@ UTC 偏移 {v0}|UTC offset: {v0}
 录音时区确认失败|Could not confirm the recording timezone.
 请选择明确的录音时区|Choose an explicit recording timezone.
 请选择有效的录音来源时区|Choose a valid recording source timezone.
-
 本机设置保存失败，请重新选择后重试|Could not save your settings on this computer. Select the option again to retry.
 最近授权于 {time}|Last authorized {time}
 {name}（本机）|{name} (Local)
@@ -160,7 +158,6 @@ Codex 未完成本地凭证保存，请重试一键连接或使用下方手动�
 通话结束后自动生成 AI 总结|Automatically generate an AI summary after calls
 通话 AI 总结|Call AI summary
 呼叫阿森|Call Asen
-快记实体识别|Note entity recognition
 自动识别快记中的实体，运行时消耗 AI 额度。|Automatically recognize entities in notes, using AI allowance.
 通话结束后自动生成 AI 总结，生成时会消耗 AI 积分。|Automatically generate an AI summary after calls. Generation uses AI credits.
 发生时间|Time recorded
@@ -346,7 +343,6 @@ Arko 回复建议|Arko suggestions
 复制识别结果|Copy recognized text
 关闭听写提示|Close dictation notice
 请先将光标放到可编辑的正文中|Place the cursor in editable text first.
-
 标记|Highlight
 取消标记|Remove highlight
 共享标记|Shared highlight
@@ -372,8 +368,6 @@ AI 自动分析|Automatic AI analysis
 自动使用额度|Automatic allowance usage
 录音时说「帮我记一下」和要记的内容，上传后保存为快记，必要时由你确认。仅处理开启后新上传的录音，使用 AI 额度。|While recording, say “帮我记一下” followed by your note. After upload, it is saved as a note, with your confirmation when needed. Only recordings newly uploaded after enabling are processed. Uses AI allowance.
 自动分析开启后的新录音与聊天内容，识别相关的线下交流并融入对应会话上下文，仅你可见；单日设有 AI 额度封顶。|Automatically analyze new recordings and chats after enabling to link related in-person conversations into your private chat context (subject to a daily AI quota cap).
-自动整理个人档案|Automatically organize my profile
-自动识别安排|Automatically recognize plans
 自动识别快记实体|Automatically recognize entities in notes
 从新快记中识别人物、地点等实体。|Recognize people, places, and other entities in new notes.
 识别开启后新增的快记中的人物、地点等实体，使用 AI 额度。|Recognize people, places, and other entities in notes added after enabling. Uses AI allowance.
@@ -463,17 +457,14 @@ AI 自动分析|Automatic AI analysis
 下一页实体|Next entities
 人物|People
 组织|Organizations
-地点|Places
 宠物|Pets
 事件|Events
 项目|Projects
 作品|Works
 品牌|Brands
-其他|Other
 团队搜索结果|Team search result
 申请已提交，等待审批|Request submitted, awaiting approval
 申请加入团队|Apply to join team
-
 模型请求失败，请稍后重试或选择其他模型。|The model request failed. Try again later or choose another model.
 模型生成超时，请重试或选择其他模型。|Generation timed out. Try again or choose another model.
 模型生成已中断，请重试。|Generation was interrupted. Try again.
@@ -544,12 +535,9 @@ AI 自动分析|Automatic AI analysis
 录音转写已用比例|Recording transcription quota used
 录音总时长|Total recording duration
 录音来源用量明细|Recording usage by source
-来源|Source
 人声时长|Speech duration
 实扣额度|Quota deducted
 减免|Waived
-长录音|Long recordings
-全天候录音|All-day recordings
 开始录音|Start recording
 正在准备录音…|Preparing recording…
 正在保存录音…|Saving recording…
@@ -600,7 +588,6 @@ AI 对话|AI conversation
 正在加载当天安排…|Loading arrangements for this day…
 当天正在更新…|Updating…
 更新失败，已保留当前内容|Update failed. Current content has been kept.
-安排加载失败|Unable to load arrangements for this day
 暂无安排|No arrangements
 到期时间|Due time
 添加安排|Add arrangement
@@ -636,14 +623,11 @@ AI识别中…|AI recognition in progress…
 拖动结束|Drag ended
 已取消拖动|Drag cancelled
 当前服务暂不支持手动排序|Manual sorting is unavailable for this service
-安排|Arrangements to confirm
 正在推进的事项|Work in progress
 每一步都算数|Every step counts
 已识别 · 待确认|Identified · Awaiting confirmation
-安排|Arrangements
 已识别|Identified
 跟进中|Following
-已完成|Completed
 返回日历|Back to calendar
 通知时间|Notification time
 未设置通知时间|No notification time set
@@ -677,7 +661,6 @@ AI 来信暂时无法加载|AI letters are temporarily unavailable
 查看 AI 来信|View AI letters
 正在加载通知…|Loading notifications…
 通知暂时无法加载|Notifications are temporarily unavailable
-未读|Unread
 安排加载失败|Unable to load arrangements
 暂无安排，可将其他区块的安排拖到这里|No arrangements. Drag one here from another column.
 安排未能完成移动，已重新读取实际状态；请确认后重试。|The move could not be completed. Review the refreshed status and try again.
@@ -791,9 +774,6 @@ APP 与 Arkme 3.0 共用积分，充值到账后即可使用|AI points are share
 接入方式|Connection method
 简介（可选）|Description (optional)
 消息免打扰|Mute notifications
-连接信息|Connection details
-安全设置|Security
-已加入群聊|Joined groups
 删除 Bot|Delete Bot
 名称|Name
 更换头像|Change avatar
@@ -861,7 +841,6 @@ AI 摘要|AI summary
 这次|This
 没有接通|Not connected
 接通并完成录制后，可以在这里回放、查看摘要和转写。|Recordings, summaries, and transcripts appear here after a recorded call.
-通话录音|Call recording
 12 秒交互演示 · 完整通话|12-second demo · Full call
 · 正式版播放原录音|· Original recording available in the full version
 · 由通话语音自动转写|· Automatically transcribed from the call
@@ -883,7 +862,6 @@ AI 摘要：|AI summary:
 最近通话|Recent calls
 正在读取通话记录...|Loading calls…
 加载更多…|Load more…
-加载失败，点击重试|Loading failed. Click to retry.
 没有更多了|No more results
 从一次问候开始|Start with a hello
 找一位想联系的人，聊过的声音和画面会留在这里。|Call someone. Your conversations and recordings will appear here.
@@ -970,7 +948,6 @@ DSH 内测群|DSH beta group
 确认导出完整备份？|Export a complete backup?
 将导出全部非隐私锁定快记及其附件，并使用导出额度。|Export all unlocked notes and their attachments using your export allowance.
 确认导出|Confirm export
-正在导出…|Exporting…
 导出已取消，未完成的备份已清理。|Export cancelled. The incomplete backup is being removed.
 当前暂不满足导出条件，请稍后重试。|Export is currently unavailable. Try again later.
 将快记与附件保存到本地，随时查看。|Keep a local copy of your notes and attachments.
@@ -990,7 +967,6 @@ DSH 内测群|DSH beta group
 备份已就绪|Your backup is ready
 共 {v0} 条快记|{v0} notes
 下载链接 1 小时内有效|Download available for one hour
-下载备份|Download backup
 导出备份|Export backup
 确认导出后将使用导出额度|Confirming an export uses your allowance
 完整备份|Full backup
@@ -1313,8 +1289,6 @@ AI 改写|AI rewrite
 重新加载历史附件|Reload earlier attachments
 刷新并重新选择|Refresh and select again
 音频文字正在导入&转写中|Importing and transcribing audio
-音频文字正在导入&转写中|Importing and transcribing audio
-正在读取…|Loading…
 暂无数据|No data
 历史版本：|Version history:
 模型：|Model:
@@ -1322,7 +1296,6 @@ AI 改写|AI rewrite
 场景 ·|Scene ·
 心情 ·|Mood ·
 示例体验 · 我的一天|Demo · My day
-全天候录音|All-day recording
 声纹管理|Voiceprints
 正在读取录音…|Loading recordings…
 录音加载中…|Loading recording…
@@ -1370,7 +1343,6 @@ DSH 任务暂不可用：|DSH tasks unavailable:
 当前绑定的手机号码为|Current phone number:
 手机号|Phone number
 验证码|Verification code
-‹ 返回列表|‹ Back to list
 通过分享链接查看 · 只读|Shared link · Read only
 个评分|ratings
 扩展说明|Extension description
@@ -1442,7 +1414,6 @@ Enter发送 / Shift+Enter换行|Enter to send / Shift+Enter for a new line
 登录解锁更多功能|Sign in for more features
 同步失败|Sync failed
 暂时无法加载会话列表|Unable to load conversations right now
-查看详情|View details
 会话列表|Conversations
 团队会话和文件夹|Team conversations and folders
 团队文件夹|Team folders
@@ -1455,7 +1426,6 @@ Enter发送 / Shift+Enter换行|Enter to send / Shift+Enter for a new line
 下载|Download
 我的声音|My voice
 管理声纹录入、识别与播放能力|Manage voice enrollment, recognition, and playback
-刷新状态|Refresh status
 正在加载我的声音…|Loading my voice…
 我识别到的人|Recognized people
 已识别的声音及我获得的播放权限|Recognized voices and playback permissions granted to me
@@ -1521,7 +1491,6 @@ TA 公开分享的内容|Publicly shared content
 展开另外|Show another
 条更早互动|earlier interactions
 这条快记正文暂时不可用，请稍后重试。|This note's content is unavailable. Please try later.
-查看录音|View recording
 结束并保存|Stop & save
 本次最长|Maximum duration:
 分钟 · 请勿关闭页面或让电脑休眠|minutes · Keep this page open and your computer awake
@@ -1603,7 +1572,6 @@ TA 公开分享的内容|Publicly shared content
 总时长:|Total duration:
 转写对比|Compare transcripts
 豆包转写中…|Transcribing with Doubao…
-背景音|Background audio
 秒|s
 个片段转写失败|segments failed to transcribe
 个片段未识别到人声|segments had no detected speech
@@ -1677,7 +1645,6 @@ TA 公开分享的内容|Publicly shared content
 正在读取相关录音…|Loading related recordings…
 暂无相关录音|No related recordings
 没有更多内容了|No more content
-时段总结|Period summary
 正在加载原文…|Loading original text…
 重新加载原文|Reload original text
 对话|Chats
@@ -1729,7 +1696,6 @@ Token 额度已用比例|Token usage percentage
 用量与额度详情|Usage and limits details
 Arko 操作|Arko actions
 消息详情|Message details
-调整消息详情宽度|Resize message details
 作者头像|Author avatar
 当前模型|Current model
 发送|Send
@@ -1785,8 +1751,6 @@ Bot 接入方式|Bot connection method
 通话类型筛选|Filter call type
 通话概览|Call overview
 通话录音播放器|Call audio player
-通话结束后自动整理|Generated after the call
-点击气泡，播放并定位到这一段|Click a bubble to play this segment
 聊天式通话转写|Call transcript as chat
 通话参与人|Call participants
 联系人选择|Contact selection
@@ -1829,7 +1793,6 @@ Bot 接入方式|Bot connection method
 聊天记录搜索|Message search
 聊天搜索|Chat search
 搜索聊天关键词|Search messages
-清空搜索|Clear search
 聊天记录分类|Message categories
 聊天搜索结果|Chat search results
 Arkme 客户端|Arkme app
@@ -1927,11 +1890,6 @@ Arkme 市集|Arkme marketplace
 搜索扩展、功能或作者|Search extensions, features, or creators
 搜索扩展、功能或作者…|Search extensions, features, or creators…
 清除作者筛选|Clear creator filter
-扩展分类|Extension categories
-搜索扩展分类|Search extension categories
-未找到相关分类|No matching categories
-扩展排序|Extension sorting
-排序接口暂未同步，当前保持最新创建。|Sorting is unavailable. Showing newest first.
 正在加载扩展详情|Loading extension details
 扩展详细信息|Extension information
 扩展危险操作|Destructive extension actions
@@ -1973,7 +1931,6 @@ Arkme 市集|Arkme marketplace
 未指定主题|No topic
 延展回复|Replies
 暂无延展回复|No replies yet
-正在加载延展…|Loading replies…
 相关快记列表|Related notes list
 相关快记详情|Related note details
 录音片段详情|Recording segment details
@@ -1991,11 +1948,9 @@ Arkme 功能导航|Arkme navigation
 删除中…|Deleting…
 暂无转写内容|No transcript yet
 转写加载中|Loading transcript
-选择生成模型|Choose generation model
 示例录音内容|Demo recording
 录音日历|Recording calendar
 选择录音日期|Choose recording date
-月份|Month
 月|Month
 年份|Year
 新录音|New recording
@@ -2220,7 +2175,6 @@ ICP备案号|ICP registration
 已邀请 {count} 位好友|{count} friends invited
 好友可在手机端的“邀请得会员”中填写邀请码，奖励以当前活动规则为准。|Friends can enter this code in Invite & earn membership on mobile. Rewards follow the current promotion rules.
 复制邀请码|Copy invitation code
-已复制|Copied
 复制失败，请手动复制|Could not copy. Please copy manually.
 邀请信息暂时无法读取|Invitation details unavailable
 正在退出…|Signing out…
@@ -2393,7 +2347,6 @@ Arkme 账号|Arkme account
 近 7 天出现 {v0} 天|Seen on {v0} of the last 7 days
 已标记说话人详情|Labeled speaker details
 查看已确认归属的原始识别身份|View verified recognized voice identities
-对应的识别说话人|Recognized voices linked to this person
 仅展示近 7 天已转写片段中可核实的关联；完整历史待接口。|Only verified links in transcribed segments from the last 7 days are shown. Full history is pending.
 正在查找关联说话人…|Finding linked recognized voices…
 近 7 天有发声，但未找到稳定的原始识别身份。|Speech was found in the last 7 days, but no stable source voice identity was available.
@@ -2541,7 +2494,6 @@ AI 额度消费记录|AI allowance spending
 按天|Day
 按周|Week
 按月|Month
-Arko 对话|Arko conversations
 录音总结|Recording summary
 线下交流关联|Offline context links
 截至|As of
@@ -2588,7 +2540,6 @@ Arko 对话|Arko conversations
 自提供模型|Custom models
 自提供模型配置|Custom model configuration
 配置保存在当前服务，同一服务的客户端共用；不会自动同步至其他服务。|Configuration is shared by clients connected to this service. It does not sync automatically to other services.
-
 桌面录音|Desktop recording
 iOS 录音|iOS recording
 上传音频|Uploaded audio
@@ -2929,7 +2880,6 @@ PC导入|PC Import
 PC 手动上传|PC Manual Upload
 手机手动导入|Mobile Manual Import
 历史|Legacy
-吊坠|Pendant
 吊坠 {v0}|Pendant {v0}
 录音吊坠|Audio Pendant
 吊坠 · {v0}|Pendant · {v0}

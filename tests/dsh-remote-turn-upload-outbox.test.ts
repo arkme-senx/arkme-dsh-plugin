@@ -49,6 +49,7 @@ describe('DSH remote Turn OSS outbox', () => {
     const outbox = new DshRemoteTurnUploadOutbox({ directory, profileRef: 'web', key: Buffer.alloc(32, 1), controlPlane: backend(), fetch: uploadCollector(uploads) })
     const events = [entry('turn/start', 1), entry('assistant/message', 2, { text: 'keep pending bytes' }), entry('turn/end', 3)]
     try {
+      expect(Number((outbox as unknown as { database: DatabaseSync }).database.prepare('PRAGMA busy_timeout').get()?.timeout)).toBe(3000)
       await outbox.capture('s', events)
       const db = new DatabaseSync(join(directory, 'turn-upload.sqlite3'))
       db.prepare('UPDATE dsh_turn_upload_v2 SET state = ?, upload_id = ?, next_attempt_at_millis = ?').run(state, 'old-source-grant', Number.MAX_SAFE_INTEGER)

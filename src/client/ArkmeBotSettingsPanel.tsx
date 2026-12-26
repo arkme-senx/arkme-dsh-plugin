@@ -84,20 +84,29 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
   const [deleteConfirmName, setDeleteConfirmName] = useState('')
   const [deleteError, setDeleteError] = useState('')
+  const [revealConfirmOpen, setRevealConfirmOpen] = useState(false)
+  const [revealConfirmError, setRevealConfirmError] = useState('')
   const [detail, setDetail] = useState<'profile' | 'connection' | 'security' | 'groups'>()
   const avatarInputRef = useRef<HTMLInputElement>(null)
   const notificationInFlightRef = useRef(false)
   const deleteInFlightRef = useRef(false)
+  const revealControllerRef = useRef<AbortController>()
   const activeBotRefRef = useRef(bot.botRef)
   const mountedRef = useRef(true)
 
   useEffect(() => {
     mountedRef.current = true
-    return () => { mountedRef.current = false }
+    return () => {
+      mountedRef.current = false
+      revealControllerRef.current?.abort()
+    }
   }, [])
 
   useEffect(() => {
     activeBotRefRef.current = bot.botRef
+    revealControllerRef.current?.abort()
+    revealControllerRef.current = undefined
+    setRevealConfirmOpen(false); setRevealConfirmError('')
     setDeleteConfirmOpen(false); setDeleteConfirmName(''); setDeleteError('')
     const controller = new AbortController()
     void callArkme<ArkmeBotManageProfile>('bots.manage.profile', { botRef: bot.botRef }, controller.signal).then(next => {
@@ -141,11 +150,35 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
     } catch (caught) { setError(errorMessage(caught)) } finally { setBusy('') }
   }
 
-  const revealToken = async () => {
-    if (busy !== '' || !window.confirm('完整凭据仅应在安全环境中查看。确认显示吗？')) return
-    setBusy('正在显示凭据…'); setError('')
-    try { setToken((await callArkme<{ token: string }>('bots.manage.reveal-token', { botRef: bot.botRef })).token) }
-    catch (caught) { setError(errorMessage(caught)) } finally { setBusy('') }
+  const revealToken = () => {
+    if (busy !== '') return
+    setRevealConfirmError('')
+    setRevealConfirmOpen(true)
+  }
+
+  const confirmRevealToken = async () => {
+    if (busy !== '') return
+    const targetBotRef = bot.botRef
+    revealControllerRef.current?.abort()
+    const controller = new AbortController()
+    revealControllerRef.current = controller
+    setBusy('正在显示凭据…'); setError(''); setRevealConfirmError('')
+    try {
+      const result = await callArkme<{ token: string }>('bots.manage.reveal-token', { botRef: targetBotRef }, controller.signal)
+      if (!mountedRef.current || controller.signal.aborted || activeBotRefRef.current !== targetBotRef) return
+      setToken(result.token)
+      setRevealConfirmOpen(false)
+    } catch (caught) {
+      if (!mountedRef.current || controller.signal.aborted || activeBotRefRef.current !== targetBotRef) return
+      const message = errorMessage(caught)
+      setRevealConfirmError(message)
+      setError(message)
+    } finally {
+      if (revealControllerRef.current === controller) {
+        revealControllerRef.current = undefined
+        if (mountedRef.current) setBusy('')
+      }
+    }
   }
 
   const expectedDeleteName = (profile?.name ?? bot.name).trim()
@@ -225,7 +258,7 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
     : detail === 'connection' ? '连接信息'
       : detail === 'security' ? '安全设置'
         : detail === 'groups' ? '已加入群聊' : 'Bot 设置'
-  return <div style={styles.backdrop} role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !disabled && !deleteConfirmOpen) onClose() }}>
+  return <div style={styles.backdrop} role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !disabled && !deleteConfirmOpen && !revealConfirmOpen) onClose() }}>
     <aside role="dialog" aria-modal="true" aria-label={tr("Bot 设置")} style={styles.panel} onMouseDown={event => { event.stopPropagation() }}>
       <ArkmeRightPanelHeader title={detailTitle} onClose={onClose} closeLabel={tr("关闭")} closeDisabled={disabled}
         onBack={detail === undefined ? undefined : leaveDetail} backLabel={tr("返回 Bot 设置")} backDisabled={disabled} />
@@ -254,7 +287,7 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
             <p style={styles.sectionTitle}>{tr("接入方式")}</p><p style={styles.code}>{profile.provider === 'openclaw' ? 'OpenClaw' : 'Webhook'}</p>
             {profile.gatewayUrl !== '' && <><span style={styles.label}>Gateway</span><p style={styles.code}>{profile.gatewayUrl}</p></>}
             {profile.webhookUrl !== '' && <><span style={{ ...styles.label, marginTop: 10 }}>{tr("Webhook 地址")}</span><p style={styles.code}>{profile.webhookUrl}</p></>}
-            {profile.tokenPreview !== '' && <><span style={{ ...styles.label, marginTop: 10 }}>{tr("凭据预览")}</span><p style={styles.code}>{token === '' ? profile.tokenPreview : token}</p>{token === '' && profile.canRevealToken && profile.tokenRevealEnabled && <button data-arkme-feedback="neutral" type="button" style={styles.action} disabled={disabled} onClick={() => { void revealToken() }}>{tr("显示完整凭据")}</button>}</>}
+            {profile.tokenPreview !== '' && <><span style={{ ...styles.label, marginTop: 10 }}>{tr("凭据预览")}</span><p style={styles.code}>{token === '' ? profile.tokenPreview : token}</p>{token === '' && profile.canRevealToken && profile.tokenRevealEnabled && <button data-arkme-feedback="neutral" type="button" style={styles.action} disabled={disabled} onClick={() => { revealToken() }}>{tr("显示完整凭据")}</button>}</>}
             {profile.provider === 'openclaw' && <><div style={styles.row}><span>{tr("群聊中允许 @ 此 Bot")}</span><Toggle checked={mentionEntryEnabled} disabled={disabled} onChange={setMentionEntryEnabled} /></div><button data-arkme-feedback="primary" type="button" style={{ ...styles.primary, ...(disabled ? { opacity: .5, cursor: 'default' } : {}) }} disabled={disabled} onClick={() => { void save() }}>{busy === '' ? tr("保存") : busy}</button></>}
           </section>}
           {detail === 'groups' && <section style={styles.section}>{profile.joinedGroups.length === 0 ? <p style={styles.hint}>{tr("尚未加入群聊")}</p> : profile.joinedGroups.map((group, index) => <div key={`${group.title}:${index}`} style={{ ...styles.row, borderBottom: `1px solid ${arkmeTheme.borderSoft}` }}><span>{group.title}</span><span style={styles.meta}>{group.installedAtMillis > 0 ? formatArkmeDate(group.installedAtMillis, arkmeIntlLocale()) : ''}</span></div>)}</section>}
@@ -262,6 +295,18 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
         </>}
       </div>
     </aside>
+    {revealConfirmOpen && <ArkmeConfirmDialog
+      sensitive
+      titleId="arkme-bot-reveal-token-title"
+      title={tr('显示完整凭据')}
+      description={tr('完整凭据仅应在安全环境中查看。确认显示吗？')}
+      confirmLabel={tr('确认显示')}
+      busyLabel={tr('正在显示凭据…')}
+      busy={busy === '正在显示凭据…'}
+      error={revealConfirmError}
+      onClose={() => { if (busy !== '正在显示凭据…') { setRevealConfirmOpen(false); setRevealConfirmError('') } }}
+      onConfirm={() => { void confirmRevealToken() }}
+    />}
     {deleteConfirmOpen && <ArkmeConfirmDialog
       titleId="arkme-bot-delete-title"
       title={tr('删除 Bot')}

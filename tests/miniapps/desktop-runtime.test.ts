@@ -1173,4 +1173,301 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
     expect(afterRestartB.grantsConfirmed).toBe(true)
     expect(afterRestartB.openPlanMode).not.toBe('one_time_social')
   })
+
+  it('serves static assets, HTML entry, HEAD, and 404 asynchronously via fs.promises without blocking on sync FS', async () => {
+    const distDir = makeTempDir('arkme-mp-async-assets-')
+    writeSampleMiniApp(distDir, 1)
+    writeFileSync(path.join(distDir, 'app.js'), 'console.log("ok")')
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1002,
+      webPort: 34572,
+    })
+    activeRuntimes.push(runtime)
+    const session = await runtime.openLocal({ distDir })
+    const baseUrl = session.previewUrl.replace(/index\.html.*$/, '')
+
+    const jsRes = await fetch(`${baseUrl}app.js`)
+    expect(jsRes.status).toBe(200)
+    expect(jsRes.headers.get('content-type')).toContain('javascript')
+    expect(await jsRes.text()).toBe('console.log("ok")')
+
+    const headRes = await fetch(`${baseUrl}app.js`, { method: 'HEAD' })
+    expect(headRes.status).toBe(200)
+    expect(await headRes.text()).toBe('')
+
+    const missingRes = await fetch(`${baseUrl}does-not-exist.js`)
+    expect(missingRes.status).toBe(404)
+  })
+
+  it('serializes concurrent pullCloudBundle calls to the same destDir and returns each call its own verified manifest', async () => {
+    const extId = 'mp-abcdef0123456789abcdef0123456789'
+    const publishedAt = 1795435200000
+    const signer = makeSignedKeyPair()
+    const makePkg = (version: string, name: string) => {
+      const dir = makeTempDir(`arkme-mp-conc-${version}-`)
+      writeSampleMiniApp(dir, 1)
+      const manifestPath = path.join(dir, 'manifest.json')
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+      manifest.version = version
+      manifest.name = name
+      writeFileSync(manifestPath, JSON.stringify(manifest))
+      const packed = packMiniAppDirectoryToZip(dir)
+      const sig = signer.signEnvelope({
+        format_version: 4, artifact_kind: 'arkme-miniapp', extension_id: extId, version,
+        execution_model: 'arkme-miniapp-webview', artifact_sha256: packed.artifactSha256,
+        manifest_sha256: packed.manifestSha256, published_at: publishedAt, signing_key_id: signer.keyId,
+      })
+      return { version, name, packed, sig }
+    }
+    const v1 = makePkg('1.0.0', '应用一')
+    const v2 = makePkg('2.0.0', '应用二')
+    const byVersion = new Map([[v1.version, v1], [v2.version, v2]])
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async (_path: string, body?: unknown) => {
+        const version = (body as { version?: string } | undefined)?.version ?? '1.0.0'
+        const pkg = byVersion.get(version)!
+        return {
+          extension_id: extId, version: pkg.version, artifact_kind: 'arkme-miniapp',
+          artifact_url: `https://cdn.example.com/${pkg.version}.zip`,
+          artifact_sha256: pkg.packed.artifactSha256, manifest_sha256: pkg.packed.manifestSha256,
+          published_at: publishedAt, signing_key_id: signer.keyId, signature: pkg.sig,
+        } as never
+      }),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1003,
+      webPort: 34573,
+      trustedSigningKeys: { [signer.keyId]: signer.pubPem },
+      fetchImpl: (async (url: string | URL | Request) => {
+        const ver = String(url).includes('2.0.0') ? '2.0.0' : '1.0.0'
+        if (ver === '1.0.0') await new Promise(r => setTimeout(r, 20))
+        return new Response(new Uint8Array(byVersion.get(ver)!.packed.zipBytes), { status: 200 })
+      }) as typeof fetch,
+    })
+    activeRuntimes.push(runtime)
+
+    // Non-overwrite: only one succeeds and first artifact stays intact.
+    const destNoOverwrite = path.join(makeTempDir('arkme-mp-conc-no-'), 'app')
+    const settled = await Promise.allSettled([
+      runtime.pullCloudBundle({ extensionId: extId, version: '1.0.0', destDir: destNoOverwrite }),
+      runtime.pullCloudBundle({ extensionId: extId, version: '2.0.0', destDir: destNoOverwrite }),
+    ])
+    const fulfilled = settled.filter(
+      (r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof runtime.pullCloudBundle>>> => r.status === 'fulfilled',
+    )
+    const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+    expect(fulfilled).toHaveLength(1)
+    expect(rejected).toHaveLength(1)
+    const winner = fulfilled[0]!.value
+    expect(winner.manifest.name).toBe(byVersion.get(winner.version)!.name)
+    expect(JSON.parse(readFileSync(path.join(destNoOverwrite, 'manifest.json'), 'utf8')).version).toBe(winner.version)
+
+    // Explicit overwrite: both succeed and each returns its own verified version & manifest name.
+    const destOverwrite = path.join(makeTempDir('arkme-mp-conc-ow-'), 'app')
+    const [r1, r2] = await Promise.all([
+      runtime.pullCloudBundle({ extensionId: extId, version: '1.0.0', destDir: destOverwrite, overwrite: true }),
+      runtime.pullCloudBundle({ extensionId: extId, version: '2.0.0', destDir: destOverwrite, overwrite: true }),
+    ])
+    expect({ v: r1.version, n: r1.manifest.name }).toEqual({ v: '1.0.0', n: '应用一' })
+    expect({ v: r2.version, n: r2.manifest.name }).toEqual({ v: '2.0.0', n: '应用二' })
+  })
+
+  it('cancels openCloud/openCloudSystem on account switch and blocks destroyed session asset responses', async () => {
+    const { createHash } = await import('node:crypto')
+    const makeStoredZip = (files: Array<{ name: string; data: Buffer }>) => {
+      const locals: Buffer[] = []
+      const centrals: Buffer[] = []
+      let offset = 0
+      for (const f of files) {
+        const nameBuf = Buffer.from(f.name, 'utf8')
+        const lh = Buffer.alloc(30)
+        lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt32LE(f.data.length, 18); lh.writeUInt32LE(f.data.length, 22); lh.writeUInt16LE(nameBuf.length, 26)
+        locals.push(lh, nameBuf, f.data)
+        const ch = Buffer.alloc(46)
+        ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt32LE(f.data.length, 20); ch.writeUInt32LE(f.data.length, 24); ch.writeUInt16LE(nameBuf.length, 28); ch.writeUInt32LE(offset, 42)
+        centrals.push(ch, nameBuf)
+        offset += lh.length + nameBuf.length + f.data.length
+      }
+      const cdBuf = Buffer.concat(centrals)
+      const eocd = Buffer.alloc(22)
+      eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(files.length, 8); eocd.writeUInt16LE(files.length, 10); eocd.writeUInt32LE(cdBuf.length, 12); eocd.writeUInt32LE(offset, 16)
+      return Buffer.concat([...locals, cdBuf, eocd])
+    }
+    const sha = (buf: Buffer) => createHash('sha256').update(buf).digest('hex')
+
+    const srcDir = makeTempDir('arkme-mp-switch-src-')
+    writeSampleMiniApp(srcDir, 1)
+    writeFileSync(path.join(srcDir, 'app.js'), 'console.log("secret")')
+    const packed = packMiniAppDirectoryToZip(srcDir)
+    const sysManifestBuf = Buffer.from(JSON.stringify({
+      format: 'arkme-miniapp', format_version: 2, name: '联系人', version: '1.0.0', min_bridge_version: '2.0.0',
+      description: '官方联系人系统小程序', entry: 'index.html', icon: 'icon.png',
+      permissions: [{ scope: 'system:contacts', required: true, default_range: 'all', reason: '管理联系人与团队目录' }],
+      allowed_external_urls: [],
+    }), 'utf8')
+    const sysZipBytes = makeStoredZip([
+      { name: 'manifest.json', data: sysManifestBuf },
+      { name: 'index.html', data: Buffer.from('<!doctype html><html><body>contacts</body></html>', 'utf8') },
+    ])
+    const sysArtifactSha = sha(sysZipBytes)
+    const sysManifestSha = sha(sysManifestBuf)
+    const extId = 'mp-11223344556677889900aabbccddeeff'
+    const publishedAt = 1795435200000
+    const signer = makeSignedKeyPair()
+    const cloudSig = signer.signEnvelope({
+      format_version: 4, artifact_kind: 'arkme-miniapp', extension_id: extId, version: '1.0.0',
+      execution_model: 'arkme-miniapp-webview', artifact_sha256: packed.artifactSha256,
+      manifest_sha256: packed.manifestSha256, published_at: publishedAt, signing_key_id: signer.keyId,
+    })
+    const sysSig = signer.signEnvelope({
+      format_version: 4, artifact_kind: 'arkme-miniapp', extension_id: extId, version: '1.0.0',
+      execution_model: 'arkme-miniapp-webview', artifact_sha256: sysArtifactSha,
+      manifest_sha256: sysManifestSha, published_at: publishedAt, signing_key_id: signer.keyId,
+      trust_tier: 'system', system_slug: 'contacts',
+    })
+
+    let releaseFetch!: () => void
+    let fetchStarted!: () => void
+    let fetchGate = new Promise<void>(r => { releaseFetch = r })
+    let fetchStartedPromise = new Promise<void>(r => { fetchStarted = r })
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async (_p: string, body?: unknown) => {
+        const isSys = Boolean((body as { system_slug?: string } | undefined)?.system_slug)
+        return {
+          extension_id: extId, version: '1.0.0', artifact_kind: 'arkme-miniapp',
+          artifact_url: `https://cdn.example.com/${isSys ? 'sys' : 'cloud'}.zip`,
+          artifact_sha256: isSys ? sysArtifactSha : packed.artifactSha256,
+          manifest_sha256: isSys ? sysManifestSha : packed.manifestSha256,
+          published_at: publishedAt, signing_key_id: signer.keyId,
+          signature: isSys ? sysSig : cloudSig,
+          ...(isSys ? { trust_tier: 'system', system_slug: 'contacts' } : {}),
+        } as never
+      }),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1004,
+      webPort: 34574,
+      cacheDirectory: makeTempDir('arkme-mp-switch-cache-'),
+      trustedSigningKeys: { [signer.keyId]: signer.pubPem },
+      systemTrustedSigningKeys: { [signer.keyId]: signer.pubPem },
+      fetchImpl: (async (url: string | URL | Request) => {
+        const isSys = String(url).includes('sys.zip')
+        fetchStarted()
+        await fetchGate
+        return new Response(new Uint8Array(isSys ? sysZipBytes : packed.zipBytes), { status: 200 })
+      }) as typeof fetch,
+    })
+    activeRuntimes.push(runtime)
+
+    // 1. Account switch while openCloud is in flight prevents session registration.
+    const cloudOpen = runtime.openCloud({ extensionId: extId })
+    await fetchStartedPromise
+    runtime.purgeSessionsForAccountSwitch()
+    releaseFetch()
+    await expect(cloudOpen).rejects.toThrow(/账号已切换/)
+    expect((runtime as unknown as { sessions: Map<string, unknown> }).sessions.size).toBe(0)
+    expect((runtime as unknown as { latestSessionId?: string }).latestSessionId).toBeUndefined()
+
+    // 2. Account switch while openCloudSystem is in flight prevents session registration.
+    fetchGate = new Promise<void>(r => { releaseFetch = r })
+    fetchStartedPromise = new Promise<void>(r => { fetchStarted = r })
+    const sysOpen = runtime.openCloudSystem({ systemSlug: 'contacts' })
+    await fetchStartedPromise
+    runtime.purgeSessionsForAccountSwitch()
+    releaseFetch()
+    await expect(sysOpen).rejects.toThrow(/账号已切换/)
+    expect((runtime as unknown as { sessions: Map<string, unknown> }).sessions.size).toBe(0)
+
+    // 3. Destroying a session while static asset/HTML fetch is pending returns 404 Session expired with no body leak.
+    const localDir = makeTempDir('arkme-mp-switch-local-')
+    writeSampleMiniApp(localDir, 1)
+    writeFileSync(path.join(localDir, 'app.js'), 'console.log("secret")')
+    const localSession = await runtime.openLocal({ distDir: localDir })
+    const baseUrl = localSession.previewUrl.replace(/index\.html.*$/, '')
+    const { ServerResponse } = await import('node:http')
+    const fakeRes = () => {
+      let status = 0
+      let endedBody = ''
+      const res = {
+        writableEnded: false,
+        destroyed: false,
+        writeHead(code: number) { status = code; return res },
+        end(body?: string | Buffer) { res.writableEnded = true; endedBody = body ? String(body) : ''; return res },
+      }
+      return { res: res as unknown as InstanceType<typeof ServerResponse>, get status() { return status }, get body() { return endedBody } }
+    }
+    const handleReq = (runtime as unknown as { handleIsolatedAssetRequest(req: unknown, res: unknown): Promise<void> }).handleIsolatedAssetRequest.bind(runtime)
+    for (const target of [`/miniapp-preview/${localSession.sessionId}/index.html`, `/miniapp-preview/${localSession.sessionId}/app.js`]) {
+      const s = await runtime.openLocal({ distDir: localDir })
+      const url = target.replace(localSession.sessionId, s.sessionId)
+      const out = fakeRes()
+      const promise = handleReq({ socket: { remoteAddress: '127.0.0.1' }, method: 'GET', url, headers: { 'sec-fetch-dest': 'iframe' } }, out.res)
+      runtime.destroySession(s.sessionId)
+      await promise
+      expect(out.status).toBe(404)
+      expect(out.body).toBe('Session expired')
+    }
+    runtime.destroySession(localSession.sessionId)
+    expect((await fetch(`${baseUrl}app.js`)).status).toBe(404)
+  })
+
+  it('uses atomic rmdir for default non-overwrite pullCloudBundle so concurrent files survive and symlink aliases share the lock', async () => {
+    const { symlinkSync } = await import('node:fs')
+    const extId = 'mp-abcdef0123456789abcdef0123456789'
+    const publishedAt = 1795435200000
+    const signer = makeSignedKeyPair()
+    const srcDir = makeTempDir('arkme-mp-atomic-src-')
+    writeSampleMiniApp(srcDir, 1)
+    const packed = packMiniAppDirectoryToZip(srcDir)
+    const sig = signer.signEnvelope({
+      format_version: 4, artifact_kind: 'arkme-miniapp', extension_id: extId, version: '1.0.0',
+      execution_model: 'arkme-miniapp-webview', artifact_sha256: packed.artifactSha256,
+      manifest_sha256: packed.manifestSha256, published_at: publishedAt, signing_key_id: signer.keyId,
+    })
+
+    const realParent = makeTempDir('arkme-mp-atomic-real-')
+    const aliasParent = path.join(makeTempDir('arkme-mp-atomic-alias-'), 'link')
+    symlinkSync(realParent, aliasParent)
+    const targetEmpty = path.join(realParent, 'app')
+    const targetAlias = path.join(aliasParent, 'app')
+    mkdirSync(targetEmpty, { recursive: true })
+
+    let fetchCount = 0
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({
+        extension_id: extId, version: '1.0.0', artifact_kind: 'arkme-miniapp',
+        artifact_url: 'https://cdn.example.com/pkg.zip',
+        artifact_sha256: packed.artifactSha256, manifest_sha256: packed.manifestSha256,
+        published_at: publishedAt, signing_key_id: signer.keyId, signature: sig,
+      }) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1005,
+      webPort: 34575,
+      trustedSigningKeys: { [signer.keyId]: signer.pubPem },
+      fetchImpl: (async () => {
+        fetchCount += 1
+        // Simulate another writer dropping a file into the originally empty dir BEFORE swap!
+        if (fetchCount === 1) {
+          writeFileSync(path.join(targetEmpty, 'user-concurrent.txt'), 'keep-my-work')
+        }
+        return new Response(new Uint8Array(packed.zipBytes), { status: 200 })
+      }) as typeof fetch,
+    })
+    activeRuntimes.push(runtime)
+
+    // Default overwrite=false MUST fail atomically via rmdir and preserve user-concurrent.txt!
+    await expect(runtime.pullCloudBundle({ extensionId: extId, destDir: targetEmpty })).rejects.toThrow(/非空/)
+    expect(readFileSync(path.join(targetEmpty, 'user-concurrent.txt'), 'utf8')).toBe('keep-my-work')
+
+    // Accessing the same physical dir through a symlink alias shares the canonical lock and rejects non-empty dir too.
+    const freshReal = makeTempDir('arkme-mp-alias-fresh-')
+    const freshAlias = path.join(makeTempDir('arkme-mp-alias-link-'), 'link')
+    symlinkSync(freshReal, freshAlias)
+    const results = await Promise.allSettled([
+      runtime.pullCloudBundle({ extensionId: extId, destDir: path.join(freshReal, 'same') }),
+      runtime.pullCloudBundle({ extensionId: extId, destDir: path.join(freshAlias, 'same') }),
+    ])
+    expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1)
+    expect(results.filter(r => r.status === 'rejected')).toHaveLength(1)
+  })
 })

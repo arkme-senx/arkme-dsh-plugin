@@ -43,7 +43,6 @@ export const identityShareEnglish: Record<string, string> = Object.fromEntries(`
 复制我的链接|Copy my profile link
 复制对方链接|Copy contact link
 正在复制…|Copying…
-链接已复制|Link copied
 复制失败，请重试|Could not copy. Please try again.
 账号已切换，请重新复制链接|Your account changed. Please copy the link again.
 正在读取名片…|Loading card…
@@ -53,7 +52,6 @@ export const identityShareEnglish: Record<string, string> = Object.fromEntries(`
 邀请人：|Invited by:
 群主：|Group owner:
 你已在此群聊中|You are already in this group
-加入此群需要审批|Approval is required to join this group
 点击加入后即可进入群聊|Choose Join to enter this group
 邀请有效期至：|Invitation expires:
 刷新名片|Refresh card

@@ -104,7 +104,7 @@ const expectedPublicMethods = [
   'listExternalAiGrants', 'revokeExternalAiGrant', 'connectExternalAiLocalClient', 'getExternalAiPendingOAuthRequest', 'decideExternalAiOAuth',
   'resolveOutgoingCallIntent', 'prepareOutgoingCall', 'heartbeatOutgoingCall', 'releaseOutgoingCall',
   'createShareCallLink', 'prepareCallReceiver', 'claimIncomingCall',
-  'listCallHistory', 'callDetail', 'callShareLink', 'callShareViewers', 'retryCallSummary',
+  'listCallHistory', 'callDetail', 'callShareLink', 'callShareViewers', 'callsPresenceBatch', 'retryCallSummary',
   'dingTalkArchiveSummary', 'dingTalkArchiveChats', 'dingTalkArchiveMessages', 'dingTalkArchiveContext',
   'dingTalkBoundStatus', 'dingTalkBoundListBySession', 'dingTalkBoundListBySpeaker', 'dingTalkBoundMessages', 'dingTalkBoundPeerAction', 'dingTalkBoundUpgrade', 'dingTalkBoundUnbind',
   'dingTalkArchiveHistory', 'dingTalkArchiveRollbackPreview', 'dingTalkArchiveRollbackExecute', 'chatImportDataPost',
@@ -131,7 +131,7 @@ const expectedPublicMethods = [
   'arkoPendingTurns', 'arkoPrepareTurn', 'arkoAcknowledgeTurn',
   'arkoLocalMarkCapabilities', 'arkoLocalMarks', 'changeArkoLocalMark',
   'arkoAsk', 'arkoRunStatus', 'arkoCancel', 'arkoProductGuide',
-  'arkoConversationsList', 'arkoConversationRename', 'arkoConversationDelete', 'arkoConversationsMarkRead', 'arkoConversationPresence', 'arkoSubmitClientAction',
+  'arkoConversationsList', 'arkoConversationRename', 'arkoConversationDelete', 'arkoConversationsMarkRead', 'arkoConversationPresence', 'arkoSubmitClientAction', 'arkoStartCallAction',
   'createAppearanceThemeShare', 'resolveAppearanceThemeShare', 'queryAppearanceThemeMarket', 'publishAppearanceThemeMarket', 'unpublishAppearanceThemeMarket',
   'onMemoryChanged', 'memorySearch', 'memoryWriteFacts', 'memoryDelete', 'memoryCorrect', 'memorySummarySnapshot', 'aiLetterUnread', 'listAiLetters', 'markAiLettersRead', 'aiVideoResolveSelection', 'aiVideoPreflight', 'aiVideoCreate', 'aiVideoStatus',
   'aiVideoList', 'queryFileAssets', 'textAiVideoPreflight', 'textAiVideoCreate',
@@ -182,6 +182,7 @@ const expectedPublicMethods = [
   'retryPending', 'extensionPost', 'extensionRuntimeInvoke', 'memoryContext', 'recordingSnapshot',
   'resolveMiniAppDeepLinkTeamHint', 'resolveContactsMiniAppTarget', 'resolveMiniAppConversationContext',
   'resolveConversationMiniAppContext', 'resolveCommonGroupMiniAppTarget',
+  'resolveManagedAccessSessionCredential', 'refreshManagedAccessSessionCredential', 'refreshRealtimeAccessSession',
   'deviceEnvironment', 'requestDeviceUsbFirmwarePlan', 'downloadDeviceFirmwareBinary',
 ].sort()
 
@@ -502,21 +503,39 @@ describe('Arkme service architecture', () => {
   it('keeps link metadata out of chat business while preserving one infrastructure owner', () => {
     const facade = readFileSync(join(root, 'src/arkme-service.ts'), 'utf8')
     const chat = readFileSync(join(root, 'src/services/chat-service.ts'), 'utf8')
-    const sdk = readFileSync(join(root, 'src/sdk/index.ts'), 'utf8')
-    const host = readFileSync(join(root, 'src/host-api.ts'), 'utf8')
-    const types = readFileSync(join(root, 'src/types.ts'), 'utf8')
+    const sdkIndex = readFileSync(join(root, 'src/sdk/index.ts'), 'utf8')
+    const sdkAll = [
+      sdkIndex,
+      readFileSync(join(root, 'src/sdk/core.ts'), 'utf8'),
+      ...readdirSync(join(root, 'src/sdk/domains'))
+        .filter(name => name.endsWith('.ts'))
+        .map(name => readFileSync(join(root, 'src/sdk/domains', name), 'utf8')),
+    ].join('\n')
+    const host = [
+      readFileSync(join(root, 'src/host-api.ts'), 'utf8'),
+      ...readdirSync(join(root, 'src/host-routes'))
+        .filter(name => name.endsWith('.ts'))
+        .map(name => readFileSync(join(root, 'src/host-routes', name), 'utf8')),
+    ].join('\n')
+    const contractsShared = readFileSync(join(root, 'src/contracts/shared.ts'), 'utf8')
+    const contractsAll = [
+      readFileSync(join(root, 'src/types.ts'), 'utf8'),
+      ...readdirSync(join(root, 'src/contracts'))
+        .filter(name => name.endsWith('.ts'))
+        .map(name => readFileSync(join(root, 'src/contracts', name), 'utf8')),
+    ].join('\n')
     const metadata = readFileSync(join(root, 'src/link-metadata.ts'), 'utf8')
     const client = readFileSync(join(root, 'src/client/link-metadata-client.ts'), 'utf8')
     const service = readFileSync(join(root, 'src/services/link-metadata-service.ts'), 'utf8')
     expect(facade.match(/async resolveLinkMetadata\b/gu) ?? []).toHaveLength(1)
     expect(chat).not.toMatch(/resolveLinkMetadata|fetchLinkMetadata|linkMetadataFromHtml/)
-    expect(sdk.match(/async resolveLinkMetadata\b/gu) ?? []).toHaveLength(1)
-    expect(sdk).toContain('source.link-metadata.resolve')
-    expect(sdk).toMatch(/async resolveLinkMetadata\([\s\S]*?\): Promise<ArkmeLinkMetadata> \{/u)
-    expect(types).toContain("| 'source.link-metadata.resolve'")
-    expect(types).not.toMatch(/export interface ArkmeLinkMetadata\b/)
-    expect(types).toContain("export type { ArkmeLinkMetadata } from './link-metadata.js'")
-    expect(sdk).toContain("export type { ArkmeLinkMetadata } from '../link-metadata.js'")
+    expect(sdkAll.match(/async resolveLinkMetadata\b/gu) ?? []).toHaveLength(1)
+    expect(sdkAll).toContain('source.link-metadata.resolve')
+    expect(sdkAll).toMatch(/async resolveLinkMetadata\([\s\S]*?\): Promise<ArkmeLinkMetadata> \{/u)
+    expect(contractsAll).toContain("| 'source.link-metadata.resolve'")
+    expect(contractsAll).not.toMatch(/export interface ArkmeLinkMetadata\b/)
+    expect(contractsShared).toContain("export type { ArkmeLinkMetadata } from '../link-metadata.js'")
+    expect(sdkIndex).toContain("export type { ArkmeLinkMetadata } from '../link-metadata.js'")
     expect(metadata).toContain('export interface ArkmeLinkMetadata')
     expect(metadata).toContain('export function arkmeExtensionShareRefFromLink')
     expect(metadata).toContain('export function arkmeKnownLinkMetadataFallback')
@@ -532,7 +551,12 @@ describe('Arkme service architecture', () => {
 
   it('uses the verified item-unassign contract without widening cancellation to session tracks', () => {
     const recordingService = readFileSync(join(root, 'src/services/recording-service.ts'), 'utf8')
-    const hostApi = readFileSync(join(root, 'src/host-api.ts'), 'utf8')
+    const hostApi = [
+      readFileSync(join(root, 'src/host-api.ts'), 'utf8'),
+      ...readdirSync(join(root, 'src/host-routes'))
+        .filter(name => name.endsWith('.ts'))
+        .map(name => readFileSync(join(root, 'src/host-routes', name), 'utf8')),
+    ].join('\n')
     const clientApi = readFileSync(join(root, 'src/client/api.ts'), 'utf8')
 
     // Audio now exposes conditional item cancellation with explicit indices.

@@ -1,4 +1,20 @@
 // PARITY_SPEC: docs/feature-parity/spreadsheet-inline-preview.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import {
+  DEFAULT_MAX_ENTRY_UNCOMPRESSED_BYTES,
+  DEFAULT_MAX_ZIP_ENTRIES,
+  ZipArchiveError,
+  decodeSmartText,
+  decodeXmlBytes,
+  decodeXmlEntities,
+  hasOle2Magic,
+  localXmlName,
+  normalizeZipPath,
+  parseZipDirectory,
+  readZipEntryBytes,
+  skipXmlDeclaration,
+  type ZipCentralEntry,
+} from './ooxml-zip.js'
+
 export type SpreadsheetFileFormat = 'xlsx' | 'csv' | 'legacy-xls'
 
 export type SpreadsheetAlign = 'left' | 'center' | 'right'
@@ -66,17 +82,17 @@ export const SPREADSHEET_MAX_DISPLAY_CHARS_PER_SHEET = 2_000_000
 
 const MAX_VALID_EXCEL_ROW = 1_048_576
 const MAX_VALID_EXCEL_COL = 16_384
-const MAX_ZIP_ENTRIES = 512
+const MAX_ZIP_ENTRIES = DEFAULT_MAX_ZIP_ENTRIES
 const MAX_MERGE_COUNT = 10_000
-const MAX_ENTRY_UNCOMPRESSED_BYTES = 25 * 1024 * 1024
+const MAX_ENTRY_UNCOMPRESSED_BYTES = DEFAULT_MAX_ENTRY_UNCOMPRESSED_BYTES
 const MAX_TOTAL_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 
-const OLE2_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1] as const
-const ZIP_LOCAL_MAGIC = 0x04034b50
-const ZIP_CENTRAL_MAGIC = 0x02014b50
-const ZIP_EOCD_MAGIC = 0x06054b50
-const ZIP64_EOCD_LOCATOR_MAGIC = 0x07064b50
-const ZIP64_EOCD_MAGIC = 0x06064b50
+function rethrowAsSpreadsheetError(error: unknown): never {
+  if (error instanceof ZipArchiveError) {
+    throw new SpreadsheetParseError(error.code, error.message)
+  }
+  throw error
+}
 
 export function classifySpreadsheetFile(fileName: string, mimeType = ''): SpreadsheetFileFormat | undefined {
   const trimmedName = fileName.trim().toLowerCase()
@@ -150,267 +166,8 @@ function parseRangeRef(ref: string): SpreadsheetMerge | undefined {
   }
 }
 
-function startsWithMagic(bytes: Uint8Array, magic: readonly number[]): boolean {
-  if (bytes.length < magic.length) return false
-  for (let i = 0; i < magic.length; i++) {
-    if (bytes[i] !== magic[i]) return false
-  }
-  return true
-}
-
-function normalizeZipPath(raw: string): string | undefined {
-  const replaced = raw.replace(/\\/gu, '/').replace(/^\/+/u, '')
-  const segments: string[] = []
-  for (const part of replaced.split('/')) {
-    if (part === '' || part === '.') continue
-    if (part === '..') return undefined
-    segments.push(part)
-  }
-  return segments.join('/')
-}
-
-interface ZipCentralEntry {
-  readonly path: string
-  readonly method: number
-  readonly compressedSize: number
-  readonly uncompressedSize: number
-  readonly localHeaderOffset: number
-}
-
-function readU64AsSafeNumber(view: DataView, offset: number): number | undefined {
-  const lo = view.getUint32(offset, true)
-  const hi = view.getUint32(offset + 4, true)
-  if (hi > 0x1fffff) return undefined
-  return hi * 0x100000000 + lo
-}
-
-function parseZipCentralDirectory(bytes: Uint8Array): Map<string, ZipCentralEntry> {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const minEocdOffset = Math.max(0, bytes.length - 22 - 65_535)
-  let eocdOffset = -1
-  for (let pos = bytes.length - 22; pos >= minEocdOffset; pos--) {
-    if (view.getUint32(pos, true) === ZIP_EOCD_MAGIC) {
-      const commentLength = view.getUint16(pos + 20, true)
-      if (pos + 22 + commentLength === bytes.length) {
-        eocdOffset = pos
-        break
-      }
-    }
-  }
-  if (eocdOffset < 0) {
-    throw new SpreadsheetParseError('invalid-archive', '文件不是有效的 .xlsx 表格压缩包，可能已损坏')
-  }
-
-  let entryCount = view.getUint16(eocdOffset + 10, true)
-  let cdSize = view.getUint32(eocdOffset + 12, true)
-  let cdOffset = view.getUint32(eocdOffset + 16, true)
-
-  if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
-    const locatorOffset = eocdOffset - 20
-    if (locatorOffset >= 0 && view.getUint32(locatorOffset, true) === ZIP64_EOCD_LOCATOR_MAGIC) {
-      const zip64Offset = readU64AsSafeNumber(view, locatorOffset + 8)
-      if (zip64Offset !== undefined && zip64Offset + 56 <= bytes.length && view.getUint32(zip64Offset, true) === ZIP64_EOCD_MAGIC) {
-        entryCount = readU64AsSafeNumber(view, zip64Offset + 32) ?? entryCount
-        cdSize = readU64AsSafeNumber(view, zip64Offset + 40) ?? cdSize
-        cdOffset = readU64AsSafeNumber(view, zip64Offset + 48) ?? cdOffset
-      }
-    }
-  }
-
-  if (entryCount > MAX_ZIP_ENTRIES) {
-    throw new SpreadsheetParseError('too-large', '表格内部结构过于复杂，请使用本机应用打开')
-  }
-  if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > bytes.length) {
-    throw new SpreadsheetParseError('invalid-archive', '表格文件目录结构损坏，请使用本机应用打开')
-  }
-
-  const utf8Decoder = new TextDecoder('utf-8')
-  const entries = new Map<string, ZipCentralEntry>()
-  let cursor = cdOffset
-  const end = cdOffset + cdSize
-  for (let i = 0; i < entryCount && cursor + 46 <= end; i++) {
-    if (view.getUint32(cursor, true) !== ZIP_CENTRAL_MAGIC) {
-      throw new SpreadsheetParseError('invalid-archive', '表格压缩包目录项无效')
-    }
-    const flags = view.getUint16(cursor + 8, true)
-    if ((flags & 0x01) !== 0) {
-      throw new SpreadsheetParseError('encrypted', '该表格已加密或受密码保护，暂不支持内嵌预览，请使用本机应用打开')
-    }
-    const method = view.getUint16(cursor + 10, true)
-    let compressedSize = view.getUint32(cursor + 20, true)
-    let uncompressedSize = view.getUint32(cursor + 24, true)
-    const nameLen = view.getUint16(cursor + 28, true)
-    const extraLen = view.getUint16(cursor + 30, true)
-    const commentLen = view.getUint16(cursor + 32, true)
-    let localHeaderOffset = view.getUint32(cursor + 42, true)
-
-    const nameStart = cursor + 46
-    const extraStart = nameStart + nameLen
-    const nextCursor = extraStart + extraLen + commentLen
-    if (nextCursor > bytes.length) {
-      throw new SpreadsheetParseError('invalid-archive', '表格压缩包目录项越界')
-    }
-
-    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
-      let extraPos = extraStart
-      const extraEnd = extraStart + extraLen
-      while (extraPos + 4 <= extraEnd) {
-        const headerId = view.getUint16(extraPos, true)
-        const dataSize = view.getUint16(extraPos + 2, true)
-        const dataStart = extraPos + 4
-        if (dataStart + dataSize > extraEnd) break
-        if (headerId === 0x0001) {
-          let fieldPos = dataStart
-          if (uncompressedSize === 0xffffffff && fieldPos + 8 <= dataStart + dataSize) {
-            uncompressedSize = readU64AsSafeNumber(view, fieldPos) ?? uncompressedSize
-            fieldPos += 8
-          }
-          if (compressedSize === 0xffffffff && fieldPos + 8 <= dataStart + dataSize) {
-            compressedSize = readU64AsSafeNumber(view, fieldPos) ?? compressedSize
-            fieldPos += 8
-          }
-          if (localHeaderOffset === 0xffffffff && fieldPos + 8 <= dataStart + dataSize) {
-            localHeaderOffset = readU64AsSafeNumber(view, fieldPos) ?? localHeaderOffset
-          }
-          break
-        }
-        extraPos = dataStart + dataSize
-      }
-    }
-
-    const rawName = utf8Decoder.decode(bytes.subarray(nameStart, nameStart + nameLen))
-    const normalized = normalizeZipPath(rawName)
-    if (normalized !== undefined && !normalized.endsWith('/')) {
-      entries.set(normalized.toLowerCase(), {
-        path: normalized,
-        method,
-        compressedSize,
-        uncompressedSize,
-        localHeaderOffset,
-      })
-    }
-    cursor = nextCursor
-  }
-
-  return entries
-}
-
-async function inflateRawBounded(
-  compressed: Uint8Array,
-  maxBytes: number,
-  signal?: AbortSignal,
-): Promise<Uint8Array> {
-  if (typeof DecompressionStream !== 'function') {
-    throw new SpreadsheetParseError('unsupported-compression', '当前运行环境不支持在线解压 .xlsx，请使用本机应用打开')
-  }
-  const stream = new DecompressionStream('deflate-raw')
-  const writer = stream.writable.getWriter()
-  const reader = stream.readable.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-
-  const writePromise = (async () => {
-    try {
-      await writer.write(compressed as BufferSource)
-      await writer.close()
-    } catch {
-      // Reader handles stream errors/abort.
-    }
-  })()
-
-  try {
-    for (;;) {
-      signal?.throwIfAborted()
-      const { done, value } = await reader.read()
-      if (done) break
-      if (value) {
-        total += value.byteLength
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {})
-          throw new SpreadsheetParseError('too-large', '表格解压后体积过大，为保障流畅性请使用本机应用打开')
-        }
-        chunks.push(value)
-      }
-    }
-  } finally {
-    await writePromise.catch(() => {})
-    reader.releaseLock()
-  }
-
-  const output = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    output.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return output
-}
-
-async function readZipEntryBytes(
-  bytes: Uint8Array,
-  entry: ZipCentralEntry,
-  remainingBudget: number,
-  signal?: AbortSignal,
-): Promise<Uint8Array> {
-  const maxAllowed = Math.min(MAX_ENTRY_UNCOMPRESSED_BYTES, remainingBudget)
-  if (entry.uncompressedSize > maxAllowed) {
-    throw new SpreadsheetParseError('too-large', '表格内容体积超出安全预览上限，请使用本机应用打开')
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  if (entry.localHeaderOffset + 30 > bytes.length || view.getUint32(entry.localHeaderOffset, true) !== ZIP_LOCAL_MAGIC) {
-    throw new SpreadsheetParseError('invalid-archive', '表格文件局部头损坏')
-  }
-  const localNameLen = view.getUint16(entry.localHeaderOffset + 26, true)
-  const localExtraLen = view.getUint16(entry.localHeaderOffset + 28, true)
-  const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen
-  const dataEnd = dataStart + entry.compressedSize
-  if (dataStart < 0 || dataEnd > bytes.length) {
-    throw new SpreadsheetParseError('invalid-archive', '表格压缩数据区越界')
-  }
-  const slice = bytes.subarray(dataStart, dataEnd)
-  if (entry.method === 0) {
-    if (slice.byteLength > maxAllowed) {
-      throw new SpreadsheetParseError('too-large', '表格内容体积超出安全预览上限，请使用本机应用打开')
-    }
-    return slice
-  }
-  if (entry.method === 8) {
-    return await inflateRawBounded(slice, maxAllowed, signal)
-  }
-  throw new SpreadsheetParseError('unsupported-compression', '该表格使用了不受支持的压缩算法，请使用本机应用打开')
-}
-
-function decodeXmlBytes(bytes: Uint8Array): string {
-  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
-    return new TextDecoder('utf-16le').decode(bytes.subarray(2))
-  }
-  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-    return new TextDecoder('utf-16be').decode(bytes.subarray(2))
-  }
-  const start = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0
-  return new TextDecoder('utf-8').decode(bytes.subarray(start))
-}
-
-function decodeXmlEntities(raw: string): string {
-  let out = raw
-  if (out.includes('&')) {
-    out = out.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/gu, (match, entity: string) => {
-      switch (entity) {
-        case 'amp': return '&'
-        case 'lt': return '<'
-        case 'gt': return '>'
-        case 'quot': return '"'
-        case 'apos': return "'"
-        default: {
-          const code = entity.startsWith('#x') || entity.startsWith('#X')
-            ? Number.parseInt(entity.slice(2), 16)
-            : Number.parseInt(entity.slice(1), 10)
-          if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return match
-          try { return String.fromCodePoint(code) } catch { return match }
-        }
-      }
-    })
-  }
+function decodeSpreadsheetEntities(raw: string): string {
+  let out = decodeXmlEntities(raw)
   if (out.includes('_x')) {
     out = out.replace(/_x([0-9A-Fa-f]{4})_/gu, (_m, hex: string) => {
       const code = Number.parseInt(hex, 16)
@@ -421,18 +178,13 @@ function decodeXmlEntities(raw: string): string {
   return out
 }
 
-function localXmlName(name: string): string {
-  const colon = name.indexOf(':')
-  return colon >= 0 ? name.slice(colon + 1) : name
-}
-
 function parseXmlAttributes(attrSource: string): Record<string, string> {
   const attrs: Record<string, string> = {}
   const regex = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/gu
   let match: RegExpExecArray | null
   while ((match = regex.exec(attrSource)) !== null) {
     const rawName = match[1]!
-    const value = decodeXmlEntities(match[2] ?? match[3] ?? '')
+    const value = decodeSpreadsheetEntities(match[2] ?? match[3] ?? '')
     attrs[rawName] = value
     const local = localXmlName(rawName)
     if (!(local in attrs)) attrs[local] = value
@@ -477,8 +229,7 @@ function* scanXmlTokens(xml: string): Generator<XmlToken> {
       continue
     }
     if (xml.startsWith('<!', lt)) {
-      const end = xml.indexOf('>', lt + 2)
-      pos = end < 0 ? len : end + 1
+      pos = skipXmlDeclaration(xml, lt)
       continue
     }
     // Scan tag end respecting quotes
@@ -545,7 +296,7 @@ function parseSharedStringsXml(xml: string): string[] {
       } else if (token.name === 'rPh' && phoneticDepth > 0) {
         phoneticDepth--
       } else if (token.name === 'si' && inSi) {
-        strings.push(decodeXmlEntities(buffer))
+        strings.push(decodeSpreadsheetEntities(buffer))
         inSi = false
         inT = false
         phoneticDepth = 0
@@ -801,7 +552,7 @@ interface WorkbookSheetMeta {
   readonly hidden: boolean
 }
 
-function resolveWorkbookTarget(target: string, entries: Map<string, ZipCentralEntry>): string | undefined {
+function resolveWorkbookTarget(target: string, entries: ReadonlyMap<string, ZipCentralEntry>): string | undefined {
   const cleaned = target.replace(/\\/gu, '/')
   if (cleaned.startsWith('/')) return normalizeZipPath(cleaned.slice(1))
   const relativeToXl = normalizeZipPath(`xl/${cleaned}`)
@@ -816,7 +567,7 @@ function resolveWorkbookTarget(target: string, entries: Map<string, ZipCentralEn
 function parseWorkbookMeta(
   workbookXml: string,
   relsXml: string | undefined,
-  entries: Map<string, ZipCentralEntry>,
+  entries: ReadonlyMap<string, ZipCentralEntry>,
 ): { date1904: boolean; sheets: WorkbookSheetMeta[] } {
   const rels = new Map<string, string>()
   if (relsXml) {
@@ -937,9 +688,9 @@ function parseWorksheetXml(
 
   const commitCell = () => {
     if (!inCell || cellRow < 0 || cellCol < 0) return
-    const rawV = decodeXmlEntities(vBuf)
-    const rawF = decodeXmlEntities(fBuf).trim()
-    const rawIs = decodeXmlEntities(isBuf)
+    const rawV = decodeSpreadsheetEntities(vBuf)
+    const rawF = decodeSpreadsheetEntities(fBuf).trim()
+    const rawIs = decodeSpreadsheetEntities(isBuf)
     const style = cellStyleIdx >= 0 ? styles[cellStyleIdx] : undefined
 
     let cell: SpreadsheetCell | undefined
@@ -1172,27 +923,6 @@ function parseWorksheetXml(
   }
 }
 
-function decodeCsvText(bytes: Uint8Array): string {
-  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-    return new TextDecoder('utf-8').decode(bytes.subarray(3))
-  }
-  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
-    return new TextDecoder('utf-16le').decode(bytes.subarray(2))
-  }
-  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-    return new TextDecoder('utf-16be').decode(bytes.subarray(2))
-  }
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-  } catch {
-    try {
-      return new TextDecoder('gb18030').decode(bytes)
-    } catch {
-      return new TextDecoder('utf-8').decode(bytes)
-    }
-  }
-}
-
 function detectCsvDelimiter(text: string, fileName: string): string {
   if (/\.tsv$/iu.test(fileName.trim())) return '\t'
   const sample = text.slice(0, 8_192)
@@ -1209,7 +939,7 @@ function detectCsvDelimiter(text: string, fileName: string): string {
 }
 
 function parseCsvSpreadsheet(bytes: Uint8Array, fileName: string): ParsedSpreadsheet {
-  const text = decodeCsvText(bytes)
+  const text = decodeSmartText(bytes).text
   const delimiter = detectCsvDelimiter(text, fileName)
   const rows: (SpreadsheetCell | undefined)[][] = []
   let currentRow: (SpreadsheetCell | undefined)[] = []
@@ -1342,16 +1072,32 @@ export async function parseSpreadsheetBuffer(
     return parseCsvSpreadsheet(bytes, fileName)
   }
 
-  if (startsWithMagic(bytes, OLE2_MAGIC)) {
+  if (hasOle2Magic(bytes)) {
     throw new SpreadsheetParseError('encrypted', '该表格已加密或受密码保护，暂不支持内嵌预览，请使用本机应用打开')
   }
 
-  const entries = parseZipCentralDirectory(bytes)
+  let directory
+  try {
+    directory = parseZipDirectory(bytes, { maxEntries: MAX_ZIP_ENTRIES })
+  } catch (error) {
+    rethrowAsSpreadsheetError(error)
+  }
+  const entries = directory.byLowerPath
   let remainingBudget = MAX_TOTAL_UNCOMPRESSED_BYTES
   const readTextEntry = async (lowerPath: string): Promise<string | undefined> => {
     const entry = entries.get(lowerPath)
     if (!entry) return undefined
-    const raw = await readZipEntryBytes(bytes, entry, remainingBudget, signal)
+    let raw: Uint8Array
+    try {
+      raw = await readZipEntryBytes(
+        bytes,
+        entry,
+        Math.min(MAX_ENTRY_UNCOMPRESSED_BYTES, remainingBudget),
+        signal,
+      )
+    } catch (error) {
+      rethrowAsSpreadsheetError(error)
+    }
     remainingBudget = Math.max(0, remainingBudget - raw.byteLength)
     return decodeXmlBytes(raw)
   }

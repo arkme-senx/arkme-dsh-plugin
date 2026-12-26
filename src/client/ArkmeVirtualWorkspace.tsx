@@ -70,7 +70,7 @@ import { ArkmeMuteIcon } from './ArkmeMuteIcon.js'
 import { ArkmeNotificationPermissionBanner } from './ArkmeNotificationPermissionBanner.js'
 import { ArkmeSendToSelfIcon } from './ArkmeSendToSelfIcon.js'
 import { ArkmeDSHBetaCommunityEntry, ArkmeDSHBetaCommunityEntryContent } from './ArkmeDSHBetaCommunityEntry.js'
-import { ARKME_EXTENSION_BRAND_GREEN } from './ArkmeMarketplace.js'
+import { ARKME_EXTENSION_BRAND_GREEN } from './extension-market-model.js'
 import { ArkmeTopicTagBadge } from './ArkmeTopicTagBadge.js'
 import { isArkmeOfficialAuthor, OFFICIAL_AUTHOR_PREVIEW, OFFICIAL_AUTHOR_USER_ID } from './ArkmeOfficialAuthorGuide.js'
 import { ArkmeGlobalSearchDialog, type ArkmeDshMessageSearchResult } from './ArkmeSearchSurface.js'
@@ -2443,16 +2443,6 @@ export function ArkmeNavigation({
     data-arkme-directory-compact={compactDirectory && directory === 'root' ? 'true' : undefined}
     data-arkme-directory-unfocused={directoryUnfocused ? 'true' : undefined}
   >
-    {directoryUnfocused && <style data-arkme-owned="directory-unfocused-style">{`
-      [data-arkme-directory-unfocused="true"] [data-arkme-home-tour-directory="root"] {
-        opacity: 0.86;
-        transition: opacity 150ms ease;
-      }
-      [data-arkme-directory-unfocused="true"]:hover [data-arkme-home-tour-directory="root"],
-      [data-arkme-directory-unfocused="true"]:focus-within [data-arkme-home-tour-directory="root"] {
-        opacity: 1;
-      }
-    `}</style>}
     {directory === 'send_to_self' && <header data-arkme-window-drag-region="conversation" style={styles.header}>
       <button data-arkme-feedback="neutral"
         type="button" style={styles.headerButton} aria-label={tr("返回 Arkme 会话列表")} title={tr("返回")}

@@ -85,6 +85,9 @@ export interface ManagedAiTransportOptions {
   resolveAttachmentReader: () => ManagedImageAttachmentReader | undefined
   fetchImpl: typeof fetch
   resolveBearer: () => Promise<string>
+  resolveBearerSession?: () => Promise<{ bearer: string; sessionKey?: string }>
+  refreshBearer?: (input: { staleBearer: string; sessionKey?: string; signal: AbortSignal }) => Promise<string | undefined>
+  updateOperationBearer?: (operationUid: string, staleBearer: string, nextBearer: string) => void
   resolveAnonymousUserId: () => AnonymousUserId
   prepareOperation?: (request: GenerateOptions, bearer: string) => string | undefined
 }
@@ -836,10 +839,16 @@ export class ManagedAiTransport {
     try {
       const imageAttachments = requestImageAttachments(request)
       assertImageRequestWithinCapability(imageAttachments, capability)
-      const bearer = await this.options.resolveBearer()
+      const resolvedSession = this.options.resolveBearerSession !== undefined
+        ? await this.options.resolveBearerSession()
+        : { bearer: await this.options.resolveBearer() }
+      let bearer = resolvedSession.bearer
+      const sessionKey = resolvedSession.sessionKey
       const operationUid = this.options.prepareOperation?.(request, bearer)
       const imageCapability = capability.image
-      for (let dispatchAttempt = 0; ; dispatchAttempt++) {
+      let authRetried = false
+      let assetRefreshed = false
+      for (;;) {
         let resolvedImageBytes = 0
         const body = await serializeRequest(request, async (attachment) => {
           if (!capability.inputModalities.includes('image') || imageCapability === undefined) {
@@ -881,10 +890,38 @@ export class ManagedAiTransport {
           signal,
         })
         if (!response.ok) {
+          if (!authRetried && (response.status === 401 || response.status === 403)
+            && this.options.refreshBearer !== undefined) {
+            authRetried = true
+            await response.body?.cancel().catch(() => undefined)
+            const authError = new ManagedAiProtocolError(
+              `Arkme AI HTTP ${response.status}`,
+              'AUTH',
+              '',
+              { status: response.status },
+            )
+            let refreshed: string | undefined
+            try {
+              refreshed = (await this.options.refreshBearer({
+                staleBearer: bearer,
+                ...(sessionKey === undefined ? {} : { sessionKey }),
+                signal,
+              }))?.trim()
+            } catch {
+              throw authError
+            }
+            if (!refreshed || refreshed === bearer) throw authError
+            if (operationUid !== undefined) {
+              this.options.updateOperationBearer?.(operationUid, bearer, refreshed)
+            }
+            bearer = refreshed
+            continue
+          }
           const error = await parseHttpError(response)
-          if (dispatchAttempt === 0 && imageAttachments.length > 0
+          if (!assetRefreshed && imageAttachments.length > 0
             && error instanceof ManagedAiProtocolError
             && error.applicationCode === 'input_asset_refresh_required') {
+            assetRefreshed = true
             this.forgetInputAssets(imageAttachments, bearer)
             continue
           }
