@@ -24,6 +24,7 @@ vi.mock('../src/sdk/index.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/sdk/index.js')>()
   return {
     ...actual,
+    callArkme: (...args: Parameters<typeof callArkme>) => callArkme(...args),
     createArkmeSdk: () => ({ readWorldRecord: mocks.read }),
   }
 })
@@ -566,5 +567,472 @@ describe('ArkmeTimelinePublicNote', () => {
     releaseA()
     releaseB()
     batchStore.dispose()
+  })
+
+  it('unifies group/private chat WorldPublicTimelineRow avatar click, context menu, online presence dot, and offscreen gating', async () => {
+    const { WorldPublicTimelineRow } = await import('../src/client/ConversationMessageRow.js')
+    const { ConversationRowOverlayStore } = await import('../src/client/conversation-row-overlay-store.js')
+    const { arkmeGroupMemberPresence } = await import('../src/client/group-member-presence-store.js')
+    const { arkmeUi } = await import('../src/client/ui-controller.js')
+    const showUserWorldSpy = vi.spyOn(arkmeUi, 'showUserWorld').mockImplementation(() => {})
+
+    const callbacks: Array<(entries: Array<{ isIntersecting: boolean }>) => void> = []
+    class FakeIntersectionObserver {
+      constructor(cb: (entries: Array<{ isIntersecting: boolean }>) => void) { callbacks.push(cb) }
+      observe() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver)
+
+    const openMemberProfile = vi.fn()
+    const openMemberMenu = vi.fn()
+    const openMemberHover = vi.fn()
+    const openWorldDetail = vi.fn()
+    const actionsRef = {
+      current: {
+        openMemberProfile,
+        openMemberMenu,
+        openMemberHover,
+        openWorldDetail,
+      } as unknown as import('../src/client/ConversationMessageRow.js').ConversationRowActions,
+    }
+    const overlayStore = new ConversationRowOverlayStore()
+    const groupSource = {
+      sourceRef: 'grp-102',
+      sourceKey: 'grp-key-102',
+      kind: 'group_chat' as const,
+      displayName: '新用户102群',
+      activeAtMillis: 1_000,
+      unreadCount: 0,
+      latestSequence: 10,
+    }
+    const newcomerRosterMember = {
+      memberRef: 'member-ref-newcomer',
+      role: 'member' as const,
+      status: 'active' as const,
+      isSelf: false,
+      isOwner: false,
+      joinedAtMillis: 1_000,
+      displayName: '初见星辰',
+      avatarRef: 'member-avatar-9527',
+      recordCount: 0,
+      mentionCount: 0,
+      statsKnown: true,
+    }
+
+    // Seed online presence for a group World card author.
+    arkmeGroupMemberPresence.activateAccount('prod:11')
+    const presenceUnsub = arkmeGroupMemberPresence.subscribe('prod:11', groupSource, () => {})
+    vi.mocked(callArkme).mockClear()
+    vi.mocked(callArkme).mockImplementation(async (op: string, params?: Record<string, unknown>) => {
+      if (op === 'source.members.presence') {
+        return {
+          displayMode: 'full',
+          items: { 'member-ref-newcomer': { tier: 'online', activityBucket: 'now' } },
+          failedMemberRefs: [],
+        }
+      }
+      if (op === 'image.read') {
+        return { dataUrl: 'data:image/png;base64,iVBORw0KGgo=' }
+      }
+      if (op === 'world.record.previews') {
+        const refs = (params?.recordRefs as string[]) ?? []
+        return refs.map(ref => makeNote({ recordRef: ref, textContent: '世界动态已水合' }))
+      }
+      if (op === 'world.record.read') {
+        return makeNote({ recordRef: String(params?.recordRef ?? 'world-ref'), textContent: '世界动态已水合' })
+      }
+      throw new Error(`unexpected callArkme: ${op}`)
+    })
+    arkmeGroupMemberPresence.syncMembers('prod:11', groupSource, [newcomerRosterMember])
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // 1. Offscreen viewport gating preserved even with real avatarRef + MessageAvatar wrapper (0 image.read calls while offscreen).
+    await act(async () => {
+      root.render(
+        <WorldPublicTimelineRow
+          row={{
+            kind: 'world-public',
+            id: 'world-public:evt-newcomer',
+            occurredAtMillis: 1_775_000_000_000,
+            recordRef: 'newcomer-world-ref',
+            authorName: '初见星辰',
+            memberRef: 'member-ref-newcomer',
+          }}
+          startsDay={false}
+          source={groupSource}
+          selfProfile={undefined}
+          selfConversationMember={undefined}
+          conversationMemberByRef={new Map([['member-ref-newcomer', newcomerRosterMember]])}
+          showMessageAvatars
+          authenticatedAccountKey="prod:11"
+          timelineActions={actionsRef}
+          overlayStore={overlayStore}
+        />,
+      )
+    })
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(vi.mocked(callArkme).mock.calls.filter(c => c[0] === 'image.read')).toHaveLength(0)
+
+    // 2. Online presence dot (data-arkme-presence-dot="online") renders for group World card author,
+    //    and once intersecting viewport, avatar image.read loads normally.
+    const presenceDot = host.querySelector('[data-arkme-presence-dot="online"]')
+    expect(presenceDot).not.toBeNull()
+    mocks.read.mockResolvedValueOnce(makeNote({ textContent: '初见星辰的世界动态' }))
+    await act(async () => {
+      for (const cb of [...callbacks]) cb([{ isIntersecting: true }])
+      await Promise.resolve(); await Promise.resolve()
+    })
+    expect(vi.mocked(callArkme).mock.calls.some(c => c[0] === 'image.read')).toBe(true)
+
+    // 3. Unpaginated newcomer (conversationMemberByRef empty, only row.memberRef present) still opens profile card & context menu.
+    await act(async () => {
+      root.render(
+        <WorldPublicTimelineRow
+          row={{
+            kind: 'world-public',
+            id: 'world-public:evt-newcomer-unpaginated',
+            occurredAtMillis: 1_775_000_000_050,
+            recordRef: 'newcomer-world-ref',
+            authorName: '初见星辰',
+            memberRef: 'member-ref-newcomer',
+          }}
+          startsDay={false}
+          source={groupSource}
+          selfProfile={undefined}
+          selfConversationMember={undefined}
+          conversationMemberByRef={new Map()}
+          showMessageAvatars
+          authenticatedAccountKey="prod:11"
+          timelineActions={actionsRef}
+          overlayStore={overlayStore}
+        />,
+      )
+    })
+    const avatarBtn = host.querySelector<HTMLButtonElement>('button[data-arkme-message-avatar="true"]')
+    expect(avatarBtn).not.toBeNull()
+    await act(async () => {
+      avatarBtn!.click()
+    })
+    expect(openMemberProfile).toHaveBeenCalledTimes(1)
+    expect(openMemberProfile.mock.calls[0]![0]).toMatchObject({
+      memberRef: 'member-ref-newcomer',
+      displayName: '初见星辰',
+      isSelf: false,
+    })
+    expect(openWorldDetail).not.toHaveBeenCalled()
+
+    await act(async () => {
+      avatarBtn!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+    })
+    expect(openMemberMenu).toHaveBeenCalledTimes(1)
+
+    // 4. Group world-public row without memberRef stays non-interactive (no misleading UnresolvedMessageAvatar error card).
+    await act(async () => {
+      root.render(
+        <WorldPublicTimelineRow
+          row={{
+            kind: 'world-public',
+            id: 'world-public:evt-no-member-ref',
+            occurredAtMillis: 1_775_000_000_060,
+            recordRef: 'no-member-world-ref',
+            authorName: '匿名访客',
+          }}
+          startsDay={false}
+          source={groupSource}
+          selfProfile={undefined}
+          selfConversationMember={undefined}
+          conversationMemberByRef={new Map()}
+          showMessageAvatars
+          authenticatedAccountKey="prod:11"
+          timelineActions={actionsRef}
+          overlayStore={overlayStore}
+        />,
+      )
+    })
+    expect(host.querySelector('button[data-arkme-message-avatar="true"]')).toBeNull()
+    expect(host.querySelector('[data-arkme-presence-dot]')).toBeNull()
+
+    // 5. Own World card in group hides presence dot while retaining own profile card button; team_delegation also hides presence dot.
+    await act(async () => {
+      root.render(
+        <WorldPublicTimelineRow
+          row={{
+            kind: 'world-public',
+            id: 'world-public:evt-own',
+            occurredAtMillis: 1_775_000_000_080,
+            recordRef: 'own-world-ref',
+            authorName: '我',
+            isOwn: true,
+            memberRef: 'member-ref-self',
+          }}
+          startsDay={false}
+          source={groupSource}
+          selfProfile={{ userId: 11, displayName: '我' } as unknown as import('../src/types.js').ArkmeUserProfile}
+          selfConversationMember={{ ...newcomerRosterMember, memberRef: 'member-ref-self', isSelf: true, displayName: '我' }}
+          conversationMemberByRef={new Map()}
+          showMessageAvatars
+          authenticatedAccountKey="prod:11"
+          timelineActions={actionsRef}
+          overlayStore={overlayStore}
+        />,
+      )
+    })
+    expect(host.querySelector('[data-arkme-presence-dot]')).toBeNull()
+    expect(host.querySelector('button[data-arkme-message-avatar="true"]')).not.toBeNull()
+
+    await act(async () => {
+      root.render(
+        <WorldPublicTimelineRow
+          row={{
+            kind: 'world-public',
+            id: 'world-public:evt-delegated',
+            occurredAtMillis: 1_775_000_000_100,
+            recordRef: 'delegated-world-ref',
+            authorName: '初见星辰',
+            memberRef: 'member-ref-newcomer',
+          }}
+          startsDay={false}
+          source={{ ...groupSource, accessKind: 'team_delegation' }}
+          selfProfile={undefined}
+          selfConversationMember={undefined}
+          conversationMemberByRef={new Map()}
+          showMessageAvatars
+          authenticatedAccountKey="prod:11"
+          timelineActions={actionsRef}
+          overlayStore={overlayStore}
+        />,
+      )
+    })
+    expect(host.querySelector('[data-arkme-presence-dot]')).toBeNull()
+
+    // 6. Multi-select mode (activeSelectMode) suppresses avatar open/contextMenu and card detail open.
+    mocks.read.mockResolvedValueOnce(makeNote({ textContent: '多选抑制测试' }))
+    openMemberProfile.mockClear()
+    openMemberMenu.mockClear()
+    openWorldDetail.mockClear()
+    await act(async () => {
+      root.render(
+        <WorldPublicTimelineRow
+          row={{
+            kind: 'world-public',
+            id: 'world-public:evt-select-mode',
+            occurredAtMillis: 1_775_000_000_120,
+            recordRef: 'select-mode-ref',
+            authorName: '初见星辰',
+            memberRef: 'member-ref-newcomer',
+          }}
+          startsDay={false}
+          source={groupSource}
+          selfProfile={undefined}
+          selfConversationMember={undefined}
+          conversationMemberByRef={new Map()}
+          activeSelectMode={{ sourceKey: 'grp-key-102', selectedIds: new Set() }}
+          showMessageAvatars
+          authenticatedAccountKey="prod:11"
+          timelineActions={actionsRef}
+          overlayStore={overlayStore}
+        />,
+      )
+    })
+    await act(async () => {
+      for (const cb of [...callbacks]) cb([{ isIntersecting: true }])
+      await new Promise(resolve => setTimeout(resolve, 120))
+    })
+    const loadedSelectCard = host.querySelector<HTMLButtonElement>('[data-arkme-world-timeline-card="loaded"]')
+    expect(loadedSelectCard).not.toBeNull()
+    host.querySelector<HTMLButtonElement>('button[data-arkme-message-avatar="true"]')?.click()
+    host.querySelector<HTMLButtonElement>('button[data-arkme-message-avatar="true"]')?.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true }),
+    )
+    loadedSelectCard!.click()
+    expect(openMemberProfile).not.toHaveBeenCalled()
+    expect(openMemberMenu).not.toHaveBeenCalled()
+    expect(openWorldDetail).not.toHaveBeenCalled()
+
+    // 7. 1v1 private_chat routes peer with memberRef to openMemberProfile, and without memberRef to showUserWorld fallback.
+    const privateSource = {
+      sourceRef: 'priv-88',
+      sourceKey: 'priv-key-88',
+      kind: 'private_chat' as const,
+      displayName: '好友88',
+      peerUserId: 88,
+      activeAtMillis: 1_000,
+      unreadCount: 0,
+      latestSequence: 5,
+    }
+    await act(async () => {
+      root.render(
+        <WorldPublicTimelineRow
+          row={{
+            kind: 'world-public',
+            id: 'world-public:evt-priv-member',
+            occurredAtMillis: 1_775_000_000_200,
+            recordRef: 'priv-member-ref',
+            authorName: '好友88',
+            memberRef: 'member-ref-88',
+          }}
+          startsDay={false}
+          source={privateSource}
+          selfProfile={undefined}
+          selfConversationMember={undefined}
+          conversationMemberByRef={new Map()}
+          showMessageAvatars
+          authenticatedAccountKey="prod:11"
+          timelineActions={actionsRef}
+          overlayStore={overlayStore}
+        />,
+      )
+    })
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[data-arkme-message-avatar="true"]')?.click()
+    })
+    expect(openMemberProfile).toHaveBeenCalledTimes(1)
+    expect(host.querySelector('[data-arkme-presence-dot]')).toBeNull()
+
+    await act(async () => {
+      root.render(
+        <WorldPublicTimelineRow
+          row={{
+            kind: 'world-public',
+            id: 'world-public:evt-priv-fallback',
+            occurredAtMillis: 1_775_000_000_250,
+            recordRef: 'priv-fallback-ref',
+            authorName: '好友88',
+          }}
+          startsDay={false}
+          source={privateSource}
+          selfProfile={undefined}
+          selfConversationMember={undefined}
+          conversationMemberByRef={new Map()}
+          showMessageAvatars
+          authenticatedAccountKey="prod:11"
+          timelineActions={actionsRef}
+          overlayStore={overlayStore}
+        />,
+      )
+    })
+    const worldFallbackBtn = host.querySelector<HTMLButtonElement>('button[aria-label*="进入"]')
+    expect(worldFallbackBtn).not.toBeNull()
+    await act(async () => {
+      worldFallbackBtn!.click()
+    })
+    expect(showUserWorldSpy).toHaveBeenCalledWith(expect.objectContaining({ userId: 88 }))
+
+    showUserWorldSpy.mockRestore()
+    arkmeGroupMemberPresence.syncMembers('prod:11', groupSource, [])
+    presenceUnsub()
+  })
+
+  it('collects world-public memberRefs in collectTimelineGroupPresenceRefs and drives real group presence demand while excluding self', async () => {
+    const { collectTimelineGroupPresenceRefs, WorldPublicTimelineRow } = await import('../src/client/ConversationMessageRow.js')
+    const { ConversationRowOverlayStore } = await import('../src/client/conversation-row-overlay-store.js')
+    const { arkmeGroupMemberPresence } = await import('../src/client/group-member-presence-store.js')
+
+    const groupSource = {
+      sourceRef: 'grp-102-demand',
+      sourceKey: 'grp-key-102-demand',
+      kind: 'group_chat' as const,
+      displayName: '新用户102群',
+      activeAtMillis: 1_000,
+      unreadCount: 0,
+      latestSequence: 10,
+    }
+    const rows: import('../src/client/ConversationMessageRow.js').ArkmeConversationDisplayRow[] = [
+      {
+        kind: 'world-public',
+        id: 'world-public:evt-self-explicit',
+        occurredAtMillis: 1_000,
+        recordRef: 'self-ref-1',
+        authorName: '我',
+        isOwn: true,
+        memberRef: 'member-ref-self',
+      },
+      {
+        kind: 'world-public',
+        id: 'world-public:evt-self-roster-only',
+        occurredAtMillis: 2_000,
+        recordRef: 'self-ref-2',
+        authorName: '我',
+        memberRef: 'member-ref-self-2',
+      },
+      {
+        kind: 'world-public',
+        id: 'world-public:evt-newcomer-only',
+        occurredAtMillis: 3_000,
+        recordRef: 'newcomer-only-ref',
+        authorName: '初见星辰',
+        memberRef: 'member-ref-newcomer-only',
+      },
+    ]
+    const memberMap = new Map([
+      ['member-ref-self-2', { isSelf: true }],
+      ['member-ref-newcomer-only', { isSelf: false }],
+    ])
+
+    expect(collectTimelineGroupPresenceRefs({
+      enabled: false,
+      displayRows: rows,
+      selfMemberRef: 'member-ref-self',
+      conversationMemberByRef: memberMap,
+    })).toEqual([])
+
+    const collected = collectTimelineGroupPresenceRefs({
+      enabled: true,
+      displayRows: rows,
+      selfMemberRef: 'member-ref-self',
+      conversationMemberByRef: memberMap,
+    })
+    expect(collected).toEqual(['member-ref-newcomer-only'])
+
+    const presenceRequests: string[][] = []
+    vi.mocked(callArkme).mockClear()
+    vi.mocked(callArkme).mockImplementation(async (op: string, params?: Record<string, unknown>) => {
+      if (op === 'source.members.presence') {
+        presenceRequests.push((params?.memberRefs as string[]) ?? [])
+        return {
+          displayMode: 'full',
+          items: { 'member-ref-newcomer-only': { tier: 'online', activityBucket: 'now' } },
+          failedMemberRefs: [],
+        }
+      }
+      if (op === 'image.read') {
+        return { dataUrl: 'data:image/png;base64,iVBORw0KGgo=' }
+      }
+      throw new Error(`unexpected callArkme: ${op}`)
+    })
+
+    arkmeGroupMemberPresence.activateAccount('prod:11')
+    const unsub = arkmeGroupMemberPresence.subscribe('prod:11', groupSource, () => {})
+    arkmeGroupMemberPresence.syncConsumer('prod:11', groupSource, 'timeline', collected, { priority: 2, debounceMs: 0 })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 25))
+    })
+    expect(presenceRequests).toEqual([['member-ref-newcomer-only']])
+
+    await act(async () => {
+      root.render(
+        <WorldPublicTimelineRow
+          row={rows[2] as Extract<import('../src/client/ConversationMessageRow.js').ArkmeConversationDisplayRow, { kind: 'world-public' }>}
+          startsDay={false}
+          source={groupSource}
+          selfProfile={undefined}
+          selfConversationMember={undefined}
+          conversationMemberByRef={new Map()}
+          showMessageAvatars
+          authenticatedAccountKey="prod:11"
+          timelineActions={{ current: {} as unknown as import('../src/client/ConversationMessageRow.js').ConversationRowActions }}
+          overlayStore={new ConversationRowOverlayStore()}
+        />,
+      )
+    })
+    expect(host.querySelector('[data-arkme-presence-dot="online"]')).not.toBeNull()
+
+    arkmeGroupMemberPresence.unregisterConsumer('prod:11', groupSource, 'timeline')
+    unsub()
   })
 })
