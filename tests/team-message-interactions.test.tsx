@@ -222,7 +222,7 @@ it('recalls by server capability even without readable body, and renders termina
  expect(bubble.style.background).toBe(bubbleFill)
  expect(bubble.querySelector('time')?.dateTime).toBe(originalTime)
  expect(notice.getAttribute('data-arkme-conversation-row')).toBe('message:m1')
- expect(notice.hasAttribute('data-arkme-read-sequence')).toBe(false)
+ expect(notice.getAttribute('data-arkme-read-sequence')).toBe(String(recalled.seq))
  expect(host.textContent).not.toContain(message.content!.text_content)
  await mouse(bubble, 'contextmenu', 2)
  expect(labels(document.querySelector('[role="menu"]'))).toEqual(['快记详情'])
