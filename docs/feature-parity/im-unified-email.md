@@ -1,10 +1,10 @@
-# Arkme即我邮箱（`@arkme.cn`）桌面薄宿主契约 v2
+# Arkme即我邮箱（`@arkme.cn`）桌面薄宿主契约 v3
 
-> 最新编辑时间：2026-12-24 01:35 (UTC-08:00)
+> 最新编辑时间：2026-12-27 10:05 (UTC-08:00)
 
 ## 1. 定位与边界
 - 与 iOS / Android 100% 对齐，复用同一套 `mail-miniapp` 官方系统小程序（`trust_tier="system"`, `system_slug="mail"`, `scope="system:mail"`, `range="all"`）。
-- 桌面端只保留极薄宿主层：`ArkmeMailMiniAppWorkspace`、`desktop-runtime` / `sdk-runtime` / `validator` 注册、静态纯文本 `displayKind === 2` 邮件卡片（单击开 `route="detail"`，回复按钮开 `route="reply"`）、以及顶部快捷 `+ -> 写邮件`、单聊输入区 `+ -> 邮件`（严格限定 `source?.kind === 'private_chat'`，群聊 `group_chat` 与发给自己不展示）、侧栏「即我邮箱」、设置「即我邮箱」入口。
+- 桌面端只保留极薄宿主层：`ArkmeMailMiniAppWorkspace`、`desktop-runtime` / `sdk-runtime` / `validator` 注册、静态纯文本 `displayKind === 2` 邮件卡片（单击开 `route="detail"`，回复按钮开 `route="reply"`，覆盖个人私聊、外部邮箱单侧会话与团队消息通道）、团队外部邮箱新对话（`TeamAppService` 解码 `external_email`/`external_name`/`can_send_team_mail`/`isExternalEmail` 与顶层/合成 `mail_card`，`TeamMessagingPanel` 渲染信封头像、「外部邮箱」标签、邮件回复栏或只读权限条，且 `TeamConversationMessage` 按 `message.side === conversationSide` 修正成员自发本团队邮件的左右对齐）、以及顶部快捷 `+ -> 写邮件`、单聊与团队会话输入区 `+ -> 邮件`、侧栏「即我邮箱」、设置「即我邮箱」入口。
 
 ## 2. DO NOTs（安全红线）
 - 严禁在聊天流中直接解析或渲染第三方 HTML 邮件。
