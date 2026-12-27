@@ -893,6 +893,24 @@ export function validateMiniAppManifest(
     }
   }
 
+  if (obj.miniapp_kind !== undefined) {
+    if (obj.miniapp_kind !== 'app' && obj.miniapp_kind !== 'game') {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_miniapp_kind_invalid',
+        path: 'manifest.json#miniapp_kind',
+        message: 'miniapp_kind 仅支持 "app" 或 "game"',
+      })
+    } else if (obj.miniapp_kind === 'app' && obj.room !== undefined) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_miniapp_kind_room_conflict',
+        path: 'manifest.json#miniapp_kind',
+        message: '声明了多人房间（room）的小程序不能将 miniapp_kind 设为 "app"',
+      })
+    }
+  }
+
   if (obj.room !== undefined) {
     if (!declaredScopeSet.has('room:session')) {
       errors.push({

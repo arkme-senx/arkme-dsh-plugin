@@ -4,8 +4,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from 'react-dom'
 import { CalendarBlank } from '@phosphor-icons/react/dist/icons/CalendarBlank'
 import { ChartBar } from '@phosphor-icons/react/dist/icons/ChartBar'
+import { GameController } from '@phosphor-icons/react/dist/icons/GameController'
 import { SquaresFour } from '@phosphor-icons/react/dist/icons/SquaresFour'
 import { UsersThree } from '@phosphor-icons/react/dist/csr/UsersThree'
+import type { ArkmeExtensionCatalogItem, ArkmeExtensionCatalogPage } from '../extensions/types.js'
+import { ArkmeExtensionAvatar } from './ArkmeExtensionAvatar.js'
+import { formatMiniAppRoomBadge } from './unified-market-model.js'
 import { callArkme } from './api.js'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
 import { arkmeTheme } from './arkme-theme.js'
@@ -228,6 +232,17 @@ export function ArkmeConversationMiniAppStrip({
   const [visibleCount, setVisibleCount] = useState<number | null>(null)
   const [overflowOpen, setOverflowOpen] = useState(false)
   const [overflowPos, setOverflowPos] = useState<{ left: number; bottom?: number; top?: number; maxHeight: number } | undefined>()
+  const [playOpen, setPlayOpen] = useState(false)
+  const [playPos, setPlayPos] = useState<{ left: number; bottom?: number; top?: number; maxHeight: number } | undefined>()
+  const [playGames, setPlayGames] = useState<ArkmeExtensionCatalogItem[]>([])
+  const [playLoading, setPlayLoading] = useState(false)
+  const [playLoaded, setPlayLoaded] = useState(false)
+  const [playError, setPlayError] = useState('')
+  const playBtnRef = useRef<HTMLButtonElement>(null)
+  const playMenuRef = useRef<HTMLDivElement>(null)
+  const playAbortRef = useRef<AbortController | null>(null)
+  const playReqGenRef = useRef(0)
+  const supportsPlayGames = kind === 'direct' || kind === 'group'
   const containerRef = useRef<HTMLDivElement>(null)
   const measureRowRef = useRef<HTMLDivElement>(null)
   const measureMoreRef = useRef<HTMLSpanElement>(null)
@@ -247,6 +262,9 @@ export function ArkmeConversationMiniAppStrip({
       fullscreenOpenGenRef.current += 1
       fullscreenOpenAbortRef.current?.abort()
       fullscreenOpenAbortRef.current = null
+      playReqGenRef.current += 1
+      playAbortRef.current?.abort()
+      playAbortRef.current = null
       const sid = fallbackModalSessionIdRef.current
       fallbackModalSessionIdRef.current = ''
       if (sid) {
@@ -423,12 +441,16 @@ export function ArkmeConversationMiniAppStrip({
       setVisibleCount(null)
       return
     }
-    const availableWidth = container.clientWidth
-    if (!availableWidth || availableWidth <= 0) {
+    const rawAvailableWidth = container.clientWidth
+    if (!rawAvailableWidth || rawAvailableWidth <= 0) {
       // Unlaid-out environment (jsdom / hidden container): render all chips without false folding.
       setVisibleCount(null)
       return
     }
+    const playReserve = supportsPlayGames && playBtnRef.current && playBtnRef.current.offsetWidth > 0
+      ? Math.ceil(playBtnRef.current.offsetWidth) + CHIP_GAP_PX
+      : 0
+    const availableWidth = Math.max(0, rawAvailableWidth - playReserve)
     const measureEls = Array.from(measureRow.querySelectorAll<HTMLElement>('[data-measure-chip="true"]'))
     if (measureEls.length !== chips.length || measureEls.length === 0) {
       setVisibleCount(null)
@@ -459,7 +481,7 @@ export function ArkmeConversationMiniAppStrip({
       }
     }
     setVisibleCount(fit)
-  }, [chips])
+  }, [chips, supportsPlayGames])
 
   useIsomorphicLayoutEffect(() => {
     recomputeOverflow()
@@ -602,7 +624,156 @@ export function ArkmeConversationMiniAppStrip({
     })
   }, [accountKey, env, kind, targetRef, teamSide, cacheKey, onOpenSidebar])
 
-  const showStrip = active && Boolean(targetRef) && chips.length > 0
+  useEffect(() => {
+    playReqGenRef.current += 1
+    playAbortRef.current?.abort()
+    playAbortRef.current = null
+    setPlayOpen(false)
+    setPlayGames([])
+    setPlayLoaded(false)
+    setPlayLoading(false)
+    setPlayError('')
+  }, [cacheKey])
+
+  useEffect(() => {
+    if (!playOpen) return
+    const updatePlayPos = () => {
+      const btn = playBtnRef.current
+      if (!btn || typeof window === 'undefined') return
+      const rect = btn.getBoundingClientRect()
+      const popoverW = Math.min(300, Math.max(220, window.innerWidth - 16))
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - popoverW - 8))
+      const spaceAbove = rect.top - 12
+      const spaceBelow = window.innerHeight - rect.bottom - 12
+      if (spaceAbove >= 220 || spaceAbove >= spaceBelow) {
+        setPlayPos({ left, bottom: Math.max(8, window.innerHeight - rect.top + 6), maxHeight: Math.min(340, Math.max(160, spaceAbove)) })
+      } else {
+        setPlayPos({ left, top: rect.bottom + 6, maxHeight: Math.min(340, Math.max(160, spaceBelow)) })
+      }
+    }
+    updatePlayPos()
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as Node
+      if (playBtnRef.current?.contains(target) || playMenuRef.current?.contains(target)) return
+      setPlayOpen(false)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPlayOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    window.addEventListener('resize', updatePlayPos)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+      window.removeEventListener('resize', updatePlayPos)
+    }
+  }, [playOpen])
+
+  const loadPlayGames = useCallback(async () => {
+    if (!supportsPlayGames) return
+    playAbortRef.current?.abort()
+    const controller = new AbortController()
+    playAbortRef.current = controller
+    const reqGen = ++playReqGenRef.current
+    const reqCacheKey = cacheKey
+    const reqChatKind = kind === 'group' ? 'group' : 'direct'
+    setPlayLoading(true)
+    setPlayError('')
+    try {
+      const page = await callArkme<ArkmeExtensionCatalogPage>('extensions.catalog.list', {
+        artifactKind: 'arkme-miniapp',
+        chatKind: reqChatKind,
+        sort: 'chat_fit',
+        limit: 20,
+      }, controller.signal)
+      if (controller.signal.aborted || !mountedRef.current || playReqGenRef.current !== reqGen || latestCacheKeyRef.current !== reqCacheKey) {
+        return
+      }
+      const rawItems = Array.isArray(page?.items) ? page.items : []
+      // Defense-in-depth: ensure direct chats only display room games compatible with 2 seats.
+      const items = reqChatKind === 'direct'
+        ? rawItems.filter((item) => item.room_summary != null && item.room_summary.min_seats <= 2 && item.room_summary.max_seats >= 2)
+        : rawItems.filter((item) => item.room_summary != null)
+      setPlayGames(items)
+      setPlayLoaded(true)
+    } catch (caught) {
+      if (controller.signal.aborted || !mountedRef.current || playReqGenRef.current !== reqGen || latestCacheKeyRef.current !== reqCacheKey) {
+        return
+      }
+      setPlayError(caught instanceof Error ? caught.message : tr('可玩小游戏加载失败'))
+    } finally {
+      if (playAbortRef.current === controller) {
+        playAbortRef.current = null
+      }
+      if (mountedRef.current && playReqGenRef.current === reqGen && latestCacheKeyRef.current === reqCacheKey) {
+        setPlayLoading(false)
+      }
+    }
+  }, [cacheKey, kind, supportsPlayGames])
+
+  const handleOpenPlayGame = useCallback((game: ArkmeExtensionCatalogItem) => {
+    setPlayOpen(false)
+    setPlayError('')
+    const conversationContext: DesktopMiniAppOpenConversationContext = {
+      kind: kind === 'group' ? 'group' : 'direct',
+      sourceRef: targetRef,
+    }
+    fullscreenOpenAbortRef.current?.abort()
+    const openController = new AbortController()
+    fullscreenOpenAbortRef.current = openController
+    const openGen = ++fullscreenOpenGenRef.current
+    const openCacheKey = cacheKey
+    void openMiniAppInWindowOrFallback({
+      extensionId: game.extension_id,
+      launchSource: 'conversation_strip',
+      accountKey,
+      conversationContext,
+      signal: openController.signal,
+    }).then((result) => {
+      if (fullscreenOpenAbortRef.current === openController) {
+        fullscreenOpenAbortRef.current = null
+      }
+      const stale =
+        openController.signal.aborted ||
+        !mountedRef.current ||
+        fullscreenOpenGenRef.current !== openGen ||
+        latestCacheKeyRef.current !== openCacheKey
+      if (stale) {
+        if (result.mode === 'modal') {
+          void callArkme('miniapps.desktop.destroy-session', { sessionId: result.session.sessionId }).catch(() => undefined)
+        } else if (result.mode === 'window' && !result.reused && result.session) {
+          cancelStaleMiniAppWindowSession(accountKey, result.session.sessionId)
+        }
+        return
+      }
+      if (result.mode !== 'modal') return
+      const prevSid = fallbackModalSessionIdRef.current
+      if (prevSid && prevSid !== result.session.sessionId) {
+        void callArkme('miniapps.desktop.destroy-session', { sessionId: prevSid }).catch(() => undefined)
+      }
+      fallbackModalSessionIdRef.current = result.session.sessionId
+      setFallbackModalSession(result.session)
+    }).catch((caught) => {
+      if (fullscreenOpenAbortRef.current === openController) {
+        fullscreenOpenAbortRef.current = null
+      }
+      if (mountedRef.current && latestCacheKeyRef.current === openCacheKey) {
+        setPlayError(caught instanceof Error ? caught.message : tr('打开小游戏失败，请稍后重试'))
+      }
+    })
+  }, [accountKey, cacheKey, kind, targetRef])
+
+  const handleTogglePlayPopover = useCallback(() => {
+    setOverflowOpen(false)
+    const next = !playOpen
+    setPlayOpen(next)
+    if (next && !playLoaded && !playLoading) {
+      void loadPlayGames()
+    }
+  }, [playOpen, playLoaded, playLoading, loadPlayGames])
+
+  const showStrip = active && Boolean(targetRef) && (chips.length > 0 || supportsPlayGames)
   if (!showStrip && !fallbackModalSession) return null
 
   const hasActiveOverflow = overflowChips.some((item) => activeExtensionId === item.extensionId)
@@ -611,6 +782,31 @@ export function ArkmeConversationMiniAppStrip({
     <>
       {showStrip && (
         <div ref={containerRef} style={styles.strip} data-arkme-conversation-miniapps="true" data-conversation-kind={kind}>
+      {supportsPlayGames && (
+        <button
+          ref={playBtnRef}
+          type="button"
+          data-arkme-chat-play-games-entry="true"
+          aria-haspopup="menu"
+          aria-expanded={playOpen}
+          title={kind === 'group' ? tr('和群友一起玩多人小游戏') : tr('和对方一起玩双人小游戏')}
+          style={{
+            ...styles.chip,
+            borderColor: playOpen ? '#7C3AED' : 'rgba(124, 58, 237, 0.28)',
+            background: playOpen ? 'rgba(124, 58, 237, 0.14)' : 'rgba(124, 58, 237, 0.06)',
+            color: '#7C3AED',
+            fontWeight: 600,
+          }}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={(event) => {
+            event.stopPropagation()
+            handleTogglePlayPopover()
+          }}
+        >
+          <GameController size={14} weight="fill" aria-hidden />
+          <span>{tr('一起玩')}</span>
+        </button>
+      )}
       {/* Hidden non-interactive measurement mirror prevents ResizeObserver fold/unfold oscillation. */}
       <div ref={measureRowRef} aria-hidden="true" style={styles.measureRow}>
         {chips.map((item) => {
@@ -717,6 +913,96 @@ export function ArkmeConversationMiniAppStrip({
               </button>
             )
           })}
+        </div>,
+        document.body,
+      )}
+
+      {playOpen && supportsPlayGames && playPos && typeof document !== 'undefined' && createPortal(
+        <div
+          ref={playMenuRef}
+          role="dialog"
+          aria-label={kind === 'group' ? tr('本群一起玩小游戏') : tr('双人一起玩小游戏')}
+          data-arkme-chat-play-games-popover="true"
+          style={{
+            ...styles.overflowMenu,
+            width: 'min(300px, calc(100vw - 16px))',
+            maxWidth: 320,
+            padding: 10,
+            gap: 8,
+            left: playPos.left,
+            ...(playPos.bottom !== undefined ? { bottom: playPos.bottom } : {}),
+            ...(playPos.top !== undefined ? { top: playPos.top } : {}),
+            maxHeight: playPos.maxHeight,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 700, color: arkmeTheme.text }}>
+              <GameController size={15} weight="fill" color="#7C3AED" aria-hidden />
+              <span>{kind === 'group' ? tr('本群一起玩') : tr('和 TA 一起玩')}</span>
+            </span>
+            <span style={{ fontSize: 11, color: arkmeTheme.secondary }}>
+              {kind === 'group' ? tr('多人同局优先') : tr('2 人实时 / 回合')}
+            </span>
+          </div>
+          {playLoading && (
+            <div style={{ padding: '14px 4px', fontSize: 12, color: arkmeTheme.secondary, textAlign: 'center' }}>
+              {tr('正在加载可玩小游戏…')}
+            </div>
+          )}
+          {!playLoading && playError !== '' && (
+            <div style={{ fontSize: 12, color: arkmeTheme.danger, padding: '6px 4px' }}>
+              {playError}
+            </div>
+          )}
+          {!playLoading && playError === '' && playGames.length === 0 && (
+            <div style={{ fontSize: 12, color: arkmeTheme.secondary, padding: '10px 4px', textAlign: 'center' }}>
+              {kind === 'group' ? tr('暂无适配多人同局的小游戏，去市集看看或让 Arko 做一个') : tr('暂无适配双人对战的小游戏')}
+            </div>
+          )}
+          {!playLoading && playGames.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {playGames.map((game) => {
+                const badge = formatMiniAppRoomBadge(game.room_summary, {
+                  isGame: true,
+                  chatKind: kind === 'group' ? 'group' : 'direct',
+                })
+                return (
+                  <button
+                    key={game.extension_id}
+                    type="button"
+                    data-arkme-chat-play-game-item={game.extension_id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 10,
+                      width: '100%',
+                      padding: '7px 8px',
+                      borderRadius: 9,
+                      border: `1px solid ${arkmeTheme.borderSoft}`,
+                      background: arkmeTheme.layer1,
+                      color: arkmeTheme.text,
+                      textAlign: 'left',
+                      cursor: 'pointer',
+                    }}
+                    onClick={() => handleOpenPlayGame(game)}
+                  >
+                    <ArkmeExtensionAvatar extensionId={game.extension_id} iconRef={game.icon_ref} size={34} />
+                    <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 650, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {game.name}
+                      </span>
+                      <span style={{ fontSize: 11, fontWeight: 600, color: '#7C3AED', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {tr(badge)}
+                      </span>
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+          <div style={{ fontSize: 11, color: arkmeTheme.tertiary, lineHeight: '15px', paddingTop: 2, borderTop: `1px solid ${arkmeTheme.borderSoft}` }}>
+            {tr('桌面端支持打开预览；在即我手机端私聊/群聊点击「一起玩」可直接建房发卡片开局。')}
+          </div>
         </div>,
         document.body,
       )}

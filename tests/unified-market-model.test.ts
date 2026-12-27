@@ -6,12 +6,16 @@ import {
   type MusicWorkSummaryView,
 } from '../src/music-work-contract.js'
 import { MusicWorkService } from '../src/services/music-work-service.js'
+import { buildServerContractManifest } from '../src/miniapps/publisher.js'
 import { resolveUnifiedMarketIntent } from '../src/client/ArkmeUnifiedMarketPage.js'
 import {
   computeThemeSignature,
   deleteLocalThemeRecord,
+  formatMiniAppRoomBadge,
   isLegacyDshPlugin,
   isMiniAppCatalogOrOwned,
+  isMiniAppGameCatalog,
+  isMyExtensionGame,
   isMyExtensionMiniApp,
   matchesHighlight,
   mergeMyThemeWorks,
@@ -386,5 +390,54 @@ describe('Unified Market Model & MusicWorkService', () => {
     expect(resolveUnifiedMarketIntent({
       initialAuthorFilter: { ownerUserId: 9, ownerName: '泡泡' },
     }).legacyDshMode).toBe(true)
+  })
+
+  it('classifies games vs apps and enforces direct-chat spectator badge redline', () => {
+    expect(isMiniAppGameCatalog({ miniapp_kind: 'game' })).toBe(true)
+    expect(isMiniAppGameCatalog({ room_summary: { min_seats: 2, max_seats: 2 } })).toBe(true)
+    expect(isMiniAppGameCatalog({ miniapp_kind: 'app' })).toBe(false)
+    // Explicit miniapp_kind='app' takes precedence over room_summary fallback
+    expect(isMiniAppGameCatalog({ miniapp_kind: 'app', room_summary: { min_seats: 2, max_seats: 2 } })).toBe(false)
+    expect(isMyExtensionGame({
+      ownedRef: 'cloud:mp-1', name: '五子棋', description: '', states: ['published'],
+      halves: { host: false, client: false },
+      published: { extensionId: 'mp-1', visibility: 'public', miniappKind: 'game', roomSummary: { min_seats: 2, max_seats: 2, allow_spectators: true } },
+      publish: { allowed: false, reason: '' },
+    })).toBe(true)
+    expect(isMyExtensionGame({
+      ownedRef: 'cloud:mp-2', name: '工具', description: '', states: ['published'],
+      halves: { host: false, client: false },
+      published: { extensionId: 'mp-2', visibility: 'public', miniappKind: 'app', roomSummary: { min_seats: 2, max_seats: 2 } },
+      publish: { allowed: false, reason: '' },
+    })).toBe(false)
+
+    expect(formatMiniAppRoomBadge(undefined, { isGame: true })).toBe('单人小游戏')
+    expect(formatMiniAppRoomBadge(undefined, { isGame: false })).toBe('')
+    expect(formatMiniAppRoomBadge({ min_seats: 2, max_seats: 2, allow_spectators: true, realtime: false }, { isGame: true }))
+      .toBe('2人对战 · 可观战')
+    // Direct chat MUST NEVER advertise spectators, and never fabricates "2人对战" for non-2-seat rooms
+    const directLabel = formatMiniAppRoomBadge({ min_seats: 2, max_seats: 2, allow_spectators: true, realtime: false }, { isGame: true, chatKind: 'direct' })
+    expect(directLabel).toBe('2人对战 · 回合制')
+    expect(directLabel).not.toContain('观战')
+    expect(formatMiniAppRoomBadge({ min_seats: 3, max_seats: 6, allow_spectators: true, realtime: false }, { isGame: true, chatKind: 'direct' }))
+      .toBe('3-6人同局 · 回合制')
+    expect(formatMiniAppRoomBadge({ min_seats: 3, max_seats: 6, allow_spectators: true, realtime: true }, { isGame: true, chatKind: 'group' }))
+      .toBe('3-6人同局 · 实时 · 群友可观战')
+
+    // buildServerContractManifest preserves declared miniapp_kind='game'
+    const serverManifest = buildServerContractManifest({
+      format: 'arkme-miniapp',
+      format_version: 2,
+      name: '测试小游戏',
+      version: '1.0.0',
+      min_bridge_version: '1.0.0',
+      description: '单人休闲小游戏',
+      entry: 'index.html',
+      icon: 'icon.png',
+      miniapp_kind: 'game',
+      permissions: [],
+      allowed_external_urls: [],
+    })
+    expect(serverManifest.miniapp_kind).toBe('game')
   })
 })

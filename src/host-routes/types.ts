@@ -420,7 +420,7 @@ export function conversationDirectoryEntryKindParam(params: Record<string, unkno
 export function extensionCatalogSortParam(params: Record<string, unknown>): ArkmeExtensionCatalogSort | undefined {
   const value = stringParam(params, 'sort')
   if (value === '') return undefined
-  if (value === 'published_at' || value === 'rating' || value === 'comments' || value === 'opens' || value === 'created_at') return value
+  if (value === 'published_at' || value === 'rating' || value === 'comments' || value === 'opens' || value === 'created_at' || value === 'chat_fit') return value
   throw new ArkmePluginError('extension-catalog-sort-invalid', '市集排序参数无效', false, 400)
 }
 

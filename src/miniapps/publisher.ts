@@ -205,6 +205,7 @@ export function buildServerContractManifest(manifest: MiniAppManifestV0): Record
     description: manifest.description,
     entry: manifest.entry,
     icon: manifest.icon,
+    ...(manifest.miniapp_kind ? { miniapp_kind: manifest.miniapp_kind } : {}),
     age_rating: manifest.age_rating ?? '4+',
     ...(manifest.privacy_tier ? { privacy_tier: manifest.privacy_tier } : {}),
     ...(manifest.display ? { display: manifest.display } : {}),
