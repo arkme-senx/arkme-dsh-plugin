@@ -492,6 +492,7 @@ export interface MiniAppManifestV0 {
   description: string
   entry: 'index.html'
   icon: string
+  miniapp_kind?: 'app' | 'game'
   age_rating?: '4+' | '9+' | '12+' | '17+'
   privacy_tier?: MiniAppPrivacyTier
   pages?: MiniAppPageDeclaration[]

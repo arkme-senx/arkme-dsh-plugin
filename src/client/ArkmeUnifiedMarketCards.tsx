@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
 import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
 import { DotsThree } from '@phosphor-icons/react/dist/icons/DotsThree'
+import { GameController } from '@phosphor-icons/react/dist/icons/GameController'
 import { MusicNote } from '@phosphor-icons/react/dist/icons/MusicNote'
 import { Palette } from '@phosphor-icons/react/dist/icons/Palette'
 import { Pause } from '@phosphor-icons/react/dist/icons/Pause'
@@ -31,7 +32,10 @@ import {
   effectiveMusicUpdatedAtMs,
   effectiveMyExtensionUpdatedAtMs,
   effectiveStickerPublishedAtMs,
+  formatMiniAppRoomBadge,
   formatRelativeMarketTime,
+  isMiniAppGameCatalog,
+  isMyExtensionGame,
   type MyThemeWorkItem,
   type UnifiedMarketConcreteCategory,
 } from './unified-market-model.js'
@@ -40,6 +44,7 @@ const CATEGORY_META: Record<UnifiedMarketConcreteCategory, { label: string; colo
   theme: { label: '主题', color: '#4E63D9', bg: 'rgba(78, 99, 217, 0.12)' },
   sticker: { label: '表情包', color: '#D97706', bg: 'rgba(217, 119, 6, 0.12)' },
   miniapp: { label: '小程序', color: '#16A34A', bg: 'rgba(22, 163, 74, 0.12)' },
+  game: { label: '小游戏', color: '#7C3AED', bg: 'rgba(124, 58, 237, 0.14)' },
   music: { label: '音乐', color: '#DB2777', bg: 'rgba(219, 39, 119, 0.12)' },
 }
 
@@ -66,6 +71,7 @@ export function UnifiedMarketCategoryBadge({ category }: { category: UnifiedMark
     {category === 'theme' && <Palette size={10} weight="bold" aria-hidden />}
     {category === 'sticker' && <Smiley size={10} weight="bold" aria-hidden />}
     {category === 'miniapp' && <SquaresFour size={10} weight="bold" aria-hidden />}
+    {category === 'game' && <GameController size={10} weight="bold" aria-hidden />}
     {category === 'music' && <MusicNote size={10} weight="bold" aria-hidden />}
     <span>{tr(meta.label)}</span>
   </span>
@@ -320,7 +326,9 @@ export function PublishedMiniAppCard({
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
   const moreBtnRef = useRef<HTMLButtonElement>(null)
-  const hasTopRightBadges = showCategoryBadge || highlighted
+  const isGame = isMiniAppGameCatalog(item)
+  const roomBadge = formatMiniAppRoomBadge(item.room_summary, { isGame })
+  const hasTopRightBadges = showCategoryBadge || highlighted || isGame
   const isTeam = item.publisher_type === 'team' && (item.publisher_team_id ?? 0) > 0
   const authorName = (item.owner_name ?? item.author_nick_name ?? '').trim()
   const authorAvatar = (item.owner_avatar_ref ?? item.author_head_img ?? '').trim()
@@ -388,13 +396,28 @@ export function PublishedMiniAppCard({
           <span style={cardStyles.title} title={item.name}>{item.name}</span>
           {hasTopRightBadges && <span style={cardStyles.topRightBadges}>
             {highlighted && <JustPublishedBadge />}
-            {showCategoryBadge && <UnifiedMarketCategoryBadge category="miniapp" />}
+            {(showCategoryBadge || isGame) && <UnifiedMarketCategoryBadge category={isGame ? 'game' : 'miniapp'} />}
           </span>}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
           <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 5 }}>
             {item.description.trim() !== '' && <p style={cardStyles.desc}>{item.description}</p>}
             <div style={cardStyles.metaRow}>
+              {roomBadge !== '' && (
+                <span
+                  data-miniapp-play-mode-pill="true"
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    padding: '1px 6px',
+                    borderRadius: 999,
+                    color: '#7C3AED',
+                    background: 'rgba(124, 58, 237, 0.10)',
+                  }}
+                >
+                  {tr(roomBadge)}
+                </span>
+              )}
               {authorName !== '' && <UnifiedMarketAuthorInline name={authorName} avatarRef={authorAvatar} isTeam={isTeam} />}
               {typeof item.install_user_count === 'number' && item.install_user_count > 0 && (
                 <span style={cardStyles.metaText}>{tr('{v0} 人在用', { v0: String(item.install_user_count) })}</span>
@@ -900,6 +923,8 @@ export function MyMiniAppCard({
   useArkmeLocale()
   const health = resolveMyExtensionPublishHealth(item)
   const extId = item.published?.extensionId ?? item.ownedRef
+  const isGame = isMyExtensionGame(item)
+  const roomBadge = formatMiniAppRoomBadge(item.published?.roomSummary, { isGame })
   const isPublic = item.published?.visibility === 'public' && health.canExperience
   const rel = formatRelativeMarketTime(effectiveMyExtensionUpdatedAtMs(item))
   const badgeTone = health.statusBadge?.tone
@@ -931,10 +956,27 @@ export function MyMiniAppCard({
             <span style={{ ...cardStyles.statusPill, color: statusColor, background: statusBg }}>
               {tr(badgeLabel)}
             </span>
-            {showCategoryBadge && <UnifiedMarketCategoryBadge category="miniapp" />}
+            {(showCategoryBadge || isGame) && <UnifiedMarketCategoryBadge category={isGame ? 'game' : 'miniapp'} />}
           </span>
         </div>
         {item.description.trim() !== '' && <p style={{ ...cardStyles.desc, WebkitLineClamp: 1 }}>{item.description}</p>}
+        {roomBadge !== '' && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span
+              data-miniapp-play-mode-pill="true"
+              style={{
+                fontSize: 10.5,
+                fontWeight: 600,
+                padding: '1px 6px',
+                borderRadius: 999,
+                color: '#7C3AED',
+                background: 'rgba(124, 58, 237, 0.10)',
+              }}
+            >
+              {tr(roomBadge)}
+            </span>
+          </div>
+        )}
       </div>
     </div>
 

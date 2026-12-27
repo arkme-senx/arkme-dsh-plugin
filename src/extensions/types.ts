@@ -19,7 +19,15 @@ export type ArkmeNativeCapability =
   | 'native_addon'
   | 'profile_patch_override'
   | 'external_package_reference'
-export type ArkmeExtensionCatalogSort = 'published_at' | 'rating' | 'comments' | 'opens' | 'created_at'
+export type ArkmeExtensionCatalogSort = 'published_at' | 'rating' | 'comments' | 'opens' | 'created_at' | 'chat_fit'
+export type MiniAppCatalogKind = 'app' | 'game'
+
+export interface MiniAppRoomSummary {
+  min_seats: number
+  max_seats: number
+  allow_spectators?: boolean
+  realtime?: boolean
+}
 export type ArkmeExtensionClassificationStatus = 'unavailable' | 'building' | 'ready' | 'failed' | 'empty'
 export type ArkmeExtensionPublisherRole = 'author' | 'importer'
 
@@ -247,6 +255,9 @@ export interface ArkmeExtensionCatalogItem {
   package_name?: string
   artifact_contract_version?: 2 | 3 | 4
   artifact_kind?: 'dsh-bundle-tgz' | 'dsh-native-package-tgz' | 'arkme-miniapp'
+  miniapp_kind?: MiniAppCatalogKind
+  miniapp_kind_source?: string
+  room_summary?: MiniAppRoomSummary
   execution_model?: 'arkme-sandboxed' | 'dsh-native' | 'arkme-miniapp-webview'
   native_capabilities?: ArkmeNativeCapability[]
   icon_ref?: string
