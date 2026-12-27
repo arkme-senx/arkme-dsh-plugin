@@ -5,8 +5,10 @@ import type {
   ArkmeExtensionShare,
   ArkmeExtensionSource,
   ArkmeExtensionVisibility,
+  MiniAppCatalogKind,
   MiniAppPendingCapabilityUpgradeSummary,
   MiniAppPlatformCapability,
+  MiniAppRoomSummary,
 } from './types.js'
 
 export type ArkmeMyExtensionState = 'cordis' | 'persisted' | 'published'
@@ -42,6 +44,9 @@ export interface ArkmeMyExtensionItem {
     updatedAt?: number
     latestPublish?: ArkmeExtensionLatestPublish
     artifactKind?: 'dsh-bundle-tgz' | 'dsh-native-package-tgz' | 'arkme-miniapp'
+    miniappKind?: MiniAppCatalogKind
+    miniappKindSource?: string
+    roomSummary?: MiniAppRoomSummary
     iconRef?: string
     previewImages?: ArkmeExtensionPreviewItem[]
     previewRevision?: number

@@ -104,6 +104,16 @@ const sort = extensionCatalogSortParam(params)
       if (ownerUserId !== 0 && (!Number.isSafeInteger(ownerUserId) || ownerUserId < 0)) {
         throw new ArkmePluginError('extension-catalog-owner-invalid', '市集作者筛选参数无效', false, 400)
       }
+      const rawMiniAppKind = stringParam(params, 'miniAppKind').trim()
+      if (rawMiniAppKind !== '' && rawMiniAppKind !== 'app' && rawMiniAppKind !== 'game') {
+        throw new ArkmePluginError('extension-catalog-miniapp-kind-invalid', '小程序品类参数无效', false, 400)
+      }
+      const rawChatKind = stringParam(params, 'chatKind').trim()
+      if (rawChatKind !== '' && rawChatKind !== 'direct' && rawChatKind !== 'group') {
+        throw new ArkmePluginError('extension-catalog-chat-kind-invalid', '聊天类型参数无效', false, 400)
+      }
+      const rawArtifactKind = stringParam(params, 'artifactKind').trim()
+      const participantCount = numberParam(params, 'participantCount', 0)
       const catalogQuery = {
         query: stringParam(params, 'query'),
         cursor: stringParam(params, 'cursor'),
@@ -113,6 +123,11 @@ const sort = extensionCatalogSortParam(params)
         ...(stringParam(params, 'excludeExtensionId').trim() === '' ? {} : {
           excludeExtensionId: stringParam(params, 'excludeExtensionId').trim(),
         }),
+        ...(rawArtifactKind === '' ? {} : { artifactKind: rawArtifactKind }),
+        ...(rawMiniAppKind === '' ? {} : { miniAppKind: rawMiniAppKind as 'app' | 'game' }),
+        ...(params.requiresRoom === true ? { requiresRoom: true } : {}),
+        ...(rawChatKind === '' ? {} : { chatKind: rawChatKind as 'direct' | 'group' }),
+        ...(Number.isSafeInteger(participantCount) && participantCount > 0 ? { participantCount } : {}),
       }
       const reader = marketReader()
       return await enrichExtensionPageAuthors(

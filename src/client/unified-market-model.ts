@@ -15,7 +15,42 @@ import type { StoredArkoThemePreview } from './appearance-theme-store.js'
 
 export type UnifiedMarketSection = 'published' | 'mine'
 export type UnifiedMarketCategory = 'all' | 'theme' | 'sticker' | 'miniapp' | 'music'
-export type UnifiedMarketConcreteCategory = Exclude<UnifiedMarketCategory, 'all'>
+export type UnifiedMarketMiniAppKind = 'all' | 'app' | 'game'
+export type UnifiedMarketConcreteCategory = Exclude<UnifiedMarketCategory, 'all'> | 'game'
+
+export function isMiniAppGameCatalog(item: { miniapp_kind?: string; room_summary?: unknown } | undefined): boolean {
+  if (!item) return false
+  if (item.miniapp_kind === 'game') return true
+  if (item.miniapp_kind === 'app') return false
+  return item.room_summary != null
+}
+
+export function isMyExtensionGame(item: ArkmeMyExtensionItem): boolean {
+  if (item.published?.miniappKind === 'game') return true
+  if (item.published?.miniappKind === 'app') return false
+  return item.published?.roomSummary != null
+}
+
+export function formatMiniAppRoomBadge(
+  room: { min_seats: number; max_seats: number; allow_spectators?: boolean; realtime?: boolean } | undefined,
+  options?: { isGame?: boolean; chatKind?: 'direct' | 'group' },
+): string {
+  if (!room) return options?.isGame ? '单人小游戏' : ''
+  const rangeLabel = room.min_seats === room.max_seats
+    ? (room.min_seats === 2 ? '2人对战' : `${room.min_seats}人同局`)
+    : `${room.min_seats}-${room.max_seats}人同局`
+  if (options?.chatKind === 'direct') {
+    const fitsDirect = room.min_seats <= 2 && room.max_seats >= 2
+    const seatText = fitsDirect ? '2人对战' : rangeLabel
+    return room.realtime ? `${seatText} · 实时` : `${seatText} · 回合制`
+  }
+  const parts = [rangeLabel]
+  if (room.realtime) parts.push('实时')
+  if (room.allow_spectators) {
+    parts.push(options?.chatKind === 'group' ? '群友可观战' : '可观战')
+  }
+  return parts.join(' · ')
+}
 
 export interface UnifiedMarketHighlightTarget {
   category: UnifiedMarketConcreteCategory
