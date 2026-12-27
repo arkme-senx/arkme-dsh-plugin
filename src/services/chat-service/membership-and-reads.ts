@@ -1750,16 +1750,10 @@ export async function projectUnifiedMemberJoins(host: MembershipAndReadsHost, pa
           }
           resolve(value)
         }
-        const budgetTimer = setTimeout(() => {
-          finish(new Map(), true)
-        }, profileBudgetMillis)
-        const onWaitAbort = () => {
-          finish(new Map(), false)
-        }
+        const budgetTimer = setTimeout(() => { finish(new Map(), true) }, profileBudgetMillis)
+        const onWaitAbort = () => { finish(new Map(), false) }
         signal?.addEventListener('abort', onWaitAbort, { once: true })
-        void lookupPromise.then(result => {
-          finish(result, false)
-        })
+        void lookupPromise.then(result => { finish(result, false) })
       })
 
       for (const [id, profile] of profiles) {
@@ -1778,22 +1772,14 @@ export async function projectUnifiedMemberJoins(host: MembershipAndReadsHost, pa
       const eventId = `arkme-chat-join-v1.${createHmac('sha256', signingKey).update(`${session.userId}|${source.ownerRef}|${row.userId}|${occurredAtMillis}`).digest('base64url')}`
       const inviteeMemberRef = await host.sealChatMemberRef(session.userId, source.ownerRef, row.userId)
       const inviteeDisplayName = names.get(row.userId) || '群成员'
-      const invitees = [{ memberRef: inviteeMemberRef,
-        displayName: inviteeDisplayName, isSelf: row.userId === session.userId }]
+      const invitees = [{ memberRef: inviteeMemberRef, displayName: inviteeDisplayName, isSelf: row.userId === session.userId }]
       const rawWarning = objectValue(row.payload.moderation_warning)
       const moderationWarning = rawWarning.active === true ? (() => {
         const selfView = rawWarning.self_view === true
         const text = (selfView
           ? stringValue(rawWarning.self_notice_text).trim() || '因你近期多次被移出群聊并撤回消息，本次入群已向群主及全体群成员展示风险提示，请遵守群聊规范'
           : stringValue(rawWarning.notice_text).trim() || '该用户近期多次因群内消息违规被其他群主移出，请注意甄别')
-        return {
-          active: true,
-          selfView,
-          viewerCanRemove: !selfView && rawWarning.viewer_can_remove === true,
-          text,
-          targetMemberRef: inviteeMemberRef,
-          targetDisplayName: inviteeDisplayName,
-        }
+        return { active: true, selfView, viewerCanRemove: !selfView && rawWarning.viewer_can_remove === true, text, targetMemberRef: inviteeMemberRef, targetDisplayName: inviteeDisplayName }
       })() : undefined
       const base = { eventId, occurredAtMillis, invitees, ...(moderationWarning === undefined ? {} : { moderationWarning }) }
       const inviterId = row.inviter.userId
