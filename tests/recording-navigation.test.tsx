@@ -104,8 +104,8 @@ describe('Arko navigation entry', () => {
     expect(markup).toContain('role="treeitem"')
     expect(markup).toContain('aria-selected="true"')
     expect(markup).toContain('小可')
-    expect(markup).toContain('viewBox="2 1.4 12 12"')
-    expect(markup).toContain('fill="#EFA7A2"')
+    expect(markup).toContain('viewBox="0 0 64 64"')
+    expect(markup).toContain('fill="#04B560"')
     const avatarSurfaceStyle = markup.match(/<span[^>]*style="([^"]+)"[^>]*><svg/)?.[1]
     expect(avatarSurfaceStyle).toContain('width:38px')
     expect(avatarSurfaceStyle).toContain('height:38px')
