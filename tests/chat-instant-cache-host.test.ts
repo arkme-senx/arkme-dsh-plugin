@@ -422,6 +422,7 @@ describe('desktop chat instant cache open — Host SQLite, Worker & Service fast
     }
     fakeService.realtime = { preferChatProjection: vi.fn() }
     fakeService.directory = { rememberTimelinePreview: vi.fn() }
+    fakeService.chat = { readLocalChatReadReceiptsForTimeline: vi.fn(async () => undefined) }
     fakeService.withSelfRoleSnapshots = vi.fn(async (p: ArkmeTimelinePage) => p)
     fakeService.unifiedTimeline = {
       read: vi.fn(async () => {
