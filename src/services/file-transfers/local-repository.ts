@@ -55,6 +55,8 @@ export interface LocalFileRepositoryHost {
  */
 export class LocalFileRepository {
   private readonly states = new Map<number, Promise<FileState>>()
+  private readonly controlledFiles = new Map<string, { userId: number; mediaRef: string; file: ArkmeLocalFile; path: string }>()
+  private readonly controlledUsers = new Set<number>()
   writes: Promise<void> = Promise.resolve()
   textWrites: Promise<void> = Promise.resolve()
   private mutations: Promise<unknown> = Promise.resolve()
@@ -84,9 +86,32 @@ export class LocalFileRepository {
     return join(this.root(userId), '.open', ref)
   }
 
+  controlledRoot(userId: number): string {
+    return join(this.root(userId), '.controlled')
+  }
+
+  controlledOpenDirectory(userId: number, ref: string): string {
+    if (!REF.test(ref)) throw fail('file-ref-invalid', '文件引用无效或不属于当前账号')
+    return join(this.controlledRoot(userId), '.open', ref)
+  }
+
+  isControlledFile(ref: string): boolean {
+    return this.controlledFiles.has(ref)
+  }
+
+  dispose(): void {
+    this.controlledFiles.clear()
+    for (const userId of this.controlledUsers) {
+      void tryRm(this.controlledRoot(userId), 'dispose-purge-controlled')
+    }
+    this.controlledUsers.clear()
+  }
+
   private async nativeOpenPath(userId: number, ref: string, file: ArkmeLocalFile): Promise<string> {
-    const source = this.path(userId, ref)
-    const directory = this.openDirectory(userId, ref)
+    return await this.nativeOpenPathFrom(this.path(userId, ref), this.openDirectory(userId, ref), file)
+  }
+
+  private async nativeOpenPathFrom(source: string, directory: string, file: ArkmeLocalFile): Promise<string> {
     const target = join(directory, nativeOpenFileName(file.fileName))
     await mkdir(directory, { recursive: true, mode: 0o700 })
     const sourceInfo = await stat(source)
@@ -126,6 +151,8 @@ export class LocalFileRepository {
     if (loaded === undefined) {
       loaded = (async () => {
         await mkdir(this.root(userId), { recursive: true, mode: 0o700 })
+        // Controlled preview copies are strictly ephemeral and must never survive restart.
+        await tryRm(this.controlledRoot(userId), 'startup-purge-controlled')
         const load = async (name: string) => {
           try { return JSON.parse(await readFile(join(this.root(userId), name), 'utf8')) as unknown }
           catch (error) {
@@ -384,6 +411,80 @@ export class LocalFileRepository {
     })
   }
 
+  /**
+   * Ephemeral storage for controlled shared/forwarded previews.
+   * Never persisted to `state.json`, swept on startup/dispose, and re-authorized live on every read/open.
+   */
+  async stageControlledLocal(
+    temporaryPath: string,
+    metadata: Metadata,
+    expectedUserId: number,
+    mediaRef: string,
+    options?: { moveSource?: boolean; signal?: AbortSignal },
+  ): Promise<ArkmeLocalFile> {
+    const userId = await this.host.ports.currentUser()
+    if (expectedUserId !== userId) throw fail('file-account-changed', '账号已切换，本次文件接收已取消')
+    const normalizedMetadata = { ...metadata, mimeType: arkmeNormalizedFileMimeType(metadata.mimeType, metadata.fileName) }
+    this.validateMetadata(normalizedMetadata, false)
+    await this.state(userId)
+    const info = await stat(temporaryPath)
+    if (!info.isFile() || info.size !== metadata.size) throw fail('file-size-mismatch', '本地文件不完整')
+    await this.host.assertUser(userId, options?.signal)
+    const ref = `arkme-file-v1.${randomUUID()}`
+    const fileKind = arkmePickedFileKind(normalizedMetadata.mimeType, normalizedMetadata.fileName)
+    const file: ArkmeLocalFile = {
+      ...normalizedMetadata,
+      origin: 'received',
+      fileRef: ref,
+      fileKind,
+    }
+    const dir = this.controlledRoot(userId)
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    const targetPath = join(dir, ref)
+    if (options?.moveSource === true) {
+      try { await rename(temporaryPath, targetPath) }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
+        await copyFile(temporaryPath, targetPath)
+      }
+    } else {
+      await copyFile(temporaryPath, targetPath)
+    }
+    try {
+      await chmod(targetPath, 0o600)
+      await this.host.assertUser(userId, options?.signal)
+    } catch (error) {
+      await tryUnlink(targetPath, 'stage-controlled-rollback')
+      throw error
+    }
+    this.controlledUsers.add(userId)
+    this.controlledFiles.set(ref, { userId, mediaRef, file, path: targetPath })
+    while (this.controlledFiles.size > 128) {
+      const oldestRef = this.controlledFiles.keys().next().value as string | undefined
+      if (oldestRef === undefined || oldestRef === ref) break
+      await this.purgeControlledFile(oldestRef)
+    }
+    return publicFile(file)
+  }
+
+  async purgeControlledFile(ref: string): Promise<void> {
+    const entry = this.controlledFiles.get(ref)
+    if (entry === undefined) return
+    this.controlledFiles.delete(ref)
+    await tryUnlink(entry.path, 'purge-controlled-file')
+    await tryRm(this.controlledOpenDirectory(entry.userId, ref), 'purge-controlled-open-dir')
+  }
+
+  async purgeControlledByMediaRef(userId: number, mediaRef: string): Promise<void> {
+    const refs: string[] = []
+    for (const [ref, entry] of this.controlledFiles) {
+      if (entry.userId === userId && entry.mediaRef === mediaRef) refs.push(ref)
+    }
+    for (const ref of refs) {
+      await this.purgeControlledFile(ref)
+    }
+  }
+
   async prune(userId: number, state: FileState): Promise<void> {
     const retained = new Set((state.teamSends ?? []).filter(task => !['sent', 'cancelled'].includes(task.state)
       || Date.now() - (task.completedAtMillis ?? task.createdAtMillis) < 7 * 24 * 3600_000).flatMap(task => task.fileRefs))
@@ -458,15 +559,48 @@ export class LocalFileRepository {
     })
   }
 
-  async readLocal(ref: string): Promise<{ path: string; file: ArkmeLocalFile }> {
+  async readLocal(
+    ref: string,
+    options?: { allowControlled?: boolean; signal?: AbortSignal },
+  ): Promise<{ path: string; file: ArkmeLocalFile }> {
     const userId = await this.host.ports.currentUser()
+    const controlled = this.controlledFiles.get(ref)
+    if (controlled !== undefined) {
+      if (options?.allowControlled !== true || controlled.userId !== userId) {
+        throw fail('file-ref-invalid', '文件引用无效或不属于当前账号')
+      }
+      if (this.host.ports.verifyControlledMediaAccess === undefined) {
+        await this.purgeControlledFile(ref)
+        throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
+      }
+      let verified = false
+      try {
+        verified = await this.host.ports.verifyControlledMediaAccess(controlled.mediaRef, options.signal)
+      } catch (error) {
+        if (!(error instanceof ArkmePluginError && error.retryable)) {
+          await this.purgeControlledFile(ref)
+        }
+        throw error
+      }
+      if (!verified || this.controlledFiles.get(ref) !== controlled) {
+        await this.purgeControlledFile(ref)
+        throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
+      }
+      const info = await stat(controlled.path).catch(() => undefined)
+      if (!info?.isFile() || info.size !== controlled.file.size) {
+        await this.purgeControlledFile(ref)
+        throw fail('file-local-missing', '本地文件已不存在，请重新添加或接收')
+      }
+      await this.host.assertUser(userId, options.signal)
+      return { path: controlled.path, file: publicFile(controlled.file) }
+    }
     const state = await this.state(userId)
     const file = state.files[ref]
     if (file === undefined) throw fail('file-ref-invalid', '文件引用无效或不属于当前账号')
     const path = this.path(userId, ref)
     const info = await stat(path).catch(() => undefined)
     if (!info?.isFile() || info.size !== file.size) throw fail('file-local-missing', '本地文件已不存在，请重新添加或接收')
-    await this.host.assertUser(userId)
+    await this.host.assertUser(userId, options?.signal)
     return { path, file: publicFile(file) }
   }
 
@@ -480,16 +614,30 @@ export class LocalFileRepository {
     try {
       operationSignal.throwIfAborted()
       const userId = await this.host.ports.currentUser()
+      // Perform live controlled authorization outside the file mutation mutex.
+      const preRead = await this.readLocal(ref, { allowControlled: true, signal: operationSignal })
       const { file, path } = await this.exclusive(async () => {
         await this.host.assertUser(userId, operationSignal)
-        const { file } = await this.readLocal(ref)
-        await this.host.assertUser(userId, operationSignal)
+        const controlled = this.controlledFiles.get(ref)
+        if (controlled !== undefined) {
+          if (controlled.userId !== userId) throw fail('file-ref-invalid', '文件引用无效或不属于当前账号')
+          const info = await stat(controlled.path).catch(() => undefined)
+          if (!info?.isFile() || info.size !== controlled.file.size) {
+            await this.purgeControlledFile(ref)
+            throw fail('file-local-missing', '本地文件已不存在，请重新添加或接收')
+          }
+          return {
+            file: publicFile(controlled.file),
+            path: await this.nativeOpenPathFrom(controlled.path, this.controlledOpenDirectory(userId, ref), controlled.file),
+          }
+        }
         const state = await this.state(userId)
+        if (state.files[ref] === undefined) throw fail('file-ref-invalid', '文件引用无效或不属于当前账号')
         if (state.files[ref]?.origin === 'received') {
           state.files[ref].lastAccessedAtMillis = Date.now()
           await this.save(userId, state).catch(() => undefined)
         }
-        return { file, path: await this.nativeOpenPath(userId, ref, file) }
+        return { file: preRead.file, path: await this.nativeOpenPath(userId, ref, preRead.file) }
       })
       await this.host.assertUser(userId, operationSignal)
       await this.host.ports.openPath(target === 'folder' ? dirname(path) : path, operationSignal)

@@ -1629,7 +1629,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     return await this.recordManifestImportOwner().discardPlan(expectedUserId, planRef)
   }
   async fileList() { return await this.filesOwner().files() }
-  async fileReadLocal(ref: string) { return ref.startsWith(`${RECORD_EXPORT_PREFIX}.`) ? await this.recordExport.read(ref) : ref.startsWith(`${GENERATED_ARTIFACT_PREFIX}.`) ? await this.arko.readGeneratedFile(ref) : await this.filesOwner().readLocal(ref) }
+  async fileReadLocal(ref: string, signal?: AbortSignal) { return ref.startsWith(`${RECORD_EXPORT_PREFIX}.`) ? await this.recordExport.read(ref) : ref.startsWith(`${GENERATED_ARTIFACT_PREFIX}.`) ? await this.arko.readGeneratedFile(ref) : await this.filesOwner().readLocal(ref, { allowControlled: true, ...(signal === undefined ? {} : { signal }) }) }
   attachLocalFileOpener(openPath: (path: string, signal: AbortSignal) => Promise<void>) { this.localFileOpener = openPath }
   async fileOpenLocal(ref: string, signal?: AbortSignal) { return await this.filesOwner().openLocal(ref, signal) }
   async fileOpenLocalFolder(ref: string, signal?: AbortSignal) { return await this.filesOwner().openLocalFolder(ref, signal) }

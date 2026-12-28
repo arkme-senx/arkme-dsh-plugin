@@ -6,9 +6,18 @@ import { objectValue, stringValue } from './services/service.js'
 import { arkmeRecordTextFormat } from './markdown.js'
 import { remapLongArticleAssets } from './long-article-content.js'
 import { projectForwardRecordingSegment } from './recording-forward-presentation.js'
+import { recordOwnerId, type RecordOwnerId } from './record-owner-id.js'
 
 function numberValue(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+function firstPositiveOwnerId(...candidates: unknown[]): RecordOwnerId {
+  for (const candidate of candidates) {
+    const resolved = recordOwnerId(candidate)
+    if (resolved !== 0) return resolved
+  }
+  return 0
 }
 
 function listValue(value: unknown): unknown[] {
@@ -18,6 +27,7 @@ function listValue(value: unknown): unknown[] {
 export interface ForwardChatContext {
   readonly chatSessionUid: string
   readonly relationUid: string
+  readonly recordOwnerUserId?: RecordOwnerId
 }
 
 export async function projectForwardRecordsWithAvatars(
@@ -156,7 +166,16 @@ export function projectForwardRecordsPreview(
           : fileCount > 0 ? fileName === undefined ? '[文件]' : `[文件] ${fileName}`
             : stringValue(item.availability).trim() !== '' ? '原快记暂不可查看' : undefined
       const sourceTeam=objectValue(item.source_representation),originTeam=objectValue(item.origin_representation)
-      const rawOwnerUserId = Math.trunc(numberValue(item.owner_id ?? item.ownerId ?? sourceSender))
+      // Align exact owner fallback precedence with jotmo-chat/internal/chat/forward_media.go:379
+      // (item.owner_id > item.source_sender_user_id > outer relation record_owner_user_id), skipping explicit 0
+      // and preserving stringified int64 IDs.
+      const resolvedOwnerUserId = firstPositiveOwnerId(
+        item.owner_id,
+        item.ownerId,
+        sourceSender,
+        source?.recordOwnerUserId,
+        forwardChatContext?.recordOwnerUserId,
+      )
       const containsAssetLink = textContent.includes('#arkme_asset=') || textContent.includes('/asset/v1.')
         || title.includes('#arkme_asset=') || title.includes('/asset/v1.')
       const chatCtx = source ?? forwardChatContext
@@ -166,12 +185,12 @@ export function projectForwardRecordsPreview(
         && chatCtx.chatSessionUid !== ''
         && chatCtx.relationUid !== ''
         && topForwardId !== ''
-        && rawOwnerUserId > 0
+        && resolvedOwnerUserId !== 0
         ? media.issueForwardContextRef?.(viewerUserId, {
             chatSessionUid: chatCtx.chatSessionUid,
             relationUid: chatCtx.relationUid,
             forwardId: topForwardId,
-            ownerUserId: rawOwnerUserId,
+            ownerUserId: resolvedOwnerUserId,
           })
         : undefined
       projectedItems.push({

@@ -101,11 +101,12 @@ export class MediaRefreshBroker {
   }
 
   issueForwardContextRef(viewerUserId: number, context: ArkmeForwardAssetContext): string {
+    const ownerUserId = recordOwnerId(context.ownerUserId)
     const normalized: ArkmeForwardAssetContext = {
       chatSessionUid: context.chatSessionUid.trim(),
       relationUid: context.relationUid.trim(),
       forwardId: context.forwardId.trim(),
-      ownerUserId: Math.trunc(context.ownerUserId),
+      ownerUserId,
     }
     const digest = createHash('sha256')
       .update(`${String(viewerUserId)}\0${normalized.chatSessionUid}\0${normalized.relationUid}\0${normalized.forwardId}\0${String(normalized.ownerUserId)}`)
@@ -383,7 +384,7 @@ export class MediaRefreshBroker {
     const primaryBody: Record<string, unknown> = {
       ...(fileAssetUid === '' ? {} : { file_asset_uid: fileAssetUid }),
       ...(grantToken === '' ? {} : { grant_token: grantToken }),
-      ...(grantToken === '' && serializedForwardContext !== undefined ? { forward_context: serializedForwardContext } : {}),
+      ...(serializedForwardContext === undefined ? {} : { forward_context: serializedForwardContext }),
     }
     try {
       return await postContextResolve(primaryBody)

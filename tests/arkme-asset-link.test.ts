@@ -19,7 +19,8 @@ import { chatTimelineItems } from '../src/services/chat-service/timeline-reader.
 import { FileTransfers } from '../src/services/file-transfers.js'
 import { MediaService } from '../src/services/media-service.js'
 import { ProfileService } from '../src/services/profile-service.js'
-import { ServiceRuntime, type ArkmeServiceConfig, type StateStore } from '../src/services/service.js'
+import { createArkmeLocalFileHandler } from '../src/rich-media-routes.js'
+import { ArkmePluginError, ServiceRuntime, type ArkmeServiceConfig, type StateStore } from '../src/services/service.js'
 import { createArkmeCoreToolDefinitions } from '../src/tools/index.js'
 import type { ArkmeSessionCredentials, ArkmeSessionStore } from '../src/keychain-store.js'
 
@@ -587,15 +588,6 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
     }) as unknown as typeof fetch
 
     const { media } = createMediaHarness(fetchImpl, 20002, {}, { fileStateDirectory: dir })
-    const filesOwner = new FileTransfers(dir, {
-      currentUser: async () => 20002,
-      retainedFileRefs: async () => [],
-      validateSource: async () => {},
-      upload: async () => { throw new Error('unused') },
-      send: async () => { throw new Error('unused') },
-      fetchMedia: (ref, signal) => media.fetchMedia(ref, undefined, signal, true),
-      verifyControlledMediaAccess: (ref, signal) => media.verifyControlledMediaAccess(ref, signal),
-    })
     try {
       const resolved = await media.resolveAssetLink({
         url: 'https://record.example.com/asset/v1.payloadShared.sigShared#arkme_asset=fa_shared_1',
@@ -605,36 +597,201 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
       expect(await first.response.text()).toBe('%PDF-1.7\n')
       expect(ossFetches).toBe(1)
 
-      // Auto-preview via files.receive completes into local storage while valid (without persisting originals[mediaRef]).
-      let rec = await filesOwner.reception(resolved.block.originalRef!, true)
-      for (let i = 0; i < 20 && rec.state === 'receiving'; i += 1) {
-        await new Promise(resolve => setTimeout(resolve, 15))
-        rec = await filesOwner.reception(resolved.block.originalRef!, false)
-      }
-      expect(rec.state).toBe('ready')
-      expect(rec.file?.fileRef).toMatch(/^arkme-file-v1\./)
+      // Auto-preview via files.receive completes into ephemeral .controlled storage (never persisted to state.json).
+      const openedPaths: string[] = []
+      const controlledFilesOwner = new FileTransfers(dir, {
+        currentUser: async () => 20002,
+        retainedFileRefs: async () => [],
+        validateSource: async () => {},
+        upload: async () => { throw new Error('unused') },
+        send: async () => { throw new Error('unused') },
+        fetchMedia: (ref, signal) => media.fetchMedia(ref, undefined, signal, true),
+        verifyControlledMediaAccess: (ref, signal) => media.verifyControlledMediaAccess(ref, signal),
+        openPath: async path => { openedPaths.push(path) },
+      }, 50 * 1024 * 1024)
+      try {
+        let rec = await controlledFilesOwner.reception(resolved.block.originalRef!, true)
+        for (let i = 0; i < 20 && rec.state === 'receiving'; i += 1) {
+          await new Promise(resolve => setTimeout(resolve, 15))
+          rec = await controlledFilesOwner.reception(resolved.block.originalRef!, false)
+        }
+        expect(rec.state).toBe('ready')
+        const previewFileRef = rec.file?.fileRef ?? ''
+        expect(previewFileRef).toMatch(/^arkme-file-v1\./)
 
-      // Revoke the share IMMEDIATELY while the OSS signature is STILL fresh (no clock advance!):
-      // BOTH files.receive (status + start) AND fetchMedia MUST reject with asset-link-revoked and drop the preview copy.
-      revoked = true
-      await expect(filesOwner.reception(resolved.block.originalRef!, false)).rejects.toMatchObject({
-        code: 'asset-link-revoked',
-        retryable: false,
-      })
-      await expect(media.fetchMedia(resolved.block.originalRef!)).rejects.toMatchObject({
-        code: 'media-ref-invalid',
-        retryable: false,
-      })
-      // Even after advancing past OSS signature expiry, the previously auto-received preview copy is unreachable.
-      nowMs += 130_000
-      const afterExpiry = await filesOwner.reception(resolved.block.originalRef!, false)
-      expect(afterExpiry.state).toBe('missing')
-      expect(contextResolveCalls).toBeGreaterThanOrEqual(4)
+        // Ordinary attachment readLocal (without allowControlled) MUST reject controlled preview refs even while valid.
+        await expect(controlledFilesOwner.readLocal(previewFileRef)).rejects.toMatchObject({ code: 'file-ref-invalid' })
+        // Controlled local read & native open succeed while the share is alive.
+        const allowedLocal = await controlledFilesOwner.readLocal(previewFileRef, { allowControlled: true })
+        expect(allowedLocal.file.fileRef).toBe(previewFileRef)
+        await controlledFilesOwner.openLocal(previewFileRef)
+        expect(openedPaths.length).toBe(1)
+
+        // Revoke the share IMMEDIATELY WITHOUT calling files.receive again, while the OSS signature is STILL fresh:
+        // direct HTTP GET / HEAD / Range via /files/local, readLocal, openLocal, and openLocalFolder MUST all reject and purge disk copies!
+        revoked = true
+        const localServer = createServer(createArkmeLocalFileHandler(
+          { fileReadLocal: (ref: string, signal?: AbortSignal) => controlledFilesOwner.readLocal(ref, { allowControlled: true, ...(signal === undefined ? {} : { signal }) }) } as never,
+          { expectedPort: 0, allowNonLoopback: false },
+        ))
+        await new Promise<void>(resolve => localServer.listen(0, '127.0.0.1', () => resolve()))
+        const port = (localServer.address() as { port: number }).port
+        const localHandler = createArkmeLocalFileHandler(
+          { fileReadLocal: (ref: string, signal?: AbortSignal) => controlledFilesOwner.readLocal(ref, { allowControlled: true, ...(signal === undefined ? {} : { signal }) }) } as never,
+          { expectedPort: port, allowNonLoopback: false },
+        )
+        localServer.removeAllListeners('request')
+        localServer.on('request', localHandler)
+        try {
+          const getRes = await fetch(`http://127.0.0.1:${String(port)}/files/local?ref=${encodeURIComponent(previewFileRef)}`, {
+            headers: { host: `127.0.0.1:${String(port)}`, range: 'bytes=0-3' },
+          })
+          expect(getRes.status).toBe(410)
+          const headRes = await fetch(`http://127.0.0.1:${String(port)}/files/local?ref=${encodeURIComponent(previewFileRef)}`, {
+            method: 'HEAD',
+            headers: { host: `127.0.0.1:${String(port)}` },
+          })
+          expect(headRes.status).toBe(400)
+        } finally {
+          localServer.close()
+        }
+        await expect(controlledFilesOwner.readLocal(previewFileRef, { allowControlled: true })).rejects.toMatchObject({
+          code: 'file-ref-invalid',
+          retryable: false,
+        })
+        await expect(controlledFilesOwner.openLocal(previewFileRef)).rejects.toMatchObject({
+          code: 'file-ref-invalid',
+          retryable: false,
+        })
+        await expect(controlledFilesOwner.openLocalFolder(previewFileRef)).rejects.toMatchObject({
+          code: 'file-ref-invalid',
+          retryable: false,
+        })
+        await expect(media.fetchMedia(resolved.block.originalRef!)).rejects.toMatchObject({
+          code: 'media-ref-invalid',
+          retryable: false,
+        })
+
+        // Simulate restart with a fresh FileTransfers instance loading the same directory:
+        // controlled preview files were never written to state.json and .controlled/ is swept on startup.
+        const restartedFilesOwner = new FileTransfers(dir, {
+          currentUser: async () => 20002,
+          retainedFileRefs: async () => [],
+          validateSource: async () => {},
+          upload: async () => { throw new Error('unused') },
+          send: async () => { throw new Error('unused') },
+          fetchMedia: (ref, signal) => media.fetchMedia(ref, undefined, signal, true),
+          verifyControlledMediaAccess: (ref, signal) => media.verifyControlledMediaAccess(ref, signal),
+          openPath: async path => { openedPaths.push(path) },
+        }, 50 * 1024 * 1024)
+        try {
+          await expect(restartedFilesOwner.readLocal(previewFileRef, { allowControlled: true })).rejects.toMatchObject({
+            code: 'file-ref-invalid',
+          })
+          expect(await restartedFilesOwner.files()).toEqual([])
+        } finally {
+          restartedFilesOwner.dispose()
+        }
+        expect(contextResolveCalls).toBeGreaterThanOrEqual(4)
+      } finally {
+        controlledFilesOwner.dispose()
+      }
     } finally {
       nowSpy.mockRestore()
-      await filesOwner.dispose()
       media.dispose()
       await rmAsync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed on controlled media reads during Record 503 outage or account switch (never falls back to stale OSS URL)', async () => {
+    let activeUserId = 20002
+    let recordMode: 'ok' | '503' | 'switch-midflight' = 'ok'
+    let ossFetches = 0
+    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/api/v1/files/assets/context-resolve')) {
+        if (recordMode === '503') {
+          return new Response('service unavailable', { status: 503 })
+        }
+        if (recordMode === 'switch-midflight') {
+          activeUserId = 30003
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          message: 'success',
+          data: {
+            file_asset_uid: 'fa_ctrl_failclosed',
+            file_name: 'secret.pdf',
+            mime_type: 'application/pdf',
+            file_kind: 4,
+            size: 9,
+            scope_kind: 'copy_link',
+            grant_expires_at: nowMs + 600_000,
+            download_url: `https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/10536/secret.pdf?Expires=${String(Math.floor((nowMs + 300_000) / 1000))}&x-oss-signature=fresh`,
+            download_url_expires_at: nowMs + 300_000,
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      ossFetches += 1
+      return new Response('%PDF-1.7\n', { status: 200, headers: { 'content-type': 'application/pdf' } })
+    }) as unknown as typeof fetch
+
+    const runtime = {
+      config: { environment: 'prod', baseUrl: 'https://record.example.com', worldBaseUrl: 'https://world.example.com', fileStateDirectory: undefined },
+      requireSession: async () => ({ userId: activeUserId, accessToken: `tok-${String(activeUserId)}`, refreshToken: `ref-${String(activeUserId)}` }),
+      authenticatedPost: async <T>(path: string, body: unknown, session: { userId: number; accessToken: string }, signal?: AbortSignal) => {
+        const res = await fetchImpl(`https://record.example.com${path}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${session.accessToken}` },
+          body: JSON.stringify(body),
+          signal,
+        })
+        if (!res.ok) {
+          throw new ArkmePluginError(`http-${String(res.status)}`, `HTTP ${String(res.status)}`, res.status >= 500 || res.status === 429, res.status, { upstreamStatus: res.status })
+        }
+        const json = await res.json() as { data: T }
+        return json.data
+      },
+      fetchImpl,
+      transportFetch: fetchImpl,
+      requestJson: async () => ({}),
+      stateStore: { uniqueCode: async () => 'k' },
+    } as never
+    const media = new MediaService(runtime, { fetch: fetchImpl })
+    try {
+      const resolved = await media.resolveAssetLink({
+        url: 'https://record.example.com/asset/v1.payloadCtrl.sigCtrl#arkme_asset=fa_ctrl_failclosed',
+      })
+      const okRes = await media.fetchMedia(resolved.block.originalRef!)
+      expect(await okRes.response.text()).toBe('%PDF-1.7\n')
+      expect(ossFetches).toBe(1)
+
+      // 1) Transient Record 503 while OSS signature is STILL fresh: MUST fail closed with retryable 502 and 0 OSS bytes fetched!
+      recordMode = '503'
+      await expect(media.fetchMedia(resolved.block.originalRef!, 'bytes=0-3')).rejects.toMatchObject({
+        code: 'media-fetch-failed',
+        retryable: true,
+        httpStatus: 502,
+      })
+      await expect(media.verifyControlledMediaAccess(resolved.block.originalRef!)).rejects.toMatchObject({
+        code: 'media-fetch-failed',
+        retryable: true,
+        httpStatus: 502,
+      })
+      expect(ossFetches).toBe(1)
+
+      // 2) Account switch mid-refresh: MUST fail closed (never return true or serve stale OSS URL)!
+      recordMode = 'switch-midflight'
+      await expect(media.verifyControlledMediaAccess(resolved.block.originalRef!)).rejects.toMatchObject({
+        code: 'asset-link-account-changed',
+        retryable: false,
+        httpStatus: 409,
+      })
+      expect(ossFetches).toBe(1)
+    } finally {
+      media.dispose()
     }
   })
 
@@ -853,6 +1010,21 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
                         render_format: 'markdown',
                         text: '[📄 报表.xlsx](https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/old.xlsx#arkme_asset=fa_fwd_legacy)',
                       },
+                      {
+                        owner_id: 0,
+                        source_sender_user_id: 10536,
+                        owner_name: 'Alice',
+                        source_type: 'agent',
+                        render_format: 'markdown',
+                        text: '[📄 零归属回退发送者.xlsx](https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/old2.xlsx#arkme_asset=fa_fwd_legacy)',
+                      },
+                      {
+                        owner_id: 0,
+                        owner_name: 'Alice',
+                        source_type: 'agent',
+                        render_format: 'markdown',
+                        text: '[📄 零归属回退外层关系.xlsx](https://record.example.com/asset/v1.bareExpired.sig)',
+                      },
                     ],
                   },
                 },
@@ -865,12 +1037,40 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
         'private_chat',
       )
       const privFwdRef = privateChatTimeline[0]?.forwardRecords?.items[0]?.assetForwardContextRef
+      const zeroOwnerFallbackSenderRef = privateChatTimeline[0]?.forwardRecords?.items[1]?.assetForwardContextRef
+      const zeroOwnerFallbackRelationRef = privateChatTimeline[0]?.forwardRecords?.items[2]?.assetForwardContextRef
       expect(privFwdRef).toMatch(/^arkme-fwdctx-v1\./)
+      expect(zeroOwnerFallbackSenderRef).toMatch(/^arkme-fwdctx-v1\./)
+      expect(zeroOwnerFallbackRelationRef).toMatch(/^arkme-fwdctx-v1\./)
+
       const resolvedPriv = await media.resolveAssetLink({
         url: 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/old.xlsx#arkme_asset=fa_fwd_legacy',
         forwardContextRef: privFwdRef,
       })
       expect(resolvedPriv.scopeKind).toBe('forward')
+
+      const resolvedZeroSender = await media.resolveAssetLink({
+        url: 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/old2.xlsx#arkme_asset=fa_fwd_legacy',
+        forwardContextRef: zeroOwnerFallbackSenderRef,
+      })
+      expect(resolvedZeroSender.scopeKind).toBe('forward')
+
+      // Bare fragment-stripped `/asset/v1.<token>` sends forward_context alongside grant_token in primary request
+      // so jotmo-record can recover the HMAC-verified FileAssetUID and re-authorize via Path 3 in one round-trip.
+      const resolvedBareToken = await media.resolveAssetLink({
+        url: 'https://record.example.com/asset/v1.bareExpired.sig',
+        forwardContextRef: zeroOwnerFallbackRelationRef,
+      })
+      expect(resolvedBareToken.scopeKind).toBe('forward')
+      expect(seenBodies.at(-1)).toMatchObject({
+        grant_token: 'v1.bareExpired.sig',
+        forward_context: {
+          chat_session_uid: 'chat-1',
+          relation_uid: 'rel-9',
+          forward_id: 'fwd-77',
+          owner_user_id: 10536,
+        },
+      })
     } finally {
       media.dispose()
     }

@@ -827,7 +827,11 @@ async function projectTimelineItemsCore(
       }
       : undefined
     const forwardChatContext = input.ownerRef !== '' && relationUid !== ''
-      ? { chatSessionUid: input.ownerRef, relationUid }
+      ? {
+          chatSessionUid: input.ownerRef,
+          relationUid,
+          ...(recordOwnerUserId !== 0 ? { recordOwnerUserId } : {}),
+        }
       : undefined
     const forwardRecords = input.basicPresentation
       ? projectForwardRecordsPreview(host.media.recordContentPayload(item), input.session.userId, sendAtMillis, host.media, undefined, mediaSource, forwardChatContext)

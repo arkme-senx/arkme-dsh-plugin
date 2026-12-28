@@ -63,7 +63,6 @@ export class ReceptionAndUploadCoordinator {
   private uploadQueue: Promise<void> = Promise.resolve()
   private readonly jobs = new Set<Promise<void>>()
   private readonly receptions = new Map<string, ArkmeFileReception>()
-  private readonly controlledReceptions = new Set<string>()
   private activeReceptions = 0
   private readonly receptionWaiters: Array<{ wake: () => void; cancel: () => void }> = []
   private recoveryTimer: ReturnType<typeof setTimeout> | undefined
@@ -90,7 +89,6 @@ export class ReceptionAndUploadCoordinator {
     }
     for (const waiter of this.receptionWaiters.splice(0)) waiter.cancel()
     this.receptions.clear()
-    this.controlledReceptions.clear()
   }
 
   async settled(): Promise<void> {
@@ -1166,41 +1164,27 @@ export class ReceptionAndUploadCoordinator {
     const state = await this.host.repo.state(userId)
     const key = `${userId}:${mediaRef}`
     const localRef = state.originals[mediaRef]
-    const trackedControlled = this.controlledReceptions.has(key)
-    const purgeControlledDerived = async () => {
-      const existingEntry = this.receptions.get(key)
-      this.receptions.delete(key)
-      this.controlledReceptions.delete(key)
-      const fileRefsToDrop = new Set<string>()
-      if (localRef) fileRefsToDrop.add(localRef)
-      if (existingEntry?.file?.fileRef) fileRefsToDrop.add(existingEntry.file.fileRef)
-      if (localRef) {
-        await this.host.repo.exclusive(async () => {
-          const latest = await this.host.repo.state(userId)
-          if (latest.originals[mediaRef] === localRef) {
-            delete latest.originals[mediaRef]
-            await this.host.repo.save(userId, latest)
-          }
-        }).catch(error => ignoreCleanupError('reception-drop-revoked-original', error))
-      }
-      for (const staleFileRef of fileRefsToDrop) {
-        await this.host.repo.remove(staleFileRef).catch(error => ignoreCleanupError('reception-drop-revoked-file', error))
-      }
-    }
+    const existing = this.receptions.get(key)
+    if (existing?.state === 'receiving') return clone(existing)
     if (this.host.ports.verifyControlledMediaAccess !== undefined) {
       let verifiedControlled = false
       try {
         verifiedControlled = await this.host.ports.verifyControlledMediaAccess(mediaRef)
       } catch (error) {
         if (!(error instanceof ArkmePluginError && error.retryable)) {
-          await purgeControlledDerived()
+          this.receptions.delete(key)
+          await this.host.repo.purgeControlledByMediaRef(userId, mediaRef)
         }
         throw error
       }
-      if (trackedControlled && !verifiedControlled) {
-        await purgeControlledDerived()
+      if (!verifiedControlled && existing?.file && this.host.repo.isControlledFile(existing.file.fileRef)) {
+        this.receptions.delete(key)
+        await this.host.repo.purgeControlledByMediaRef(userId, mediaRef)
         throw fail('media-ref-invalid', '原文件引用已失效，请重新打开链接')
       }
+    }
+    if (existing?.state === 'ready' && existing.file && this.host.repo.isControlledFile(existing.file.fileRef)) {
+      return clone(existing)
     }
     if (localRef) {
       try {
@@ -1227,8 +1211,8 @@ export class ReceptionAndUploadCoordinator {
         }).catch(error => ignoreCleanupError('reception-drop-stale-original', error))
       }
     }
-    const existing = this.receptions.get(key)
-    if (existing?.state === 'receiving' || !start) return clone(existing ?? { state: 'missing', receivedBytes: 0, totalBytes: 0 })
+    const latestExisting = this.receptions.get(key)
+    if (latestExisting?.state === 'receiving' || !start) return clone(latestExisting ?? { state: 'missing', receivedBytes: 0, totalBytes: 0 })
     const inFlightCount = [...this.receptions.values()].filter(value => value.state === 'receiving').length
     if (inFlightCount >= MAX_CONCURRENT_RECEPTIONS + MAX_QUEUED_RECEPTIONS) {
       throw fail('file-download-busy', '已有较多文件正在接收，请稍后重试')
@@ -1294,24 +1278,28 @@ export class ReceptionAndUploadCoordinator {
           throw fail('file-download-incomplete', '原文件接收不完整，请重试')
         }
         await this.host.assertUser(userId, controller.signal)
-        const isControlledGrant = descriptor.controlledGrant === true
-        const file = await this.host.repo.stageLocal(
-          temporary,
-          { fileName: descriptor.fileName, mimeType: descriptor.mimeType, size: progress.receivedBytes },
-          userId,
-          undefined,
-          false,
-          'received',
-          {
-            precomputedSha256: hash.digest('hex'),
-            moveSource: true,
-            ...(isControlledGrant ? {} : { originalMediaRef: mediaRef }),
-            signal: controller.signal,
-          },
-        )
-        if (isControlledGrant) {
-          this.controlledReceptions.add(key)
-        }
+        const file = descriptor.controlledGrant === true
+          ? await this.host.repo.stageControlledLocal(
+              temporary,
+              { fileName: descriptor.fileName, mimeType: descriptor.mimeType, size: progress.receivedBytes },
+              userId,
+              mediaRef,
+              { moveSource: true, signal: controller.signal },
+            )
+          : await this.host.repo.stageLocal(
+              temporary,
+              { fileName: descriptor.fileName, mimeType: descriptor.mimeType, size: progress.receivedBytes },
+              userId,
+              undefined,
+              false,
+              'received',
+              {
+                precomputedSha256: hash.digest('hex'),
+                moveSource: true,
+                originalMediaRef: mediaRef,
+                signal: controller.signal,
+              },
+            )
         progress.file = file
         progress.state = 'ready'
       } catch (error) {

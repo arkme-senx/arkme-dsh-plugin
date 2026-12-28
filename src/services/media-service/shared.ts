@@ -58,7 +58,7 @@ export interface ArkmeForwardAssetContext {
   readonly chatSessionUid: string
   readonly relationUid: string
   readonly forwardId: string
-  readonly ownerUserId: number
+  readonly ownerUserId: RecordOwnerId
 }
 
 export interface ArkmeMediaDescriptor {

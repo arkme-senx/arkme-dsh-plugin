@@ -67,6 +67,7 @@ import {
   type ArkmeWorldImageEntry,
   type ArkmeWorldImageReader,
   type IssuableMediaDescriptor,
+  type StoredMediaDescriptor,
 } from './media-service/shared.js'
 
 export {
@@ -150,24 +151,26 @@ export class MediaService {
   }
 
   /**
-   * Re-verifies live Record authorization for controlled shared/forwarded media refs.
-   * Returns `true` if `mediaRef` is a valid controlled grant, `false` for ordinary own refs.
-   * Evicts the ref and rethrows immediately on definitive revocation/expiry/unauthorized errors.
+   * Single fail-closed live Record authorization owner for controlled shared/forwarded media refs.
+   * Never falls through to stale OSS URLs on retryable errors, empty refreshes, or account switches.
    */
-  async verifyControlledMediaAccess(mediaRef: string, signal?: AbortSignal): Promise<boolean> {
-    const session = await this.runtime.requireSession()
-    const descriptor = this.refBroker.get(mediaRef)
-    if (descriptor === undefined) return false
-    if (!descriptor.controlledGrant) return false
+  private async authorizeControlledDescriptor(
+    mediaRef: string,
+    descriptor: StoredMediaDescriptor,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<string> {
     if (descriptor.viewerUserId !== session.userId) {
       this.refBroker.deleteIfSame(mediaRef, descriptor)
       throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
     }
-    if (descriptor.refreshTarget === undefined) return true
+    if (descriptor.refreshTarget === undefined) {
+      this.refBroker.evictMediaRef(mediaRef)
+      throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
+    }
+    let refreshedUrl: string | undefined
     try {
-      const refreshedUrl = await this.refBroker.refreshRemoteMediaUrl(descriptor, session, signal)
-      if (refreshedUrl !== undefined) descriptor.remoteUrl = refreshedUrl
-      return true
+      refreshedUrl = await this.refBroker.refreshRemoteMediaUrl(descriptor, session, signal)
     } catch (error) {
       if (signal?.aborted) throw error
       if (error instanceof ArkmePluginError && !error.retryable) {
@@ -176,6 +179,34 @@ export class MediaService {
       }
       throw new ArkmePluginError('media-fetch-failed', '媒体授权校验失败，请重试', true, 502, { cause: error })
     }
+    signal?.throwIfAborted()
+    if ((await this.runtime.requireSession()).userId !== session.userId) {
+      throw new ArkmePluginError('asset-link-account-changed', '账号已切换，请重新打开文件', false, 409)
+    }
+    if (refreshedUrl === undefined || refreshedUrl.trim() === '') {
+      this.refBroker.evictMediaRef(mediaRef)
+      throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
+    }
+    const validatedUrl = this.refBroker.validateTrustedRemoteMediaUrl(refreshedUrl, descriptor.worldSound).toString()
+    descriptor.remoteUrl = validatedUrl
+    const defaultNextExpiry = Date.now() + (descriptor.stableKey === undefined ? 30 * 60_000 : 24 * 60 * 60_000)
+    descriptor.expiresAtMillis = descriptor.grantExpiresAtMillis !== undefined
+      ? Math.min(defaultNextExpiry, descriptor.grantExpiresAtMillis)
+      : defaultNextExpiry
+    return validatedUrl
+  }
+
+  /**
+   * Re-verifies live Record authorization for controlled shared/forwarded media refs.
+   * Returns `true` only when `mediaRef` is a controlled grant whose live Record verification succeeded
+   * under the active account; returns `false` for ordinary non-controlled refs.
+   */
+  async verifyControlledMediaAccess(mediaRef: string, signal?: AbortSignal): Promise<boolean> {
+    const session = await this.runtime.requireSession()
+    const descriptor = this.refBroker.get(mediaRef)
+    if (descriptor === undefined || !descriptor.controlledGrant) return false
+    await this.authorizeControlledDescriptor(mediaRef, descriptor, session, signal)
+    return true
   }
 
   /**
@@ -397,7 +428,7 @@ export class MediaService {
       throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
     }
     let refreshedOnExpiry = false
-    if (descriptor.expiresAtMillis <= Date.now()) {
+    if (!descriptor.controlledGrant && descriptor.expiresAtMillis <= Date.now()) {
       let refreshedUrl: string | undefined
       let refreshError: unknown
       if (descriptor.refreshTarget !== undefined) {
@@ -410,10 +441,7 @@ export class MediaService {
       }
       if (refreshedUrl !== undefined) {
         descriptor.remoteUrl = refreshedUrl
-        const defaultNextExpiry = Date.now() + (descriptor.stableKey === undefined ? 30 * 60_000 : 24 * 60 * 60_000)
-        descriptor.expiresAtMillis = descriptor.controlledGrant && descriptor.grantExpiresAtMillis !== undefined
-          ? Math.min(defaultNextExpiry, descriptor.grantExpiresAtMillis)
-          : defaultNextExpiry
+        descriptor.expiresAtMillis = Date.now() + (descriptor.stableKey === undefined ? 30 * 60_000 : 24 * 60 * 60_000)
         refreshedOnExpiry = true
       } else if (refreshError !== undefined && this.refBroker.isRetryableRefreshError(refreshError) && descriptor.refreshTarget !== undefined) {
         if (descriptor.remoteUrl === '') this.refBroker.deleteIfSame(mediaRef, descriptor)
@@ -571,27 +599,26 @@ export class MediaService {
       if (cached) return { response: this.originalFiles.response(cached, descriptor.mimeType), descriptor: presentation }
     }
     let refreshedBeforeFetch = refreshedOnExpiry
-    const signedExpiry = ossSignedUrlExpiresAtMillis(activeRemoteUrl)
-    const grantExpiry = descriptor.grantExpiresAtMillis
-    const effectiveExpiry = signedExpiry !== undefined && grantExpiry !== undefined
-      ? Math.min(signedExpiry, grantExpiry)
-      : (signedExpiry ?? grantExpiry)
-    const shouldRefreshBeforeFetch = !refreshedBeforeFetch
-      && descriptor.refreshTarget !== undefined
-      && (descriptor.controlledGrant === true || (effectiveExpiry !== undefined && effectiveExpiry <= Date.now() + 30_000))
-    if (shouldRefreshBeforeFetch) {
+    if (descriptor.controlledGrant === true) {
       refreshedBeforeFetch = true
-      try {
-        const refreshedUrl = await this.refBroker.refreshRemoteMediaUrl(descriptor, session, signal)
-        if (refreshedUrl !== undefined) {
-          activeRemoteUrl = refreshedUrl
-          url = this.refBroker.validateTrustedRemoteMediaUrl(activeRemoteUrl, descriptor.worldSound)
-        }
-      } catch (error) {
-        if (signal?.aborted) throw error
-        if (descriptor.refreshTarget?.kind === 'asset_link' && error instanceof ArkmePluginError && !error.retryable) {
-          this.refBroker.evictMediaRef(mediaRef)
-          throw error
+      activeRemoteUrl = await this.authorizeControlledDescriptor(mediaRef, descriptor, session, signal)
+      url = this.refBroker.validateTrustedRemoteMediaUrl(activeRemoteUrl, descriptor.worldSound)
+    } else {
+      const signedExpiry = ossSignedUrlExpiresAtMillis(activeRemoteUrl)
+      if (!refreshedBeforeFetch && descriptor.refreshTarget !== undefined && signedExpiry !== undefined && signedExpiry <= Date.now() + 30_000) {
+        refreshedBeforeFetch = true
+        try {
+          const refreshedUrl = await this.refBroker.refreshRemoteMediaUrl(descriptor, session, signal)
+          if (refreshedUrl !== undefined) {
+            activeRemoteUrl = refreshedUrl
+            url = this.refBroker.validateTrustedRemoteMediaUrl(activeRemoteUrl, descriptor.worldSound)
+          }
+        } catch (error) {
+          if (signal?.aborted) throw error
+          if (descriptor.refreshTarget?.kind === 'asset_link' && error instanceof ArkmePluginError && !error.retryable) {
+            this.refBroker.evictMediaRef(mediaRef)
+            throw error
+          }
         }
       }
     }

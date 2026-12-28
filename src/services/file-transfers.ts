@@ -123,6 +123,7 @@ export class FileTransfers {
   dispose(): void {
     this.closed = true
     this.cancelActive()
+    this.repo.dispose()
     this.toolStaging.dispose()
   }
 
@@ -152,8 +153,8 @@ export class FileTransfers {
     return await this.repo.withReferences(refs, userId, persist)
   }
 
-  async readLocal(ref: string): Promise<{ path: string; file: ArkmeLocalFile }> {
-    return await this.repo.readLocal(ref)
+  async readLocal(ref: string, options?: { allowControlled?: boolean; signal?: AbortSignal }): Promise<{ path: string; file: ArkmeLocalFile }> {
+    return await this.repo.readLocal(ref, options)
   }
 
   async openLocal(ref: string, signal?: AbortSignal): Promise<ArkmeFileOpenResult> {
