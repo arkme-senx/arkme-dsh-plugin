@@ -25,6 +25,7 @@
   - 老服务纯路由 404/405（无 `shared_asset_*` reason）且含 `fileAssetUid` → 回退 `/api/v1/files/assets/query`
 - 校验返回的 `download_url`/`preview_url` 必须命中受信任媒体域名白名单（防 SSRF），仅返回不透明本地 `mediaRef` / `originalRef` 与 `ArkmeContentBlock` 元数据，**绝不向浏览器、SDK 或模型工具暴露裸 OSS 签名 URL 或 grant token**。
 - `MediaRefreshTarget` 支持内存态 `kind: 'asset_link'` 自动续签（不持久化 `grantToken` 到 SQLite），确保预览窗或接收流打开超 10 分钟仍可无缝续签。
+- 受控分享/转发授权（`copy_link` / `forward` / 非 `direct`）不签发可落盘缓存的 `originalRef`，并拒绝写入 `FileTransfers` 本地缓存；在线预览与用户显式「另存为」统一经实时复权且 `Cache-Control: private, no-store` 的 `/api/media` 流式读取，撤权或过期后立即失效。
 
 ### 3. 全消费面覆盖
 - **UI**：`ArkmeMarkdownBody` 与 `ArkmeLinkText` 在登录态下拦截左键普通点击（保留 Cmd/Ctrl/Shift/Alt 修饰键、右键复制与消息多选模式），通过 `arkme-asset-link-open.ts` 单一状态机（带请求代次与账号切换围栏）解析后，在 Electron 桌面端优先通过 `showAttachmentPreview` 独立预览窗、在 Web/受限环境下通过页内 Portal 挂载 `<ArkmeFileViewer openLocalFile />` 全格式内嵌预览；`<ArkmeAssetLinkHost />` 挂载于主窗、独立会话窗、独立小程序窗与全局快捷窗。

@@ -291,6 +291,38 @@ export class MediaService {
       ...(normalized.value.grantToken === undefined ? {} : { grantToken: normalized.value.grantToken }),
       ...(forwardContext === undefined ? {} : { forwardContext }),
     }
+    if (isControlledGrant) {
+      // 受控分享/转发授权不签发可落盘缓存的 originalRef，统一经实时复权且 Cache-Control: private, no-store
+      // 的 /api/media 流式提供在线预览与用户显式另存为，撤权或过期后立即失效且不在插件本地残留副本。
+      const mediaRef = this.refBroker.issue(
+        session.userId,
+        {
+          remoteUrl: validatedDownloadUrl,
+          mimeType,
+          fileName,
+          size,
+          ...grantFields,
+          refreshTarget: { ...refreshBase, preferPreview: false },
+        },
+        undefined,
+        controlledLifetimeMillis,
+      )
+      return {
+        fileAssetUid: resolvedAssetUid,
+        ...(scopeKind === '' ? {} : { scopeKind }),
+        ...(expiresAtMillis > 0 ? { expiresAtMillis } : {}),
+        block: {
+          kind,
+          mediaRef,
+          fileAssetUid: resolvedAssetUid,
+          fileName,
+          mimeType,
+          size,
+          sortOrder: 0,
+        },
+      }
+    }
+
     const originalRef = this.refBroker.issue(
       session.userId,
       {
@@ -299,11 +331,9 @@ export class MediaService {
         mimeType,
         fileName,
         size,
-        ...grantFields,
         refreshTarget: { ...refreshBase, preferPreview: false },
       },
       `asset-link-original\0${resolvedAssetUid}`,
-      controlledLifetimeMillis,
     )
 
     const useDistinctPreview = kind === 'image'
@@ -317,11 +347,9 @@ export class MediaService {
             mimeType,
             fileName,
             size,
-            ...grantFields,
             refreshTarget: { ...refreshBase, preferPreview: true },
           },
           `asset-link-preview\0${resolvedAssetUid}`,
-          controlledLifetimeMillis,
         )
       : originalRef
 

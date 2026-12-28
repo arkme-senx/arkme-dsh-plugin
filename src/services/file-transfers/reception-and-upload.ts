@@ -1161,36 +1161,13 @@ export class ReceptionAndUploadCoordinator {
     const ordinary = mediaRef.startsWith('arkme-media-v1.') && mediaRef.length <= 100
     const team = mediaRef.startsWith('team-app-media.') && mediaRef.length <= 16_384
     if (!ordinary && !team) throw fail('media-ref-invalid', '原文件引用无效')
+    if (this.host.ports.verifyControlledMediaAccess !== undefined
+      && await this.host.ports.verifyControlledMediaAccess(mediaRef)) {
+      throw new ArkmePluginError('controlled-grant-receive-unsupported', '受控分享文件仅支持在线预览与另存为，不支持写入本地文件缓存', false, 403)
+    }
     const state = await this.host.repo.state(userId)
     const key = `${userId}:${mediaRef}`
     const localRef = state.originals[mediaRef]
-    const existing = this.receptions.get(key)
-    if (existing?.state === 'receiving') return clone(existing)
-    if (this.host.ports.verifyControlledMediaAccess !== undefined) {
-      let verifiedControlled = false
-      try {
-        verifiedControlled = await this.host.ports.verifyControlledMediaAccess(mediaRef)
-      } catch (error) {
-        if (!(error instanceof ArkmePluginError && error.retryable)) {
-          this.receptions.delete(key)
-          await this.host.repo.purgeControlledByMediaRef(userId, mediaRef)
-        }
-        throw error
-      }
-      if (!verifiedControlled && existing?.file && this.host.repo.isControlledFile(existing.file.fileRef)) {
-        this.receptions.delete(key)
-        await this.host.repo.purgeControlledByMediaRef(userId, mediaRef)
-        throw fail('media-ref-invalid', '原文件引用已失效，请重新打开链接')
-      }
-    }
-    if (existing?.state === 'ready' && existing.file) {
-      if (this.host.repo.isControlledFile(existing.file.fileRef)) {
-        return clone(existing)
-      }
-      if (!localRef && !state.files[existing.file.fileRef]) {
-        this.receptions.delete(key)
-      }
-    }
     if (localRef) {
       try {
         const { file } = await this.host.repo.readLocal(localRef)
@@ -1216,8 +1193,8 @@ export class ReceptionAndUploadCoordinator {
         }).catch(error => ignoreCleanupError('reception-drop-stale-original', error))
       }
     }
-    const latestExisting = this.receptions.get(key)
-    if (latestExisting?.state === 'receiving' || !start) return clone(latestExisting ?? { state: 'missing', receivedBytes: 0, totalBytes: 0 })
+    const existing = this.receptions.get(key)
+    if (existing?.state === 'receiving' || !start) return clone(existing ?? { state: 'missing', receivedBytes: 0, totalBytes: 0 })
     const inFlightCount = [...this.receptions.values()].filter(value => value.state === 'receiving').length
     if (inFlightCount >= MAX_CONCURRENT_RECEPTIONS + MAX_QUEUED_RECEPTIONS) {
       throw fail('file-download-busy', '已有较多文件正在接收，请稍后重试')
@@ -1283,28 +1260,15 @@ export class ReceptionAndUploadCoordinator {
           throw fail('file-download-incomplete', '原文件接收不完整，请重试')
         }
         await this.host.assertUser(userId, controller.signal)
-        const file = descriptor.controlledGrant === true
-          ? await this.host.repo.stageControlledLocal(
-              temporary,
-              { fileName: descriptor.fileName, mimeType: descriptor.mimeType, size: progress.receivedBytes },
-              userId,
-              mediaRef,
-              { moveSource: true, signal: controller.signal },
-            )
-          : await this.host.repo.stageLocal(
-              temporary,
-              { fileName: descriptor.fileName, mimeType: descriptor.mimeType, size: progress.receivedBytes },
-              userId,
-              undefined,
-              false,
-              'received',
-              {
-                precomputedSha256: hash.digest('hex'),
-                moveSource: true,
-                originalMediaRef: mediaRef,
-                signal: controller.signal,
-              },
-            )
+        const file = await this.host.repo.stageLocal(
+          temporary,
+          { fileName: descriptor.fileName, mimeType: descriptor.mimeType, size: progress.receivedBytes },
+          userId,
+          undefined,
+          false,
+          'received',
+          { precomputedSha256: hash.digest('hex'), moveSource: true, originalMediaRef: mediaRef, signal: controller.signal },
+        )
         progress.file = file
         progress.state = 'ready'
       } catch (error) {

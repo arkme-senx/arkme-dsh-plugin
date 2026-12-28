@@ -75,7 +75,7 @@ export interface FileTransferPorts {
     signal: AbortSignal,
     pending?: PendingAttachment[],
   ): Promise<FileTransferSendOutcome>
-  fetchMedia(ref: string, signal: AbortSignal): Promise<{ response: Response; descriptor: Metadata & { controlledGrant?: true } }>
+  fetchMedia(ref: string, signal: AbortSignal): Promise<{ response: Response; descriptor: Metadata }>
   verifyControlledMediaAccess?(ref: string, signal?: AbortSignal): Promise<boolean>
   openPath?(path: string, signal: AbortSignal): Promise<void>
   /** null is an exact negative owner receipt; undefined is inconclusive. */
@@ -94,7 +94,6 @@ export interface ToolStagingBatchLedger {
 
 export interface FileTransfersOptions {
   toolStagingTtlMs?: number
-  maxControlledBytes?: number
   now?: () => number
 }
 

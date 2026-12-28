@@ -70,7 +70,6 @@ export class FileTransfers {
       saveText: (userId, state) => this.saveText(userId, state),
       saveTask: (userId, state, task) => this.saveTask(userId, state, task),
       writeState: (userId, name, snapshot, options) => this.writeState(userId, name, snapshot, options),
-      maxControlledBytes: options.maxControlledBytes ?? Math.min(Math.max(maxBytes * 2, 512 * 1024 * 1024), 1024 * 1024 * 1024),
     })
     this.toolStaging = new ToolStagingStore({
       directory,
@@ -124,7 +123,6 @@ export class FileTransfers {
   dispose(): void {
     this.closed = true
     this.cancelActive()
-    this.repo.dispose()
     this.toolStaging.dispose()
   }
 
@@ -154,8 +152,8 @@ export class FileTransfers {
     return await this.repo.withReferences(refs, userId, persist)
   }
 
-  async readLocal(ref: string, options?: { allowControlled?: boolean; signal?: AbortSignal }): Promise<{ path: string; file: ArkmeLocalFile }> {
-    return await this.repo.readLocal(ref, options)
+  async readLocal(ref: string): Promise<{ path: string; file: ArkmeLocalFile }> {
+    return await this.repo.readLocal(ref)
   }
 
   async openLocal(ref: string, signal?: AbortSignal): Promise<ArkmeFileOpenResult> {

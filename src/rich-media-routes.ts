@@ -179,15 +179,11 @@ export function createArkmeSelfRoleAvatarHandler(service: ArkmeService, options:
 
 export function createArkmeLocalFileHandler(service: ArkmeService, options: ArkmeRichMediaRouteOptions) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const controller = new AbortController()
-    const abortOnClose = () => { controller.abort(new Error('本地文件请求已取消')) }
-    res.once('close', abortOnClose)
     try {
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new ArkmePluginError('method-not-allowed', '只允许读取文件', false, 405)
       assertLocalRequest(req, options)
       const url = new URL(req.url ?? '/', `http://localhost:${options.expectedPort}`)
-      const { path, file } = await service.fileReadLocal(url.searchParams.get('ref') ?? '', controller.signal)
-      if (controller.signal.aborted) return
+      const { path, file } = await service.fileReadLocal(url.searchParams.get('ref') ?? '')
       const safeInline = arkmeCanInlineLocalFile(file.mimeType, file.fileName)
       const attachment = url.searchParams.get('download') === '1' || !safeInline
       let start = 0; let end = file.size - 1
@@ -211,8 +207,6 @@ export function createArkmeLocalFileHandler(service: ArkmeService, options: Arkm
       if (res.headersSent) { res.destroy(); return }
       const known = error instanceof ArkmePluginError ? error : new ArkmePluginError('file-read-failed', '本地文件无法读取', true, 500)
       writeJson(res, known.httpStatus, { ok: false, error: { code: known.code, message: known.message, retryable: known.retryable } })
-    } finally {
-      res.off('close', abortOnClose)
     }
   }
 }

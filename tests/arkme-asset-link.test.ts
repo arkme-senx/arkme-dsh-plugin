@@ -1,7 +1,7 @@
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
-import { mkdtemp as mkdtempAsync, readdir as readdirAsync, rm as rmAsync, stat as statAsync } from 'node:fs/promises'
+import { mkdtemp as mkdtempAsync, readdir as readdirAsync, rm as rmAsync } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -19,7 +19,6 @@ import { chatTimelineItems } from '../src/services/chat-service/timeline-reader.
 import { FileTransfers } from '../src/services/file-transfers.js'
 import { MediaService } from '../src/services/media-service.js'
 import { ProfileService } from '../src/services/profile-service.js'
-import { createArkmeLocalFileHandler } from '../src/rich-media-routes.js'
 import { ArkmePluginError, ServiceRuntime, type ArkmeServiceConfig, type StateStore } from '../src/services/service.js'
 import { createArkmeCoreToolDefinitions } from '../src/tools/index.js'
 import type { ArkmeSessionCredentials, ArkmeSessionStore } from '../src/keychain-store.js'
@@ -201,8 +200,8 @@ describe('MediaService.resolveAssetLink (single Host owner)', () => {
       expect(resolved.scopeKind).toBe('forward')
       expect(resolved.block.kind).toBe('file')
       expect(resolved.block.fileName).toBe('Q4报告.xlsx')
-      expect(resolved.block.originalRef).toMatch(/^arkme-media-v1\./)
-      expect(resolved.block.mediaRef).toBe(resolved.block.originalRef)
+      expect(resolved.block.originalRef).toBeUndefined()
+      expect(resolved.block.mediaRef).toMatch(/^arkme-media-v1\./)
 
       // Security boundary: serialized response must never leak signed OSS URLs, signatures, or grantToken.
       const serialized = JSON.stringify(resolved)
@@ -215,7 +214,7 @@ describe('MediaService.resolveAssetLink (single Host owner)', () => {
       expect(saveMediaRefRecoveries).not.toHaveBeenCalled()
 
       // Fetching media after the first signed URL is expired proactively refreshes via context-resolve!
-      const fetched = await media.fetchMedia(resolved.block.originalRef!, undefined, undefined, true)
+      const fetched = await media.fetchMedia(resolved.block.mediaRef)
       expect(await fetched.response.text()).toBe('xlsx-binary-data')
       expect(resolveCount).toBe(2)
       expect(ossFetchCount).toBe(1)
@@ -592,13 +591,22 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
       const resolved = await media.resolveAssetLink({
         url: 'https://record.example.com/asset/v1.payloadShared.sigShared#arkme_asset=fa_shared_1',
       })
-      const first = await media.fetchMedia(resolved.block.originalRef!)
+      // Controlled shares omit originalRef so viewers stream online preview / Save As through live fail-closed /api/media.
+      expect(resolved.block.originalRef).toBeUndefined()
+      expect(resolved.block.mediaRef).toMatch(/^arkme-media-v1\./)
+
+      const first = await media.fetchMedia(resolved.block.mediaRef)
       expect(first.descriptor.controlledGrant).toBe(true)
       expect(await first.response.text()).toBe('%PDF-1.7\n')
       expect(ossFetches).toBe(1)
 
-      // Auto-preview via files.receive completes into ephemeral .controlled storage (never persisted to state.json).
-      const openedPaths: string[] = []
+      // Direct originalOnly fetch rejects controlled mediaRef (defense in depth even without FileTransfers).
+      await expect(media.fetchMedia(resolved.block.mediaRef, undefined, undefined, true)).rejects.toMatchObject({
+        code: 'original-unavailable',
+        httpStatus: 404,
+      })
+
+      // FileTransfers.reception rejects controlled share mediaRef with 403 and writes ZERO local cache files.
       const controlledFilesOwner = new FileTransfers(dir, {
         currentUser: async () => 20002,
         retainedFileRefs: async () => [],
@@ -607,91 +615,30 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
         send: async () => { throw new Error('unused') },
         fetchMedia: (ref, signal) => media.fetchMedia(ref, undefined, signal, true),
         verifyControlledMediaAccess: (ref, signal) => media.verifyControlledMediaAccess(ref, signal),
-        openPath: async path => { openedPaths.push(path) },
       }, 50 * 1024 * 1024)
       try {
-        let rec = await controlledFilesOwner.reception(resolved.block.originalRef!, true)
-        for (let i = 0; i < 20 && rec.state === 'receiving'; i += 1) {
-          await new Promise(resolve => setTimeout(resolve, 15))
-          rec = await controlledFilesOwner.reception(resolved.block.originalRef!, false)
-        }
-        expect(rec.state).toBe('ready')
-        const previewFileRef = rec.file?.fileRef ?? ''
-        expect(previewFileRef).toMatch(/^arkme-file-v1\./)
+        await expect(controlledFilesOwner.reception(resolved.block.mediaRef, true)).rejects.toMatchObject({
+          code: 'controlled-grant-receive-unsupported',
+          retryable: false,
+          httpStatus: 403,
+        })
+        expect(await controlledFilesOwner.files()).toEqual([])
+        expect(await readdirAsync(join(dir, '20002')).catch(() => [])).toEqual([])
 
-        // Ordinary attachment readLocal (without allowControlled) MUST reject controlled preview refs even while valid.
-        await expect(controlledFilesOwner.readLocal(previewFileRef)).rejects.toMatchObject({ code: 'file-ref-invalid' })
-        // Controlled local read & native open succeed while the share is alive.
-        const allowedLocal = await controlledFilesOwner.readLocal(previewFileRef, { allowControlled: true })
-        expect(allowedLocal.file.fileRef).toBe(previewFileRef)
-        await controlledFilesOwner.openLocal(previewFileRef)
-        expect(openedPaths.length).toBe(1)
-
-        // Revoke the share IMMEDIATELY WITHOUT calling files.receive again, while the OSS signature is STILL fresh:
-        // direct HTTP GET / HEAD / Range via /files/local, readLocal, openLocal, and openLocalFolder MUST all reject and purge disk copies!
+        // Revoke the share IMMEDIATELY while the OSS signature is STILL fresh:
+        // both FileTransfers.reception and MediaService.fetchMedia MUST fail closed with 410 and fetch 0 OSS bytes!
         revoked = true
-        const localServer = createServer(createArkmeLocalFileHandler(
-          { fileReadLocal: (ref: string, signal?: AbortSignal) => controlledFilesOwner.readLocal(ref, { allowControlled: true, ...(signal === undefined ? {} : { signal }) }) } as never,
-          { expectedPort: 0, allowNonLoopback: false },
-        ))
-        await new Promise<void>(resolve => localServer.listen(0, '127.0.0.1', () => resolve()))
-        const port = (localServer.address() as { port: number }).port
-        const localHandler = createArkmeLocalFileHandler(
-          { fileReadLocal: (ref: string, signal?: AbortSignal) => controlledFilesOwner.readLocal(ref, { allowControlled: true, ...(signal === undefined ? {} : { signal }) }) } as never,
-          { expectedPort: port, allowNonLoopback: false },
-        )
-        localServer.removeAllListeners('request')
-        localServer.on('request', localHandler)
-        try {
-          const getRes = await fetch(`http://127.0.0.1:${String(port)}/files/local?ref=${encodeURIComponent(previewFileRef)}`, {
-            headers: { host: `127.0.0.1:${String(port)}`, range: 'bytes=0-3' },
-          })
-          expect(getRes.status).toBe(410)
-          const headRes = await fetch(`http://127.0.0.1:${String(port)}/files/local?ref=${encodeURIComponent(previewFileRef)}`, {
-            method: 'HEAD',
-            headers: { host: `127.0.0.1:${String(port)}` },
-          })
-          expect(headRes.status).toBe(400)
-        } finally {
-          localServer.close()
-        }
-        await expect(controlledFilesOwner.readLocal(previewFileRef, { allowControlled: true })).rejects.toMatchObject({
-          code: 'file-ref-invalid',
+        await expect(controlledFilesOwner.reception(resolved.block.mediaRef, true)).rejects.toMatchObject({
+          code: 'asset-link-revoked',
           retryable: false,
+          httpStatus: 410,
         })
-        await expect(controlledFilesOwner.openLocal(previewFileRef)).rejects.toMatchObject({
-          code: 'file-ref-invalid',
-          retryable: false,
-        })
-        await expect(controlledFilesOwner.openLocalFolder(previewFileRef)).rejects.toMatchObject({
-          code: 'file-ref-invalid',
-          retryable: false,
-        })
-        await expect(media.fetchMedia(resolved.block.originalRef!)).rejects.toMatchObject({
+        await expect(media.fetchMedia(resolved.block.mediaRef)).rejects.toMatchObject({
           code: 'media-ref-invalid',
           retryable: false,
+          httpStatus: 404,
         })
-
-        // Simulate restart with a fresh FileTransfers instance loading the same directory:
-        // controlled preview files were never written to state.json and .controlled/ is swept on startup.
-        const restartedFilesOwner = new FileTransfers(dir, {
-          currentUser: async () => 20002,
-          retainedFileRefs: async () => [],
-          validateSource: async () => {},
-          upload: async () => { throw new Error('unused') },
-          send: async () => { throw new Error('unused') },
-          fetchMedia: (ref, signal) => media.fetchMedia(ref, undefined, signal, true),
-          verifyControlledMediaAccess: (ref, signal) => media.verifyControlledMediaAccess(ref, signal),
-          openPath: async path => { openedPaths.push(path) },
-        }, 50 * 1024 * 1024)
-        try {
-          await expect(restartedFilesOwner.readLocal(previewFileRef, { allowControlled: true })).rejects.toMatchObject({
-            code: 'file-ref-invalid',
-          })
-          expect(await restartedFilesOwner.files()).toEqual([])
-        } finally {
-          restartedFilesOwner.dispose()
-        }
+        expect(ossFetches).toBe(1)
         expect(contextResolveCalls).toBeGreaterThanOrEqual(4)
       } finally {
         controlledFilesOwner.dispose()
@@ -764,18 +711,19 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
       const resolved = await media.resolveAssetLink({
         url: 'https://record.example.com/asset/v1.payloadCtrl.sigCtrl#arkme_asset=fa_ctrl_failclosed',
       })
-      const okRes = await media.fetchMedia(resolved.block.originalRef!)
+      expect(resolved.block.originalRef).toBeUndefined()
+      const okRes = await media.fetchMedia(resolved.block.mediaRef)
       expect(await okRes.response.text()).toBe('%PDF-1.7\n')
       expect(ossFetches).toBe(1)
 
       // 1) Transient Record 503 while OSS signature is STILL fresh: MUST fail closed with retryable 502 and 0 OSS bytes fetched!
       recordMode = '503'
-      await expect(media.fetchMedia(resolved.block.originalRef!, 'bytes=0-3')).rejects.toMatchObject({
+      await expect(media.fetchMedia(resolved.block.mediaRef, 'bytes=0-3')).rejects.toMatchObject({
         code: 'media-fetch-failed',
         retryable: true,
         httpStatus: 502,
       })
-      await expect(media.verifyControlledMediaAccess(resolved.block.originalRef!)).rejects.toMatchObject({
+      await expect(media.verifyControlledMediaAccess(resolved.block.mediaRef)).rejects.toMatchObject({
         code: 'media-fetch-failed',
         retryable: true,
         httpStatus: 502,
@@ -784,7 +732,7 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
 
       // 2) Account switch mid-refresh: MUST fail closed (never return true or serve stale OSS URL)!
       recordMode = 'switch-midflight'
-      await expect(media.verifyControlledMediaAccess(resolved.block.originalRef!)).rejects.toMatchObject({
+      await expect(media.verifyControlledMediaAccess(resolved.block.mediaRef)).rejects.toMatchObject({
         code: 'asset-link-account-changed',
         retryable: false,
         httpStatus: 409,
@@ -792,88 +740,6 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
       expect(ossFetches).toBe(1)
     } finally {
       media.dispose()
-    }
-  })
-
-  it('bounds ephemeral controlled preview cache (including native-open copies) by byte budget and preserves files on cancelled reads', async () => {
-    const dir = await mkdtempAsync(join(tmpdir(), 'arkme-ctrl-budget-'))
-    const payloadA = 'A'.repeat(60)
-    const payloadB = 'B'.repeat(60)
-    const openedPaths: string[] = []
-    const filesOwner = new FileTransfers(dir, {
-      currentUser: async () => 20002,
-      retainedFileRefs: async () => [],
-      validateSource: async () => {},
-      upload: async () => { throw new Error('unused') },
-      send: async () => { throw new Error('unused') },
-      fetchMedia: async ref => {
-        const body = ref.endsWith('.a') ? payloadA : payloadB
-        return {
-          response: new Response(body, { status: 200, headers: { 'content-length': String(body.length) } }),
-          descriptor: { fileName: `${ref.slice(-1)}.txt`, mimeType: 'text/plain', size: body.length, controlledGrant: true },
-        }
-      },
-      verifyControlledMediaAccess: async (_ref, signal) => {
-        signal?.throwIfAborted()
-        return true
-      },
-      openPath: async path => { openedPaths.push(path) },
-    }, 1024, { maxControlledBytes: 120 })
-    try {
-      const waitReady = async (mediaRef: string) => {
-        let rec = await filesOwner.reception(mediaRef, true)
-        for (let i = 0; i < 20 && rec.state === 'receiving'; i += 1) {
-          await new Promise(resolve => setTimeout(resolve, 10))
-          rec = await filesOwner.reception(mediaRef, false)
-        }
-        expect(rec.state).toBe('ready')
-        return rec.file!.fileRef
-      }
-      const refA = await waitReady('arkme-media-v1.a')
-      // Aborting a controlled read must NOT evict/delete the still-authorized preview copy.
-      const abortCtrl = new AbortController()
-      abortCtrl.abort(new Error('client-cancelled'))
-      await expect(filesOwner.readLocal(refA, { allowControlled: true, signal: abortCtrl.signal })).rejects.toThrow('client-cancelled')
-      expect((await filesOwner.readLocal(refA, { allowControlled: true })).file.fileRef).toBe(refA)
-
-      // Opening refA natively creates a read-only (0o400) 60B preview copy (total 120B == budget);
-      // staging refB (60B) must evict refA, and concurrent receptions + native-open must stay strictly within disk budget!
-      await filesOwner.openLocal(refA)
-      expect(openedPaths.length).toBe(1)
-      const openStat = await statAsync(openedPaths[0]!)
-      expect(openStat.mode & 0o222).toBe(0)
-
-      const refB = await waitReady('arkme-media-v1.b')
-      await expect(filesOwner.readLocal(refA, { allowControlled: true })).rejects.toMatchObject({ code: 'file-ref-invalid' })
-      expect((await filesOwner.readLocal(refB, { allowControlled: true })).file.fileRef).toBe(refB)
-
-      // Concurrent 4x60B controlled receptions under 120B budget must serialize commit & eviction so on-disk bytes stay <= 120B.
-      await Promise.all([
-        filesOwner.reception('arkme-media-v1.c', true),
-        filesOwner.reception('arkme-media-v1.d', true),
-        filesOwner.reception('arkme-media-v1.e', true),
-        filesOwner.reception('arkme-media-v1.f', true),
-      ])
-      await filesOwner.settled()
-      const dirBytes = async (root: string): Promise<number> => {
-        let sum = 0
-        for (const entry of await readdirAsync(root, { withFileTypes: true }).catch(() => [])) {
-          const full = join(root, entry.name)
-          sum += entry.isDirectory() ? await dirBytes(full) : (await statAsync(full)).size
-        }
-        return sum
-      }
-      expect(await dirBytes(join(dir, '20002', '.controlled'))).toBeLessThanOrEqual(120)
-      const statuses = await Promise.all(['c', 'd', 'e', 'f'].map(tag => filesOwner.reception(`arkme-media-v1.${tag}`, false)))
-      const readyRefs = statuses.filter(s => s.state === 'ready' && s.file).map(s => s.file!.fileRef)
-      expect(readyRefs.length).toBe(2)
-      // Interleaved openLocal on one surviving ref (60B + 60B open copy = 120B) must evict the other ref and stay <= 120B on disk.
-      await filesOwner.openLocal(readyRefs[1]!)
-      expect(await dirBytes(join(dir, '20002', '.controlled'))).toBeLessThanOrEqual(120)
-      await expect(filesOwner.readLocal(readyRefs[0]!, { allowControlled: true })).rejects.toMatchObject({ code: 'file-ref-invalid' })
-    } finally {
-      filesOwner.dispose()
-      await rmAsync(dir, { recursive: true, force: true })
     }
   })
 
@@ -918,18 +784,19 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
     try {
       const res1 = await media.resolveAssetLink({ url: 'https://record.example.com/asset/v1.shareOne.sig1#arkme_asset=fa_same_img' })
       const res2 = await media.resolveAssetLink({ url: 'https://record.example.com/asset/v1.shareTwo.sig2#arkme_asset=fa_same_img' })
-      expect(res1.block.originalRef).not.toBe(res2.block.originalRef)
+      expect(res1.block.originalRef).toBeUndefined()
+      expect(res2.block.originalRef).toBeUndefined()
       expect(res1.block.mediaRef).not.toBe(res2.block.mediaRef)
 
       token2Revoked = true
       nowMs += 70_000
       // Token 1 must still refresh with its own token1 credentials, unaffected by token2 revocation.
-      const fetched1 = await media.fetchMedia(res1.block.originalRef!)
+      const fetched1 = await media.fetchMedia(res1.block.mediaRef)
       expect(await fetched1.response.text()).toBe('PNGDATA')
       expect(seenTokens.at(-1)).toBe('v1.shareOne.sig1')
 
       // Token 2 must be rejected as revoked.
-      await expect(media.fetchMedia(res2.block.originalRef!)).rejects.toMatchObject({ code: 'asset-link-revoked' })
+      await expect(media.fetchMedia(res2.block.mediaRef)).rejects.toMatchObject({ code: 'asset-link-revoked' })
     } finally {
       nowSpy.mockRestore()
       media.dispose()
