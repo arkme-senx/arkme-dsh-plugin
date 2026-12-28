@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createRoot, type Root } from 'react-dom/client'
-import { act } from 'react'
+import { act, useContext } from 'react'
 import { ArkmeClientError } from '../src/client/api.js'
 import { ArkmeAssetLinkHost } from '../src/client/ArkmeAssetLinkHost.js'
+import { ArkmeMediaAccessContext } from '../src/client/media-access.js'
 import {
   arkmeAssetLinkStore,
   openArkmeAssetLink,
@@ -40,11 +41,20 @@ vi.mock('../src/client/attachment-preview-window.js', async () => {
 })
 
 vi.mock('../src/client/ArkmeFileViewer.js', () => ({
-  ArkmeFileViewer: ({ block, onClose, openLocalFile }: { block: { fileName: string; mediaRef: string }; onClose: () => void; openLocalFile?: boolean }) => (
-    <div data-testid="mock-file-viewer" data-file-name={block.fileName} data-media-ref={block.mediaRef} data-open-local={String(Boolean(openLocalFile))}>
-      <button type="button" data-testid="close-viewer" onClick={onClose}>关闭</button>
-    </div>
-  ),
+  ArkmeFileViewer: ({ block, onClose, openLocalFile }: { block: { fileName: string; mediaRef: string }; onClose: () => void; openLocalFile?: boolean }) => {
+    const mediaAccess = useContext(ArkmeMediaAccessContext)
+    return (
+      <div
+        data-testid="mock-file-viewer"
+        data-file-name={block.fileName}
+        data-media-ref={block.mediaRef}
+        data-open-local={String(Boolean(openLocalFile))}
+        data-live-copy-reauth={String(Boolean(mediaAccess?.requireLiveCopyReauth))}
+      >
+        <button type="button" data-testid="close-viewer" onClick={onClose}>关闭</button>
+      </div>
+    )
+  },
 }))
 
 function setAuthenticatedUser(userId: number | null, environment: 'prod' | 'test' = 'prod') {
@@ -320,5 +330,56 @@ describe('Arkme asset link UI interception & viewer host', () => {
     expect(errorOverlay?.textContent).toContain('访问链接无效')
     const retryButton = Array.from(errorOverlay!.querySelectorAll('button')).find(btn => btn.textContent === '重试')
     expect(retryButton).toBeUndefined()
+  })
+
+  it('wires requireLiveCopyReauth for controlled image previews in both in-window modal and standalone preview window', async () => {
+    const controlledImage: ArkmeResolvedAssetLink = {
+      fileAssetUid: 'fa_ctrl_photo',
+      scopeKind: 'copy_link',
+      block: {
+        kind: 'image',
+        fileAssetUid: 'fa_ctrl_photo',
+        mediaRef: 'arkme-media-v1.ctrl-photo',
+        fileName: 'photo.png',
+        mimeType: 'image/png',
+        size: 512,
+        sortOrder: 0,
+      },
+    }
+    callArkmeMock.mockResolvedValue(controlledImage)
+
+    await act(async () => {
+      root.render(<ArkmeAssetLinkHost />)
+    })
+
+    // 1) In-window overlay mode
+    await act(async () => {
+      await openArkmeAssetLink('https://record.example.com/asset/v1.tok.sig#arkme_asset=fa_ctrl_photo', 'photo.png')
+    })
+    const modalViewer = container.ownerDocument.querySelector('[data-testid="mock-file-viewer"]')
+    expect(modalViewer?.getAttribute('data-live-copy-reauth')).toBe('true')
+
+    // 2) Standalone preview window mode
+    previewBridgeAvailable = true
+    await act(async () => {
+      await openArkmeAssetLink('https://record.example.com/asset/v1.tok.sig#arkme_asset=fa_ctrl_photo', 'photo.png')
+    })
+    expect(showAttachmentPreviewMock).toHaveBeenCalledOnce()
+    const renderStandalone = showAttachmentPreviewMock.mock.calls[0]?.[1] as (doc: Document) => React.ReactElement
+    const standaloneHost = document.createElement('div')
+    document.body.appendChild(standaloneHost)
+    const standaloneRoot = createRoot(standaloneHost)
+    try {
+      await act(async () => {
+        standaloneRoot.render(renderStandalone(document))
+      })
+      const standaloneViewer = standaloneHost.querySelector('[data-testid="mock-file-viewer"]')
+      expect(standaloneViewer?.getAttribute('data-live-copy-reauth')).toBe('true')
+    } finally {
+      await act(async () => {
+        standaloneRoot.unmount()
+      })
+      standaloneHost.remove()
+    }
   })
 })

@@ -23,10 +23,11 @@ import { ArkmeMediaAccessContext, type ArkmeMediaAccess } from './media-access.j
 
 const assetLinkSdk = createArkmeSdk()
 
-function createAssetLinkMediaAccess(accountKey: string, fileAssetUid: string): ArkmeMediaAccess {
+export function createAssetLinkMediaAccess(accountKey: string, resolved: ArkmeResolvedAssetLink): ArkmeMediaAccess {
   return {
-    readScopeKey: `asset-link:${accountKey}:${fileAssetUid}`,
+    readScopeKey: `asset-link:${accountKey}:${resolved.fileAssetUid}`,
     url: block => (block.mediaRef ? assetLinkSdk.mediaUrl(block.mediaRef) : ''),
+    ...(resolved.block.originalRef === undefined ? { requireLiveCopyReauth: true } : {}),
   }
 }
 
@@ -35,7 +36,7 @@ export function openArkmeAssetLinkInStandaloneWindow(
   accountKey: string,
 ): boolean {
   if (attachmentPreviewBridge()?.version !== 1) return false
-  const mediaAccess = createAssetLinkMediaAccess(accountKey, resolved.fileAssetUid)
+  const mediaAccess = createAssetLinkMediaAccess(accountKey, resolved)
   const identity = `asset-link:${accountKey}:${resolved.fileAssetUid}:${resolved.block.mediaRef}`
   showAttachmentPreview(identity, doc => {
     doc.title = resolved.block.fileName || tr('文件预览')
@@ -115,7 +116,7 @@ export function ArkmeAssetLinkOverlay({ onlyAnchorId }: { onlyAnchorId?: string 
 
   const mediaAccess = useMemo<ArkmeMediaAccess | undefined>(() => {
     if (state.status !== 'ready') return undefined
-    return createAssetLinkMediaAccess(state.accountKey, state.resolved.fileAssetUid)
+    return createAssetLinkMediaAccess(state.accountKey, state.resolved)
   }, [state])
 
   if (!visible || typeof document === 'undefined' || !document.body) return null

@@ -1,6 +1,7 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ArkmeFileActions, ArkmeFileViewer, arkmeClipboardImageBlob } from '../src/client/ArkmeFileViewer.js'
+import { createAssetLinkMediaAccess } from '../src/client/ArkmeAssetLinkHost.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { ArkmeMediaAccessContext, type ArkmeMediaReadState } from '../src/client/media-access.js'
 
@@ -143,5 +144,41 @@ describe('copying already decoded original images', () => {
     encode = done => { done(null) }
     await expect(arkmeClipboardImageBlob(loaded())).rejects.toThrow('图片转换失败')
     expect(bitmap).not.toHaveBeenCalled(); expect(canvas.width).toBe(0)
+  })
+  it.each([410, 503])('requires live no-store re-authorization when copying controlled asset-link images and keeps clipboard unchanged on HTTP %i', async status => {
+    const controlledBlock = {
+      kind: 'image' as const,
+      fileAssetUid: 'fa_ctrl_img',
+      mediaRef: 'arkme-media-v1.ctrl-img',
+      fileName: 'shared.png',
+      mimeType: 'image/png',
+      size: 10,
+      sortOrder: 0,
+    }
+    const mediaAccess = createAssetLinkMediaAccess('prod:42', {
+      fileAssetUid: 'fa_ctrl_img',
+      scopeKind: 'copy_link',
+      block: controlledBlock,
+    })
+    expect(mediaAccess.requireLiveCopyReauth).toBe(true)
+    const controlledUrl = `${base}arkme-self/api/media?ref=arkme-media-v1.ctrl-img`
+    const loadedControlled = loaded({ src: controlledUrl, currentSrc: controlledUrl })
+    fetcher.mockResolvedValueOnce(new Response('', { status }))
+    await act(async () => {
+      view = create(
+        <ArkmeMediaAccessContext.Provider value={mediaAccess}>
+          <ArkmeFileActions block={controlledBlock} original={original} copyImage={() => loadedControlled} onImageCopyNotice={notice} />
+        </ArkmeMediaAccessContext.Provider>,
+      )
+    })
+    await click()
+    expect(fetcher).toHaveBeenCalledOnce()
+    expect(fetcher).toHaveBeenCalledWith('/arkme-self/api/media?ref=arkme-media-v1.ctrl-img', {
+      signal: expect.any(AbortSignal),
+      cache: 'no-store',
+    })
+    expect(draw).not.toHaveBeenCalled()
+    expect(written).toEqual([])
+    expect(notice).toHaveBeenLastCalledWith({ message: '复制失败', kind: 'error' })
   })
 })

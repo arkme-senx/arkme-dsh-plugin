@@ -18,6 +18,8 @@ export interface ArkmeMediaAccess {
   /** A mounted, already-visible source presentation; never a grant for new reads or actions. */
   imagePresentation?: ArkmeImagePresentation
   subscribeReadState?(listener:(state:ArkmeMediaReadState)=>void):()=>void
+  /** Controlled shares must re-authorize via `/api/media` on every explicit copy instead of reusing loaded DOM pixels. */
+  requireLiveCopyReauth?: boolean
 }
 export const ArkmeMediaAccessContext = createContext<ArkmeMediaAccess | undefined>(undefined)
 export function useArkmeMediaUrl(): (block: ArkmeContentBlock) => string | undefined {

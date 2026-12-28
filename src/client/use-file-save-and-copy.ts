@@ -289,8 +289,9 @@ export function useArkmeImageCopy(block: ArkmeContentBlock, sources: ImageCopySo
           try {
             controller.signal.throwIfAborted()
             // Reuse only this candidate's fully loaded pixels; a preview never outranks the original.
-            // Guarded sources retain their existing authorized read and revocation owner.
-            const loaded = mediaAccess?.subscribeReadState === undefined ? sources.image?.() : undefined
+            // Guarded or controlled-share sources must re-authorize via `/api/media` on every copy.
+            const liveCopyReauth = mediaAccess?.requireLiveCopyReauth === true
+            const loaded = mediaAccess?.subscribeReadState === undefined && !liveCopyReauth ? sources.image?.() : undefined
             if (loaded?.isConnected && loaded.complete && loaded.naturalWidth > 0 && loaded.naturalHeight > 0) {
               try {
                 const expected = new URL(url, loaded.ownerDocument.baseURI).href
@@ -301,7 +302,7 @@ export function useArkmeImageCopy(block: ArkmeContentBlock, sources: ImageCopySo
                 }
               } catch { controller.signal.throwIfAborted() }
             }
-            const response = await fetch(url, { signal: controller.signal })
+            const response = await fetch(url, liveCopyReauth ? { signal: controller.signal, cache: 'no-store' } : { signal: controller.signal })
             if (!response.ok) throw new Error('图片不可用')
             const blob = await response.blob()
             controller.signal.throwIfAborted()
