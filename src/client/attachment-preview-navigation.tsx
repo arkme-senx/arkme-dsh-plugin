@@ -1,12 +1,22 @@
+// PARITY_SPEC: docs/feature-parity/desktop-image-preview-window.md
 import {createContext,useLayoutEffect,useMemo,type ReactNode} from 'react'
 import type {ArkmeContentBlock} from '../types.js'
 import type {ArkmeMediaAccess} from './media-access.js'
+
+export interface ArkmeAttachmentPreviewMeta {
+  senderName?:string|undefined
+  sourceLabel?:string|undefined
+  sendAtMillis?:number|undefined
+  caption?:string|undefined
+  locate?:(()=>void|boolean|Promise<void|boolean>)|undefined
+}
 
 export interface ArkmeAttachmentNavigationEntry {
   key:string
   source:string
   version:string
   blocks:ArkmeContentBlock[]
+  meta?:ArkmeAttachmentPreviewMeta|undefined
   revalidating?:boolean
   readGeneration?:number
   mediaAccess?:ArkmeMediaAccess
