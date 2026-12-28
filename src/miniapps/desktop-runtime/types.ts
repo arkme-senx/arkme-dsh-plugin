@@ -231,6 +231,7 @@ export interface DesktopMiniAppSessionSummary {
   previewUrl: string
   trustTier?: MiniAppTrustTier
   systemSlug?: string
+  executionModel?: string
   privacyTier?: MiniAppPrivacyTier
   firstPartyOfficial?: boolean
   isPublic?: boolean

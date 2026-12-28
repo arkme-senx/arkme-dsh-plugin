@@ -39,6 +39,7 @@ import { ArkmeContactsMiniAppWorkspace } from './ArkmeContactsMiniAppWorkspace.j
 import { ArkmeMailMiniAppWorkspace } from './ArkmeMailMiniAppWorkspace.js'
 import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
 import { arkmeContactsMiniAppPref } from './contacts-miniapp-pref.js'
+import { getArkmeDocsMiniAppBridge, openDocsTarget } from './docs-open.js'
 import { callArkme } from './api.js'
 import { DeepSeekHarnessSurface } from './DeepSeekHarnessSurface.js'
 import { HARNESS_HOME_SESSION_STARTED } from '../harness-embed-contract.js'
@@ -196,6 +197,23 @@ export function ArkmePersistentClientRuntime() {
     const sync = startArkoProfileForegroundSync({ userId, environment })
     return () => { sync.stop() }
   }, [auth?.status, auth?.status === 'authenticated' ? auth.environment : undefined, auth?.status === 'authenticated' ? auth.userId : undefined])
+  useEffect(() => {
+    if (avatarScopeKey === undefined) return
+    const docsBridge = getArkmeDocsMiniAppBridge()
+    if (!docsBridge) return
+    return docsBridge.onOpenInBrowser((payload) => {
+      if (payload.accountKey && payload.accountKey !== avatarScopeKey) return
+      void openDocsTarget(
+        { ...(payload.path ? { path: payload.path } : {}) },
+        {
+          forceExternalBrowser: true,
+          onError: (err) => {
+            console.warn('[arkme-docs-miniapp] open-in-browser failed:', err.message)
+          },
+        },
+      )
+    })
+  }, [avatarScopeKey])
   useEffect(() => {
     if (avatarScopeKey === undefined) return
     const controller = new AbortController()

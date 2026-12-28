@@ -33,6 +33,7 @@ import {
   type MiniAppTrustedSigningRings,
 } from '../extensions/trusted-signing-keys.js'
 import {
+  ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB,
   ARKME_MINIAPP_FORMAT,
   DESKTOP_MINIAPP_BRIDGE_VERSION,
   type DesktopMiniAppConversationContext,
@@ -1614,6 +1615,7 @@ export class ArkmeDesktopMiniAppRuntime {
       extension_id?: string
       version?: string
       artifact_kind?: string
+      execution_model?: string
       artifact_url?: string
       artifact_headers?: Record<string, string>
       artifact_sha256?: string
@@ -1686,10 +1688,14 @@ export class ArkmeDesktopMiniAppRuntime {
       : undefined
 
     // Fail-closed Ed25519 signature verification (parity with iOS MiniAppSignatureVerifier)
+    const resolvedExecutionModel = typeof resolved.execution_model === 'string' && resolved.execution_model.trim() !== ''
+      ? resolved.execution_model.trim()
+      : 'arkme-miniapp-webview'
     const verifiedIdentity = verifyMiniAppResolutionSignature(
       {
         extension_id: extensionId,
         version: resolved.version?.trim() || '',
+        execution_model: resolvedExecutionModel,
         artifact_sha256: (resolved.artifact_sha256 ?? '').toLowerCase(),
         manifest_sha256: (resolved.manifest_sha256 ?? '').toLowerCase(),
         published_at: Number(resolved.published_at ?? 0),
@@ -1706,6 +1712,30 @@ export class ArkmeDesktopMiniAppRuntime {
     )
     if (requestedSystemSlug !== '' && (verifiedIdentity.trustTier !== 'system' || verifiedIdentity.systemSlug !== requestedSystemSlug)) {
       throw new Error('云端系统组件签名身份校验失败，请稍后重试')
+    }
+    if (resolvedExecutionModel === ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB) {
+      if (verifiedIdentity.trustTier !== 'system' || verifiedIdentity.systemSlug !== 'docs') {
+        throw new Error('未受信任的在线系统小程序（仅允许官方系统即我文档）')
+      }
+      return {
+        sessionId: `online-web:${extensionId}`,
+        sourceKind: 'cloud',
+        extensionId,
+        name: resolved.manifest?.name?.trim() || '即我文档',
+        description: resolved.manifest?.description?.trim() || '',
+        version: resolved.version?.trim() || '1.0.0',
+        entry: 'index.html',
+        previewUrl: '',
+        trustTier: 'system',
+        systemSlug: 'docs',
+        executionModel: ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB,
+        firstPartyOfficial: true,
+        storageSchemaVersion: 1,
+        grantsConfirmed: true,
+        grantedPermissions: [{ scope: 'system:docs', range: 'all' }],
+        permissions: [{ scope: 'system:docs', default_range: 'all', reason: '访问官方在线版即我文档与电子表格工作区', required: true }],
+        createdAt: Date.now(),
+      }
     }
 
     const version = resolved.version!.trim()
@@ -2198,6 +2228,11 @@ export class ArkmeDesktopMiniAppRuntime {
       return undefined
     }
     if (manifest.privacy_tier === 'strict_isolated') return undefined
+    // First-party online-web system MiniApps MUST NEVER run inside the 127.0.0.1 sandboxed iframe fast-path.
+    if (manifest.online_web !== undefined) return undefined
+    if (Array.isArray(manifest.permissions) && manifest.permissions.some((p) => String(p?.scope ?? '') === 'system:docs')) {
+      return undefined
+    }
 
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
     const normalizedPermissions = permissions.map((p) => {
@@ -2329,6 +2364,7 @@ export class ArkmeDesktopMiniAppRuntime {
         interface BgResolvePayload {
           extension_id?: string
           version?: string
+          execution_model?: string
           artifact_url?: string
           artifact_headers?: Record<string, string>
           artifact_sha256?: string
@@ -2437,6 +2473,9 @@ export class ArkmeDesktopMiniAppRuntime {
           {
             extension_id: cached.extensionId,
             version: nextVersion,
+            ...(typeof resolved.execution_model === 'string' && resolved.execution_model.trim() !== ''
+              ? { execution_model: resolved.execution_model.trim() }
+              : {}),
             artifact_sha256: nextArtifactSha,
             manifest_sha256: nextManifestSha,
             published_at: Number(resolved.published_at ?? 0),
@@ -2593,6 +2632,7 @@ export class ArkmeDesktopMiniAppRuntime {
       extension_id?: string
       version?: string
       artifact_kind?: string
+      execution_model?: string
       artifact_url?: string
       artifact_headers?: Record<string, string>
       artifact_sha256?: string
@@ -2638,6 +2678,9 @@ export class ArkmeDesktopMiniAppRuntime {
       {
         extension_id: extensionId,
         version: resolved.version?.trim() || '',
+        ...(typeof resolved.execution_model === 'string' && resolved.execution_model.trim() !== ''
+          ? { execution_model: resolved.execution_model.trim() }
+          : {}),
         artifact_sha256: artifactSha256,
         manifest_sha256: manifestSha256,
         published_at: Number(resolved.published_at ?? 0),

@@ -133,6 +133,7 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'activity:write': '记录你在小程序内的操作过程与结果（仅本人与私密 Arko 可见）',
   'system:contacts': '管理联系人、群聊、团队与说话人目录',
   'system:mail': '收发即我邮箱、管理邮箱身份与团队邮箱权限',
+  'system:docs': '访问官方在线版即我文档与电子表格工作区',
   'wechat_import:read': '浏览与检索本账号已导入的微信聊天记录',
   'wechat_import:manage': '在电脑端导入与管理微信聊天记录批次',
   'dingtalk_archive:read': '只读浏览本账号已导入的钉钉聊天记录档案',

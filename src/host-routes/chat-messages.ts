@@ -96,6 +96,7 @@ const readOpt = (key: string): string | undefined => {
       const teamJotmoId = readOpt('teamJotmoId')
       const nodeId = readOpt('nodeId')
       const threadId = readOpt('threadId')
+      const openInBrowser = params.openInBrowser === undefined ? true : booleanParam(params, 'openInBrowser')
       const result = await service.prepareDocsOpen(
         {
           ...(url ? { url } : {}),
@@ -106,11 +107,11 @@ const readOpt = (key: string): string | undefined => {
         },
         docsOpenHandoff?.handoffOrigin ? { handoffOrigin: docsOpenHandoff.handoffOrigin } : {},
       )
-      if (docsOpenHandoff?.openExternal) {
+      if (openInBrowser && docsOpenHandoff?.openExternal) {
         await docsOpenHandoff.openExternal(result.url)
         return { ...result, openedInBrowser: true }
       }
-      return result
+      return { ...result, openedInBrowser: false }
   },
   'docs.notifications.summary': async (ctx) => {
 const { service, params, requestSignal } = ctx
