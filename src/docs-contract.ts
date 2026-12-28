@@ -72,6 +72,8 @@ export interface ArkmeDocsOpenInput {
   teamJotmoId?: string
   nodeId?: string
   threadId?: string
+  /** Defaults to true for backwards compatibility; pass false when opening inside the Desktop Docs MiniApp window. */
+  openInBrowser?: boolean
 }
 
 export interface ArkmeDocsOpenResult {

@@ -1,11 +1,15 @@
-# 桌面端 DSH 即我文档入口、聊天协作卡片与 `@同事` 通知融合契约 v1
+# 桌面端 DSH 即我文档入口、在线系统小程序窗口与聊天协作卡片契约 v2
 
-> 最新编辑时间：2026-12-12 10:02 (UTC-08:00)
+> 最新编辑时间：2026-12-28 08:30 (UTC-08:00)
 
-本契约沉淀 `arkme-dsh-plugin` 集成即我文档（`docs.jotmo.cc` / `jotmo-docs.senguo.me`）Phase 2.5 生态能力的设计约束、接口锚点与踩坑，并与 `jotmo-docs/docs/feature-parity/web-docs-and-sheets-suite.md`（v6）保持跨端对齐。
+本契约沉淀 `arkme-dsh-plugin` 集成即我文档（`docs.jotmo.cc` / `jotmo-docs.senguo.me`）与第一方在线系统小程序（`execution_model="arkme-system-online-web"`、`system_slug="docs"`、`scope="system:docs"`、`bridge 2.10.0`）的设计约束、接口锚点与踩坑，并与 `jotmo-docs/docs/feature-parity/web-docs-and-sheets-suite.md`（v12）及 `arkme-dsh-client/docs/feature-parity/miniapp-desktop-window.md`（v6）保持跨端对齐。
 
 ## 1. DO NOTs（不可违背红线）
-1. **严禁向外泄露账号 `refreshToken` 或跳过 `Host`/来源校验**：桌面端 `docs.open` 仅在本地 `127.0.0.1` 非 `webMode` 下颁发 60s 一次性 `handoff_nonce`，回调 `GET /arkme-self/api/docs-sso/complete` 严格核对 `req.socket.remoteAddress`、`Host == 127.0.0.1:<port>|localhost:<port>`、`used == false`、`accountScopedSession` 未切换账号后再调 `web-sso-code`（`audience="docs"`）并发出 302 跳转。`webMode` 下不挂载回环免密路由，直接新标签打开。
+1. **桌面端默认以在线系统小程序独立单例窗口打开，并保留一键切浏览器与全局偏好开关**：
+   - 在具备 `window.arkmeDocsMiniApp.version === 1` 的桌面壳中，除非显式传 `forceExternalBrowser: true` 或用户在设置中开启「始终在系统浏览器中打开即我文档」（`arkmeDocsBrowserPref`，默认 `false`），`openDocsTarget` 必须调用 `docs.open { openInBrowser: false }` 获取 60s 一次性回环 SSO 地址并在 `WebContentsView` 单例窗口打开，严禁退回 127.0.0.1 沙箱 `<iframe>`；
+   - `ArkmePersistentClientRuntime` 订阅 `arkmeDocsMiniApp.onOpenInBrowser`，响应窗口内「在浏览器中打开」时经 `forceExternalBrowser: true` 触发系统浏览器回环免密跳转；
+   - 市集/我的小程序启动 `system_slug="docs"` 或经 Ed25519 验签通过的 `execution_model="arkme-system-online-web"` 系统文档小程序时，直接委托 `openDocsTarget`；任何非 `system` 签名包声称 `arkme-system-online-web` 一律 fail-closed 拒绝。
+2. **严禁向外泄露账号 `refreshToken` 或跳过 `Host`/来源校验**：桌面端 `docs.open` 仅在本地 `127.0.0.1` 非 `webMode` 下颁发 60s 一次性 `handoff_nonce`，回调 `GET /arkme-self/api/docs-sso/complete` 严格核对 `req.socket.remoteAddress`、`Host == 127.0.0.1:<port>|localhost:<port>`、`used == false`、`accountScopedSession` 未切换账号后再调 `web-sso-code`（`audience="docs"`）并发出 302 跳转。`webMode` 下不挂载回环免密路由，直接新标签打开。
 2. **严禁跨账号/跨环境残留私密文档预览或通知**：
    - `DocsService` 缓存的 `docsSessionCache` 与 `pendingHandoffs` 必须在 `runtime.subscribeAccountScope` 变化或 `dispose()` 时立即清空；
    - 客户端 `docsLinkPreviewClient` 与 `ArkmeDocsLinkCard`（`useSyncExternalStore(arkmeAuthStore)`）、`docsNotifications` 均以 `env:userId` 为作用域并在切换账号或跨环境时即时清空；
