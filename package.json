@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.163",
+  "version": "3.0.164",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.163 更新",
-      "summary": "feat(self-feed): instant local-cache open and full offline read/write for Send to Self",
-      "publishedAt": "2026-12-28T16:59:45.593Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.163"
+      "title": "Arkme 插件 3.0.164 更新",
+      "summary": "feat(client): upgrade desktop image preview with zoom, rotation, adaptive sizing, caption, sender, and locate",
+      "publishedAt": "2026-12-28T17:30:41.692Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.164"
     },
     "localHistory": {
       "version": 1
