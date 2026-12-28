@@ -183,6 +183,23 @@ export class UnifiedTimelineLiveTail {
     for (const [id, entry] of this.pending) if (keys.has(entry.item.timelineItemKey ?? '')) this.pending.delete(id)
   }
 
+  /** Prune pending tail rows using the exact same versioned projection rule as visible rows. */
+  pruneCommitted(
+    changes?: ReadonlyMap<string, ChatSyncProjection['changes'][number]>,
+    removedKeys?: ReadonlySet<string>,
+  ): void {
+    if (!changes?.size && !removedKeys?.size) return
+    for (const [id, entry] of this.pending) {
+      if (removedKeys?.size && removedKeys.has(entry.item.timelineItemKey ?? '')) {
+        this.pending.delete(id)
+        continue
+      }
+      if (changes?.size && !projectCommittedChatMessage(entry.item, changes)) {
+        this.pending.delete(id)
+      }
+    }
+  }
+
   private project(window: ArkmeUnifiedTimelineWindow): ArkmeUnifiedTimelineWindow {
     if (!this.pending.size || window.newerHasMore) return window
     const events = new Map(window.events.map(event => [event.eventId, event]))
