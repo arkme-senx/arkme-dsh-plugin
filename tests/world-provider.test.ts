@@ -1275,4 +1275,212 @@ describe('world Provider projection', () => {
     })
     expect(service.readWorldImage).toHaveBeenCalledWith('opaque-ref')
   })
+
+  it('parses MiniApp preview_bundle, seals trusted share preview poster for world.image.read, and suppresses restricted/rejected media', async () => {
+    const sessions = new MemorySessionStore()
+    sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
+    const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const expectedPosterUrl = `https://extension-publish.test/api/public/v1/extensions/share/media/${extensionShareRef}/preview/poster_1.png`
+    const fetchImpl = vi.fn<typeof fetch>(async input => {
+      const url = String(input)
+      if (url === 'https://world.test/api/public/v1/world/query') {
+        return mixedJSON({
+          code: 200,
+          data: {
+            list: [
+              {
+                record_uid: 'miniapp-ok',
+                user_id: 20002,
+                nick_name: '小林',
+                record_type: 'extension_publication',
+                text_content: '发布了小程序《星海消消乐》',
+                images: [],
+                videos: [],
+                voices: [],
+                extension_publication: {
+                  artifact_kind: 'arkme-miniapp',
+                  extension_id: 'mp-11111111111111111111111111111111',
+                  version: '1.2.0',
+                  name: '星海消消乐',
+                  description: '解压消除',
+                  visibility: 'public',
+                  share_url: extensionShareUrl,
+                  age_rating: '12+',
+                  open_policy_hint: 'single_card',
+                  preview_bundle: {
+                    state: 'ready',
+                    kind: 'game_gameplay',
+                    source: 'auto_sandbox',
+                    dominant_color: '#2D5BFF',
+                    hook_tagline: '一指连消',
+                    poster_ref: 'poster_1.png',
+                    video_ref: 'loop_1.mp4',
+                    is_synthetic_preview: true,
+                    live_eligible: true,
+                    moderation_state: 'approved',
+                    data_sources: [
+                      { scope: 'record:read', label: '快记', required: true, default_range: 'recent_7d' },
+                    ],
+                  },
+                },
+              },
+              {
+                record_uid: 'miniapp-rejected',
+                user_id: 20002,
+                nick_name: '小林',
+                record_type: 'extension_publication',
+                text_content: '发布了小程序《未过审》',
+                images: [],
+                videos: [],
+                voices: [],
+                extension_publication: {
+                  artifact_kind: 'arkme-miniapp',
+                  extension_id: 'mp-22222222222222222222222222222222',
+                  version: '1.0.0',
+                  name: '未过审',
+                  description: '测试',
+                  visibility: 'public',
+                  share_url: extensionShareUrl,
+                  preview_bundle: {
+                    state: 'ready',
+                    kind: 'game_gameplay',
+                    source: 'auto_sandbox',
+                    poster_ref: 'bad.png',
+                    video_ref: 'bad.mp4',
+                    is_synthetic_preview: true,
+                    live_eligible: true,
+                    moderation_state: 'rejected',
+                  },
+                },
+              },
+            ],
+            total: 2,
+          },
+        })
+      }
+      if (url === expectedPosterUrl) {
+        return new Response(pngBytes, { status: 200, headers: { 'Content-Type': 'image/png' } })
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    const service = new ArkmeService(
+      { ...config, extensionPublishBaseUrl: 'https://extension-publish.test' },
+      sessions,
+      stateStore as never,
+      fetchImpl,
+    )
+    const feed = await service.listWorldFeed()
+    expect(feed.items).toHaveLength(2)
+
+    const okPub = feed.items[0]!.extensionPublication!
+    expect(okPub.ageRating).toBe('12+')
+    expect(okPub.previewBundle?.kind).toBe('game_gameplay')
+    expect(okPub.previewBundle?.dominantColor).toBe('#2D5BFF')
+    expect(okPub.previewBundle?.hookTagline).toBe('一指连消')
+    expect(okPub.previewBundle?.isSyntheticPreview).toBe(true)
+    expect(okPub.previewBundle?.dataSources).toEqual([
+      { scope: 'record:read', label: '快记', required: true, defaultRange: 'recent_7d' },
+    ])
+    expect(okPub.previewBundle?.posterImageRef).toMatch(/^arkme-world-image-v1\./)
+
+    const image = await service.readWorldImage(okPub.previewBundle!.posterImageRef!)
+    expect(image.mediaType).toBe('image/png')
+    expect(image.bytes).toBe(pngBytes.byteLength)
+
+    const rejectedPub = feed.items[1]!.extensionPublication!
+    expect(rejectedPub.ageRating).toBeUndefined()
+    expect(rejectedPub.previewBundle?.posterRef).toBeUndefined()
+    expect(rejectedPub.previewBundle?.videoRef).toBeUndefined()
+    expect(rejectedPub.previewBundle?.posterImageRef).toBeUndefined()
+    expect(rejectedPub.previewBundle?.isSyntheticPreview).toBe(false)
+    expect(rejectedPub.previewBundle?.liveEligible).toBe(false)
+    expect(rejectedPub.previewBundle?.dataSources).toEqual([])
+  })
+
+  it('rejects malicious poster_ref SSRF inputs, non-loopback HTTP, and restricted bundles while allowing loopback HTTP in dev/test', async () => {
+    const sessions = new MemorySessionStore()
+    sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
+    const badRefs = [
+      'https://evil.example/a.png',
+      '../secret.png',
+      'sub/dir.png',
+      'poster.png?x=1',
+      'poster.png#frag',
+    ]
+    const makeRow = (uid: string, posterRef: string, state = 'ready') => ({
+      record_uid: uid,
+      user_id: 20002,
+      nick_name: '小林',
+      record_type: 'extension_publication',
+      text_content: '发布了小程序《安全测试》',
+      images: [],
+      videos: [],
+      voices: [],
+      extension_publication: {
+        artifact_kind: 'arkme-miniapp',
+        extension_id: `mp-${uid.padEnd(32, '0').slice(0, 32)}`,
+        version: '1.0.0',
+        name: '安全测试',
+        description: '安全测试',
+        visibility: 'public',
+        share_url: extensionShareUrl,
+        preview_bundle: {
+          state,
+          kind: 'tool_walkthrough',
+          source: 'auto_sandbox',
+          poster_ref: posterRef,
+          moderation_state: 'approved',
+          data_sources: [{ scope: 'record:read', label: '快记', required: true }],
+        },
+      },
+    })
+
+    const fetchImpl = vi.fn<typeof fetch>(async input => {
+      const url = String(input)
+      if (url === 'https://world.test/api/public/v1/world/query') {
+        return mixedJSON({
+          code: 200,
+          data: {
+            list: [
+              ...badRefs.map((ref, idx) => makeRow(`bad${idx}`, ref)),
+              makeRow('restricted0', 'poster_ok.png', 'restricted'),
+              makeRow('loopback0', 'poster_ok.png', 'ready'),
+            ],
+            total: badRefs.length + 2,
+          },
+        })
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+
+    // Non-loopback HTTP extensionPublishBaseUrl MUST NOT seal posterImageRef
+    const nonLoopbackSvc = new ArkmeService(
+      { ...config, extensionPublishBaseUrl: 'http://extension-publish.evil' },
+      sessions,
+      stateStore as never,
+      fetchImpl,
+    )
+    const nonLoopbackFeed = await nonLoopbackSvc.listWorldFeed()
+    for (const item of nonLoopbackFeed.items) {
+      expect(item.extensionPublication?.previewBundle?.posterImageRef).toBeUndefined()
+    }
+
+    // Loopback HTTP allows valid poster_ok.png ONLY, while rejecting all malicious refs and restricted bundle
+    const loopbackSvc = new ArkmeService(
+      { ...config, extensionPublishBaseUrl: 'http://127.0.0.1:18080' },
+      sessions,
+      stateStore as never,
+      fetchImpl,
+    )
+    const loopbackFeed = await loopbackSvc.listWorldFeed()
+    for (let i = 0; i < badRefs.length; i++) {
+      expect(loopbackFeed.items[i]!.extensionPublication?.previewBundle?.posterImageRef).toBeUndefined()
+    }
+    const restrictedItem = loopbackFeed.items[badRefs.length]!.extensionPublication!
+    expect(restrictedItem.previewBundle?.posterImageRef).toBeUndefined()
+    expect(restrictedItem.previewBundle?.dataSources).toEqual([])
+
+    const loopbackOk = loopbackFeed.items[badRefs.length + 1]!.extensionPublication!
+    expect(loopbackOk.previewBundle?.posterImageRef).toMatch(/^arkme-world-image-v1\./)
+  })
 })

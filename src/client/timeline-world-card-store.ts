@@ -62,6 +62,7 @@ export function collectWorldItemMediaRefs(item: ArkmeWorldFeedItem | undefined):
   }
   if (item.musicPublication?.coverRef) refs.push(item.musicPublication.coverRef)
   if (item.videoPublication?.coverRef) refs.push(item.videoPublication.coverRef)
+  if (item.extensionPublication?.previewBundle?.posterImageRef) refs.push(item.extensionPublication.previewBundle.posterImageRef)
   return refs
 }
 

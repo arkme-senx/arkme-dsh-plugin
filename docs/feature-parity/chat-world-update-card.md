@@ -1,6 +1,6 @@
-# 桌面端聊天时间线与团队通道世界更新内容卡片及世界入口 v7
+# 桌面端聊天时间线与团队通道世界更新内容卡片及世界入口 v8
 
-> 最新编辑时间：2026-12-26 04:55 (UTC-08:00)
+> 最新编辑时间：2026-12-28 00:44 (UTC-08:00)
 
 本契约沉淀桌面端（`arkme-dsh-plugin`）在群聊、私聊与**团队通道**时间线中的世界更新内容卡片（对齐移动端 iOS `NativeChatWorldPostCard.swift` / `NativeAboutAuthor.swift`）、批量预览水合、团队通道加载性能修复以及全端世界入口与「团队订阅的」管理的产品红线、接口契约与实测避坑清单。
 
@@ -26,7 +26,8 @@
 - **对齐与头部**：他人发布左对齐（群聊在卡片上方显示备注/昵称，私聊省略顶部重复昵称）；本人发布右对齐且省略顶部重复昵称；宽度上限 `min(100%, 400px)`。
 - **四态展示与评论回复热度呈现**：加载态 2 条骨架屏（命中实测高度缓存带 `minHeight` 防跳动）；加载成功渲染 `data-world-record-ref` 卡片（自动兼容 `theme.world_card` 外观主题 CSS），页脚右侧为 `查看 ›`，左侧按 `extend_count`（公开可见**全层级子孙回复总条数**，含个人与有效团队多级回复；中间父节点不可见时整棵子树剪枝不计）简洁呈现讨论热度：**0 条或未知时隐藏**，**1–9 条**仅显示次级色线性气泡图标（`ChatCircleText`，与消息块延展角标 `MessageQuoteThreads` 同款图标）+ 纯数字，**≥10 条**升级为同主题 `accentSoft`/`accent` 胶囊 + 实心图标轻强调（不展示「回应」字样），超过 999 统一显示 `999+`，整卡 `aria-label` 同步追加 `{v0} 条回应`；权威不可用（`null` 槽位 / `404` / `10004` / `world-record-unavailable`）渲染不可点击灰色卡片「这条内容已不可查看」并清该帖媒体图缓存；瞬时网络错误或 15s 独立超时结算切换为「加载失败 / 加载超时，请重试」支持一键重试（TTL 过期后台重验失败时保留旧卡不清空）。
 - **三态解析与详情返回实时刷新**：`worldFeedItem` 区分 `extendCountKnown`（后端显式返回数字 vs fail-open 省略），`TimelineWorldCardStore` 合并水合结果时“省略不覆盖已有正数缓存、显式 0 覆盖归零”；详情抽屉（`ArkmeSidebar`）与弹窗（`PublicNoteDialog`）发表评论或关闭返回后，统一调 `timelineWorldCardStore.revalidate()` 带每卡版本号护栏原地重验，不闪骨架屏、不对待审回复盲目乐观 `+1`，且屏蔽迟到旧响应覆盖。
-- **结构化发布与详情**：支持 `music_publication` / `theme_publication` / `video_publication` / `extension_publication`（表情包/插件）/ `sound_excerpt` / 语音时长胶囊；剥离尾部 `/app/share/...` 提示与分享链接；主聊天窗打开右侧 `ArkmeWorldRecordDetail` 抽屉（预览弹窗 `ArkmeChatPreviewDialog` 保留模态 `PublicNoteDialog`），纯结构化无正文动态渲染 `WorldStructuredDetailFallback`。
+- **结构化发布与详情**：支持 `music_publication` / `theme_publication` / `video_publication` / `extension_publication`（表情包 / 小程序 / 小游戏 / 桌面插件）/ `sound_excerpt` / 语音时长胶囊；剥离尾部 `/app/share/...` 提示与分享链接；主聊天窗打开右侧 `ArkmeWorldRecordDetail` 抽屉（预览弹窗 `ArkmeChatPreviewDialog` 保留模态 `PublicNoteDialog`），纯结构化无正文动态渲染 `WorldStructuredDetailFallback`。
+- **小程序 / 小游戏可感知预览卡片（对齐 iOS `NativeWorldMiniAppChatCardContent`）**：`WorldService` 解析 `extension_publication.preview_bundle`（`state` / `kind` / `source` / `dominant_color` / `hook_tagline` / `poster_ref` / `video_ref` / `is_synthetic_preview` / `moderation_state` / `data_sources`）及 `age_rating`（后端缺失时不臆造兜底分级），仅对未受限且未驳回条目把受控 `/api/public/v1/extensions/share/media/<share_ref>/preview/<media_ref>` 海报地址密封为 `posterImageRef`（撤回时聊天与世界流均经 `collectWorldItemMediaRefs` 同步清缓存）；聊天时间线（`ArkmeTimelinePublicNote`）与世界流/详情抽屉（`ArkmeWorldSurface`）统一渲染 `WorldMiniAppPreviewCard`（16:10 静态懒加载海报 + 原生「示例效果」/分类·年龄徽标 + 零数据读取「读：...」内联说明且在 `restricted` 切换时自动收口 + 兄弟按钮「详情 ›」与「试玩 / 体验」直开小程序窗口；`restricted` 态绝不拉起小程序窗口，仅打开详情或在无详情回调时隐藏启动按钮，严禁嵌套 `<button>` 或在聊天列表挂自动播放视频/WebView）。
 - **团队通道世界动态卡片、缓存刷新与只读态**：
   - `TeamAppService` 解析 `timeline/page` 的 `world_posts[]`（用 `TimelineTokenCodec` 以 `'world-record'` 密封 `record_uid`，严禁裸 `record_uid` 入客户端渲染缓存）、`read_only`、`channel_kind`、`peer_team`；`TeamMessagingPanel` 将 `worldPosts` 按时间插排入 `displayedMessages`（不改普通消息相对顺序）、保留 `loadOlder` 后的 `worldPosts`/`readOnly`，`team_subscription` 隐藏发送框并展示只读提示栏与「进入团队的世界」入口；明确区分加载态与空态，严禁长时间白屏。
   - `TeamWorkspaceDirectory` 合并 `rows` 与 `conversations`（LWW 按 key 合并，不得在 `hasPage === true` 时丢弃 `conversations`），且当外层 `privateDirectory.items` 出现严格晚于 `cached.fetchedAt` 的 `updatedAt`/`worldAlertAt` 时主动失效 30s SWR 缓存；`groupSourcesAvatars` 走 `'interactive-read'` 通道并加 1200ms 非阻塞上限，防 59s 长阻塞。

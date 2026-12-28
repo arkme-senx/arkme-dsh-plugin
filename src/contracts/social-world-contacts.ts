@@ -63,6 +63,31 @@ export interface ArkmeWorldExtensionShare {
   url: string
 }
 
+export interface ArkmeWorldMiniAppPreviewDataSource {
+  scope: string
+  label: string
+  required: boolean
+  defaultRange?: string
+}
+
+export interface ArkmeWorldMiniAppPreviewBundle {
+  state: string
+  kind: string
+  source: string
+  dominantColor: string
+  hookTagline: string
+  badges: string[]
+  posterRef?: string
+  /** Viewer-scoped signed `world.image.read` ref when poster media is sealed via WorldService. */
+  posterImageRef?: string
+  videoRef?: string
+  clipRef?: string
+  isSyntheticPreview: boolean
+  liveEligible: boolean
+  moderationState: string
+  dataSources: ArkmeWorldMiniAppPreviewDataSource[]
+}
+
 /** Immutable display snapshot emitted after one extension version becomes public. */
 export interface ArkmeWorldExtensionPublication {
   extensionId: string
@@ -75,6 +100,8 @@ export interface ArkmeWorldExtensionPublication {
   share?: ArkmeWorldExtensionShare
   iconRef?: string
   previewRefs: string[]
+  ageRating?: string
+  previewBundle?: ArkmeWorldMiniAppPreviewBundle
   visibility: 'public'
   runtimeDshRange?: string
   desktopRequired: boolean
