@@ -1,12 +1,24 @@
-import { useEffect, useRef } from 'react'
-import { ArkmeCallDetailDrawer } from '../ArkmeCallDetailDrawer.js'
+import { lazy, Suspense, useEffect, useRef } from 'react'
 import { ArkmeCloseButton } from '../ArkmeCloseButton.js'
-import { ArkmeLocationDialog } from '../ArkmeLocationDialog.js'
-import { ArkmeTimelineDetailDrawer } from '../ArkmeNoteDetails.js'
 import { arkmeTheme } from '../arkme-theme.js'
 import type { LocationDateFilter } from '../day-location-cache.js'
 import { tr } from '../locale.js'
 import type { EvidenceDrawerState } from './miniapp-player-helpers.js'
+
+const LazyArkmeCallDetailDrawer = lazy(async () => {
+  const mod = await import('../ArkmeCallDetailDrawer.js')
+  return { default: mod.ArkmeCallDetailDrawer }
+})
+
+const LazyArkmeLocationDialog = lazy(async () => {
+  const mod = await import('../ArkmeLocationDialog.js')
+  return { default: mod.ArkmeLocationDialog }
+})
+
+const LazyArkmeTimelineDetailDrawer = lazy(async () => {
+  const mod = await import('../ArkmeNoteDetails.js')
+  return { default: mod.ArkmeTimelineDetailDrawer }
+})
 
 export interface ArkmeMiniAppEvidenceDrawerProps {
   evidence: EvidenceDrawerState | undefined
@@ -79,15 +91,19 @@ export function ArkmeMiniAppEvidenceDrawer({
             }}
           >
             {evidence.kind === 'call' ? (
-              <ArkmeCallDetailDrawer callRef={evidence.callRef} onClose={onCloseEvidence} />
+              <Suspense fallback={null}>
+                <LazyArkmeCallDetailDrawer callRef={evidence.callRef} onClose={onCloseEvidence} />
+              </Suspense>
             ) : evidence.item ? (
-              <ArkmeTimelineDetailDrawer
-                item={evidence.item}
-                canExtend={false}
-                showOriginal={evidence.showOriginal}
-                onToggleOriginal={onToggleOriginal}
-                onClose={onCloseEvidence}
-              />
+              <Suspense fallback={null}>
+                <LazyArkmeTimelineDetailDrawer
+                  item={evidence.item}
+                  canExtend={false}
+                  showOriginal={evidence.showOriginal}
+                  onToggleOriginal={onToggleOriginal}
+                  onClose={onCloseEvidence}
+                />
+              </Suspense>
             ) : (
               <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -132,11 +148,13 @@ export function ArkmeMiniAppEvidenceDrawer({
         </div>
       )}
       {evidenceLocationDate && (
-        <ArkmeLocationDialog
-          standalone={false}
-          initialDate={evidenceLocationDate}
-          onClose={onCloseLocation}
-        />
+        <Suspense fallback={null}>
+          <LazyArkmeLocationDialog
+            standalone={false}
+            initialDate={evidenceLocationDate}
+            onClose={onCloseLocation}
+          />
+        </Suspense>
       )}
     </>
   )
