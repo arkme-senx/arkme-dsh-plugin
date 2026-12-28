@@ -663,6 +663,11 @@ if (!miniAppDesktopRuntime) {
           const sourceRef = typeof rawConv.sourceRef === 'string' ? rawConv.sourceRef.trim() : ''
           const rawTimezone = typeof rawConv.timezone === 'string' ? rawConv.timezone.trim() : ''
           const convTimezone = rawTimezone !== '' && rawTimezone.length <= 80 ? rawTimezone : undefined
+          const rawOffset = rawConv.timezoneOffsetMillis
+          const convTimezoneOffsetMillis =
+            typeof rawOffset === 'number' && Number.isSafeInteger(rawOffset) && Math.abs(rawOffset) <= 14 * 60 * 60 * 1000
+              ? rawOffset
+              : undefined
           const resolved = await service.resolveConversationMiniAppContext(
             { kind: convKind, sourceRef, ...(titleHint ? { titleHint } : {}) },
             requestSignal,
@@ -671,6 +676,7 @@ if (!miniAppDesktopRuntime) {
             ...resolved,
             ...(readingDate ? { readingDate } : {}),
             ...(convTimezone ? { timezone: convTimezone } : {}),
+            ...(convTimezoneOffsetMillis !== undefined ? { timezoneOffsetMillis: convTimezoneOffsetMillis } : {}),
           }
         } else if (convKind === 'team_channel') {
           const conversationRef = typeof rawConv.conversationRef === 'string' ? rawConv.conversationRef.trim() : ''
@@ -886,6 +892,7 @@ if (!miniAppDesktopRuntime) {
             timezone,
             limit: 1,
             oldestFirst: true,
+            offlineAnchorFallback: true,
             ...(requestSignal === undefined ? {} : { signal: requestSignal }),
           })
           const first = page.items[0]
@@ -900,6 +907,8 @@ if (!miniAppDesktopRuntime) {
           }
         }
         const timezoneOffsetMillis = numberParam(params, 'timezoneOffsetMillis', 28_800_000)
+        // Online uses revision/TTL-verified live stats (0ms memory hit when warm, fresh on revision change);
+        // offline transport failures fall back seamlessly to SQLite calendar_stats_cache inside chatStatistics.
         const stats = await service.calendarChatStatistics({
           sourceRef: boundSourceRef,
           timezone,

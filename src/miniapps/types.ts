@@ -149,6 +149,7 @@ export interface DesktopMiniAppConversationContext {
   sourceRef?: string
   readingDate?: string
   timezone?: string
+  timezoneOffsetMillis?: number
   isStandaloneEntry?: boolean
 }
 

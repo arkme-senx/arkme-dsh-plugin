@@ -29,9 +29,53 @@ export interface ArkmeSelfCalendarChipProps {
 }
 
 const MAX_SELF_CALENDAR_CACHE_ENTRIES = 128
+const SELF_CALENDAR_STORAGE_KEY = 'arkme:self-calendar-day-count:v1'
 const selfCalendarCountCache = new Map<string, number>()
+let selfCalendarStorageHydrated = false
+
+function hydrateSelfCalendarCountCache(): void {
+  if (selfCalendarStorageHydrated) return
+  selfCalendarStorageHydrated = true
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    const raw = window.localStorage.getItem(SELF_CALENDAR_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) {
+        selfCalendarCountCache.set(k, v)
+      }
+    }
+  } catch {
+    // Ignore storage read errors in restricted WebViews/tests.
+  }
+}
+
+function persistSelfCalendarCountCache(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    if (selfCalendarCountCache.size === 0) {
+      window.localStorage.removeItem(SELF_CALENDAR_STORAGE_KEY)
+      return
+    }
+    const obj: Record<string, number> = {}
+    for (const [k, v] of selfCalendarCountCache.entries()) {
+      obj[k] = v
+    }
+    window.localStorage.setItem(SELF_CALENDAR_STORAGE_KEY, JSON.stringify(obj))
+  } catch {
+    // Ignore storage quota/access errors.
+  }
+}
+
+function getSelfCalendarCountCache(key: string): number | undefined {
+  hydrateSelfCalendarCountCache()
+  return selfCalendarCountCache.get(key)
+}
 
 function setSelfCalendarCountCache(key: string, count: number): void {
+  hydrateSelfCalendarCountCache()
   if (selfCalendarCountCache.has(key)) selfCalendarCountCache.delete(key)
   selfCalendarCountCache.set(key, count)
   while (selfCalendarCountCache.size > MAX_SELF_CALENDAR_CACHE_ENTRIES) {
@@ -39,10 +83,25 @@ function setSelfCalendarCountCache(key: string, count: number): void {
     if (!oldest) break
     selfCalendarCountCache.delete(oldest)
   }
+  persistSelfCalendarCountCache()
 }
 
 export function resetSelfCalendarChipCache(): void {
   selfCalendarCountCache.clear()
+  selfCalendarStorageHydrated = false
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(SELF_CALENDAR_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
+/** Test-only helper: clears in-memory cache while preserving localStorage to verify cold-start hydration. */
+export function resetSelfCalendarChipMemoryForTest(): void {
+  selfCalendarCountCache.clear()
+  selfCalendarStorageHydrated = false
 }
 
 const styles: Record<string, CSSProperties> = {
@@ -89,9 +148,14 @@ export function ArkmeSelfCalendarChip({
 }: ArkmeSelfCalendarChipProps) {
   const timezone = useArkmeEffectiveTimeZone()
   const env = commonGroupsMiniAppEnvironment(accountKey)
-  const sourceIdentity = source.sourceKey ?? source.sourceRef
+  const sourceIdentity =
+    source.kind === 'send_to_self'
+      ? 'kind:send_to_self'
+      : source.kind === 'default_category'
+        ? 'kind:default_category'
+        : (source.topicHierarchyKey ?? source.sourceKey ?? source.sourceRef)
   const cacheKey = `${accountKey}:${sourceIdentity}:${timezone}`
-  const [dayCount, setDayCount] = useState<number | undefined>(() => selfCalendarCountCache.get(cacheKey))
+  const [dayCount, setDayCount] = useState<number | undefined>(() => getSelfCalendarCountCache(cacheKey))
   const [prefRevision, setPrefRevision] = useState(0)
   const [dataRevision, setDataRevision] = useState(0)
   const lastRecordRevisionRef = useRef(arkmeUi.getRecordRevision())
@@ -132,11 +196,13 @@ export function ArkmeSelfCalendarChip({
 
   useEffect(() => {
     const invalidateAccountCache = () => {
+      hydrateSelfCalendarCountCache()
       for (const key of Array.from(selfCalendarCountCache.keys())) {
         if (key.startsWith(`${accountKey}:`)) {
           selfCalendarCountCache.delete(key)
         }
       }
+      persistSelfCalendarCountCache()
       setDataRevision((r) => r + 1)
     }
     const unsubInvalidation = arkmeCalendarInvalidations.subscribe(() => {
@@ -164,7 +230,7 @@ export function ArkmeSelfCalendarChip({
     const cacheKeyChanged = lastCacheKeyRef.current !== cacheKey
     lastCacheKeyRef.current = cacheKey
     if (cacheKeyChanged) {
-      setDayCount(selfCalendarCountCache.get(cacheKey))
+      setDayCount(getSelfCalendarCountCache(cacheKey))
     }
     if (!active || !visible || !accountKey || !source.sourceRef || deferPrefetch) return
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {

@@ -122,12 +122,24 @@ import {
 import {
   DesktopMiniAppLocalStorageManager,
   LOCAL_FIRST_META_MAX_AGE_MS,
+  LOCAL_FIRST_OFFLINE_MAX_AGE_MS,
   type DesktopMiniAppStorageItemStats,
   type DesktopMiniAppStorageSummary,
   type DesktopResolvedCloudMeta,
 } from './desktop-runtime/local-store.js'
+import { isOfflineTransportError } from '../services/http-transport.js'
 
-export const LOCAL_FIRST_CACHEABLE_OPEN_POLICY_MODES = new Set<string>(['direct_auto'])
+/**
+ * Server `open_policy.mode` values eligible for Local-First instant reopen once the user has
+ * ALREADY confirmed grants (`restored.grantsConfirmed === true` for the exact SHA-256-verified
+ * `(extensionId, version, artifactSha256)` bundle on disk, non-`strict_isolated`, non-team-scoped).
+ *
+ * `single_card` ONLY governs first-install / ungranted consent UX (verified against both desktop
+ * `openCloud` and iOS `NativeMiniAppShellView`); before grants are confirmed, `tryOpenCloudFromLocalCache`
+ * still fails closed (`!restored.grantsConfirmed -> return undefined`) and routes through live
+ * `resolve-install` + single-card consent.
+ */
+export const LOCAL_FIRST_CACHEABLE_OPEN_POLICY_MODES = new Set<string>(['direct_auto', 'single_card'])
 
 export function isLocalFirstCacheableOpenPolicyMode(mode: string | undefined): boolean {
   return mode === undefined || LOCAL_FIRST_CACHEABLE_OPEN_POLICY_MODES.has(mode)
@@ -296,6 +308,24 @@ export class ArkmeDesktopMiniAppRuntime {
       sessionBaseUrl: (session) => this.sessionBaseUrl(session),
       pruneExpiredConfirmations: () => this.pruneExpiredConfirmations(),
       hasBoundConversationChatRead: (session) => this.hasBoundConversationChatRead(session),
+      getCachedBoundConversationStatsForSession: async (session) => {
+        if (!this.options.readCachedBoundConversationStats) return undefined
+        if (session.privacyTier === 'strict_isolated' || !this.hasBoundConversationChatRead(session)) return undefined
+        const convCtx = session.conversationContext
+        if (!convCtx || (convCtx.kind !== 'direct' && convCtx.kind !== 'group' && convCtx.kind !== 'quick_note')) {
+          return undefined
+        }
+        const timezone = convCtx.timezone?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+        const timezoneOffsetMillis =
+          typeof convCtx.timezoneOffsetMillis === 'number' && Number.isSafeInteger(convCtx.timezoneOffsetMillis)
+            ? convCtx.timezoneOffsetMillis
+            : -new Date().getTimezoneOffset() * 60_000
+        return await this.options.readCachedBoundConversationStats({
+          conversationContext: convCtx,
+          timezone,
+          timezoneOffsetMillis,
+        })
+      },
       getBootCacheForSession: (session) => this.localStorageManager.readBootSnapshotObject(this.options.environment ?? 'prod', session),
       getBootCacheEpochForSession: (session) => {
         if (session.privacyTier === 'strict_isolated') return undefined
@@ -1560,14 +1590,15 @@ export class ArkmeDesktopMiniAppRuntime {
     // and revalidate/update silently in the background (matching iOS instant-open UX).
     // Conversation-bound apps remain fail-closed because conversationContext is live-verified
     // by host route and validated against the SHA-256-verified local manifest below.
-    if (
+    const canUseLocalFirstCache =
       !input.bypassLocalCache &&
       this.persistGrantsToDisk &&
       requestedExtensionId !== '' &&
       requestedSystemSlug === '' &&
       !input.version?.trim() &&
       !input.shareRef?.trim()
-    ) {
+
+    if (canUseLocalFirstCache) {
       const fast = await this.tryOpenCloudFromLocalCache({
         extensionId: requestedExtensionId,
         expectedAccountEpoch,
@@ -1601,16 +1632,37 @@ export class ArkmeDesktopMiniAppRuntime {
       platform_capabilities?: MiniAppPlatformCapability[]
       pending_capability_upgrades?: string[]
     }
-    const resolved = await this.options.extensionPost<ResolveInstallPayload>(
-      '/api/v1/extensions/resolve-install',
-      {
-        ...(requestedExtensionId !== '' ? { extension_id: requestedExtensionId } : { system_slug: requestedSystemSlug }),
-        client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
-        ...(input.version?.trim() ? { version: input.version.trim() } : {}),
-        ...(input.shareRef?.trim() ? { share_ref: input.shareRef.trim() } : {}),
-      },
-      input.signal,
-    )
+    let resolved: ResolveInstallPayload
+    try {
+      resolved = await this.options.extensionPost<ResolveInstallPayload>(
+        '/api/v1/extensions/resolve-install',
+        {
+          ...(requestedExtensionId !== '' ? { extension_id: requestedExtensionId } : { system_slug: requestedSystemSlug }),
+          client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
+          ...(input.version?.trim() ? { version: input.version.trim() } : {}),
+          ...(input.shareRef?.trim() ? { share_ref: input.shareRef.trim() } : {}),
+        },
+        input.signal,
+      )
+    } catch (resolveErr) {
+      // Bounded offline fallback: when live resolve-install fails strictly due to a transport/network
+      // outage (never 4xx/revoked/AbortError), allow reopening an already-verified, already-granted,
+      // non-strict-isolated, non-team-scoped bundle within the bounded offline grace window.
+      if (canUseLocalFirstCache && !input.signal?.aborted && isOfflineTransportError(resolveErr)) {
+        const offlineFast = await this.tryOpenCloudFromLocalCache({
+          extensionId: requestedExtensionId,
+          expectedAccountEpoch,
+          maxMetaAgeMs: LOCAL_FIRST_OFFLINE_MAX_AGE_MS,
+          skipBackgroundRefresh: true,
+          ...(input.launchSource ? { launchSource: input.launchSource } : {}),
+          ...(input.launchParams ? { launchParams: input.launchParams } : {}),
+          ...(input.conversationContext ? { conversationContext: input.conversationContext } : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
+        })
+        if (offlineFast) return offlineFast
+      }
+      throw resolveErr
+    }
     if (resolved.revoked === true) {
       throw new Error('该小程序已被撤销或下架，无法体验')
     }
@@ -2099,6 +2151,8 @@ export class ArkmeDesktopMiniAppRuntime {
   private async tryOpenCloudFromLocalCache(input: {
     extensionId: string
     expectedAccountEpoch: number
+    maxMetaAgeMs?: number
+    skipBackgroundRefresh?: boolean
     launchSource?: string
     launchParams?: Record<string, unknown>
     conversationContext?: DesktopMiniAppConversationContext
@@ -2109,7 +2163,8 @@ export class ArkmeDesktopMiniAppRuntime {
     if (userId <= 0) return undefined
     const cached = this.localStorageManager.readResolvedCloudMeta(env, userId, input.extensionId)
     if (!cached || cached.revoked) return undefined
-    if (!Number.isFinite(cached.savedAt) || cached.savedAt <= 0 || Date.now() - cached.savedAt > LOCAL_FIRST_META_MAX_AGE_MS) return undefined
+    const maxAgeMs = input.maxMetaAgeMs ?? LOCAL_FIRST_META_MAX_AGE_MS
+    if (!Number.isFinite(cached.savedAt) || cached.savedAt <= 0 || Date.now() - cached.savedAt > maxAgeMs) return undefined
     // Strict security exemptions: strict_isolated, team-scoped, or non-direct open policies ALWAYS run live resolve-install first.
     if (cached.privacyTier === 'strict_isolated' || cached.hasTeamScopes) return undefined
     if (!isLocalFirstCacheableOpenPolicyMode(cached.openPolicyMode)) {
@@ -2190,7 +2245,11 @@ export class ArkmeDesktopMiniAppRuntime {
     )
     if (!restored.grantsConfirmed) return undefined
 
-    const validatedConversationContext = this.validateManifestConversationContext(manifest, input.conversationContext)
+    const validatedConversationContext = this.validateManifestConversationContext(
+      manifest,
+      input.conversationContext,
+      cached.extensionId,
+    )
     const entry = sanitizeRelativeEntryPath(typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry : 'index.html')
     const port = await this.ensureIsolatedServer()
     const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
@@ -2247,7 +2306,9 @@ export class ArkmeDesktopMiniAppRuntime {
     }, validatedConversationContext ? { excludeFromLatest: true } : undefined)
     this.scheduleCachePruneAfterOpen(true)
 
-    this.refreshCloudInstallInBackground(env, userId, cached, input.expectedAccountEpoch)
+    if (!input.skipBackgroundRefresh) {
+      this.refreshCloudInstallInBackground(env, userId, cached, input.expectedAccountEpoch)
+    }
     return summary
     } finally {
       releaseExtractDir()
@@ -2340,6 +2401,11 @@ export class ArkmeDesktopMiniAppRuntime {
         const isRestrictivePolicy = !isLocalFirstCacheableOpenPolicyMode(nextPolicyMode)
         if (visibilityChanged || policyChanged || isRestrictivePolicy) {
           this.localStorageManager.deleteResolvedCloudMeta(env, userId, cached.extensionId)
+          if (visibilityChanged || isRestrictivePolicy) {
+            for (const [sid, s] of [...this.sessions.entries()]) {
+              if (s.extensionId === cached.extensionId && s.userId === userId) this.destroySession(sid)
+            }
+          }
           return
         }
         const nextVersion = resolved.version?.trim() || ''
@@ -2459,19 +2525,32 @@ export class ArkmeDesktopMiniAppRuntime {
   }
 
   async clearMiniAppCache(input?: { extensionId?: string }): Promise<{ clearedBytes: number; preservedSaveBytes: number; clearedApps: number }> {
+    const env = this.options.environment ?? 'prod'
     const userId = (await this.options.currentUserId()) ?? 0
     const protectedDirs = new Set<string>()
     for (const s of this.sessions.values()) {
       if (s.sourceKind === 'cloud') protectedDirs.add(s.rootDir)
     }
     for (const dir of this.activeExtractDirs.keys()) protectedDirs.add(dir)
-    return await this.localStorageManager.clearRebuildableCache({
-      environment: this.options.environment ?? 'prod',
+    const result = await this.localStorageManager.clearRebuildableCache({
+      environment: env,
       userId,
       bundleCacheDir: this.bundleCacheDir,
       ...(input?.extensionId ? { extensionId: input.extensionId } : {}),
       protectedBundleDirs: protectedDirs,
     })
+    if (this.options.onClearMiniAppCache && userId > 0) {
+      try {
+        await this.options.onClearMiniAppCache({
+          environment: env,
+          userId,
+          ...(input?.extensionId ? { extensionId: input.extensionId } : {}),
+        })
+      } catch {
+        // best-effort host-side rebuildable cache cleanup
+      }
+    }
+    return result
   }
 
   async clearMiniAppBundle(input: { extensionId: string }): Promise<{ clearedBytes: number; skippedActive: boolean }> {

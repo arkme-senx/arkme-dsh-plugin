@@ -5779,6 +5779,8 @@ recordingAnalysisV1: true,
     sourceRef?: string
     background?: boolean
     selfStatistics?: boolean
+    cacheOnly?: boolean
+    clearCache?: boolean
     activity?: {
       source: 'record' | 'chat' | 'call' | 'audio' | 'arko' | 'bot'
       mode: 'buckets' | 'details' | 'coverage' | 'transcripts'
@@ -5786,6 +5788,10 @@ recordingAnalysisV1: true,
     }
     signal?: AbortSignal
   }): Promise<ArkmeCalendarBucketPage> {
+    if (options.clearCache === true) {
+      await this.calendar.clearPersistedStatsCache()
+      return { scope: 'self', startDate: '0001-01-01', endDate: '0001-01-01', timezone: options.timezone ?? 'local', refreshedAtMillis: Date.now(), days: [], totalDayCount: 0 }
+    }
     if (options.activity !== undefined) return await this.calendar.activity({ ...options.activity, ...(options.signal === undefined ? {} : { signal: options.signal }) }) as ArkmeCalendarBucketPage
     if (options.selfStatistics === true) {
       if (options.sourceRef === undefined) throw new ArkmePluginError('calendar-source-invalid', '缺少快记日历数据源', false, 400)
@@ -5793,6 +5799,7 @@ recordingAnalysisV1: true,
         sourceRef: options.sourceRef,
         ...(options.timezone === undefined ? {} : { timezone: options.timezone }),
         ...(options.background === undefined ? {} : { background: options.background }),
+        ...(options.cacheOnly === undefined ? {} : { cacheOnly: options.cacheOnly }),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       })
     }
@@ -5808,7 +5815,7 @@ recordingAnalysisV1: true,
   }
 
   async calendarChatStatistics(options: {
-    sourceRef: string; timezone: string; timezoneOffsetMillis: number; signal?: AbortSignal; background?: boolean
+    sourceRef: string; timezone: string; timezoneOffsetMillis: number; signal?: AbortSignal; background?: boolean; cacheOnly?: boolean
   }): Promise<ArkmeCalendarBucketPage> {
     return await this.calendar.chatStatistics(options)
   }
@@ -5820,6 +5827,7 @@ recordingAnalysisV1: true,
       timezone?: string
       limit?: number
       oldestFirst?: boolean
+      offlineAnchorFallback?: boolean
       cursor?: ArkmeRecordCursor
       signal?: AbortSignal
     },

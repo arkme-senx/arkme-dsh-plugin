@@ -16,6 +16,7 @@ import {
   isLoopback,
   sha256Hex,
   type ArkmeDesktopMiniAppRuntimeOptions,
+  type DesktopBoundConversationStatsSnapshot,
   type DesktopMiniAppSessionInternal,
 } from './types.js'
 
@@ -36,8 +37,47 @@ export interface IsolatedAssetServerHost {
   readonly extraFrameAncestors: Set<string>
   getIsolatedPort(): number
   hasBoundConversationChatRead(session: DesktopMiniAppSessionInternal): boolean
+  getCachedBoundConversationStatsForSession?(
+    session: DesktopMiniAppSessionInternal,
+  ): Promise<DesktopBoundConversationStatsSnapshot | undefined>
   getBootCacheForSession?(session: DesktopMiniAppSessionInternal): Record<string, string>
   getBootCacheEpochForSession?(session: DesktopMiniAppSessionInternal): number | undefined
+}
+
+const BOOTSTRAP_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+function sanitizeBootstrapChatStats(
+  raw: DesktopBoundConversationStatsSnapshot | undefined,
+): DesktopBoundConversationStatsSnapshot | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  if (raw.session_kind !== 'direct' && raw.session_kind !== 'group' && raw.session_kind !== 'quick_note') {
+    return undefined
+  }
+  if (!Array.isArray(raw.daily_data)) return undefined
+  const dailyData: Array<{ date: string; count: number }> = []
+  for (const item of raw.daily_data) {
+    if (!item || typeof item !== 'object') continue
+    const date = typeof item.date === 'string' ? item.date.trim() : ''
+    const count = typeof item.count === 'number' && Number.isSafeInteger(item.count) && item.count >= 0 ? item.count : -1
+    if (!BOOTSTRAP_DATE_RE.test(date) || count < 0) continue
+    dailyData.push({ date, count })
+  }
+  const messageCount = typeof raw.message_count === 'number' && Number.isSafeInteger(raw.message_count) && raw.message_count >= 0
+    ? raw.message_count
+    : dailyData.reduce((acc, row) => acc + row.count, 0)
+  const activeDays = typeof raw.active_days === 'number' && Number.isSafeInteger(raw.active_days) && raw.active_days >= 0
+    ? raw.active_days
+    : dailyData.filter((row) => row.count > 0).length
+  const mutualActiveDays = typeof raw.mutual_active_days === 'number' && Number.isSafeInteger(raw.mutual_active_days) && raw.mutual_active_days >= 0
+    ? raw.mutual_active_days
+    : 0
+  return {
+    session_kind: raw.session_kind,
+    message_count: messageCount,
+    active_days: activeDays,
+    mutual_active_days: mutualActiveDays,
+    daily_data: dailyData,
+  }
 }
 
 const AVATAR_PROXY_MAX_ENTRIES = 128
@@ -1185,13 +1225,31 @@ export async function handleIsolatedAssetRequest(
   }
   if (relAsset === '__arkme_desktop_mp_bridge__.js') {
     const convCtx = session.conversationContext
+    const hasChatRead = convCtx ? host.hasBoundConversationChatRead(session) : false
+    let bootstrapChatStats: DesktopBoundConversationStatsSnapshot | undefined
+    if (
+      convCtx &&
+      hasChatRead &&
+      session.privacyTier !== 'strict_isolated' &&
+      (convCtx.kind === 'direct' || convCtx.kind === 'group' || convCtx.kind === 'quick_note') &&
+      host.getCachedBoundConversationStatsForSession
+    ) {
+      try {
+        bootstrapChatStats = sanitizeBootstrapChatStats(
+          await host.getCachedBoundConversationStatsForSession(session),
+        )
+      } catch {
+        bootstrapChatStats = undefined
+      }
+    }
     const bootstrap = convCtx
       ? {
           host: 'desktop',
           presentation_state: 'sidebar',
           conversation_kind: convCtx.kind,
           conversation_title: convCtx.title ?? convCtx.titleHint ?? '',
-          ...(convCtx.readingDate && host.hasBoundConversationChatRead(session) ? { reading_date: convCtx.readingDate } : {}),
+          ...(convCtx.readingDate && hasChatRead ? { reading_date: convCtx.readingDate } : {}),
+          ...(bootstrapChatStats ? { chat_stats: bootstrapChatStats } : {}),
         }
       : undefined
     const bootCache = host.getBootCacheForSession?.(session)

@@ -541,6 +541,14 @@ export interface DesktopMiniAppActivityReporter {
   flush?(signal?: AbortSignal): Promise<unknown>
 }
 
+export interface DesktopBoundConversationStatsSnapshot {
+  session_kind: 'direct' | 'group' | 'quick_note'
+  message_count: number
+  active_days: number
+  mutual_active_days: number
+  daily_data: Array<{ date: string; count: number }>
+}
+
 export interface ArkmeDesktopMiniAppRuntimeOptions {
   extensionPost: MiniAppAuthedPost
   runtimeInvoke: DesktopMiniAppRuntimeInvoke
@@ -582,13 +590,24 @@ export interface ArkmeDesktopMiniAppRuntimeOptions {
       endDate?: string
     },
     signal?: AbortSignal,
-  ) => Promise<{
-    session_kind: 'direct' | 'group' | 'quick_note'
-    message_count: number
-    active_days: number
-    mutual_active_days: number
-    daily_data: Array<{ date: string; count: number }>
-  }>
+  ) => Promise<DesktopBoundConversationStatsSnapshot>
+  /**
+   * Optional pure-local-cache reader for Frame-0 `window.__ARKME_BOOTSTRAP__.chat_stats`
+   * (mirrors iOS `MiniAppChatSheetBootstrap`; MUST never hit network and MUST omit all raw IDs).
+   */
+  readCachedBoundConversationStats?: (
+    input: {
+      conversationContext: DesktopMiniAppConversationContext
+      timezone: string
+      timezoneOffsetMillis: number
+    },
+  ) => Promise<DesktopBoundConversationStatsSnapshot | undefined>
+  /** Optional hook invoked when MiniApp rebuildable cache is cleared (globally or for an extensionId). */
+  onClearMiniAppCache?: (input: {
+    environment: 'prod' | 'test'
+    userId: number
+    extensionId?: string
+  }) => Promise<void>
   /** Optional host bridge for verified `trust_tier="system"` `account-devices` System MiniApp. */
   systemAccountBridge?: DesktopMiniAppSystemAccountBridge
   /** Optional host callback resolving a verified common-group target into a navigable ArkmeSourceItem (personal or team-delegated). */
