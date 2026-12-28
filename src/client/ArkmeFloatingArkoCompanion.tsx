@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/arko-desktop-floating-companion.md
+// PARITY_SPEC: docs/feature-parity/arko-custom-avatar.md
 import {
   useCallback,
   useEffect,
@@ -22,8 +23,15 @@ import type { ArkmeArkoMessagePage } from '../arko-history-contract.js'
 import { ARKO_CALL_START_CLIENT_ACTION_KIND, handleArkoCallStartClientAction } from './arko-call-start-action.js'
 import { callArkme } from './api.js'
 import { ArkoThinkingModePill } from './ArkoComposerModePills.js'
+import { ArkmeArkoAvatar } from './ArkmeArkoAvatar.js'
 import { useArkoThinkingMode } from './arko-execution-preferences.js'
-import { arkmeArkoProfileStore } from './arko-profile-store.js'
+import {
+  arkmeArkoProfileStore,
+  arkoPresentationName,
+  startArkoProfileForegroundSync,
+  type ArkoProfileForegroundSyncHandle,
+} from './arko-profile-store.js'
+import { arkmeAvatarImages } from './avatar-image-runtime.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { extractDesktopTaskFormLinks, isValidDesktopTaskShareCode, type DesktopExtractedTaskFormLink, type DesktopTaskFormLinkExtraction } from './arko-task-link.js'
 import { arkmeAuthStore } from './auth-store.js'
@@ -2135,25 +2143,49 @@ export function ArkmeFloatingArkoCompanion({
   const authRecord = authSnap.auth?.status === 'authenticated' ? authSnap.auth : undefined
   const isAuthenticated = authRecord !== undefined
   const userId = authRecord?.userId
+  const environment = authRecord?.environment
   const accountKey = authRecord ? `${authRecord.environment}:${authRecord.userId}` : ''
   const thinking = useArkoThinkingMode(accountKey || undefined, userId)
+  const arkoProfileSnap = useSyncExternalStore(
+    arkmeArkoProfileStore.subscribe,
+    arkmeArkoProfileStore.getSnapshot,
+    arkmeArkoProfileStore.getSnapshot,
+  )
+  const arkoName = arkoPresentationName(
+    arkoProfileSnap.userId === userId
+      && (environment === undefined || arkoProfileSnap.environment === undefined || arkoProfileSnap.environment === environment)
+      ? arkoProfileSnap.profile
+      : undefined,
+  )
+  const arkoProfileSyncRef = useRef<ArkoProfileForegroundSyncHandle | undefined>(undefined)
+
+  useIsomorphicLayoutEffect(() => {
+    // Only the standalone Quick Arko window owns avatar scope activation;
+    // main window scope is owned by ArkmePersistentShell and detached MiniApp windows by ArkmeMiniAppWindow.
+    if (surface !== 'quick-window') return
+    arkmeAvatarImages.activateScope(accountKey || undefined)
+  }, [accountKey, surface])
 
   useEffect(() => {
-    arkmeArkoProfileStore.activateUser(userId)
-    if (!userId || !accountKey) return
-    const current = arkmeArkoProfileStore.getSnapshot()
-    if (current.userId === userId && current.profile !== undefined) return
-    const controller = new AbortController()
-    void callArkme<ArkmeArkoProfile>('arko.profile', undefined, controller.signal)
-      .then(profile => {
-        if (!controller.signal.aborted) arkmeArkoProfileStore.setProfile(userId, profile)
-      })
-      .catch(() => undefined)
-    return () => { controller.abort() }
-  }, [accountKey, userId])
+    arkmeArkoProfileStore.activateUser(userId, environment)
+    if (!userId || !accountKey) {
+      arkoProfileSyncRef.current = undefined
+      return
+    }
+    const handle = startArkoProfileForegroundSync({ userId, environment })
+    arkoProfileSyncRef.current = handle
+    return () => {
+      if (arkoProfileSyncRef.current === handle) arkoProfileSyncRef.current = undefined
+      handle.stop()
+    }
+  }, [accountKey, environment, userId])
 
   const [eligible, setEligible] = useState(true)
   const [panelOpen, setPanelOpen] = useState(surface === 'quick-window')
+
+  useEffect(() => {
+    if (panelOpen) arkoProfileSyncRef.current?.refresh()
+  }, [panelOpen])
   const [userHidden, setUserHidden] = useState(false)
   const [captureHiding, setCaptureHiding] = useState(false)
   const [lightboxOpen, setLightboxOpen] = useState(false)
@@ -3253,6 +3285,7 @@ export function ArkmeFloatingArkoCompanion({
           outboundScreenContext = screenContext
         }
       }
+      const askStartedAt = Date.now()
       const result = await callArkme<ArkmeArkoAskResult>('arko.ask', {
         text: content,
         waitSeconds: 55,
@@ -3264,6 +3297,9 @@ export function ArkmeFloatingArkoCompanion({
       }, controller.signal)
       if (accountKeyRef.current !== turnOwner) return
       if (controller.signal.aborted) { finalizeAborted(); return }
+      if (result.profile !== undefined && userId !== undefined) {
+        arkmeArkoProfileStore.setProfile(userId, result.profile, { environment, observedAt: askStartedAt })
+      }
 
       let pendingScreenshot = parseDesktopScreenshotAction(result)
       let finalText = result.text || ''
@@ -3374,6 +3410,9 @@ export function ArkmeFloatingArkoCompanion({
 
       if (accountKeyRef.current !== turnOwner) return
       if (controller.signal.aborted) { finalizeAborted(); return }
+      if (result.profile !== undefined && userId !== undefined) {
+        arkmeArkoProfileStore.setProfile(userId, result.profile, { environment, observedAt: askStartedAt })
+      }
       // Post-acceptance run failure: the user message is already persisted in the main Arko
       // conversation, so avoid attaching a raw arko.ask retryPayload (which would duplicate the
       // user turn) and instead guide the user to open full chat (and switch models if needed).
@@ -3466,17 +3505,7 @@ export function ArkmeFloatingArkoCompanion({
             ...({ WebkitAppRegion: 'drag' } as CSSProperties),
           }}
         >
-          <div style={{
-            width: 44,
-            height: 44,
-            borderRadius: '50%',
-            background: 'linear-gradient(135deg, #111827, #4f46e5)',
-            color: '#ffffff',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            fontSize: 20,
-          }}>✦</div>
+          <ArkmeArkoAvatar size={44} forceDefault />
           <div style={{ fontSize: 16, fontWeight: 600 }}>{tr('Arko 随身快捷窗')}</div>
           <div style={{ fontSize: 13, color: arkmeTheme.secondary, maxWidth: 320, lineHeight: 1.6 }}>
             {tr('请先在即我主窗口登录你的账号，即可随时随地呼出专属于你的 Arko，并同步个人记忆与对话。')}
@@ -3940,11 +3969,11 @@ export function ArkmeFloatingArkoCompanion({
             width: 44,
             height: 44,
             borderRadius: '50%',
-            border: '1px solid rgba(255,255,255,0.4)',
-            background: 'linear-gradient(135deg, #111827 0%, #312e81 60%, #4f46e5 100%)',
-            color: '#ffffff',
+            border: '1px solid rgba(255,255,255,0.8)',
+            background: '#F6F8F7',
+            color: '#15181F',
             boxShadow: sending
-              ? '0 0 0 4px rgba(79,70,229,0.28), 0 8px 20px rgba(15,23,42,0.28)'
+              ? '0 0 0 4px rgba(4,181,96,0.28), 0 8px 20px rgba(15,23,42,0.28)'
               : '0 8px 20px rgba(15,23,42,0.24)',
             display: 'flex',
             alignItems: 'center',
@@ -3952,9 +3981,10 @@ export function ArkmeFloatingArkoCompanion({
             cursor: dragPos ? 'grabbing' : 'pointer',
             userSelect: 'none',
             padding: 0,
+            overflow: 'visible',
           }}
         >
-          <span style={{ fontSize: 16 }}>✦</span>
+          <ArkmeArkoAvatar size={42} />
           <span style={{
             position: 'absolute',
             right: 1,
@@ -4083,23 +4113,10 @@ export function ArkmeFloatingArkoCompanion({
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-              <div style={{
-                width: 26,
-                height: 26,
-                borderRadius: '50%',
-                background: 'linear-gradient(135deg, #111827, #4f46e5)',
-                color: '#ffffff',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                fontSize: 12,
-                flexShrink: 0,
-              }}>
-                ✦
-              </div>
+              <ArkmeArkoAvatar size={26} />
               <div style={{ minWidth: 0 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600, color: arkmeTheme.text }}>
-                  <span>{isQuickWindow ? tr('Arko 随身快捷窗') : 'Arko'}</span>
+                  <span>{isQuickWindow ? (arkoName === 'Arko' ? tr('Arko 随身快捷窗') : tr('{v0} 随身快捷窗', { v0: arkoName })) : arkoName}</span>
                   {taskPhase === 'mounted' && taskState && (
                     <span style={{
                       padding: '1px 6px',

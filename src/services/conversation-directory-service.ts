@@ -15,6 +15,7 @@ import { ArkmePluginError, objectValue, type ServiceRuntime } from './service.js
 import type { ArkmeChatPolicyUpdatedHint, ArkmeConversationListPreferenceUpdatedHint } from '../chat-realtime.js'
 import { conversationListPreferenceRefKey } from './conversation-list-preference-service.js'
 import { mergeArkmeSourcePresence, stripArkmeSourceTransientPresence } from '../presence.js'
+import { mergeArkoProfile, sanitizePersistedArkoProfile } from '../contracts/ai-arko-billing.js'
 
 type DirectoryHint = ArkmeChatPolicyUpdatedHint | ArkmeConversationListPreferenceUpdatedHint
 type PendingDirectoryChange = { entityKind: 1 | 2; entityUid: string; revision: number; policyUpdatedAtMillis: number }
@@ -642,7 +643,7 @@ export class ConversationDirectoryService {
             return copy
           })()
         this.special = { ...(restoredSendToSelf === undefined ? {} : { sendToSelf: restoredSendToSelf }),
-          ...(cached.projection?.arkoProfile === undefined ? {} : { arkoProfile: cached.projection.arkoProfile }),
+          ...(cached.projection?.arkoProfile === undefined ? {} : { arkoProfile: sanitizePersistedArkoProfile(cached.projection.arkoProfile) }),
           ...(cached.projection?.arkoPreview === undefined ? {} : { arkoPreview: cached.projection.arkoPreview }) }
         this.revision = Math.max(this.revision, cached.projection?.revision ?? 0)
         for (const key of cached.projection?.removedSourceKeys ?? []) this.sourceRemovals.set(key, this.revision)
@@ -1836,6 +1837,11 @@ export class ConversationDirectoryService {
     if (expectedUserId !== undefined && this.userId !== expectedUserId) return false
     if (shouldApply !== undefined && !shouldApply()) return false
     const nextPatch = { ...patch }
+    if (nextPatch.arkoProfile !== undefined) {
+      const mergedProfile = mergeArkoProfile(this.special.arkoProfile, nextPatch.arkoProfile)
+      if (mergedProfile === undefined) delete nextPatch.arkoProfile
+      else nextPatch.arkoProfile = mergedProfile
+    }
     if (nextPatch.arkoPreview !== undefined && this.special.arkoPreview !== undefined
       && nextPatch.arkoPreview.createdAtMillis < this.special.arkoPreview.createdAtMillis) {
       delete nextPatch.arkoPreview

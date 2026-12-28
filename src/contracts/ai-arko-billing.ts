@@ -252,10 +252,114 @@ export type ArkmeArkoLocalEngineState =
   | 'installing'
   | 'failed'
 
+// PARITY_SPEC: docs/feature-parity/arko-custom-avatar.md
+export const ARKO_FILE_ASSET_REF_PATTERN = /^file_asset:\/\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})$/
+
+/**
+ * Normalize a user-private Arko avatar reference (`""` for default or `file_asset://<uid>`).
+ * Returns `undefined` for non-string or unsupported values (including external HTTP/HTTPS/data URLs).
+ */
+export function normalizeArkoAvatarRef(raw: unknown): string | undefined {
+  if (raw === null) return ''
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed === '') return ''
+  return ARKO_FILE_ASSET_REF_PATTERN.test(trimmed) ? trimmed : undefined
+}
+
+export function extractArkoAvatarAssetUid(raw: unknown): string | undefined {
+  const normalized = normalizeArkoAvatarRef(raw)
+  if (normalized === undefined || normalized === '') return undefined
+  const match = ARKO_FILE_ASSET_REF_PATTERN.exec(normalized)
+  return match?.[1]
+}
+
 export interface ArkmeArkoProfile {
   displayName: string
   version: number
   thinkingMode?: ArkmeArkoThinkingMode
+  /** Stable user-private avatar ref: "" (default) or "file_asset://<uid>". Never a signed URL. */
+  avatarRef?: string
+  /** True when the server payload explicitly included the avatar field (distinguishes "" reset from partial SSE omission). */
+  avatarSpecified?: boolean
+}
+
+/** Persist only safe non-expiring Arko profile fields (never signed avatar URLs). */
+export function sanitizePersistedArkoProfile(profile: ArkmeArkoProfile): ArkmeArkoProfile {
+  const sanitized: ArkmeArkoProfile = {
+    displayName: profile.displayName,
+    version: profile.version,
+    ...(profile.thinkingMode === undefined ? {} : { thinkingMode: profile.thinkingMode }),
+  }
+  if (profile.avatarSpecified === true) {
+    const normalized = normalizeArkoAvatarRef(profile.avatarRef ?? '')
+    if (normalized !== undefined) {
+      sanitized.avatarRef = normalized
+      sanitized.avatarSpecified = true
+    }
+  } else if (profile.avatarRef !== undefined) {
+    const normalized = normalizeArkoAvatarRef(profile.avatarRef)
+    if (normalized !== undefined && normalized !== '') {
+      sanitized.avatarRef = normalized
+    }
+  }
+  return sanitized
+}
+
+/**
+ * Merge an incoming Arko profile snapshot with the current snapshot:
+ * - Lower versions are always rejected.
+ * - Higher versions replace displayName/thinkingMode, update avatarRef when avatarSpecified=true,
+ *   and preserve current avatarRef when partial SSE/legacy payloads omit avatar.
+ * - Same versions never roll back displayName/thinkingMode, but accept explicit avatar updates/resets
+ *   or backfill missing avatar metadata onto legacy cached directory snapshots.
+ * Returns `undefined` when the merged profile is unchanged.
+ */
+export function mergeArkoProfile(
+  current: ArkmeArkoProfile | undefined,
+  incoming: ArkmeArkoProfile,
+): ArkmeArkoProfile | undefined {
+  const cleanIncoming = sanitizePersistedArkoProfile(incoming)
+  if (current === undefined) return cleanIncoming
+  const cleanCurrent = sanitizePersistedArkoProfile(current)
+  if (cleanIncoming.version < cleanCurrent.version) return undefined
+
+  let merged: ArkmeArkoProfile
+  if (cleanIncoming.version > cleanCurrent.version) {
+    merged = {
+      displayName: cleanIncoming.displayName,
+      version: cleanIncoming.version,
+      ...(cleanIncoming.thinkingMode === undefined ? {} : { thinkingMode: cleanIncoming.thinkingMode }),
+      ...(cleanIncoming.avatarSpecified === true
+        ? { avatarRef: cleanIncoming.avatarRef ?? '', avatarSpecified: true }
+        : cleanCurrent.avatarSpecified === true
+          ? { avatarRef: cleanCurrent.avatarRef ?? '', avatarSpecified: true }
+          : cleanCurrent.avatarRef !== undefined
+            ? { avatarRef: cleanCurrent.avatarRef }
+            : {}),
+    }
+  } else {
+    // Same version: preserve displayName and thinkingMode (no rollback), only accept explicit avatar authority/backfill.
+    if (cleanIncoming.avatarSpecified !== true) return undefined
+    merged = {
+      displayName: cleanCurrent.displayName,
+      version: cleanCurrent.version,
+      ...(cleanCurrent.thinkingMode === undefined ? {} : { thinkingMode: cleanCurrent.thinkingMode }),
+      avatarRef: cleanIncoming.avatarRef ?? '',
+      avatarSpecified: true,
+    }
+  }
+
+  if (
+    merged.displayName === cleanCurrent.displayName
+    && merged.version === cleanCurrent.version
+    && merged.thinkingMode === cleanCurrent.thinkingMode
+    && merged.avatarRef === cleanCurrent.avatarRef
+    && merged.avatarSpecified === cleanCurrent.avatarSpecified
+  ) {
+    return undefined
+  }
+  return merged
 }
 
 /** The Arko profile with the cloud-rendered identity and 「Arko 偏好」 text for the local agent. */
