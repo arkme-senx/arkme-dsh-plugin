@@ -85,10 +85,12 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
   useEffect(() => {
     const controller = new AbortController(); lifetime.current = controller
     let timer: ReturnType<typeof setTimeout> | undefined
+    let consecutiveErrors = 0
     const poll = async () => {
       try {
         const value = await callArkme<LocalRecorderSnapshot>('recorders.local.snapshot', {}, controller.signal)
         if (controller.signal.aborted) return
+        consecutiveErrors = 0
         acceptSnapshot(value)
         if (value.casePortsPresent === false) {
           autoConnectedCase.current = false
@@ -111,8 +113,20 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
           }
         }
       }
-      catch (cause) { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '本地设备读取失败') }
-      finally { if (!controller.signal.aborted) timer = setTimeout(() => { void poll() }, 2000) }
+      catch (cause) {
+        if (!controller.signal.aborted) {
+          consecutiveErrors += 1
+          setError(cause instanceof Error ? cause.message : '本地设备读取失败')
+        }
+      }
+      finally {
+        if (!controller.signal.aborted) {
+          const delayMs = consecutiveErrors === 0
+            ? 2000
+            : Math.min(15_000, 2000 * (2 ** Math.min(consecutiveErrors - 1, 3)))
+          timer = setTimeout(() => { void poll() }, delayMs)
+        }
+      }
     }
     void poll()
     const previousFocus = document.activeElement as HTMLElement | null
