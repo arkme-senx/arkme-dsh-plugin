@@ -1,6 +1,7 @@
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
+import { ArkmeOutgoingCallBroker } from './outgoing-call-broker.js'
 import { ARKME_RUNTIME_INSTANCE_ID } from './runtime-instance.js'
 import type { ArkmeService } from './arkme-service.js'
 import type { ArkmeChatClientEvent } from './types.js'
@@ -12,8 +13,13 @@ function isLoopback(address: string | undefined): boolean {
   return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
 }
 
-function eventFrame(event: ArkmeChatClientEvent): string {
-  return JSON.stringify({ ...event, providerInstanceId: ARKME_RUNTIME_INSTANCE_ID })
+function eventFrame(event: ArkmeChatClientEvent, extra?: Record<string, unknown>): string {
+  return JSON.stringify({ ...event, providerInstanceId: ARKME_RUNTIME_INSTANCE_ID, ...extra })
+}
+
+function resolveOwnedOutgoingCallBroker(service: ArkmeService): ArkmeOutgoingCallBroker | undefined {
+  const candidate = (service as unknown as { outgoingCall?: { broker?: unknown } }).outgoingCall?.broker
+  return candidate instanceof ArkmeOutgoingCallBroker ? candidate : undefined
 }
 
 /** Host-owned, receive-only event transport; no business commands or credentials. */
@@ -21,6 +27,7 @@ export class ArkmeRealtimeEvents {
   private readonly server = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false })
   private readonly awaitingPong = new Set<WebSocket>()
   private readonly unsubscribe: () => void
+  private readonly unsubscribeCallIntents: () => void
   private readonly heartbeat: ReturnType<typeof setInterval>
   private closed = false
 
@@ -32,6 +39,7 @@ export class ArkmeRealtimeEvents {
       allowedOrigins?: readonly string[]
       authorizeUpgrade?: (req: IncomingMessage) => boolean | Promise<boolean>
       onClientsChanged?: (count: number) => void
+      outgoingCallBroker?: ArkmeOutgoingCallBroker
     },
   ) {
     this.unsubscribe = service.subscribeChatRealtime(event => {
@@ -40,6 +48,29 @@ export class ArkmeRealtimeEvents {
         if (client.readyState === WebSocket.OPEN) client.send(frame)
       }
     })
+    const ownedBroker = options.outgoingCallBroker ?? resolveOwnedOutgoingCallBroker(service)
+    this.unsubscribeCallIntents = ownedBroker === undefined
+      ? () => undefined
+      : ownedBroker.subscribeIntentCreated(({ userId }) => {
+        if (this.closed || this.server.clients.size === 0) return
+        const cachedUserId = (this.service as unknown as { lastAuthenticatedUserId?: unknown }).lastAuthenticatedUserId
+        if (typeof cachedUserId === 'number') {
+          if (cachedUserId !== userId) return
+          const frame = JSON.stringify({ type: 'outgoing-call-intent', providerInstanceId: ARKME_RUNTIME_INSTANCE_ID })
+          for (const client of this.server.clients) {
+            if (client.readyState === WebSocket.OPEN) client.send(frame)
+          }
+          return
+        }
+        if (typeof this.service.authStatus !== 'function') return
+        void Promise.resolve(this.service.authStatus()).then(auth => {
+          if (this.closed || auth.status !== 'authenticated' || auth.userId !== userId) return
+          const frame = JSON.stringify({ type: 'outgoing-call-intent', providerInstanceId: ARKME_RUNTIME_INSTANCE_ID })
+          for (const client of this.server.clients) {
+            if (client.readyState === WebSocket.OPEN) client.send(frame)
+          }
+        }).catch(() => undefined)
+      })
     this.heartbeat = setInterval(() => {
       for (const client of this.server.clients) {
         if (this.awaitingPong.has(client)) { client.terminate(); continue }
@@ -66,7 +97,7 @@ export class ArkmeRealtimeEvents {
         })
         client.on('message', () => { client.close(1008, 'Receive-only channel') })
         this.options.onClientsChanged?.(this.server.clients.size)
-        client.send(eventFrame(this.service.chatRealtimeInitialEvent()))
+        client.send(eventFrame(this.service.chatRealtimeInitialEvent(), { outgoingCallIntentEvents: true }))
       })
     }
     if (this.options.authorizeUpgrade) {
@@ -107,6 +138,7 @@ export class ArkmeRealtimeEvents {
     if (this.closed) return
     this.closed = true
     this.unsubscribe()
+    this.unsubscribeCallIntents()
     clearInterval(this.heartbeat)
     for (const client of this.server.clients) client.terminate()
     this.awaitingPong.clear()

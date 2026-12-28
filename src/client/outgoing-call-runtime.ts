@@ -76,7 +76,93 @@ const INITIAL_SNAPSHOT: OutgoingCallRuntimeSnapshot = {
 
 const TERMINATE_GRACE_MS = 1_800
 const CALL_START_FALLBACK_MS = 35_000
+const FALLBACK_POLL_INITIAL_MS = 2_000
+const FALLBACK_POLL_MAX_MS = 5_000
+const FOCUS_CLAIM_COOLDOWN_MS = 1_000
+const INTENT_RECONCILE_RETRY_INITIAL_MS = 1_000
+const INTENT_RECONCILE_RETRY_MAX_MS = 4_000
+const INTENT_RECONCILE_WINDOW_MS = 30_000
 const DIAG_PREFIX = 'ArkmeCallDiag'
+
+export type OutgoingCallRealtimeSignalEvent =
+  | { kind: 'wake' }
+  | { kind: 'connection'; connected: boolean }
+
+type OutgoingCallRealtimeListener = (event: OutgoingCallRealtimeSignalEvent) => void
+
+class OutgoingCallRealtimeSignalBus {
+  private readonly connectedSourcesByAccount = new Map<string, Set<symbol>>()
+  private readonly listeners = new Map<string, Set<OutgoingCallRealtimeListener>>()
+  private readonly defaultSource = Symbol('default-outgoing-call-realtime-source')
+
+  isConnected(accountScope: string | undefined): boolean {
+    if (!accountScope) return false
+    const sources = this.connectedSourcesByAccount.get(accountScope)
+    return sources !== undefined && sources.size > 0
+  }
+
+  setConnected(accountScope: string, connected: boolean, source: symbol = this.defaultSource): void {
+    if (!accountScope) return
+    const wasConnected = this.isConnected(accountScope)
+    let sources = this.connectedSourcesByAccount.get(accountScope)
+    if (connected) {
+      if (!sources) {
+        sources = new Set()
+        this.connectedSourcesByAccount.set(accountScope, sources)
+      }
+      sources.add(source)
+    } else if (sources) {
+      sources.delete(source)
+      if (sources.size === 0) this.connectedSourcesByAccount.delete(accountScope)
+    }
+    const nowConnected = this.isConnected(accountScope)
+    if (wasConnected !== nowConnected) {
+      this.emit(accountScope, { kind: 'connection', connected: nowConnected })
+    }
+  }
+
+  wake(accountScope: string): void {
+    if (!accountScope) return
+    this.emit(accountScope, { kind: 'wake' })
+  }
+
+  subscribe(accountScope: string, listener: OutgoingCallRealtimeListener): () => void {
+    let set = this.listeners.get(accountScope)
+    if (!set) {
+      set = new Set()
+      this.listeners.set(accountScope, set)
+    }
+    set.add(listener)
+    return () => {
+      const current = this.listeners.get(accountScope)
+      if (!current) return
+      current.delete(listener)
+      if (current.size === 0) this.listeners.delete(accountScope)
+    }
+  }
+
+  reset(accountScope?: string): void {
+    if (accountScope === undefined) {
+      const previousAccounts = [...this.connectedSourcesByAccount.keys()]
+      this.connectedSourcesByAccount.clear()
+      for (const account of previousAccounts) {
+        this.emit(account, { kind: 'connection', connected: false })
+      }
+      return
+    }
+    const wasConnected = this.isConnected(accountScope)
+    this.connectedSourcesByAccount.delete(accountScope)
+    if (wasConnected) this.emit(accountScope, { kind: 'connection', connected: false })
+  }
+
+  private emit(accountScope: string, event: OutgoingCallRealtimeSignalEvent): void {
+    const set = this.listeners.get(accountScope)
+    if (!set || set.size === 0) return
+    for (const listener of [...set]) listener(event)
+  }
+}
+
+export const outgoingCallRealtimeSignals = new OutgoingCallRealtimeSignalBus()
 const HOST_DIAG_LABEL_PATTERNS = [
   'api_', 'bridge_', 'iframe_engine_', 'iframe_handle_message', 'iframe_post_to_flutter', 'iframe_local_terminal',
   'iframe_start_outgoing_call', 'iframe_finalize', 'iframe_reset_runtime_state', 'iframe_destroy_engine',
@@ -118,10 +204,18 @@ export class OutgoingCallRuntime {
   private bootstrapSent = false
   private callSent = false
   private generation = 0
-  private pollTimer: ReturnType<typeof globalThis.setInterval> | undefined
+  private fallbackPollTimer: ReturnType<typeof globalThis.setTimeout> | undefined
+  private fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
+  private needsIntentReconcile = false
+  private intentWakeVersion = 0
+  private intentRetryTimer: ReturnType<typeof globalThis.setTimeout> | undefined
+  private intentRetryDelayMs = INTENT_RECONCILE_RETRY_INITIAL_MS
+  private intentRetryDeadlineAt = 0
+  private lastFocusClaimAt = 0
   private heartbeatTimer: ReturnType<typeof globalThis.setInterval> | undefined
   private callStartFallbackTimer: ReturnType<typeof globalThis.setTimeout> | undefined
   private unsubscribeController: (() => void) | undefined
+  private unsubscribeRealtime: (() => void) | undefined
   private claiming = false
   private claimEpoch = 0
   private receiverUserId: number | undefined
@@ -196,6 +290,7 @@ export class OutgoingCallRuntime {
     this.frame = null
     this.update({ phase: 'idle', visible: false, retainFrame: false, callRequestId: '', frameId: undefined, statusText: '', error: '' })
     void this.startReceiver()
+    this.flushIntentReconcile()
   }
 
   private receiverFailed(message: string): void {
@@ -208,6 +303,7 @@ export class OutgoingCallRuntime {
     this.bootstrapSent = false
     this.receiverError = message
     this.update({ phase: 'idle', visible: false, retainFrame: false, callRequestId: '', frameId: undefined, error: message })
+    this.flushIntentReconcile()
     if (!this.imKicked && this.receiverUserId !== undefined && this.unregisterReceiver !== undefined) {
       this.receiverRetryTimer = this.startTimeout(() => { void this.startReceiver() }, 30_000)
     }
@@ -279,8 +375,10 @@ export class OutgoingCallRuntime {
     if (this.unsubscribeController !== undefined) return
     this.diag('mount', {})
     globalThis.addEventListener?.('focus', this.reportActivity)
+    globalThis.addEventListener?.('focus', this.handleWindowFocus)
     globalThis.addEventListener?.('pointerdown', this.reportActivity)
     globalThis.addEventListener?.('keydown', this.reportActivity)
+    globalThis.document?.addEventListener?.('visibilitychange', this.handleVisibilityChange)
     const consume = () => {
       const request = this.controller.consume()
       if (request !== undefined) {
@@ -290,10 +388,140 @@ export class OutgoingCallRuntime {
     }
     this.unsubscribeController = this.controller.subscribe(consume)
     this.unregisterReceiver = this.controller.registerReceiver(() => this.ensureReceiver())
+    this.subscribeRealtimeIntents()
     consume()
     void this.startReceiver()
-    this.pollTimer = this.startInterval(() => { void this.pollToolIntent().catch(() => undefined) }, 750)
+    this.syncFallbackPolling()
     void this.pollToolIntent().catch(() => undefined)
+  }
+
+  private subscribeRealtimeIntents(): void {
+    this.unsubscribeRealtime?.()
+    this.unsubscribeRealtime = undefined
+    const scope = this.receiverScope
+    if (scope === undefined || this.unsubscribeController === undefined) return
+    this.unsubscribeRealtime = outgoingCallRealtimeSignals.subscribe(scope, event => {
+      if (event.kind === 'wake') {
+        this.triggerIntentClaim()
+        return
+      }
+      if (event.connected) {
+        this.stopFallbackPolling()
+        this.fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
+        this.triggerIntentClaim()
+        return
+      }
+      this.syncFallbackPolling()
+    })
+  }
+
+  private isPageHidden(): boolean {
+    return typeof globalThis.document !== 'undefined' && globalThis.document.visibilityState === 'hidden'
+  }
+
+  private triggerIntentClaim(): void {
+    if (this.unsubscribeController === undefined) return
+    this.needsIntentReconcile = true
+    this.intentWakeVersion += 1
+    this.intentRetryDeadlineAt = Date.now() + INTENT_RECONCILE_WINDOW_MS
+    if (this.claiming) return
+    if (this.snapshot.phase !== 'idle' && this.snapshot.phase !== 'listening') return
+    this.clearIntentRetryTimer()
+    void this.pollToolIntent().catch(() => undefined)
+  }
+
+  private isRealtimeConnected(): boolean {
+    return this.receiverScope !== undefined && outgoingCallRealtimeSignals.isConnected(this.receiverScope)
+  }
+
+  private reconcileIntentsAfterIdle(): void {
+    if (!this.isRealtimeConnected() && this.receiverUserId !== undefined) {
+      this.triggerIntentClaim()
+      return
+    }
+    this.flushIntentReconcile()
+  }
+
+  private flushIntentReconcile(): void {
+    if (!this.needsIntentReconcile || this.unsubscribeController === undefined || this.claiming) return
+    if (this.snapshot.phase !== 'idle' && this.snapshot.phase !== 'listening') return
+    this.clearIntentRetryTimer()
+    void this.pollToolIntent().catch(() => undefined)
+  }
+
+  private clearIntentRetryTimer(): void {
+    if (this.intentRetryTimer !== undefined) {
+      this.stopTimeout(this.intentRetryTimer)
+      this.intentRetryTimer = undefined
+    }
+  }
+
+  private resetIntentReconcileState(): void {
+    this.clearIntentRetryTimer()
+    this.needsIntentReconcile = false
+    this.intentRetryDelayMs = INTENT_RECONCILE_RETRY_INITIAL_MS
+    this.intentRetryDeadlineAt = 0
+  }
+
+  private scheduleIntentRetry(): void {
+    this.clearIntentRetryTimer()
+    if (!this.needsIntentReconcile || this.unsubscribeController === undefined) return
+    const remainingMs = this.intentRetryDeadlineAt - Date.now()
+    if (remainingMs <= 0) {
+      this.resetIntentReconcileState()
+      return
+    }
+    const delayMs = Math.min(this.intentRetryDelayMs, remainingMs)
+    this.intentRetryDelayMs = Math.min(this.intentRetryDelayMs * 2, INTENT_RECONCILE_RETRY_MAX_MS)
+    this.intentRetryTimer = this.startTimeout(() => {
+      this.intentRetryTimer = undefined
+      this.flushIntentReconcile()
+    }, delayMs)
+  }
+
+  private stopFallbackPolling(): void {
+    if (this.fallbackPollTimer !== undefined) {
+      this.stopTimeout(this.fallbackPollTimer)
+      this.fallbackPollTimer = undefined
+    }
+  }
+
+  private syncFallbackPolling(): void {
+    this.stopFallbackPolling()
+    if (this.unsubscribeController === undefined) return
+    if (this.receiverUserId === undefined) return
+    if (this.isRealtimeConnected()) {
+      this.fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
+      return
+    }
+    const delayMs = this.fallbackDelayMs
+    this.fallbackPollTimer = this.startTimeout(() => {
+      this.fallbackPollTimer = undefined
+      if (this.unsubscribeController === undefined || this.receiverUserId === undefined) return
+      if (this.isRealtimeConnected()) {
+        this.fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
+        return
+      }
+      this.fallbackDelayMs = Math.min(this.fallbackDelayMs * 2, FALLBACK_POLL_MAX_MS)
+      void this.pollToolIntent().catch(() => undefined).finally(() => {
+        this.syncFallbackPolling()
+      })
+    }, delayMs)
+  }
+
+  private readonly handleVisibilityChange = (): void => {
+    this.syncFallbackPolling()
+    if (!this.isPageHidden() && this.receiverUserId !== undefined) {
+      this.triggerIntentClaim()
+    }
+  }
+
+  private readonly handleWindowFocus = (): void => {
+    if (this.isPageHidden() || this.receiverUserId === undefined) return
+    const now = Date.now()
+    if (now - this.lastFocusClaimAt < FOCUS_CLAIM_COOLDOWN_MS) return
+    this.lastFocusClaimAt = now
+    this.triggerIntentClaim()
   }
 
   private activityAt = 0
@@ -441,19 +669,32 @@ export class OutgoingCallRuntime {
   async pollToolIntent(): Promise<void> {
     if ((this.snapshot.phase !== 'idle' && this.snapshot.phase !== 'listening') || this.claiming) return
     this.claiming = true
+    this.clearIntentRetryTimer()
     const claimEpoch = ++this.claimEpoch
     const generation = this.generation
     const scope = this.receiverScope
+    const wakeVersionAtStart = this.intentWakeVersion
+    let hadError = false
     try {
       const claim = await this.callApi('calls.outgoing.intent.claim') as ArkmeOutgoingCallIntentClaim | null
+      if (claim === null || claim === undefined) {
+        if (claimEpoch === this.claimEpoch && scope === this.receiverScope && this.intentWakeVersion === wakeVersionAtStart) {
+          this.resetIntentReconcileState()
+        }
+        return
+      }
       if (generation !== this.generation) {
-        if (claim && scope === this.receiverScope && this.unsubscribeController !== undefined) {
+        if (scope === this.receiverScope && this.unsubscribeController !== undefined) {
           await this.callApi('calls.outgoing.intent.resolve', { intentId: claim.intentId, claimToken: claim.claimToken,
             status: 'failed', code: 'call-active', message: '通话状态已变化，请重试' })
         }
         return
       }
-      if (claim === null || claim === undefined) return
+      this.clearIntentRetryTimer()
+      this.intentRetryDelayMs = INTENT_RECONCILE_RETRY_INITIAL_MS
+      if (this.needsIntentReconcile) {
+        this.intentRetryDeadlineAt = Date.now() + INTENT_RECONCILE_WINDOW_MS
+      }
       this.diag('tool_intent_claimed', {
         intentId: claim.intentId,
         callRequestId: claim.callRequestId,
@@ -468,7 +709,21 @@ export class OutgoingCallRuntime {
         return
       }
       await this.start({ sourceRef: claim.sourceRef, displayName: claim.displayName, mediaType: claim.mediaType }, claim)
-    } finally { if (claimEpoch === this.claimEpoch) this.claiming = false }
+    } catch (error) {
+      hadError = true
+      throw error
+    } finally {
+      if (claimEpoch === this.claimEpoch) {
+        this.claiming = false
+        if (this.unsubscribeController !== undefined) {
+          if (hadError) {
+            this.scheduleIntentRetry()
+          } else {
+            this.flushIntentReconcile()
+          }
+        }
+      }
+    }
   }
 
   cancel(): void {
@@ -496,12 +751,16 @@ export class OutgoingCallRuntime {
 
   dispose(): void {
     globalThis.removeEventListener?.('focus', this.reportActivity)
+    globalThis.removeEventListener?.('focus', this.handleWindowFocus)
     globalThis.removeEventListener?.('pointerdown', this.reportActivity)
     globalThis.removeEventListener?.('keydown', this.reportActivity)
+    globalThis.document?.removeEventListener?.('visibilitychange', this.handleVisibilityChange)
     this.generation += 1
     this.clearReceiverTimers()
     this.unregisterReceiver?.()
     this.unregisterReceiver = undefined
+    this.unsubscribeRealtime?.()
+    this.unsubscribeRealtime = undefined
     this.receiverReady = false
     this.engineTainted = false
     this.receiverBootstrap = undefined
@@ -510,10 +769,13 @@ export class OutgoingCallRuntime {
     this.imUserId = undefined
     this.unsubscribeController?.()
     this.unsubscribeController = undefined
-    if (this.pollTimer !== undefined) this.stopInterval(this.pollTimer)
+    this.stopFallbackPolling()
+    this.fallbackDelayMs = FALLBACK_POLL_INITIAL_MS
+    this.resetIntentReconcileState()
+    this.intentWakeVersion = 0
+    this.lastFocusClaimAt = 0
     if (this.heartbeatTimer !== undefined) this.stopInterval(this.heartbeatTimer)
     this.clearCallStartFallback()
-    this.pollTimer = undefined
     this.heartbeatTimer = undefined
     this.claiming = false
     this.claimEpoch += 1
@@ -792,6 +1054,7 @@ export class OutgoingCallRuntime {
     if (keepIM) {
       this.update({ visible: false, retainFrame: true, phase: 'listening', callRequestId: this.randomId(), displayName: '', statusText: '等待来电', error: '', compact: false, fullscreen: false })
       if (settled !== undefined) this.controller.notifySettled(settled)
+      this.reconcileIntentsAfterIdle()
       return
     }
     this.update({
@@ -801,6 +1064,7 @@ export class OutgoingCallRuntime {
     this.diag('finish_done', { code, message, settled })
     if (settled !== undefined) this.controller.notifySettled(settled)
     void this.startReceiver()
+    this.reconcileIntentsAfterIdle()
   }
 
   private async releaseLease(): Promise<void> {
