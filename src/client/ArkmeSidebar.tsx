@@ -2031,6 +2031,25 @@ export function ArkmeSurface({
   }, [hideSyncWindow, rawItems, removedItemKeySet, syncChanges])
   const timelineBotPresentations = useTimelineBotPresentations(authenticatedAccountKey, conversationKey,
     timelineStateKey === conversationKey && !hideSyncWindow ? source?.sourceRef : undefined, items)
+  // Pin the active conversation's delta snapshot so unrelated background traffic
+  // cannot evict its syncChanges or reset its invalidation revision while mounted.
+  useEffect(() => (
+    activeConversation && conversationKey
+      ? arkmeChatTimelineDelta.pinSource(conversationKey)
+      : undefined
+  ), [activeConversation, conversationKey])
+  // Commit already-derived sync projections after paint (never in useLayoutEffect,
+  // which triggers React #185 SyncLane nested updates) so deletions and edits persist
+  // in timelineView and conversationCacheRef even if syncChanges is later evicted.
+  useEffect(() => {
+    if (hideSyncWindow || timelineStateKey !== conversationKey || !syncChanges?.size) return
+    const itemsChanged = items.length !== rawItems.length || items.some((item, index) => item !== rawItems[index])
+    if (!itemsChanged && unifiedWindow === rawUnifiedWindow) return
+    setTimelineView(current => current.sourceKey === timelineStateKey
+      && current.items === rawItems && current.unified === rawUnifiedWindow
+      ? { ...current, items, unified: unifiedWindow }
+      : current)
+  }, [conversationKey, hideSyncWindow, items, rawItems, rawUnifiedWindow, syncChanges, timelineStateKey, unifiedWindow])
   const aiPolishSettingsRef = useRef(aiPolishSettings)
   const aiPolishNoticesRef = useRef(aiPolishNotices)
   aiPolishSettingsRef.current = aiPolishSettings
@@ -5910,24 +5929,40 @@ export function ArkmeSurface({
       if (!cached?.unified) return
       const deltaSnapshot = arkmeChatTimelineDelta.getSnapshotForSource(conversationKey)
       const removedKeys = new Set(deltaSnapshot.removedItemKeys)
-      let unified = projectCommittedChatWindow(local.unified, deltaSnapshot.syncChanges, removedKeys)
-      let nativeItems = unified.events.flatMap(event => event.kind === 'message' ? [event.item] : [])
-      if (!nativeItems.length) return
-      const projected = cached.unified && liveTimelineTail.receive(cached.unified, unified.events.flatMap(event => event.kind === 'message'
-        ? [{ ...event.item, timelineEventId: event.eventId, timelineOrderTie: event.orderTie }] : []), { allowAuxiliaryGap: true })
-      if (projected === cached.unified && Math.max(0, ...nativeItems.map(item => item.sequence ?? 0))
+      const rawLocalWindow = removeUnifiedTimelineItems(local.unified, removedKeys)
+      const rawLocalItems = rawLocalWindow.events.flatMap(event => event.kind === 'message'
+        ? [{ ...event.item, timelineEventId: event.eventId, timelineOrderTie: event.orderTie }] : [])
+      if (!rawLocalItems.length) return
+      // Check tail continuity before hiding syncChanges-only tombstones so a deleted
+      // intermediate sequence (e.g. 21) still bridges 20 -> 22 without replacing history.
+      const projected = cached.unified && liveTimelineTail.receive(cached.unified, rawLocalItems, { allowAuxiliaryGap: true })
+      if (projected === cached.unified && Math.max(0, ...rawLocalItems.map(item => item.sequence ?? 0))
         <= (cached.unified ? unifiedTimelineMessageSequence(cached.unified) : Math.max(0, ...cached.items.map(item => item.sequence ?? 0)))) return
       const usedContiguousTail = Boolean(projected && projected !== cached.unified)
+      let unified: typeof rawLocalWindow
       if (usedContiguousTail) {
+        const tombstonedKeys = new Set(removedKeys)
+        if (deltaSnapshot.syncChanges?.size) {
+          for (const [key, change] of deltaSnapshot.syncChanges) {
+            if (!change.item) tombstonedKeys.add(key)
+          }
+        }
+        if (tombstonedKeys.size > 0) liveTimelineTail.remove(tombstonedKeys)
         unified = deltaSnapshot.syncChanges?.size || removedKeys.size
           ? projectCommittedChatWindow(projected!, deltaSnapshot.syncChanges, removedKeys)
           : projected!
+        if (unified.events.length === cached.unified.events.length
+          && unified.events.every((event, index) => event === cached.unified!.events[index])) return
+      } else {
+        if (cached.mode !== 'latest' || conversationCacheRef.current.getViewport(conversationKey)?.stickToBottom === false
+          || bodyRef.current && !arkmeConversationViewport(bodyRef.current).stickToBottom) return
+        unified = deltaSnapshot.syncChanges?.size
+          ? projectCommittedChatWindow(rawLocalWindow, deltaSnapshot.syncChanges, removedKeys)
+          : rawLocalWindow
       }
-      else if (cached.mode !== 'latest' || conversationCacheRef.current.getViewport(conversationKey)?.stickToBottom === false
-        || bodyRef.current && !arkmeConversationViewport(bodyRef.current).stickToBottom) return
       // A contiguous tail preserves the loaded history. A disconnected local
       // page can only replace a latest view whose reader is following the tail.
-      nativeItems = unified.events.flatMap(event => event.kind === 'message' ? [event.item] : [])
+      const nativeItems = unified.events.flatMap(event => event.kind === 'message' ? [event.item] : [])
       const { nextCursor: _previousNext, newerCursor: _previousNewer, ...cachedBase } = cached
       const next = usedContiguousTail ? cached.nextCursor : local.nextCursor
       const newer = usedContiguousTail ? cached.newerCursor

@@ -1225,6 +1225,341 @@ describe('workspace React #185 regression & error boundary classification', () =
     resolveOlderPage?.()
   }, 20000)
 
+  it('keeps sync-only deletions and edits committed after syncChanges overflow and source eviction (R1-001)', async () => {
+    const groupSource: ArkmeSourceItem = {
+      kind: 'group_chat',
+      sourceRef: 'group-evict-ref',
+      sourceKey: 'chat:group-evict-185',
+      displayName: '同步淘汰回归群',
+      activeAtMillis: 1_700_000_000_000,
+      unreadCount: 0,
+      latestSequence: 5,
+    }
+    const makeMsg = (seq: number, text = `淘汰测试消息 #${seq}#`): ArkmeTimelineItem => ({
+      itemUid: `ev-${seq}`,
+      timelineEventId: `ev-id-${seq}`,
+      timelineOrderTie: String(seq).padStart(12, '0'),
+      timelineItemKey: `rel-ev-${seq}`,
+      sequence: seq,
+      recordVersion: 1,
+      version: 1,
+      senderName: seq % 2 === 0 ? '我' : '群友',
+      isMe: seq % 2 === 0,
+      sendAtMillis: 1_700_000_000_000 + seq * 1000,
+      title: '',
+      textContent: text,
+      status: 1,
+      messageActionRef: `act-ev-${seq}`,
+      messageActionsV2: true,
+    })
+    let authoritativeItems = [makeMsg(1), makeMsg(2), makeMsg(3), makeMsg(4), makeMsg(5)]
+
+    vi.mocked(callArkme).mockImplementation(async (method, params: any) => {
+      if (method === 'source.timeline' && params?.cursor?.unified?.cacheOnly) {
+        return {
+          source: groupSource,
+          items: authoritativeItems,
+          unified: buildUnifiedWindow(authoritativeItems),
+          hasMore: false,
+          cache: { origin: 'local', persistence: 'durable', stale: false },
+        } as never
+      }
+      if (method === 'source.timeline') {
+        return {
+          source: groupSource,
+          items: authoritativeItems,
+          unified: buildUnifiedWindow(authoritativeItems),
+          hasMore: false,
+        } as never
+      }
+      if (method === 'conversation.viewport.read') return [] as never
+      if (method === 'source.timeline-cache.read') return undefined as never
+      if (method === 'source.members') return { items: [], total: 2, activeCount: 2 } as never
+      if (method === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 } as never
+      if (method === 'files.send.tasks') return [] as never
+      if (method === 'files.capabilities') return { version: 1 } as never
+      if (method === 'provider.capabilities') return { features: { markdownQuickNotes: true } } as never
+      if (method === 'user.profile' || method === 'user.profile.refresh') {
+        const snapshot: ArkmeUserProfileSnapshot = {
+          profile: {
+            userId: 42,
+            displayName: '测试用户',
+            nickname: '测试用户',
+            avatarRef: '',
+            arkmeId: 'test_42',
+            accountType: 1,
+            createdAt: 1,
+            bindings: { apple: false, wechat: false, google: false },
+            contact: { phoneMasked: '138****0000' },
+          },
+          cachedAtMillis: Date.now(),
+          revision: 1,
+        }
+        return snapshot as never
+      }
+      if (method === 'source.ai-polish.settings') return { enabled: false } as never
+      if (method === 'source.read-receipts.summary-list') return { sourceRef: groupSource.sourceRef, items: [] } as never
+      if (method === 'chat.thoughts.query') return { accountScope: 'test:42', items: [] } as never
+      if (method === 'source.message-extension.summaries') return [] as never
+      if (method === 'reactions') return { items: [] } as never
+      return new Promise(() => {}) as never
+    })
+
+    const surfacePhases: Array<'mount' | 'update' | 'nested-update'> = []
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 42 })
+    arkmeChatDirectory.activateAccount('test:42')
+    arkmeChatDirectory.publish([groupSource])
+    arkmeUi.selectSource(groupSource)
+
+    await act(async () => {
+      root.render(
+        <StandaloneChunkErrorBoundary locale="zh">
+          <Profiler id="r1-001" onRender={(_id, phase) => { surfacePhases.push(phase) }}>
+            <ArkmeSurface productChrome={false} />
+          </Profiler>
+        </StandaloneChunkErrorBoundary>,
+      )
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain('淘汰测试消息 #2#')
+      expect(host.textContent).toContain('淘汰测试消息 #3#')
+    })
+
+    // Sync-only edit (#3) commits via passive effect with zero SyncLane nested updates.
+    surfacePhases.length = 0
+    const editedMsg3 = { ...makeMsg(3, '同步编辑后的正文 #3#'), recordVersion: 2, version: 2 }
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: groupSource.sourceKey!,
+        changes: [
+          { itemKey: 'rel-ev-3', revision: 11, version: 2, item: editedMsg3 },
+        ],
+      }])
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(surfacePhases.filter(phase => phase === 'nested-update')).toHaveLength(0)
+
+    // Sync-only deletion (#2) hides immediately without entering workspace crash boundary.
+    surfacePhases.length = 0
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: groupSource.sourceKey!,
+        changes: [
+          { itemKey: 'rel-ev-2', revision: 12, version: 0 },
+        ],
+      }])
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(host.querySelector('[data-arkme-workspace-error]')).toBeNull()
+    expect(surfacePhases.filter(phase => phase === 'nested-update').length).toBeLessThanOrEqual(1)
+    expect(host.textContent).not.toContain('淘汰测试消息 #2#')
+    expect(host.textContent).toContain('同步编辑后的正文 #3#')
+
+    // Push >2048 tombstones in the same conversation + 260 other conversations (> MAX_SCOPED_REALTIME_SOURCES=256)
+    // to force eviction of tombstones and body projections while authoritative refresh returns the projected window.
+    authoritativeItems = [makeMsg(1), editedMsg3, makeMsg(4), makeMsg(5)]
+    await act(async () => {
+      const overflowChanges = Array.from({ length: 2100 }, (_, i) => ({
+        itemKey: `rel-ev-overflow-${i}`,
+        revision: 100 + i,
+        version: 0,
+      }))
+      arkmeChatTimelineDelta.applySyncProjections([
+        { sourceKey: groupSource.sourceKey!, changes: overflowChanges },
+        ...Array.from({ length: 260 }, (_, idx) => ({
+          sourceKey: `chat:other-evict-${idx}`,
+          changes: [{ itemKey: `other-${idx}`, revision: 1, version: 0 }],
+        })),
+      ])
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(host.querySelector('[data-arkme-workspace-error]')).toBeNull()
+    expect(host.textContent).not.toContain('淘汰测试消息 #2#')
+    expect(host.textContent).not.toContain('淘汰测试消息 #3#')
+    expect(host.textContent).toContain('同步编辑后的正文 #3#')
+    expect(arkmeChatTimelineDelta.getSnapshotForSource(groupSource.sourceKey!).revision).toBeGreaterThan(0)
+  }, 20000)
+
+  it('bridges local contiguous tail across a syncChanges-only tombstone without aborting older pagination (R1-002)', async () => {
+    const groupSource: ArkmeSourceItem = {
+      kind: 'group_chat',
+      sourceRef: 'group-gap-ref',
+      sourceKey: 'chat:group-gap-185',
+      displayName: '同步墓碑连续尾回归群',
+      activeAtMillis: 1_700_000_000_000,
+      unreadCount: 0,
+      latestSequence: 20,
+    }
+    const makeMsg = (seq: number, text = `历史消息 #${seq}#`): ArkmeTimelineItem => ({
+      itemUid: `gp-${seq}`,
+      timelineEventId: `ev-gp-${seq}`,
+      timelineOrderTie: String(seq).padStart(12, '0'),
+      timelineItemKey: `rel-gp-${seq}`,
+      sequence: seq,
+      recordVersion: 1,
+      version: 1,
+      senderName: seq % 2 === 0 ? '我' : '群友',
+      isMe: seq % 2 === 0,
+      sendAtMillis: 1_700_000_000_000 + seq * 1000,
+      title: '',
+      textContent: text,
+      status: 1,
+      messageActionRef: `act-gp-${seq}`,
+      messageActionsV2: true,
+    })
+    const initialItems = Array.from({ length: 10 }, (_, idx) => makeMsg(idx + 11))
+    const olderItems = Array.from({ length: 5 }, (_, idx) => makeMsg(idx + 6))
+    let localCacheItems = [...initialItems]
+    let olderSignal: AbortSignal | undefined
+    let resolveOlderPage: (() => void) | undefined
+    const olderCursors: unknown[] = []
+
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600)
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(1200)
+    const intersectCallbacks: Array<(entries: Array<{ target: Element; isIntersecting: boolean }>) => void> = []
+    const observedSentinels = new Set<Element>()
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private readonly callback: (entries: Array<{ target: Element; isIntersecting: boolean }>) => void) {
+        intersectCallbacks.push(callback)
+      }
+      observe(target: Element) { observedSentinels.add(target) }
+      unobserve(target: Element) { observedSentinels.delete(target) }
+      disconnect() {}
+    })
+
+    vi.mocked(callArkme).mockImplementation(async (method, params: any, signal?: AbortSignal) => {
+      if (method === 'source.timeline' && params?.cursor?.unified?.mode === 'older') {
+        if (params?.cursor?.unified?.cacheOnly) throw new Error('cache-miss')
+        olderCursors.push(params.cursor)
+        olderSignal = signal
+        await new Promise<void>(resolve => { resolveOlderPage = resolve })
+        return {
+          source: { ...groupSource, latestSequence: 22 },
+          items: olderItems,
+          unified: {
+            ...buildUnifiedWindow(olderItems),
+            olderHasMore: true,
+            hasMore: true,
+            olderCursor: 'gap-older-page-2',
+            windowTokens: ['tok-gap-older'],
+          },
+          hasMore: true,
+          nextCursor: { unified: { mode: 'older', cursor: 'gap-older-page-2' } },
+        } as never
+      }
+      if (method === 'source.timeline' && params?.cursor?.unified?.cacheOnly) {
+        return {
+          source: { ...groupSource, latestSequence: localCacheItems.at(-1)?.sequence ?? 20 },
+          items: localCacheItems,
+          unified: {
+            ...buildUnifiedWindow(localCacheItems),
+            olderHasMore: true,
+            hasMore: true,
+            olderCursor: 'gap-local-slice-must-not-replace',
+            windowTokens: ['tok-gap-local'],
+          },
+          hasMore: true,
+          nextCursor: { unified: { mode: 'older', cursor: 'gap-local-slice-must-not-replace' } },
+          cache: { origin: 'local', persistence: 'durable', stale: false },
+        } as never
+      }
+      if (method === 'source.timeline') {
+        return {
+          source: groupSource,
+          items: initialItems,
+          unified: {
+            ...buildUnifiedWindow(initialItems),
+            olderHasMore: true,
+            hasMore: true,
+            olderCursor: 'gap-server-cursor-1',
+            windowTokens: ['tok-gap-initial'],
+          },
+          hasMore: true,
+          nextCursor: { unified: { mode: 'older', cursor: 'gap-server-cursor-1' } },
+        } as never
+      }
+      if (method === 'conversation.viewport.read') return [] as never
+      if (method === 'source.timeline-cache.read') return undefined as never
+      if (method === 'source.members') return { items: [], total: 2, activeCount: 2 } as never
+      if (method === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 } as never
+      if (method === 'files.send.tasks') return [] as never
+      if (method === 'files.capabilities') return { version: 1 } as never
+      if (method === 'provider.capabilities') return { features: { markdownQuickNotes: true } } as never
+      if (method === 'user.profile' || method === 'user.profile.refresh') {
+        const snapshot: ArkmeUserProfileSnapshot = {
+          profile: {
+            userId: 42,
+            displayName: '测试用户',
+            nickname: '测试用户',
+            avatarRef: '',
+            arkmeId: 'test_42',
+            accountType: 1,
+            createdAt: 1,
+            bindings: { apple: false, wechat: false, google: false },
+            contact: { phoneMasked: '138****0000' },
+          },
+          cachedAtMillis: Date.now(),
+          revision: 1,
+        }
+        return snapshot as never
+      }
+      if (method === 'source.ai-polish.settings') return { enabled: false } as never
+      if (method === 'source.read-receipts.summary-list') return { sourceRef: groupSource.sourceRef, items: [] } as never
+      if (method === 'chat.thoughts.query') return { accountScope: 'test:42', items: [] } as never
+      if (method === 'source.message-extension.summaries') return [] as never
+      if (method === 'reactions') return { items: [] } as never
+      return new Promise(() => {}) as never
+    })
+
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 42 })
+    arkmeChatDirectory.activateAccount('test:42')
+    arkmeChatDirectory.publish([groupSource])
+    arkmeUi.selectSource(groupSource)
+
+    await act(async () => {
+      root.render(
+        <StandaloneChunkErrorBoundary locale="zh">
+          <ArkmeSurface productChrome={false} />
+        </StandaloneChunkErrorBoundary>,
+      )
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+    await vi.waitFor(() => { expect(host.textContent).toContain('历史消息 #20#') })
+
+    // Start in-flight older pagination.
+    await act(async () => {
+      for (const callback of intersectCallbacks) {
+        callback([...observedSentinels].map(target => ({ target, isIntersecting: true })))
+      }
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(resolveOlderPage).toBeDefined()
+    expect(olderSignal?.aborted).toBe(false)
+
+    // Local SQLite page contains 21 (tombstoned via syncChanges only, NOT removedItemKeys) + 22.
+    localCacheItems = [...localCacheItems, makeMsg(21, '已被墓碑删除 #21#'), makeMsg(22, '跨越墓碑的新消息 #22#')]
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: groupSource.sourceKey!,
+        changes: [{ itemKey: 'rel-gp-21', revision: 50, version: 0 }],
+      }])
+      arkmeChatTimelineDelta.localCacheUpdated([groupSource.sourceKey!])
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+
+    expect(olderSignal?.aborted).toBe(false)
+    expect(host.textContent).toContain('跨越墓碑的新消息 #22#')
+    expect(host.textContent).not.toContain('已被墓碑删除 #21#')
+
+    await act(async () => {
+      resolveOlderPage!()
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(host.textContent).toContain('历史消息 #6#')
+    expect(olderCursors).toEqual([{ unified: { mode: 'older', cursor: 'gap-server-cursor-1' } }])
+  }, 20000)
+
   it('distinguishes dynamic chunk load errors from runtime React #185 crashes in StandaloneChunkErrorBoundary', async () => {
     expect(isDynamicChunkLoadError(new TypeError('Failed to fetch dynamically imported module: https://app/x.js'))).toBe(true)
     expect(isDynamicChunkLoadError(new TypeError('Importing a module script failed.'))).toBe(true)
