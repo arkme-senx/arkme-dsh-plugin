@@ -1031,11 +1031,12 @@ return await service.fileSearch({ query: stringParam(params, 'query'), limit: nu
   'files.send.tasks': async (ctx) => {
 const { service, params } = ctx
 const watchTaskRefs = params.watchTaskRefs
-      if (watchTaskRefs === undefined) return await service.fileSendTasks(stringParam(params, 'sourceRef') || undefined)
+      const wake = params.wake === true
+      if (watchTaskRefs === undefined) return await service.fileSendTasks(stringParam(params, 'sourceRef') || undefined, undefined, wake)
       if (!Array.isArray(watchTaskRefs) || watchTaskRefs.length > 100 || watchTaskRefs.some(ref => typeof ref !== 'string' || ref.length > 80)) {
         throw new ArkmePluginError('file-task-watch-invalid', '发送任务订阅无效', false, 400)
       }
-      return await service.fileSendTasks(stringParam(params, 'sourceRef') || undefined, watchTaskRefs)
+      return await service.fileSendTasks(stringParam(params, 'sourceRef') || undefined, watchTaskRefs, wake)
   },
   'files.send.retry': async (ctx) => {
 const { service, params } = ctx

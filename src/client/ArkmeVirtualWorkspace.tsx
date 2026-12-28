@@ -1042,7 +1042,9 @@ export function ArkmeNavigation({
     const onEnvChange = () => { prewarmer.noteEnvironmentChange() }
     const navSignature = () => {
       const snap = arkmeUi.getSnapshot()
-      const selectedKey = snap.selectedSource ? arkmeSourceIdentityKey(snap.selectedSource) : ''
+      const selectedKey = snap.selectedSource
+        ? arkmeSourceIdentityKey(snap.selectedSource)
+        : snap.mode === 'source' ? 'send_to_self' : ''
       return {
         selectedKey,
         sig: `${snap.mode}|${selectedKey}|${snap.conversationTarget?.revision ?? ''}|${snap.conversationUnreadSelection ?? ''}`,
@@ -1077,8 +1079,11 @@ export function ArkmeNavigation({
   }, [])
   useEffect(() => {
     cachePrewarmerRef.current?.setAccount(reactionAccount)
-    const selected = arkmeUi.getSnapshot().selectedSource
-    cachePrewarmerRef.current?.noteForegroundActivity(selected ? arkmeSourceIdentityKey(selected) : '')
+    const snap = arkmeUi.getSnapshot()
+    const activeKey = snap.selectedSource
+      ? arkmeSourceIdentityKey(snap.selectedSource)
+      : snap.mode === 'source' ? 'send_to_self' : ''
+    cachePrewarmerRef.current?.noteForegroundActivity(activeKey)
   }, [reactionAccount])
   useEffect(() => {
     if (!reactionAccount || !chatDirectory.baselineReady || chatDirectory.sources.length === 0) return
@@ -1338,6 +1343,10 @@ export function ArkmeNavigation({
     return reactionNotifications.subscribe(() => setContextMenuReactionVersion(value => value + 1))
   }, [directoryContextMenu?.kind])
   const effectiveSelfSource = sendToSelfSource ?? chatDirectory.projection?.sendToSelf
+  useEffect(() => {
+    if (!reactionAccount || !chatDirectory.baselineReady) return
+    cachePrewarmerRef.current?.setSelfSource(effectiveSelfSource?.kind === 'send_to_self' ? effectiveSelfSource : undefined)
+  }, [reactionAccount, chatDirectory.baselineReady, effectiveSelfSource])
   const sendToSelfPresentation = arkmeSendToSelfDirectoryPresentation(effectiveSelfSource)
   const selfDraft = useSelfConversationDraftPreview(effectiveSelfSource)
   const arkoDraft = useConversationDraftPresentation('arko')
