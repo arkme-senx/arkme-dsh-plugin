@@ -453,9 +453,11 @@ describe('Arkme service architecture', () => {
   it('keeps transport outcome translation behind the file-send port adapter', () => {
     const owner = readFileSync(join(root, 'src/file-transfer-owner.ts'), 'utf8')
     const transfers = readFileSync(join(root, 'src/services/file-transfers.ts'), 'utf8')
-    const schedule = transfers.slice(transfers.indexOf('private schedule('), transfers.indexOf('async reception('))
+    const coordinator = readFileSync(join(root, 'src/services/file-transfers/reception-and-upload.ts'), 'utf8')
+    const schedule = coordinator.slice(coordinator.indexOf('schedule('), coordinator.indexOf('async reception('))
     expect(owner).toContain('writeOutcomeUnknown')
     expect(transfers).not.toContain('writeOutcomeUnknown')
+    expect(coordinator).not.toContain('writeOutcomeUnknown')
     expect(schedule).not.toMatch(/task\.state\s*===\s*['"]sending['"]/u)
   })
 
