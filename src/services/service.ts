@@ -2563,6 +2563,10 @@ export class ServiceRuntime {
     assertExpectedUser()
     const requestOptions = (): ArkmeRemoteRequestOptions => ({
       ...options,
+      extraHeaders: {
+        'X-MiniApp-Policy-V': '2',
+        ...(options.extraHeaders ?? {}),
+      },
       scope: this.requestScope(session.userId),
       service: 'extension',
       lane: options.lane ?? 'write',

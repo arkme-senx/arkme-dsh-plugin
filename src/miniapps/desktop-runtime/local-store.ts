@@ -45,6 +45,8 @@ export interface DesktopResolvedCloudMeta {
   privacyTier?: MiniAppPrivacyTier
   hasTeamScopes?: boolean
   openPolicyMode?: string
+  miniAppKind?: string
+  hasRoomCapability?: boolean
   savedAt: number
   lastOpenedAt: number
   revoked?: boolean
@@ -155,6 +157,7 @@ export class DesktopMiniAppLocalStorageManager {
   private readonly localKVRoot: string
   private readonly appCacheRoot: string
   private readonly resolvedMetaRoot: string
+  private readonly complianceRoot: string
   private readonly cacheEpochs = new Map<string, number>()
   private readonly userEpochFloor = new Map<string, number>()
   private readonly localKVCache = new Map<string, Map<string, string>>()
@@ -172,6 +175,7 @@ export class DesktopMiniAppLocalStorageManager {
     this.localKVRoot = path.join(cacheDir, `local-kv-${this.ownerSegment}`)
     this.appCacheRoot = path.join(cacheDir, `app-cache-${this.ownerSegment}`)
     this.resolvedMetaRoot = path.join(cacheDir, `resolved-meta-${this.ownerSegment}`)
+    this.complianceRoot = path.join(cacheDir, `compliance-${this.ownerSegment}`)
   }
 
   private scopeKey(environment: string, userId: number, extensionId: string): string {
@@ -584,6 +588,45 @@ export class DesktopMiniAppLocalStorageManager {
   deleteResolvedCloudMeta(environment: string, userId: number, extensionId: string): void {
     if (!this.persistToDisk || userId <= 0 || !MINIAPP_ID_RE.test(extensionId)) return
     removeFileIfExistsSync(this.resolvedMetaPath(environment, userId, extensionId))
+  }
+
+  private compliancePolicyPath(environment: string, userId: number): string {
+    return path.join(this.complianceRoot, `${normalizeUserScope(environment, userId)}.json`)
+  }
+
+  readCompliancePolicy(environment: string, userId: number): import('../compliance-policy.js').MiniAppCompliancePolicy | undefined {
+    if (!this.persistToDisk || userId <= 0) return undefined
+    try {
+      const raw = fs.readFileSync(this.compliancePolicyPath(environment, userId), 'utf8')
+      const parsed = JSON.parse(raw) as Partial<import('../compliance-policy.js').MiniAppCompliancePolicy>
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.mode !== 'string') return undefined
+      return {
+        version: typeof parsed.version === 'number' && Number.isFinite(parsed.version) ? Math.trunc(parsed.version) : 0,
+        mode: parsed.mode === 'games_only' || parsed.mode === 'market_off' ? parsed.mode : 'normal',
+        effectiveForUser: parsed.effectiveForUser === true,
+        marketMiniAppEntryEnabled: parsed.marketMiniAppEntryEnabled !== false,
+        gameEntryEnabled: parsed.gameEntryEnabled !== false,
+        includeTeamMiniApps: parsed.includeTeamMiniApps === true,
+        takedownNotice: typeof parsed.takedownNotice === 'string' && parsed.takedownNotice.trim() !== ''
+          ? parsed.takedownNotice.trim()
+          : '该小程序已下架，暂无法使用',
+        offlineGraceSeconds: typeof parsed.offlineGraceSeconds === 'number' && parsed.offlineGraceSeconds >= 60
+          ? Math.trunc(parsed.offlineGraceSeconds)
+          : 86_400,
+        exemptExtensionIds: Array.isArray(parsed.exemptExtensionIds)
+          ? parsed.exemptExtensionIds.filter((x): x is string => typeof x === 'string')
+          : [],
+        serverTimeMs: typeof parsed.serverTimeMs === 'number' ? Math.trunc(parsed.serverTimeMs) : 0,
+        fetchedAtMs: typeof parsed.fetchedAtMs === 'number' ? Math.trunc(parsed.fetchedAtMs) : 0,
+      }
+    } catch {
+      return undefined
+    }
+  }
+
+  writeCompliancePolicy(environment: string, userId: number, policy: import('../compliance-policy.js').MiniAppCompliancePolicy): void {
+    if (!this.persistToDisk || userId <= 0) return
+    writeJsonAtomicSync(this.compliancePolicyPath(environment, userId), policy)
   }
 
   // --- Storage Summary & Safe Cleanup (never touches bare mp.local user saves!) ---
