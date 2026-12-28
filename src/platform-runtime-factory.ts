@@ -210,6 +210,65 @@ export function createArkmeDesktopMiniAppRuntime(
         daily_data: filteredDays,
       }
     },
+    readCachedBoundConversationStats: async ({ conversationContext, timezone, timezoneOffsetMillis }) => {
+      const sourceRef = conversationContext.sourceRef?.trim() ?? ''
+      if (!sourceRef) return undefined
+      try {
+        if (conversationContext.kind === 'quick_note') {
+          const page = await service.calendarBuckets({
+            selfStatistics: true,
+            sourceRef,
+            timezone,
+            cacheOnly: true,
+          })
+          const dailyData = page.days
+            .filter((day) => day.count > 0)
+            .map((day) => ({ date: day.bucketDate, count: day.count }))
+          const messageCount = dailyData.reduce((acc, day) => acc + day.count, 0)
+          return {
+            session_kind: 'quick_note' as const,
+            message_count: messageCount,
+            active_days: dailyData.length,
+            mutual_active_days: 0,
+            daily_data: dailyData,
+          }
+        }
+        if (conversationContext.kind === 'direct' || conversationContext.kind === 'group') {
+          const page = await service.calendarChatStatistics({
+            sourceRef,
+            timezone,
+            timezoneOffsetMillis,
+            cacheOnly: true,
+          })
+          const dailyData = page.days
+            .filter((day) => day.count > 0)
+            .map((day) => ({ date: day.bucketDate, count: day.count }))
+          const messageCount = dailyData.reduce((acc, day) => acc + day.count, 0)
+          return {
+            session_kind: conversationContext.kind === 'group' ? 'group' : 'direct',
+            message_count: messageCount,
+            active_days: dailyData.length,
+            mutual_active_days: page.mutualActiveDays ?? 0,
+            daily_data: dailyData,
+          }
+        }
+      } catch {
+        return undefined
+      }
+      return undefined
+    },
+    onClearMiniAppCache: async ({ extensionId }) => {
+      const normalized = extensionId?.trim().toLowerCase() ?? ''
+      if (
+        normalized === '' ||
+        normalized === 'mp-ed1a7c71e6d94147aa2b65e903ce38ae' ||
+        normalized === 'mp-80db86f1f9af4a31b0e0b5effd508996' ||
+        normalized === 'mp-004a442a66c741398f633de45a622e3a' ||
+        normalized === 'mp-789e3f45f7a147d2bde12386dafde325'
+      ) {
+        await service.calendarBuckets({ clearCache: true })
+      }
+    },
   })
   const unsubscribe = service.accountScope.subscribe(() => {
     runtime.purgeSessionsForAccountSwitch()

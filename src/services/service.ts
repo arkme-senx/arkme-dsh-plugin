@@ -74,6 +74,48 @@ export interface StateStore extends RecentEmojiStore {
   readMediaRefRecovery?(environment: string, userId: number, mediaRef: string): Promise<PersistedMediaRefRecovery | undefined>
   hasMediaRefRecoveries?(environment: string, userId: number, mediaRefs: readonly string[]): Promise<ReadonlySet<string>>
   saveMediaRefRecoveries?(environment: string, userId: number, entries: readonly PersistedMediaRefRecovery[]): Promise<void>
+  readCalendarStatsCache?(
+    environment: string,
+    userId: number,
+    scopeKey: string,
+    timezone: string,
+    offsetMillis: number,
+  ): Promise<import('../types.js').ArkmeCalendarBucketPage | undefined>
+  writeCalendarStatsCache?(
+    environment: string,
+    userId: number,
+    scopeKey: string,
+    timezone: string,
+    offsetMillis: number,
+    page: import('../types.js').ArkmeCalendarBucketPage,
+  ): Promise<void>
+  deleteCalendarStatsCache?(environment: string, userId: number, scopeKey?: string): Promise<void>
+  readCalendarDayAnchor?(
+    environment: string,
+    userId: number,
+    scopeKey: string,
+    timezone: string,
+    bucketDate: string,
+  ): Promise<{ recordUid: string; sendAtMillis: number } | undefined>
+  writeCalendarDayAnchor?(
+    environment: string,
+    userId: number,
+    scopeKey: string,
+    timezone: string,
+    bucketDate: string,
+    anchor: { recordUid: string; sendAtMillis: number },
+  ): Promise<void>
+  deleteCalendarDayAnchors?(environment: string, userId: number, scopeKey?: string): Promise<void>
+  readEarliestCachedSelfRecordInRange?(
+    userId: number,
+    environment: string,
+    startAtMillis: number,
+    endAtMillis: number,
+  ): Promise<{ recordUid: string; sendAtMillis: number } | undefined>
+  readCachedDirectoryPrivacy?(
+    userId: number,
+    options: { expectedKind: 'topic' | 'private_chat' | 'group_chat'; sourceKey?: string; sourceRef?: string },
+  ): Promise<'unlocked' | 'locked' | 'unknown'>
   readonly chatReadIntents?: import('../local-chat-read-intents.js').LocalChatReadIntents
   recordingDeletionPermission?(scope: string, change?: { enabled?: boolean; timeZone: string }, signal?: AbortSignal): Promise<import('../recording-deletion-contract.js').RecordingDeletionPermission | undefined>
  transcriptViewAttempt?(scope:string,key:string,value?:import("../transcript-view-contract.js").TranscriptViewAttempt|null,acknowledgedAttempt?:import("../transcript-view-contract.js").TranscriptViewAttempt):Promise<import("../transcript-view-contract.js").TranscriptViewAttempt|undefined>
