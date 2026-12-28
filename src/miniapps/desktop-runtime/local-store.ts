@@ -16,6 +16,8 @@ export const MINIAPP_CACHE_MAX_BATCH_BYTES = 256 * 1024
 export const MINIAPP_CACHE_MAX_BOOT_BYTES = 128 * 1024
 export const MINIAPP_CACHE_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000
 export const LOCAL_FIRST_META_MAX_AGE_MS = 24 * 60 * 60 * 1000
+/** Bounded offline grace window when live resolve-install fails due to transport/network outage. */
+export const LOCAL_FIRST_OFFLINE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 
 export interface DesktopMiniAppCacheEntryRecord {
   value: string

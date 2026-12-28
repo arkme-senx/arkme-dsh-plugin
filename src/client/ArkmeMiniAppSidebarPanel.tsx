@@ -1,6 +1,7 @@
 // PARITY_SPEC: docs/feature-parity/common-groups-miniapp.md (跨端对齐必读：桌面端通用右侧半屏侧边栏小程序容器基建)
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
+import { recordingBatchOffset } from '../recording-time.js'
 import type { ArkmeSourceItem } from '../types.js'
 import { callArkme } from './api.js'
 import { ARKME_CONVERSATION_HEADER_HEIGHT } from './arkme-layout.js'
@@ -129,6 +130,7 @@ export function ArkmeMiniAppSidebarPanel({
   const timezone = useArkmeEffectiveTimeZone()
   const [session, setSession] = useState<DesktopMiniAppSessionSummary | undefined>()
   const [loading, setLoading] = useState(true)
+  const [showSlowLoading, setShowSlowLoading] = useState(false)
   const [error, setError] = useState('')
   const [reloadNonce, setReloadNonce] = useState(0)
   const sessionIdRef = useRef<string>('')
@@ -179,20 +181,29 @@ export function ArkmeMiniAppSidebarPanel({
     const controller = new AbortController()
     poppedOutRef.current = false
     setLoading(true)
+    setShowSlowLoading(false)
     setError('')
     setSession(undefined)
     sessionIdRef.current = ''
+    // Suppress jarring "正在加载…" flashes when Local-First cached open finishes within 180ms.
+    const slowLoadingTimer = globalThis.setTimeout(() => {
+      if (!controller.signal.aborted && mountedRef.current) {
+        setShowSlowLoading(true)
+      }
+    }, 180)
 
     void (async () => {
       try {
+        const tz = timezoneRef.current
+        const tzOffsetMillis = recordingBatchOffset(Date.now(), tz)
         const opened = await callArkme<DesktopMiniAppSessionSummary>(
           'miniapps.desktop.open',
           {
             extensionId,
             launchSource,
             conversationContext:
-              conversationContext.kind === 'quick_note'
-                ? { ...conversationContext, timezone: timezoneRef.current }
+              conversationContext.kind === 'quick_note' || conversationContext.kind === 'direct' || conversationContext.kind === 'group'
+                ? { ...conversationContext, timezone: tz, timezoneOffsetMillis: tzOffsetMillis }
                 : conversationContext,
             ...(readingDateRef.current && (conversationContext.kind === 'direct' || conversationContext.kind === 'group' || conversationContext.kind === 'quick_note')
               ? { readingDate: readingDateRef.current }
@@ -204,17 +215,22 @@ export function ArkmeMiniAppSidebarPanel({
           void callArkme('miniapps.desktop.destroy-session', { sessionId: opened.sessionId }).catch(() => undefined)
           return
         }
+        globalThis.clearTimeout(slowLoadingTimer)
         sessionIdRef.current = opened.sessionId
         setSession(opened)
         setLoading(false)
+        setShowSlowLoading(false)
       } catch (err) {
         if (controller.signal.aborted) return
+        globalThis.clearTimeout(slowLoadingTimer)
         setError(err instanceof Error ? err.message : tr('打开小程序侧边栏失败，请重试'))
         setLoading(false)
+        setShowSlowLoading(false)
       }
     })()
 
     return () => {
+      globalThis.clearTimeout(slowLoadingTimer)
       controller.abort()
       const sid = sessionIdRef.current
       sessionIdRef.current = ''
@@ -349,7 +365,7 @@ export function ArkmeMiniAppSidebarPanel({
           </header>
           <div style={styles.statePane} role={error ? 'alert' : 'status'}>
             {loading ? (
-              <span>{tr('正在加载「{v0}」…', { v0: title })}</span>
+              showSlowLoading ? <span>{tr('正在加载「{v0}」…', { v0: title })}</span> : null
             ) : (
               <>
                 <span>{error || tr('暂时无法加载小程序')}</span>

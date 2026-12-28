@@ -599,15 +599,15 @@ describe('Desktop unified MiniApp cache, mp.local disk persistence, and Local-Fi
     expect(legacyStore.has('__cache__:old_0')).toBe(false)
   })
 
-  it('hits Local-First fast-path for direct_auto (and survives background refresh), fails closed for non-direct_auto policy modes, and accelerates conversationContext opens', async () => {
+  it('hits Local-First fast-path for direct_auto and granted single_card (while failing closed for ungranted single_card and non-cacheable modes), supports quick_note official calendar, bounded offline fallback, and sanitized Frame-0 bootstrap.chat_stats', async () => {
     const { publicKey, privateKey } = genCryptoKeyPair('ed25519')
     const rawPubB64 = Buffer.from(publicKey.export({ format: 'der', type: 'spki' })).subarray(-32).toString('base64')
 
-    // 1. Exhaustive server open_policy.mode contract verification
+    // 1. Exhaustive server open_policy.mode contract verification (zero-perm apps are already grantsConfirmed=true)
     const policyCases: Array<{ mode: string; expectCacheHit: boolean; extId: string }> = [
       { mode: 'direct_auto', expectCacheHit: true, extId: 'mp-11110000111100001111000011110001' },
       { mode: 'direct_provisional', expectCacheHit: false, extId: 'mp-11110000111100001111000011110002' },
-      { mode: 'single_card', expectCacheHit: false, extId: 'mp-11110000111100001111000011110003' },
+      { mode: 'single_card', expectCacheHit: true, extId: 'mp-11110000111100001111000011110003' },
       { mode: 'legacy', expectCacheHit: false, extId: 'mp-11110000111100001111000011110004' },
       { mode: 'future_unknown_mode', expectCacheHit: false, extId: 'mp-11110000111100001111000011110005' },
     ]
@@ -794,5 +794,179 @@ describe('Desktop unified MiniApp cache, mp.local disk persistence, and Local-Fi
     resolveBlocked = false
     releaseConvRefresh()
     await new Promise((r) => setTimeout(r, 60))
+  })
+
+  it('keeps unconfirmed single_card fail-closed, enables Local-First + quick_note + bounded offline fallback + Frame-0 sanitized bootstrap.chat_stats after grant confirmation, and clears cache via hook', async () => {
+    const { publicKey, privateKey } = genCryptoKeyPair('ed25519')
+    const rawPubB64 = Buffer.from(publicKey.export({ format: 'der', type: 'spki' })).subarray(-32).toString('base64')
+    const calExtId = 'mp-80db86f1f9af4a31b0e0b5effd508996' // Official TEST Conversation Calendar
+    const calPkg = buildSignedBundle({
+      extId: calExtId,
+      name: '对话日历',
+      version: '2.0.2',
+      permissions: [
+        { scope: 'conversation:mount', required: true, default_range: 'conversation', reason: '挂载日历' },
+        { scope: 'chat:read', required: true, default_range: 'all', reason: '读取统计' },
+      ],
+      conversation: {
+        supported_kinds: ['direct', 'group'],
+      },
+      privateKey,
+    })
+
+    const cacheDirectory = makeTempDir('arkme-cal-single-card-offline-')
+    let resolveCount = 0
+    let offlineError: Error | null = null
+    let clearHookCalledWith: { environment: string; userId: number; extensionId?: string } | undefined
+    const cachedStatsProvider = vi.fn(async () => ({
+      session_kind: 'quick_note' as const,
+      message_count: 15,
+      active_days: 2,
+      mutual_active_days: 0,
+      daily_data: [
+        { date: '2026-12-27', count: 5, first_record_uid: 'LEAK_SHOULD_STRIP' } as unknown as { date: string; count: number },
+        { date: '2026-12-28', count: 10 },
+      ],
+      chat_session_uid: 'LEAK_SESSION_UID',
+    }))
+
+    const rt = new ArkmeDesktopMiniAppRuntime({
+      cacheDirectory,
+      environment: 'test',
+      trustedSigningKeys: { 'test-k1': rawPubB64 },
+      currentUserId: async () => 11,
+      webPort: 36545,
+      runtimeInvoke: async () => ({ ok: true, result: {} }),
+      readCachedBoundConversationStats: cachedStatsProvider,
+      onClearMiniAppCache: async (info) => { clearHookCalledWith = info },
+      extensionPost: async (endpoint: string) => {
+        if (endpoint === '/api/v1/extensions/resolve-install') {
+          resolveCount += 1
+          if (offlineError) throw offlineError
+          return {
+            extension_id: calExtId,
+            version: '2.0.2',
+            artifact_kind: 'arkme-miniapp',
+            artifact_url: `https://cdn.example.test/${calExtId}.zip`,
+            artifact_sha256: calPkg.packed.artifactSha256,
+            manifest_sha256: calPkg.manifestSha,
+            published_at: calPkg.publishedAt,
+            signing_key_id: 'test-k1',
+            signature: calPkg.sig,
+            trust_tier: 'community',
+            visibility: 'public',
+            first_party_official: false,
+            open_policy: {
+              policy_version: 'v2',
+              mode: 'single_card',
+              redline_safe: true,
+              auto_grants: [],
+              prompt_scopes: ['conversation:mount', 'chat:read'],
+            },
+          } as never
+        }
+        return { ok: true } as never
+      },
+      fetchImpl: (async () => new Response(new Uint8Array(calPkg.packed.zipBytes), { status: 200 })) as typeof fetch,
+    })
+    activeRuntimes.push(rt)
+
+    // 1. Before user confirms grants, single_card MUST NOT hit Local-First AND bridge MUST NOT inject chat_stats
+    const s1 = await rt.openCloud({
+      extensionId: calExtId,
+      conversationContext: { kind: 'quick_note', sourceRef: 'self-ref', timezone: 'Asia/Shanghai', timezoneOffsetMillis: 28_800_000 },
+    })
+    expect(s1.grantsConfirmed).toBe(false)
+    expect(resolveCount).toBe(1)
+    const ungrantedBridgeRes = await fetch(s1.previewUrl.replace(/index\.html$/, '__arkme_desktop_mp_bridge__.js'))
+    const ungrantedBridgeJs = await ungrantedBridgeRes.text()
+    expect(ungrantedBridgeJs).not.toContain('chat_stats')
+    expect(cachedStatsProvider).not.toHaveBeenCalled()
+    rt.destroySession(s1.sessionId)
+
+    // Second open still unconfirmed -> MUST hit live resolve-install (fail-closed)
+    const s2 = await rt.openCloud({
+      extensionId: calExtId,
+      conversationContext: { kind: 'quick_note', sourceRef: 'self-ref', timezone: 'Asia/Shanghai', timezoneOffsetMillis: 28_800_000 },
+    })
+    expect(resolveCount).toBe(2)
+    expect(s2.grantsConfirmed).toBe(false)
+
+    // 2. Confirm grants + public social ack -> subsequent opens hit 0ms Local-First even for quick_note!
+    const confirmed = await rt.confirmGrants({
+      sessionId: s2.sessionId,
+      acknowledgePublicSocial: true,
+      grants: [
+        { scope: 'conversation:mount', range: 'conversation' },
+        { scope: 'chat:read', range: 'all' },
+      ],
+    })
+    expect(confirmed.grantsConfirmed).toBe(true)
+    rt.destroySession(s2.sessionId)
+
+    // Block network to prove 0ms Local-First works for granted single_card + official calendar quick_note
+    offlineError = Object.assign(new Error('fetch failed'), { code: 'ECONNREFUSED' })
+    const s3 = await rt.openCloud({
+      extensionId: calExtId,
+      conversationContext: { kind: 'quick_note', sourceRef: 'self-ref', timezone: 'Asia/Shanghai', timezoneOffsetMillis: 28_800_000 },
+    })
+    expect(s3.grantsConfirmed).toBe(true)
+    expect(s3.conversationKind).toBe('quick_note')
+    // Bridge script MUST inject sanitized Frame-0 bootstrap.chat_stats with zero raw ID leakage
+    const grantedBridgeRes = await fetch(s3.previewUrl.replace(/index\.html$/, '__arkme_desktop_mp_bridge__.js'))
+    const grantedBridgeJs = await grantedBridgeRes.text()
+    expect(grantedBridgeJs).toContain('"chat_stats"')
+    expect(grantedBridgeJs).toContain('"session_kind":"quick_note"')
+    expect(grantedBridgeJs).toContain('"date":"2026-12-28","count":10')
+    expect(grantedBridgeJs).not.toContain('LEAK_SHOULD_STRIP')
+    expect(grantedBridgeJs).not.toContain('LEAK_SESSION_UID')
+    rt.destroySession(s3.sessionId)
+
+    // 3. Age cached meta to 5 days (> 24h online TTL, < 30d offline grace): offline transport error still succeeds!
+    const metaFiles = fs.readdirSync(path.join(cacheDirectory)).filter((n) => n.startsWith('resolved-meta'))
+    expect(metaFiles.length).toBeGreaterThan(0)
+    const metaPath = path.join(cacheDirectory, metaFiles[0]!, 'test_u11', `${calExtId}.json`)
+    const metaObj = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as { savedAt: number }
+    metaObj.savedAt = Date.now() - 5 * 24 * 60 * 60 * 1000
+    fs.writeFileSync(metaPath, JSON.stringify(metaObj), 'utf8')
+
+    const sOffline = await rt.openCloud({
+      extensionId: calExtId,
+      conversationContext: { kind: 'quick_note', sourceRef: 'self-ref', timezone: 'Asia/Shanghai' },
+    })
+    expect(sOffline.grantsConfirmed).toBe(true)
+    rt.destroySession(sOffline.sessionId)
+
+    // 4. HTTP 403, bare HTTP 503, and TLS certificate errors MUST NOT fall back to offline cache!
+    offlineError = Object.assign(new Error('Forbidden'), { status: 403 })
+    await expect(rt.openCloud({
+      extensionId: calExtId,
+      conversationContext: { kind: 'quick_note', sourceRef: 'self-ref', timezone: 'Asia/Shanghai' },
+    })).rejects.toThrow('Forbidden')
+
+    offlineError = Object.assign(new Error('Service Unavailable'), { httpStatus: 503 })
+    await expect(rt.openCloud({
+      extensionId: calExtId,
+      conversationContext: { kind: 'quick_note', sourceRef: 'self-ref', timezone: 'Asia/Shanghai' },
+    })).rejects.toThrow('Service Unavailable')
+
+    offlineError = new TypeError('fetch failed', { cause: Object.assign(new Error('unable to verify leaf signature'), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' }) })
+    await expect(rt.openCloud({
+      extensionId: calExtId,
+      conversationContext: { kind: 'quick_note', sourceRef: 'self-ref', timezone: 'Asia/Shanghai' },
+    })).rejects.toThrow('fetch failed')
+
+    // 5. Beyond 30-day offline grace window MUST fail closed even on transport error!
+    metaObj.savedAt = Date.now() - 31 * 24 * 60 * 60 * 1000
+    fs.writeFileSync(metaPath, JSON.stringify(metaObj), 'utf8')
+    offlineError = Object.assign(new Error('fetch failed'), { code: 'ENOTFOUND' })
+    await expect(rt.openCloud({
+      extensionId: calExtId,
+      conversationContext: { kind: 'quick_note', sourceRef: 'self-ref', timezone: 'Asia/Shanghai' },
+    })).rejects.toThrow('fetch failed')
+
+    // 6. Clearing MiniApp cache triggers onClearMiniAppCache hook
+    await rt.clearMiniAppCache({ extensionId: calExtId })
+    expect(clearHookCalledWith).toEqual({ environment: 'test', userId: 11, extensionId: calExtId })
   })
 })
