@@ -1670,6 +1670,9 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   async fileSendDiscard(taskRef: string) { return await this.filesOwner().discard(taskRef) }
   async fileSendReconcile(taskRef: string) { return this.visibleFileTask(() => this.filesOwner().reconcile(taskRef)) }
   async fileReceive(mediaRef: string, start = false) { return await this.filesOwner().reception(mediaRef, start) }
+  async resolveAssetLink(input: import('./arkme-asset-link.js').ArkmeAssetLinkResolveInput, signal?: AbortSignal): Promise<import('./arkme-asset-link.js').ArkmeResolvedAssetLink> {
+    return await this.media.resolveAssetLink(input, signal)
+  }
   async membershipCurrent(expectedUserId: number) { return await this.membershipOwner.current(expectedUserId) }
   async membershipCatalog(expectedUserId: number) { return await this.membershipOwner.catalog(expectedUserId) }
   async automaticCapabilities(expectedScope?: string, signal?: AbortSignal) { return new CapabilityService(this.runtime).query(expectedScope, signal) }
@@ -2138,6 +2141,7 @@ recordingAnalysisV1: true,
         selfRoles: true,
         imageCacheRead: true,
         imageCacheBatch: true,
+        assetLinkResolve: true,
         directMessageAdmission: true,
         publicSocialV1: true,
         messageTextAnchorsV1: true,

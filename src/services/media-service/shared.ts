@@ -87,6 +87,10 @@ export type ArkmeMediaRefreshContext =
       kind: 'record'
       recordUid: string
     }
+  | {
+      kind: 'asset_link'
+      grantToken?: string
+    }
 
 export type VideoVariantTag = 'h264' | 'hevc' | 'poster'
 export type MediaRefreshTarget = ArkmeMediaRefreshContext & { fileAssetUid: string; preferPreview: boolean; videoVariant?: VideoVariantTag }

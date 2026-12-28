@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md (跨端对齐必读：独立会话窗口挂载小程序宿主以支持深链直达)
 import { validConversationWindowBootstrap } from './conversation-window-bootstrap.js'
+import { ArkmeAssetLinkHost } from './ArkmeAssetLinkHost.js'
 import { ArkmeMiniAppPlayerHost } from './ArkmeMiniAppPlayerHost.js'
 import { IdentityShareHost } from './IdentityShareHost.js'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
@@ -87,6 +88,7 @@ export function ArkmeConversationWindow() {
  return <section data-arkme-owned="conversation-window" data-arkme-workspace style={{position:'fixed',inset:0,display:'flex',flexDirection:'column',background:arkmeTheme.base}}>
   <IdentityShareHost />
   <ArkmeMiniAppPlayerHost />
+  <ArkmeAssetLinkHost />
   {target && syncError && <div role="alert" style={{padding:'8px 16px',fontSize:12}}>
    {tr('同步失败，已有内容仍可阅读')} <button type="button" onClick={() => retryAuth.current()}>{tr('重试')}</button>
   </div>}

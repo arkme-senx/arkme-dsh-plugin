@@ -31,6 +31,7 @@ import { arkmeClipboardFiles } from './clipboard-files.js'
 import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { installModalInteractions } from './modal-interactions.js'
+import { ArkmeAssetLinkHost } from './ArkmeAssetLinkHost.js'
 import { ArkmeMarkdownBody, arkmeMarkdownStyles } from './ArkmeMarkdownBody.js'
 import { arkmeUi } from './ui-controller.js'
 
@@ -2559,6 +2560,9 @@ export function ArkmeQuickArkoWindow() {
       removeModalInteractions?.()
     }
   }, [])
-  return <ArkmeFloatingArkoCompanion surface="quick-window" />
+  return <>
+    <ArkmeAssetLinkHost />
+    <ArkmeFloatingArkoCompanion surface="quick-window" />
+  </>
 }
 

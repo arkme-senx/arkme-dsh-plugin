@@ -211,7 +211,108 @@ export class MediaRefreshBroker {
     if (target.kind === 'chat') {
       return `chat\0${String(viewerUserId)}\0${target.chatSessionUid}\0${target.relationUid}\0${target.recordUid}\0${String(target.recordOwnerUserId)}`
     }
+    if (target.kind === 'asset_link') {
+      const tokenHash = target.grantToken === undefined || target.grantToken === ''
+        ? ''
+        : createHash('sha256').update(target.grantToken).digest('base64url').slice(0, 16)
+      return `asset-link\0${String(viewerUserId)}\0${target.fileAssetUid}\0${tokenHash}`
+    }
     return `record\0${String(viewerUserId)}\0${target.recordUid}`
+  }
+
+  /**
+   * Single transport owner for resolving `#arkme_asset=` / `/asset/v1.` links via
+   * `POST /api/v1/files/assets/context-resolve` (with legacy route-404 fallback to
+   * `/api/v1/files/assets/query` when `fileAssetUid` is present).
+   */
+  async resolveAssetLinkPayload(
+    input: { readonly fileAssetUid?: string; readonly grantToken?: string },
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const fileAssetUid = input.fileAssetUid?.trim() ?? ''
+    const grantToken = input.grantToken?.trim() ?? ''
+    if (fileAssetUid === '' && grantToken === '') {
+      throw new ArkmePluginError('asset-link-invalid', '访问链接无效', false, 400)
+    }
+    const body: Record<string, unknown> = {
+      ...(fileAssetUid === '' ? {} : { file_asset_uid: fileAssetUid }),
+      ...(grantToken === '' ? {} : { grant_token: grantToken }),
+    }
+    try {
+      const data = objectValue(await this.runtime.authenticatedPost<Record<string, unknown>>(
+        '/api/v1/files/assets/context-resolve',
+        body,
+        session,
+        signal,
+        {
+          lane: 'interactive-read',
+          bypassCache: true,
+          preserveHttpError: true,
+          preserveForbiddenError: true,
+        },
+      ))
+      if (stringValue(data.download_url).trim() === '' && stringValue(data.preview_url).trim() === '') {
+        throw new ArkmePluginError('asset-link-not-found', '文件不存在或已被删除', false, 404)
+      }
+      return data
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (error instanceof ArkmePluginError) {
+        if (['auth-http-401', 'auth-http-403', 'auth-required', 'asset-link-invalid', 'asset-link-not-found'].includes(error.code)) {
+          throw error
+        }
+        if (error.httpStatus === 409 || error.code.includes('account-changed')) {
+          throw new ArkmePluginError('asset-link-account-changed', '账号已切换，请重新打开文件', false, 409, { cause: error })
+        }
+        const reason = (error.reason ?? '').trim()
+        const status = error.upstreamStatus ?? error.httpStatus
+        if (reason === 'shared_asset_expired') {
+          throw new ArkmePluginError('asset-link-expired', '访问链接已过期', false, 410, { cause: error, upstreamStatus: 410 })
+        }
+        if (reason === 'shared_asset_revoked') {
+          throw new ArkmePluginError('asset-link-revoked', '该转发或分享已失效', false, 410, { cause: error, upstreamStatus: 410 })
+        }
+        if (reason === 'shared_asset_not_found') {
+          throw new ArkmePluginError('asset-link-not-found', '文件不存在或已被删除', false, 404, { cause: error, upstreamStatus: 404 })
+        }
+        if (reason === 'shared_asset_unauthorized' || status === 403) {
+          throw new ArkmePluginError('asset-link-unauthorized', '暂无权限访问该文件', false, 403, { cause: error, upstreamStatus: 403 })
+        }
+        if (status === 410) {
+          throw new ArkmePluginError('asset-link-expired', error.message || '访问链接已过期或已失效', false, 410, { cause: error, upstreamStatus: 410 })
+        }
+        // Only a missing route (404/405 with no shared_asset_* reason) falls back to legacy /api/v1/files/assets/query.
+        if ((status === 404 || status === 405) && reason === '' && fileAssetUid !== '') {
+          const fallbackData = await this.runtime.authenticatedPost<Record<string, unknown>>(
+            '/api/v1/files/assets/query',
+            { file_asset_uids: [fileAssetUid] },
+            session,
+            signal,
+            { lane: 'interactive-read', bypassCache: true },
+          )
+          const matched = listValue(fallbackData.items)
+            .map(objectValue)
+            .find(item => stringValue(item.file_asset_uid).trim() === fileAssetUid)
+          if (matched !== undefined && (stringValue(matched.download_url).trim() !== '' || stringValue(matched.preview_url).trim() !== '')) {
+            return matched
+          }
+          throw new ArkmePluginError(
+            grantToken !== '' ? 'asset-link-unauthorized' : 'asset-link-not-found',
+            grantToken !== '' ? '当前服务暂不支持该转发链接或暂无权限访问' : '文件不存在或已被删除',
+            false,
+            grantToken !== '' ? 403 : 404,
+          )
+        }
+        if (status === 400 || (!error.retryable && error.code.startsWith('arkme-code-'))) {
+          throw new ArkmePluginError('asset-link-invalid', error.message || '访问链接无效', false, 400, { cause: error, upstreamStatus: status })
+        }
+        if (error.retryable || status >= 500 || status === 408 || status === 429) {
+          throw new ArkmePluginError('asset-link-resolve-failed', '文件链接解析失败，请稍后重试', true, 502, { cause: error, upstreamStatus: status })
+        }
+      }
+      throw new ArkmePluginError('asset-link-resolve-failed', '文件链接解析失败，请稍后重试', true, 502, { cause: error })
+    }
   }
 
   private pickRefreshedItemUrl(
@@ -267,6 +368,16 @@ export class MediaRefreshBroker {
             const uid = stringValue(item.file_asset_uid).trim()
             if (uid !== '') itemsByUid.set(uid, item)
           }
+          return itemsByUid
+        }
+        if (target.kind === 'asset_link') {
+          const resolved = await this.resolveAssetLinkPayload({
+            fileAssetUid: target.fileAssetUid,
+            ...(target.grantToken === undefined ? {} : { grantToken: target.grantToken }),
+          }, session)
+          const resolvedUid = stringValue(resolved.file_asset_uid).trim() || target.fileAssetUid
+          if (resolvedUid !== '') itemsByUid.set(resolvedUid, resolved)
+          if (target.fileAssetUid !== '') itemsByUid.set(target.fileAssetUid, resolved)
           return itemsByUid
         }
         const data = await this.runtime.authenticatedPost<Record<string, unknown>>(
@@ -631,7 +742,7 @@ export class MediaRefreshBroker {
 
     // Legacy SQLite cache self-healing: synthesize missing refreshTargets from persisted item metadata
     // for non-delegation chats and self-feed so cached images recover without 404 flashes.
-    const resolveLegacyRefreshContext = (item: ArkmeTimelineItem): ArkmeMediaRefreshContext | undefined => {
+    const resolveLegacyRefreshContext = (item: ArkmeTimelineItem): Exclude<ArkmeMediaRefreshContext, { kind: 'asset_link' }> | undefined => {
       if (context?.isSelfFeed === true) {
         const recordUid = item.itemUid.trim()
         return recordUid === '' ? undefined : { kind: 'record', recordUid }
@@ -650,7 +761,7 @@ export class MediaRefreshBroker {
 
     const registerSynthesizedRef = (
       ref: string,
-      refreshTarget: MediaRefreshTarget,
+      refreshTarget: PersistedMediaRefRecovery['refreshTarget'],
       meta: { purpose?: 'original' | 'thumbnail'; mimeType: string; fileName: string; size: number },
     ) => {
       if (recoverable.has(ref) || this.getGeneration() !== generation) return
@@ -677,7 +788,7 @@ export class MediaRefreshBroker {
     }
 
     const deadThumbnailRefsToStrip = new Set<string>()
-    const synthesizeForBlocks = (blocks: readonly ArkmeContentBlock[] | undefined, refreshContext: ArkmeMediaRefreshContext) => {
+    const synthesizeForBlocks = (blocks: readonly ArkmeContentBlock[] | undefined, refreshContext: Exclude<ArkmeMediaRefreshContext, { kind: 'asset_link' }>) => {
       for (const block of collectBlocks(blocks)) {
         const fileAssetUid = block.fileAssetUid?.trim() ?? ''
         if (fileAssetUid === '') continue
@@ -826,8 +937,9 @@ export class MediaRefreshBroker {
     const existing = cachedRef === undefined ? undefined : this.mediaRefs.get(cachedRef)
     const ref = cachedRef ?? `arkme-media-v1.${randomUUID()}`
     const canPersistRecovery = descriptor.refreshTarget !== undefined
+      && descriptor.refreshTarget.kind !== 'asset_link'
       && this.runtime.stateStore?.saveMediaRefRecoveries !== undefined
-    if (canPersistRecovery && descriptor.refreshTarget !== undefined) {
+    if (canPersistRecovery && descriptor.refreshTarget !== undefined && descriptor.refreshTarget.kind !== 'asset_link') {
       this.enqueueMediaRefRecovery(viewerUserId, {
         mediaRef: ref,
         ...(stableKey === undefined ? {} : { stableKey }),
@@ -873,6 +985,10 @@ export class MediaRefreshBroker {
   /** Helper exposed for MediaService expiry handling without leaking internal map mutation. */
   isRetryableRefreshError(error: unknown): boolean {
     return isRetryableMediaRefreshError(error)
+  }
+
+  inferMediaKind(fileKind: number, mimeType: string, fileName: string): ArkmeContentBlock['kind'] {
+    return this.mediaKind(fileKind, mimeType, fileName)
   }
 
   private mediaKind(fileKind: number, mimeType: string, fileName: string): ArkmeContentBlock['kind'] {

@@ -1,8 +1,15 @@
-// PARITY_SPEC: docs/feature-parity/desktop-restart-instant-restore.md | docs/feature-parity/historical-sender-avatar.md | docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-restart-instant-restore.md | docs/feature-parity/historical-sender-avatar.md | docs/feature-parity/desktop-chat-instant-cache-open.md | docs/feature-parity/arko-asset-link-preview.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import {
+  fallbackArkmeAssetFileName,
+  normalizeArkmeAssetLinkResolveInput,
+  sanitizeArkmeAssetFileName,
+  type ArkmeAssetLinkResolveInput,
+  type ArkmeResolvedAssetLink,
+} from '../arkme-asset-link.js'
+import { arkmeNormalizedFileMimeType, type ArkmeFileProgress } from '../file-transfer-contract.js'
 import { OriginalFileStore, originalFileKey } from './original-file-store.js'
 import { recordingPlaybackPath, recordingPlaybackRef, recordingPlaybackLocator, sameRecordingPlaybackLocation, type RecordingPlaybackLocator, type RecordingPlaybackRef } from '../recording-playback-ref.js'
 import { parseOptionalRecordingOriginKind, type ArkmeRecordingOriginKind } from '../recording-origin-shared.js'
-import type { ArkmeFileProgress } from '../file-transfer-contract.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
   ArkmeContentBlock,
@@ -134,6 +141,107 @@ export class MediaService {
 
   async queryFileAssets(fileAssetUids: readonly string[], signal?: AbortSignal): Promise<ArkmeFileAssetDisplayItem[]> {
     return await this.queryFileAssetsForSession(await this.runtime.requireSession(), fileAssetUids, signal)
+  }
+
+  /**
+   * Single Host business owner for resolving `#arkme_asset=<uid>` and `/asset/v1.<token>` links.
+   * Re-signs through `jotmo-record` under the active authenticated account and issues only opaque
+   * local `mediaRef`/`originalRef` handles (never returning raw OSS URLs or grant tokens).
+   */
+  async resolveAssetLink(input: ArkmeAssetLinkResolveInput, signal?: AbortSignal): Promise<ArkmeResolvedAssetLink> {
+    const normalized = normalizeArkmeAssetLinkResolveInput(input)
+    if (!normalized.ok) {
+      throw new ArkmePluginError('asset-link-invalid', normalized.message, false, 400)
+    }
+    const session = await this.runtime.requireSession()
+    const item = await this.refBroker.resolveAssetLinkPayload(normalized.value, session, signal)
+    signal?.throwIfAborted()
+    if ((await this.runtime.requireSession()).userId !== session.userId) {
+      throw new ArkmePluginError('asset-link-account-changed', '账号已切换，请重新打开文件', false, 409)
+    }
+
+    const rawDownloadUrl = safeHttpsUrl(item.download_url) ?? safeHttpsUrl(item.preview_url)
+    if (rawDownloadUrl === undefined) {
+      throw new ArkmePluginError('asset-link-not-found', '文件地址无效或暂不可用', false, 404)
+    }
+    const validatedDownloadUrl = this.refBroker.validateTrustedRemoteMediaUrl(rawDownloadUrl).toString()
+    const rawPreviewUrl = safeHttpsUrl(item.preview_url)
+    let validatedPreviewUrl: string | undefined
+    if (rawPreviewUrl !== undefined) {
+      try {
+        validatedPreviewUrl = this.refBroker.validateTrustedRemoteMediaUrl(rawPreviewUrl).toString()
+      } catch {
+        validatedPreviewUrl = undefined
+      }
+    }
+
+    const resolvedAssetUid = stringValue(item.file_asset_uid).trim() || normalized.value.fileAssetUid || ''
+    if (resolvedAssetUid === '') {
+      throw new ArkmePluginError('asset-link-invalid', '文件资产标识缺失', false, 502)
+    }
+
+    const rawMime = stringValue(item.mime_type).trim() || normalized.value.mimeHint || ''
+    const rawFileName = sanitizeArkmeAssetFileName(stringValue(item.file_name))
+      || sanitizeArkmeAssetFileName(normalized.value.fileNameHint)
+    const provisionalMime = arkmeNormalizedFileMimeType(rawMime, rawFileName)
+    const fileName = rawFileName !== '' ? rawFileName : fallbackArkmeAssetFileName(resolvedAssetUid, provisionalMime)
+    const mimeType = arkmeNormalizedFileMimeType(rawMime, fileName)
+    const fileKind = Math.trunc(numberValue(item.file_kind))
+    const kind = this.refBroker.inferMediaKind(fileKind, mimeType, fileName)
+    const size = Math.max(0, Math.trunc(numberValue(item.size)))
+    const scopeKind = stringValue(item.scope_kind).trim()
+    const expiresAtMillis = Math.trunc(numberValue(item.download_url_expires_at))
+
+    const refreshBase = {
+      kind: 'asset_link' as const,
+      fileAssetUid: resolvedAssetUid,
+      ...(normalized.value.grantToken === undefined ? {} : { grantToken: normalized.value.grantToken }),
+    }
+    const originalRef = this.refBroker.issue(
+      session.userId,
+      {
+        remoteUrl: validatedDownloadUrl,
+        purpose: 'original',
+        mimeType,
+        fileName,
+        size,
+        refreshTarget: { ...refreshBase, preferPreview: false },
+      },
+      `asset-link-original\0${resolvedAssetUid}`,
+    )
+
+    const useDistinctPreview = kind === 'image'
+      && validatedPreviewUrl !== undefined
+      && validatedPreviewUrl !== validatedDownloadUrl
+    const mediaRef = useDistinctPreview
+      ? this.refBroker.issue(
+          session.userId,
+          {
+            remoteUrl: validatedPreviewUrl!,
+            mimeType,
+            fileName,
+            size,
+            refreshTarget: { ...refreshBase, preferPreview: true },
+          },
+          `asset-link-preview\0${resolvedAssetUid}`,
+        )
+      : originalRef
+
+    return {
+      fileAssetUid: resolvedAssetUid,
+      ...(scopeKind === '' ? {} : { scopeKind }),
+      ...(expiresAtMillis > 0 ? { expiresAtMillis } : {}),
+      block: {
+        kind,
+        mediaRef,
+        originalRef,
+        fileAssetUid: resolvedAssetUid,
+        fileName,
+        mimeType,
+        size,
+        sortOrder: 0,
+      },
+    }
   }
 
   private async queryFileAssetsForSession(

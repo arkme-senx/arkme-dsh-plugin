@@ -416,6 +416,7 @@ export {
 } from './DeepSeekHarnessSurface.js'
 export { ArkmeOutgoingCallHost, outgoingCallModalLayout } from './ArkmeOutgoingCallHost.js'
 export { ArkmeMiniAppPlayerHost } from './ArkmeMiniAppPlayerHost.js'
+export { ArkmeAssetLinkHost } from './ArkmeAssetLinkHost.js'
 export { ArkmePrivateCallMenu } from './ArkmePrivateCallMenu.js'
 export { ArkmeStartupAuthGate } from './ArkmeStartupAuthGate.js'
 export { ArkmeWebLoginOverlay } from './ArkmeWebLoginOverlay.js'

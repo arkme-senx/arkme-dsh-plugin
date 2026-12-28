@@ -1,4 +1,9 @@
 export type { ArkmeLinkMetadata } from '../link-metadata.js'
+export type {
+  ArkmeAssetLinkReference,
+  ArkmeAssetLinkResolveInput,
+  ArkmeResolvedAssetLink,
+} from '../arkme-asset-link.js'
 
 export type {
   ArkmeDingTalkArchiveAttachment,

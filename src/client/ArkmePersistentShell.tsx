@@ -15,6 +15,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from './slots-contract.js'
 import type { ArkmeAuthSnapshot, ArkmeSourceItem, ArkmeSourceList, ArkmeUserProfileSnapshot } from '../types.js'
 import { ArkmeOutgoingCallHost } from './ArkmeOutgoingCallHost.js'
+import { ArkmeAssetLinkHost } from './ArkmeAssetLinkHost.js'
 import { ArkmeMiniAppPlayerHost } from './ArkmeMiniAppPlayerHost.js'
 import { TeamHubWorkspace } from './team-phase1/TeamHubWorkspace.js'
 import { ArkmeFloatingArkoCompanion, useDesktopMiniAppOverlayOpen } from './ArkmeFloatingArkoCompanion.js'
@@ -270,6 +271,7 @@ export function ArkmePersistentClientRuntime() {
   return <>
     <ArkmeOutgoingCallHost />
     <ArkmeMiniAppPlayerHost />
+    <ArkmeAssetLinkHost />
     <ArkmeFloatingArkoCompanion
       surface="main"
       suppressed={
