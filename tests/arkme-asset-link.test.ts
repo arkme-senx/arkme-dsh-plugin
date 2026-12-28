@@ -654,7 +654,7 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
     let activeUserId = 20002
     let recordMode: 'ok' | '503' | 'switch-midflight' = 'ok'
     let ossFetches = 0
-    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const nowMs = Date.now()
 
     const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -755,7 +755,7 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
       finishFirstResolve = resolve
     })
     let revoked = false
-    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const nowMs = Date.now()
 
     const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
