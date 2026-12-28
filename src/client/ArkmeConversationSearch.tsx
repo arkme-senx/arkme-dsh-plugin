@@ -12,10 +12,10 @@ import { ArkmeConversationHeaderIconButton } from './ArkmeGroupChatControls.js'
 import { arkmeUi } from './ui-controller.js'
 import { SearchFileRow, SearchLinkRows, SearchMediaTile } from './ArkmeSearchCategories.js'
 import { RecordRow } from './ArkmeSearchSurface.js'
-import { arkmeContentMediaUrl, ArkmeMediaPreview, ArkmeMessageContent } from './ArkmeRichContent.js'
+import { arkmeContentMediaUrl, ArkmeMediaPreview, ArkmeMessageContent, buildAttachmentPreviewShowOptions, resolveArkmeItemPreviewMeta } from './ArkmeRichContent.js'
 import { ARKME_CONVERSATION_HEADER_HEIGHT } from './arkme-layout.js'
 import { conversationSearchAttachments } from './conversation-search-port.js'
-import { AttachmentPreviewSurface, attachmentPreviewBridge, showAttachmentPreview, closeAttachmentPreview } from './attachment-preview-window.js'
+import { AttachmentPreviewSurface, attachmentPreviewBridge, nextAttachmentPreviewFitGeneration, showAttachmentPreview, closeAttachmentPreview } from './attachment-preview-window.js'
 import { useConversationSearch, useConversationSearchDetail } from './use-conversation-search.js'
 import { useResizableNoteDetail } from './use-resizable-note-detail.js'
 import { useSelectedMessageSearch } from './message-selection-search.js'
@@ -105,8 +105,19 @@ export function ArkmeConversationSearchPanel({ source, scene, global, onScene, o
         // Share the message-list window owner; this result snapshot survives closing
         // search or switching chats without keeping the search panel mounted.
         const identity = `search:${mediaFailureKey(item, assetUid)}:${++previewSelection}`
+        const fitGeneration = nextAttachmentPreviewFitGeneration()
+        const meta = resolveArkmeItemPreviewMeta(detail, {
+          sourceLabel: item.targetSource?.displayName,
+          locate: item.targetSource !== undefined && item.recordOwnerUserId !== undefined
+            ? () => {
+              arkmeUi.showConversationTarget(item.targetSource!, item.recordUid, item.sendAtMillis, item.recordOwnerUserId, undefined, true)
+              return true
+            }
+            : undefined,
+        })
+        const showOptions = buildAttachmentPreviewShowOptions({ selected: block, meta, generation: fitGeneration })
         try {
-          showAttachmentPreview(identity, doc => { doc.title = block.fileName || tr('文件预览'); return <SearchMediaWindow key={identity} entries={attachments} item={item} assetUid={assetUid} detail={detail} /> })
+          showAttachmentPreview(identity, doc => { doc.title = block.fileName || tr('文件预览'); return <SearchMediaWindow key={identity} entries={attachments} item={item} assetUid={assetUid} detail={detail} initialFitGeneration={fitGeneration} /> }, showOptions)
         } catch (error) {
           setMediaFailures(previous => new Map(previous).set(mediaFailureKey(item, assetUid), error instanceof Error ? error.message : tr('媒体暂不可访问，点击重试')))
         }
@@ -218,14 +229,18 @@ function ChatSearchMedia({ item, active, onSelect, failures, onRetry }: { item: 
   </div>
 }
 
-function SearchMediaWindow({ entries, item, assetUid, detail }: { entries: Array<{ item: ArkmeSearchRecordItem; uid: string }>; item: ArkmeSearchRecordItem; assetUid: string; detail: ArkmeTimelineItem }) {
-  const [selected, setSelected] = useState({ item, uid: assetUid })
+function SearchMediaWindow({ entries, item, assetUid, detail, initialFitGeneration }: { entries: Array<{ item: ArkmeSearchRecordItem; uid: string }>; item: ArkmeSearchRecordItem; assetUid: string; detail: ArkmeTimelineItem; initialFitGeneration: number }) {
+  const [selected, setSelected] = useState({ item, uid: assetUid, fitGeneration: initialFitGeneration })
   const [initialDetail, setInitialDetail] = useState<ArkmeTimelineItem | undefined>(detail)
   const index = entries.findIndex(entry => entry.item === selected.item && entry.uid === selected.uid)
-  const navigation = {
-    ...(index <= 0 ? {} : { previous: () => setSelected(entries[index - 1]!) }),
-    ...(index < 0 || index === entries.length - 1 ? {} : { next: () => setSelected(entries[index + 1]!) }),
+  const selectEntry = (entry: { item: ArkmeSearchRecordItem; uid: string }) => {
+    setSelected({ ...entry, fitGeneration: nextAttachmentPreviewFitGeneration() })
   }
+  const navigation = {
+    ...(index <= 0 ? {} : { previous: () => selectEntry(entries[index - 1]!) }),
+    ...(index < 0 || index === entries.length - 1 ? {} : { next: () => selectEntry(entries[index + 1]!) }),
+  }
+  const canLocate = selected.item.targetSource !== undefined && selected.item.recordOwnerUserId !== undefined
   return <div onKeyDownCapture={event => {
     if (event.nativeEvent.isComposing) return
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeAttachmentPreview(); return }
@@ -235,11 +250,16 @@ function SearchMediaWindow({ entries, item, assetUid, detail }: { entries: Array
     if (move) { event.preventDefault(); event.stopPropagation(); move() }
   }}>
     <SearchDetail key={mediaFailureKey(selected.item, '')} item={selected.item} assetUid={selected.uid} initialDetail={selected.item === item ? initialDetail : undefined} onRetryDetail={() => setInitialDetail(undefined)} standalone navigation={navigation}
-      onSelectAsset={uid => setSelected(previous => ({ ...previous, uid }))} onBack={closeAttachmentPreview} onLocate={() => {}} />
+      fitGeneration={selected.fitGeneration}
+      counter={entries.length > 1 && index >= 0 ? { current: index + 1, total: entries.length } : undefined}
+      onSelectAsset={uid => setSelected(previous => ({ ...previous, uid, fitGeneration: nextAttachmentPreviewFitGeneration() }))} onBack={closeAttachmentPreview}
+      onLocate={canLocate ? () => {
+        arkmeUi.showConversationTarget(selected.item.targetSource!, selected.item.recordUid, selected.item.sendAtMillis, selected.item.recordOwnerUserId, undefined, true)
+      } : undefined} />
   </div>
 }
 
-function SearchDetail({ item, assetUid, initialDetail, onRetryDetail, onUnavailable, onSelectAsset, onBack, onLocate, navigation, standalone = false }: { navigation?: import('./ArkmeFileViewer.js').ArkmePreviewNavigation | undefined; item: ArkmeSearchRecordItem; assetUid: string | undefined; initialDetail?: ArkmeTimelineItem | undefined; onRetryDetail?: () => void; onUnavailable?: ((message: string) => void) | undefined; onSelectAsset(uid: string): void; onBack(): void; onLocate(): void; standalone?: boolean }) {
+function SearchDetail({ item, assetUid, initialDetail, onRetryDetail, onUnavailable, onSelectAsset, onBack, onLocate, navigation, counter, fitGeneration, standalone = false }: { navigation?: import('./ArkmeFileViewer.js').ArkmePreviewNavigation | undefined; counter?: { current: number; total: number } | undefined; fitGeneration?: number | undefined; item: ArkmeSearchRecordItem; assetUid: string | undefined; initialDetail?: ArkmeTimelineItem | undefined; onRetryDetail?: () => void; onUnavailable?: ((message: string) => void) | undefined; onSelectAsset(uid: string): void; onBack(): void; onLocate?: (() => void) | undefined; standalone?: boolean }) {
   useArkmeLocale()
   const previewDocument = useContext(AttachmentPreviewSurface)
   const loaded = useConversationSearchDetail(item, undefined, initialDetail === undefined)
@@ -253,7 +273,13 @@ function SearchDetail({ item, assetUid, initialDetail, onRetryDetail, onUnavaila
     if (assetUid !== undefined && onUnavailable && (error || detail !== undefined && !preview)) onUnavailable(error || tr("媒体暂不可访问，点击重试"))
   }, [assetUid, onUnavailable, error, detail, preview])
   if (assetUid !== undefined) {
-    if (preview !== undefined) return <ArkmeMediaPreview key={assetUid} blocks={blocks.filter(block => preview.kind === 'file' ? block.kind === 'file' : block.kind === 'image' || block.kind === 'video')} selected={preview} navigation={navigation} openLocalFile={!standalone} onSelect={block => { if (block.fileAssetUid !== undefined) onSelectAsset(block.fileAssetUid) }} onClose={onBack} />
+    if (preview !== undefined) {
+      const previewMeta = standalone && detail !== undefined ? resolveArkmeItemPreviewMeta(detail, {
+        sourceLabel: item.targetSource?.displayName,
+        locate: onLocate ? () => { onLocate(); return true } : undefined,
+      }) : undefined
+      return <ArkmeMediaPreview key={assetUid} blocks={blocks.filter(block => preview.kind === 'file' ? block.kind === 'file' : block.kind === 'image' || block.kind === 'video')} selected={preview} navigation={navigation} meta={previewMeta} counter={counter} fitGeneration={fitGeneration} openLocalFile={!standalone} onSelect={block => { if (block.fileAssetUid !== undefined) onSelectAsset(block.fileAssetUid) }} onClose={onBack} />
+    }
     if (onUnavailable) return null
     if (standalone) return <div style={status}>
       {error || detail !== undefined ? <div role="alert">{error || tr('媒体暂不可访问，点击重试')}<button type="button" style={button} onClick={retry}>{tr('重试')}</button></div> : <div role="status">{tr('加载详情…')}</div>}
