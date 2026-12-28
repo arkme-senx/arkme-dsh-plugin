@@ -102,7 +102,7 @@ import {
   arkmeSelfDirectorySources, arkmeSendToSelfDirectoryPresentation, arkmeSourceTimeLabel, isArkmeSelfWorkspaceSource,
   sortArkmeSources, type ArkmeSourceSort,
 } from './source-list.js'
-import { arkoPresentationName, arkmeArkoProfileStore } from './arko-profile-store.js'
+import { arkoPresentationName, arkmeArkoProfileStore, startArkoProfileForegroundSync } from './arko-profile-store.js'
 import {
   ARKO_CONVERSATION_PREVIEW_FALLBACK,
   arkmeArkoConversationPreviewStore,
@@ -1249,15 +1249,16 @@ export function ArkmeNavigation({
 
   useEffect(() => {
     const userId = authenticated ? auth?.userId : undefined
+    const environment = authenticated ? auth?.environment : undefined
     if (userId === undefined || chatDirectory.projection === undefined) return
-    arkmeArkoProfileStore.activateUser(userId)
+    arkmeArkoProfileStore.activateUser(userId, environment)
     arkmeArkoConversationPreviewStore.activateUser(userId)
     const { arkoProfile, arkoPreview } = chatDirectory.projection
-    if (arkoProfile !== undefined) arkmeArkoProfileStore.setProfile(userId, arkoProfile)
+    if (arkoProfile !== undefined) arkmeArkoProfileStore.setProfile(userId, arkoProfile, { environment, observedAt: 1 })
     if (arkoPreview !== undefined && (arkmeArkoConversationPreviewStore.getSnapshot().latestAtMillis ?? 0) <= arkoPreview.createdAtMillis) {
       arkmeArkoConversationPreviewStore.setLatestFromSurface(userId, [{ key: 'cached-directory', text: arkoPreview.text, createdAtMillis: arkoPreview.createdAtMillis }])
     }
-  }, [authenticated, auth?.userId, chatDirectory.projection?.arkoProfile, chatDirectory.projection?.arkoPreview])
+  }, [authenticated, auth?.environment, auth?.userId, chatDirectory.projection?.arkoProfile, chatDirectory.projection?.arkoPreview])
   const hostVisibility = useMemo(() => new Map(conversationProjection.visibility.map(item => [`${item.entryKind}:${item.entryRef}`, item.hidden])), [conversationProjection.visibility])
   useEffect(() => {
     if (chatDirectory.projection !== undefined) {
@@ -1640,17 +1641,15 @@ export function ArkmeNavigation({
   }, [authenticated, directory, loadDirectory, recordRevision, topicDirectoryRevision])
   useEffect(() => {
     const userId = authenticated ? auth?.userId : undefined
-    arkmeArkoProfileStore.activateUser(userId)
+    const environment = authenticated ? auth?.environment : undefined
+    arkmeArkoProfileStore.activateUser(userId, environment)
     arkmeArkoConversationPreviewStore.activateUser(userId)
     if (userId === undefined) {
       return
     }
-    const controller = new AbortController()
-    void callArkme<ArkmeArkoProfile>('arko.profile', undefined, controller.signal)
-      .then(profile => { arkmeArkoProfileStore.setProfile(userId, profile) })
-      .catch(() => undefined)
-    return () => { controller.abort() }
-  }, [authenticated, auth?.userId])
+    const sync = startArkoProfileForegroundSync({ userId, environment })
+    return () => { sync.stop() }
+  }, [authenticated, auth?.environment, auth?.userId])
   useEffect(() => {
     const userId = authenticated ? auth?.userId : undefined
     if (!active || userId === undefined) return
