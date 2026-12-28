@@ -460,7 +460,11 @@ export class BotService {
       // Bots still belong to the group and must remain manageable by its owner.
       if (provider === undefined) continue
       const summary = await this.groupBotSummaryFromData(raw, session.userId)
-      items.push({ ...summary, installed: booleanValue(raw.installed) })
+      items.push({
+        ...summary,
+        installed: booleanValue(raw.installed),
+        ...(typeof raw.can_manage === 'boolean' ? { canManage: raw.can_manage } : {}),
+      })
     }
     return {
       groupSourceRef,
@@ -524,7 +528,8 @@ export class BotService {
   ): Promise<ArkmeGroupBotMutationResult> {
     const list = await this.listGroupBots(groupSourceRef, signal === undefined ? {} : { signal })
     const item = list.items.find(candidate => candidate.botRef === botRef)
-    if (item?.installed !== expectedInstalled) {
+    const confirmed = expectedInstalled ? item?.installed === true : item?.installed !== true
+    if (!confirmed) {
       throw new ArkmePluginError('bot-group-state-unconfirmed', '无法确认 Bot 群聊安装状态', true, 503)
     }
     return { botRef, groupSourceRef, installed: expectedInstalled }

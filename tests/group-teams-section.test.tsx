@@ -189,3 +189,100 @@ it('keeps external teams public-card-only and degrades owned team to public card
   expect(publicCardProps.last?.jotmoId).toBe('external')
   expect(call.mock.calls.filter(([operation]) => operation === 'team.app.members')).toHaveLength(1)
 })
+
+it('rebuilds from page 1 on snapshot_stale and clears roster on member_management_forbidden during pagination', async () => {
+  const counts: Array<[string, number | undefined]> = []
+  let memberCalls = 0
+  call.mockImplementation(async (operation, params: Record<string, unknown>) => {
+    if (operation === 'team.app.teams') {
+      return [{ key: 'stable-team-id-50', teamRef: 'app-team-50', name: '森果云', jotmoId: 'new-id', currentUserRole: 'member' }]
+    }
+    if (operation === 'team.app.members') {
+      memberCalls++
+      if (memberCalls === 1) {
+        return {
+          totalCount: 2, canAddMembers: true, hasMore: true, nextPageCursor: 'c-stale',
+          items: [{ key: 'm1', userRef: 'u1', displayName: '张三', jotmoId: 'z', role: 'owner', canRemove: false }],
+        }
+      }
+      if (memberCalls === 2) {
+        expect(params.pageCursor).toBe('c-stale')
+        const stale = new Error('名单已更新') as Error & { status: number; body: { code: string } }
+        stale.status = 409
+        stale.body = { code: 'team-snapshot_stale' }
+        throw stale
+      }
+      if (memberCalls === 3) {
+        expect(params.pageCursor).toBeUndefined()
+        return {
+          totalCount: 2, canAddMembers: true, hasMore: true, nextPageCursor: 'c-fresh',
+          items: [{ key: 'm1b', userRef: 'u1', displayName: '新首屏成员', jotmoId: 'z2', role: 'owner', canRemove: false }],
+        }
+      }
+      const forbidden = new Error('无权查看成员') as Error & { status: number; body: { code: string } }
+      forbidden.status = 409
+      forbidden.body = { code: 'team-member_management_forbidden' }
+      throw forbidden
+    }
+    throw new Error(operation)
+  })
+  // Even with stale participant jotmoId, stable teamKey still matches current user's team.
+  const team = { key: 'row-50', teamKey: 'stable-team-id-50', mentionRef: 'm', teamRef: 'p-ref', name: '森果云', jotmoId: 'old-id', revision: 1, canLeave: false }
+  await render(false, [team], { personalMemberCount: 0, onTeamMemberCountChange: (key, count) => { counts.push([key, count]) } })
+  expect(document.body.textContent).toContain('张三')
+  await click('加载更多（已显示 1/2）')
+  expect(document.body.textContent).toContain('新首屏成员')
+  await click('加载更多（已显示 1/2）')
+  expect(host.querySelector('[data-arkme-group-team-expandable="true"]')).toBeNull()
+  expect(counts.at(-1)).toEqual(['row-50', undefined])
+})
+
+it('aborts in-flight pagination on collapse so late response cannot overwrite re-expanded roster', async () => {
+  const counts: Array<[string, number | undefined]> = []
+  let rejectStalePage!: (err: unknown) => void
+  let staleSignal!: AbortSignal
+  let memberCalls = 0
+  call.mockImplementation(async (operation, params: Record<string, unknown>, signal?: AbortSignal) => {
+    if (operation === 'team.app.teams') {
+      return [{ key: 'k-50', teamRef: 'app-team-50', name: '森果云', jotmoId: 'senguoyun', currentUserRole: 'member' }]
+    }
+    if (operation === 'team.app.members') {
+      memberCalls++
+      if (memberCalls === 1) {
+        return {
+          totalCount: 2, canAddMembers: true, hasMore: true, nextPageCursor: 'c-1',
+          items: [{ key: 'm1', userRef: 'u1', displayName: '首屏旧人', jotmoId: 'a', role: 'owner', canRemove: false }],
+        }
+      }
+      if (params.pageCursor === 'c-1') {
+        staleSignal = signal!
+        return new Promise((_resolve, reject) => { rejectStalePage = reject })
+      }
+      return {
+        totalCount: 5, canAddMembers: true, hasMore: false,
+        items: [{ key: 'm-new', userRef: 'u-new', displayName: '重开新名单', jotmoId: 'n', role: 'owner', canRemove: false }],
+      }
+    }
+    throw new Error(operation)
+  })
+  const team = { key: 'row-50', teamKey: 'k-50', mentionRef: 'm', teamRef: 'p-ref', name: '森果云', jotmoId: 'senguoyun', revision: 1, canLeave: false }
+  await render(false, [team], { personalMemberCount: 0, onTeamMemberCountChange: (key, count) => { counts.push([key, count]) } })
+  const moreBtn = [...document.querySelectorAll('button')].find(btn => btn.textContent?.includes('加载更多'))!
+  await act(async () => moreBtn.click())
+  const expandBtn = host.querySelector<HTMLButtonElement>('[data-arkme-group-team-expandable="true"]')!
+  await act(async () => expandBtn.click())
+  expect(staleSignal.aborted).toBe(true)
+  await act(async () => expandBtn.click())
+  expect(document.body.textContent).toContain('重开新名单')
+  expect(counts.at(-1)).toEqual(['row-50', 5])
+  await act(async () => {
+    const denied = new Error('late revoked') as Error & { status: number; body: { code: string } }
+    denied.status = 403
+    denied.body = { code: 'team-not_accessible' }
+    rejectStalePage(denied)
+    await Promise.resolve()
+  })
+  expect(host.querySelector('[data-arkme-group-team-expandable="true"]')?.getAttribute('aria-expanded')).toBe('true')
+  expect(document.body.textContent).toContain('重开新名单')
+  expect(counts.at(-1)).toEqual(['row-50', 5])
+})

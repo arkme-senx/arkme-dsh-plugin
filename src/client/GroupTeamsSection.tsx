@@ -23,11 +23,23 @@ function teamRoleBadge(role: ArkmeTeamRole): string {
   return ''
 }
 
+function readTeamErrorCode(error: unknown): string {
+  if (typeof error !== 'object' || error === null) return ''
+  const record = error as { code?: unknown; body?: { code?: unknown } }
+  return typeof record.body?.code === 'string' ? record.body.code : typeof record.code === 'string' ? record.code : ''
+}
+
 function isTeamAccessDeniedError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false
-  const record = error as { status?: unknown; code?: unknown; body?: { code?: unknown } }
-  const code = typeof record.body?.code === 'string' ? record.body.code : typeof record.code === 'string' ? record.code : ''
+  const record = error as { status?: unknown }
+  const code = readTeamErrorCode(error)
   return record.status === 403 || code === 'team-not_accessible' || code === 'team-not-accessible'
+    || code === 'team-member_management_forbidden' || code === 'team-member-management-forbidden'
+}
+
+function isTeamSnapshotStaleError(error: unknown): boolean {
+  const code = readTeamErrorCode(error)
+  return code === 'team-snapshot_stale' || code === 'team-snapshot-stale'
 }
 
 function ChevronIcon({ expanded }: { expanded: boolean }) {
@@ -72,6 +84,7 @@ function ExpandableTeamMembers({
     setHasMore(false)
     setNextCursor(undefined)
     setError(undefined)
+    setLoadingMore(false)
     seenCursors.current.clear()
     const controller = new AbortController()
     activeController.current = controller
@@ -100,16 +113,14 @@ function ExpandableTeamMembers({
   }, [accountKey, teamKey, teamRef, attempt])
 
   const loadMore = () => {
-    if (!nextCursor || loadingMore || loading || seenCursors.current.has(nextCursor)) return
+    const controller = activeController.current
+    if (!controller || controller.signal.aborted || !nextCursor || loadingMore || loading || seenCursors.current.has(nextCursor)) return
     const cursor = nextCursor
     seenCursors.current.add(cursor)
-    const controller = new AbortController()
-    activeController.current?.abort()
-    activeController.current = controller
     setLoadingMore(true)
     setError(undefined)
     void callArkme<TeamMembers>('team.app.members', { teamRef, limit: 50, avatarMode: 'deferred', pageCursor: cursor }, controller.signal).then(page => {
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted || activeController.current !== controller) return
       if (page.hasMore && (!page.nextPageCursor || seenCursors.current.has(page.nextPageCursor))) {
         throw new Error(tr('团队成员分页未前进'))
       }
@@ -123,15 +134,27 @@ function ExpandableTeamMembers({
       setNextCursor(page.nextPageCursor)
       callbacksRef.current.onCountChange(teamKey, page.totalCount)
     }).catch(caught => {
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted || activeController.current !== controller) return
       if (isTeamAccessDeniedError(caught)) {
         callbacksRef.current.onAccessRevoked(teamKey)
+        return
+      }
+      if (isTeamSnapshotStaleError(caught)) {
+        // 名单快照代次变化后旧游标永久失效，清空旧列表与人数并从首屏重建。
+        setItems([])
+        setTotalCount(undefined)
+        setHasMore(false)
+        setNextCursor(undefined)
+        setError(undefined)
+        seenCursors.current.clear()
+        callbacksRef.current.onCountChange(teamKey, undefined)
+        setAttempt(n => n + 1)
         return
       }
       seenCursors.current.delete(cursor)
       setError(caught instanceof Error && caught.message.trim() !== '' ? caught.message : tr('团队成员加载失败'))
     }).finally(() => {
-      if (!controller.signal.aborted) setLoadingMore(false)
+      if (!controller.signal.aborted && activeController.current === controller) setLoadingMore(false)
     })
   }
 
@@ -267,7 +290,12 @@ export function GroupTeamsSection({
   }, [accountKey, source.sourceKey, hasTeams])
 
   const resolveMyTeam = useCallback((team: TeamGroupParticipant): ArkmeTeam | undefined => {
-    if (!team.jotmoId || revokedKeys.has(team.key)) return undefined
+    if (revokedKeys.has(team.key)) return undefined
+    if (team.teamKey) {
+      const byKey = myTeams.filter(candidate => candidate.key === team.teamKey)
+      return byKey.length === 1 ? byKey[0] : undefined
+    }
+    if (!team.jotmoId) return undefined
     const matches = myTeams.filter(candidate => candidate.jotmoId === team.jotmoId)
     return matches.length === 1 ? matches[0] : undefined
   }, [myTeams, revokedKeys])

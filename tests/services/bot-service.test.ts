@@ -346,3 +346,55 @@ it('forwards X-Chat-Access-Ref for delegated team group bot list/add/remove/ment
     { url: 'https://bot.test/api/v1/bot/group/list', accessRef: null },
   ])
 })
+
+it('confirms removal when another member bot disappears from group list and projects canManage', async () => {
+  const sessions: ArkmeSessionStore = {
+    async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+    async write() {}, async delete() {},
+  }
+  const seen: string[] = []
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    seen.push(url)
+    if (url.endsWith('/api/v1/bot/group/list')) {
+      const removed = seen.some(entry => entry.endsWith('/api/v1/bot/group/remove'))
+      return new Response(JSON.stringify({ code: 200, data: {
+        subject_title: '森果云纯团队群',
+        can_current_user_add_bots: true,
+        bots: removed ? [] : [
+          { bot_id: 'other-bot', name: '他人助手', provider: 'webhook', status: 'online', installed: true, can_manage: true, is_creator: false },
+        ],
+      } }), { status: 200 })
+    }
+    if (url.endsWith('/api/v1/bot/group/remove')) {
+      return new Response(JSON.stringify({ code: 200, data: {} }), { status: 200 })
+    }
+    if (url.endsWith('/api/v1/chats/team-group/access')) {
+      return new Response(JSON.stringify({ code: 200, data: {
+        state: 'ready', access_kind: 'team_delegation', membership_policy: 'independent',
+        representation: { team_id: '50', membership_kind: 'owner', membership_revision: 0, group_membership_uid: 'gm-50', group_membership_revision: 3, name: '森果云', jotmo_id: 'senguoyun' },
+        has_personal_membership: false, visible_from_seq: 1,
+      } }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ code: 200, data: {} }), { status: 200 })
+  }) as typeof fetch
+  const runtime = new ServiceRuntime(config, sessions, { async uniqueCode() { return 'device-secret' } } as StateStore, fetchImpl)
+  const source = new SourceService(runtime, new ProfileService(runtime), {
+    async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+    recordItem() { return undefined },
+  })
+  const service = new BotService(runtime, source)
+  const delegated = await source.sourceItem({
+    version: 1, userId: 42, kind: 'group_chat', ownerRef: 'grp-team-50', displayName: '森果云纯团队群',
+    conversationListActivityAtMillis: 1, unreadCount: 0, botGroupTarget: { kind: 'chat', chatSessionUid: 'grp-team-50' },
+    groupDelegation: {
+      accessRef: 'signed-team-50-ref', teamId: '50', membershipKind: 'owner', membershipRevision: 0,
+      groupMembershipUid: 'gm-50', groupMembershipRevision: 3, visibleFromSeq: 1,
+      workspace: { ref: 'team-ref', jotmoId: 'senguoyun' },
+    },
+  })
+  const list = await service.listGroupBots(delegated.sourceRef)
+  expect(list.items[0]?.canManage).toBe(true)
+  const result = await service.removeGroupBot(delegated.sourceRef, list.items[0]!.botRef)
+  expect(result.installed).toBe(false)
+})
