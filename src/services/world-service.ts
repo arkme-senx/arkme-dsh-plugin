@@ -381,7 +381,117 @@ function allowedSignedImageHost(environment: 'test' | 'prod', hostname: string):
   return allowed.includes(hostname.toLowerCase())
 }
 
-function trustedWorldImageUrl(environment: 'test' | 'prod', raw: string, worldBaseUrl?: string, publication = false): URL {
+function deterministicMiniAppDominantHex(seed: string): string {
+  const palette = ['#1E3A8A', '#0F766E', '#7C2D12', '#4C1D95', '#065F46', '#1E293B', '#9D174D', '#92400E']
+  let hash = 2166136261 >>> 0
+  const bytes = Buffer.from(seed, 'utf8')
+  for (const byte of bytes) {
+    hash ^= byte
+    hash = Math.imul(hash, 16777619) >>> 0
+  }
+  return palette[hash % palette.length] ?? '#1E293B'
+}
+
+function isSafeShareMediaSegment(raw: string): boolean {
+  const clean = raw.trim()
+  return clean.length > 0
+    && clean.length <= 128
+    && /^[A-Za-z0-9._-]+$/.test(clean)
+    && !clean.includes('..')
+}
+
+function worldExtensionShareMediaUrl(
+  extensionPublishBaseUrl: string | undefined,
+  shareRef: string | undefined,
+  mediaRef: string | undefined,
+): string | undefined {
+  const base = (extensionPublishBaseUrl ?? '').trim().replace(/\/+$/, '')
+  const cleanShare = (shareRef ?? '').trim()
+  const cleanMedia = (mediaRef ?? '').trim()
+  if (base === '' || !/^extshare_[0-9a-f]{32}$/.test(cleanShare) || !isSafeShareMediaSegment(cleanMedia)) {
+    return undefined
+  }
+  return `${base}/api/public/v1/extensions/share/media/${cleanShare}/preview/${cleanMedia}`
+}
+
+function parseWorldExtensionPreviewBundle(
+  rawBundle: unknown,
+  fallback: {
+    extensionId: string
+    name: string
+    description: string
+    ageRating?: string
+    previewRefs: string[]
+  },
+): import('../types.js').ArkmeWorldMiniAppPreviewBundle | undefined {
+  const obj = objectValue(rawBundle)
+  if (Object.keys(obj).length === 0) {
+    const hook = fallback.description !== '' ? [...fallback.description].slice(0, 24).join('') : '轻点即刻体验'
+    const firstPoster = fallback.previewRefs[0]
+    return {
+      state: 'procedural',
+      kind: 'tool_walkthrough',
+      source: 'procedural',
+      dominantColor: deterministicMiniAppDominantHex(`${fallback.extensionId}:${fallback.name}`),
+      hookTagline: hook,
+      badges: fallback.ageRating ? ['即我小程序', fallback.ageRating] : ['即我小程序'],
+      ...(firstPoster ? { posterRef: firstPoster } : {}),
+      isSyntheticPreview: false,
+      liveEligible: false,
+      moderationState: '',
+      dataSources: [],
+    }
+  }
+  const state = stringValue(obj.state).trim().toLowerCase()
+  const moderationState = stringValue(obj.moderation_state).trim().toLowerCase()
+  const suppressed = state === 'restricted' || moderationState === 'rejected'
+  const rawDominant = stringValue(obj.dominant_color).trim()
+  const dominantColor = /^#[0-9a-fA-F]{6}$/.test(rawDominant)
+    ? rawDominant
+    : deterministicMiniAppDominantHex(`${fallback.extensionId}:${fallback.name}`)
+  const posterRef = suppressed ? '' : stringValue(obj.poster_ref).trim()
+  const videoRef = suppressed ? '' : stringValue(obj.video_ref).trim()
+  const clipRef = suppressed ? '' : stringValue(obj.clip_ref).trim()
+  const dataSources: import('../types.js').ArkmeWorldMiniAppPreviewDataSource[] = []
+  if (!suppressed) {
+    for (const rawDs of listValue(obj.data_sources)) {
+      const ds = objectValue(rawDs)
+      const scope = stringValue(ds.scope).trim()
+      const label = stringValue(ds.label).trim()
+      if (scope === '' || label === '') continue
+      const defaultRange = stringValue(ds.default_range).trim()
+      dataSources.push({
+        scope,
+        label,
+        required: ds.required === true,
+        ...(defaultRange === '' ? {} : { defaultRange }),
+      })
+    }
+  }
+  return {
+    state: state || 'procedural',
+    kind: stringValue(obj.kind).trim().toLowerCase() || 'tool_walkthrough',
+    source: stringValue(obj.source).trim().toLowerCase() || 'procedural',
+    dominantColor,
+    hookTagline: stringValue(obj.hook_tagline).trim(),
+    badges: listValue(obj.badges).map(stringValue).map(value => value.trim()).filter(value => value !== '').slice(0, 4),
+    ...(posterRef === '' ? {} : { posterRef }),
+    ...(videoRef === '' ? {} : { videoRef }),
+    ...(clipRef === '' ? {} : { clipRef }),
+    isSyntheticPreview: suppressed ? false : obj.is_synthetic_preview === true,
+    liveEligible: suppressed ? false : obj.live_eligible === true,
+    moderationState,
+    dataSources,
+  }
+}
+
+function trustedWorldImageUrl(
+  environment: 'test' | 'prod',
+  raw: string,
+  worldBaseUrl?: string,
+  publication = false,
+  extensionPublishBaseUrl?: string,
+): URL {
   let parsed: URL
   try { parsed = new URL(raw.trim()) }
   catch (error) { throw new ArkmePluginError('world-image-ref-invalid', '世界图片地址无效', false, 400, { cause: error }) }
@@ -391,11 +501,26 @@ function trustedWorldImageUrl(environment: 'test' | 'prod', raw: string, worldBa
     && (parsed.searchParams.get('record_uid')?.length ?? 0) > 0
     && ['image', 'preview', 'file', 'extension-icon', 'extension-preview'].includes(parsed.searchParams.get('kind') ?? '')
     && /^\d{1,4}$/.test(parsed.searchParams.get('index') ?? '')
+  let controlledExtensionShareMedia = false
+  if (extensionPublishBaseUrl !== undefined && extensionPublishBaseUrl.trim() !== '') {
+    try {
+      const extOrigin = new URL(extensionPublishBaseUrl.trim()).origin
+      controlledExtensionShareMedia = parsed.origin === extOrigin
+        && /^\/api\/public\/v1\/extensions\/share\/media\/extshare_[0-9a-f]{32}\/preview\/[A-Za-z0-9._-]{1,128}$/.test(parsed.pathname)
+        && !parsed.pathname.includes('..')
+        && parsed.search === ''
+    } catch {
+      controlledExtensionShareMedia = false
+    }
+  }
   const trustedHost = publication
     ? allowedCdnMediaHost(environment, parsed.hostname)
     : allowedSignedImageHost(environment, parsed.hostname)
-  if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.hash !== ''
-    || !(controlled || trustedHost) || parsed.pathname.replace(/^\/+/, '') === '') {
+  const loopbackExtensionHttp = controlledExtensionShareMedia
+    && parsed.protocol === 'http:'
+    && ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(parsed.hostname.toLowerCase())
+  if ((parsed.protocol !== 'https:' && !loopbackExtensionHttp) || parsed.username !== '' || parsed.password !== '' || parsed.hash !== ''
+    || !(controlled || controlledExtensionShareMedia || trustedHost) || parsed.pathname.replace(/^\/+/, '') === '') {
     throw new ArkmePluginError('world-image-target-rejected', '世界图片目标不受信任', false, 502)
   }
   return parsed
@@ -1731,7 +1856,13 @@ export class WorldService {
       Math.max(1, Math.trunc(options.maxBytes ?? ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES)),
     )
     const result = await this.media.downloadSignedImage(
-      trustedWorldImageUrl(this.runtime.config.environment, entry.sourceUrl, this.runtime.config.worldBaseUrl),
+      trustedWorldImageUrl(
+        this.runtime.config.environment,
+        entry.sourceUrl,
+        this.runtime.config.worldBaseUrl,
+        false,
+        this.runtime.config.extensionPublishBaseUrl,
+      ),
       byteLimit,
       options.signal,
       this.runtime.requestScope(session.userId),
@@ -2116,6 +2247,37 @@ export class WorldService {
             : hasVideoPublication
               ? 'video_publication' as const
               : undefined
+    const extensionName = stringValue(rawExtensionPublication.name).trim() || (isStickerPackPublication ? '未命名表情包' : '未命名插件')
+    const extensionDescription = stringValue(rawExtensionPublication.description).trim()
+    const extensionPreviewRefs = listValue(rawExtensionPublication.preview_refs).map(stringValue).map(value => value.trim()).filter(value => value !== '')
+    const extensionAgeRating = stringValue(rawExtensionPublication.age_rating).trim()
+    const isMiniAppExtension = isExtensionPublication && !isStickerPackPublication && (
+      artifactKind === 'arkme-miniapp'
+      || (artifactKind === '' && extensionId.startsWith('mp-') && !Boolean(rawExtensionPublication.desktop_required))
+    )
+    let extensionPreviewBundle = isMiniAppExtension
+      ? parseWorldExtensionPreviewBundle(rawExtensionPublication.preview_bundle, {
+        extensionId,
+        name: extensionName,
+        description: extensionDescription,
+        ...(extensionAgeRating === '' ? {} : { ageRating: extensionAgeRating }),
+        previewRefs: extensionPreviewRefs,
+      })
+      : undefined
+    if (extensionPreviewBundle !== undefined && extensionPreviewBundle.state !== 'restricted' && extensionPreviewBundle.moderationState !== 'rejected') {
+      const candidatePoster = extensionPreviewBundle.posterRef || extensionPreviewRefs[0]
+      const posterUrl = candidatePoster
+        ? worldExtensionShareMediaUrl(this.runtime.config.extensionPublishBaseUrl, extensionShare?.ref, candidatePoster)
+        : undefined
+      if (posterUrl !== undefined && this.isTrustedWorldImageUrl(posterUrl, true)) {
+        const posterImageRef = await this.sealWorldImageRef(
+          viewerUserId,
+          posterUrl,
+          `record:${recordUid}:miniapp-poster:${worldImageAssetIdentity(posterUrl)}`,
+        )
+        extensionPreviewBundle = { ...extensionPreviewBundle, posterImageRef }
+      }
+    }
     const publisher = item.team_author ? await this.publicPublisher(item, viewerUserId, resolvedAvatars) : undefined
     return {
       recordRef,
@@ -2184,8 +2346,8 @@ export class WorldService {
         extensionPublication: {
           extensionId,
           version: stringValue(rawExtensionPublication.version).trim(),
-          name: stringValue(rawExtensionPublication.name).trim() || (isStickerPackPublication ? '未命名表情包' : '未命名插件'),
-          description: stringValue(rawExtensionPublication.description).trim(),
+          name: extensionName,
+          description: extensionDescription,
           ...(artifactKind === '' ? {} : { artifactKind }),
           ...(packMode === undefined ? {} : { packMode }),
           ...(itemCount === undefined ? {} : { itemCount }),
@@ -2194,7 +2356,9 @@ export class WorldService {
             const iconRef = stringValue(rawExtensionPublication.icon_ref).trim()
             return iconRef === '' ? {} : { iconRef }
           })(),
-          previewRefs: listValue(rawExtensionPublication.preview_refs).map(stringValue).map(value => value.trim()).filter(value => value !== ''),
+          previewRefs: extensionPreviewRefs,
+          ...(isMiniAppExtension && extensionAgeRating !== '' ? { ageRating: extensionAgeRating } : {}),
+          ...(extensionPreviewBundle === undefined ? {} : { previewBundle: extensionPreviewBundle }),
           visibility: 'public' as const,
           ...(() => {
             const runtimeDshRange = stringValue(rawExtensionPublication.runtime_dsh_range).trim()
@@ -2271,7 +2435,13 @@ export class WorldService {
   private isTrustedWorldImageUrl(raw: string, publication = false): boolean {
     if (raw.length > 4096) return false
     try {
-      trustedWorldImageUrl(this.runtime.config.environment, raw, this.runtime.config.worldBaseUrl, publication)
+      trustedWorldImageUrl(
+        this.runtime.config.environment,
+        raw,
+        this.runtime.config.worldBaseUrl,
+        publication,
+        this.runtime.config.extensionPublishBaseUrl,
+      )
       return true
     } catch {
       return false

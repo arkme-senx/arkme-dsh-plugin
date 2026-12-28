@@ -6,6 +6,8 @@ import { WorldSubscribeButton, WorldSubscriptionEntry } from './WorldSubscriptio
 import { WorldSuggestionsEntry } from './WorldSuggestions.js'
 import { TeamWorldActivity } from './TeamWorldActivity.js'
 import { WorldTeamBadge } from './WorldTeamBadge.js'
+import { isWorldMiniAppPublication, isWorldStickerPackPublication, WorldMiniAppPreviewCard } from './WorldMiniAppPreviewCard.js'
+import { collectWorldItemMediaRefs } from './timeline-world-card-store.js'
 import { worldSoundPlayback } from './world-sound-playback.js'
 import { WorldPublishIdentityDialog } from './WorldPublishIdentityDialog.js'
 import { ArkmeActionMenu } from './ArkmeDshMenu.js'
@@ -1098,14 +1100,7 @@ function WorldInteractionPreview({ item, onOpen, teamPreview = false, refreshVer
   return teamPreview ? <div ref={container} style={{ minHeight: 1 }} data-world-team-comments>{content}</div> : content
 }
 
-export function isWorldStickerPackPublication(
-  publication: ArkmeWorldExtensionPublication | undefined,
-): boolean {
-  if (publication === undefined) return false
-  if (publication.artifactKind === 'arkme-sticker-pack') return true
-  return publication.extensionId.startsWith('stk-')
-    && (publication.share?.url.includes('/sticker-pack/') ?? false)
-}
+export { isWorldStickerPackPublication }
 
 export function worldStickerPackBadgeLabel(
   packMode: ArkmeWorldExtensionPublication['packMode'],
@@ -1372,7 +1367,13 @@ export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading,
   const notificationFocus = useContext(WorldNotificationFocus)
   const [previewIndex, setPreviewIndex] = useState<number>()
   const [reactionUnavailable, setReactionUnavailable] = useState(false)
-  const onReactionUnavailable = useCallback(() => { invalidateWorldImages(item.imageRefs); setReactionUnavailable(true); setPreviewIndex(undefined) }, [item.imageRefs])
+  const latestItemRef = useRef(item)
+  latestItemRef.current = item
+  const onReactionUnavailable = useCallback(() => {
+    invalidateWorldImages(collectWorldItemMediaRefs(latestItemRef.current))
+    setReactionUnavailable(true)
+    setPreviewIndex(undefined)
+  }, [])
   useEffect(() => { setReactionUnavailable(false) }, [item.recordRef, item.publishedAtMillis])
   const commentInputRef = useRef<HTMLTextAreaElement>(null)
   const composeComment = () => {
@@ -1381,9 +1382,12 @@ export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading,
   }
   const interactionsId = interactionRegionId(item.recordRef, detail)
   const isStickerPackPublication = isWorldStickerPackPublication(item.extensionPublication)
+  const isMiniAppPublication = isWorldMiniAppPublication(item.extensionPublication)
   const textContent = item.extensionPublication === undefined
     ? item.textContent
-    : worldExtensionPublicationTextContent(item)
+    : isMiniAppPublication
+      ? ''
+      : worldExtensionPublicationTextContent(item)
   const extensionShareUrl = isStickerPackPublication
     ? undefined
     : item.extensionPublication?.share?.url.trim() || undefined
@@ -1453,6 +1457,11 @@ export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading,
     {!item.soundExcerpt && isStickerPackPublication && item.extensionPublication !== undefined && <WorldStickerPackPublicationCard
       publication={item.extensionPublication}
       onOpen={(packId, packVersion) => { onOpenStickerPack?.(packId, packVersion) }}
+    />}
+    {!item.soundExcerpt && isMiniAppPublication && item.extensionPublication !== undefined && <WorldMiniAppPreviewCard
+      publication={item.extensionPublication}
+      variant="world"
+      {...(onOpenDetail === undefined ? {} : { onOpenDetail: () => { onOpenDetail(item) } })}
     />}
     <WorldImageThumbnails item={item} detail={detail} onSelect={setPreviewIndex} />
     {teamCommentPreview && <h3 data-world-feedback-heading style={{ margin: '14px 0 2px', fontSize: 12, fontWeight: 500, color: arkmeTheme.secondary }}>{tr('共同反馈')}</h3>}
