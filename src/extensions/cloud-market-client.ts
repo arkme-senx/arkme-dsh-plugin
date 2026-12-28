@@ -155,6 +155,9 @@ function projectCloudOwnedExtension(cloud: ArkmeExtensionCatalogItem): ArkmeMyEx
       ...(cloud.updated_at === undefined ? {} : { updatedAt: cloud.updated_at }),
       ...(cloud.latest_publish === undefined ? {} : { latestPublish: cloud.latest_publish }),
       ...(cloud.artifact_kind === undefined ? {} : { artifactKind: cloud.artifact_kind }),
+      ...(cloud.miniapp_kind === undefined ? {} : { miniappKind: cloud.miniapp_kind }),
+      ...(cloud.miniapp_kind_source === undefined ? {} : { miniappKindSource: cloud.miniapp_kind_source }),
+      ...(cloud.room_summary === undefined ? {} : { roomSummary: cloud.room_summary }),
       ...(cloud.icon_ref === undefined ? {} : { iconRef: cloud.icon_ref }),
       ...(cloud.preview_images === undefined ? {} : { previewImages: cloud.preview_images }),
       ...(cloud.preview_revision === undefined ? {} : { previewRevision: cloud.preview_revision }),
@@ -187,10 +190,16 @@ export class ArkmeCloudMarketClient {
     limit?: number
     ownerUserId?: number
     excludeExtensionId?: string
+    artifactKind?: string
+    miniAppKind?: 'app' | 'game'
+    requiresRoom?: boolean
+    chatKind?: 'direct' | 'group'
+    participantCount?: number
   } = {}, signal?: AbortSignal): Promise<ArkmeExtensionCatalogPage> {
     const query = input.query?.trim() ?? ''
     const cursor = input.cursor?.trim() ?? ''
     const excludeExtensionId = input.excludeExtensionId?.trim() ?? ''
+    const artifactKind = input.artifactKind?.trim() ?? ''
     if (input.ownerUserId !== undefined && (!Number.isSafeInteger(input.ownerUserId) || input.ownerUserId <= 0)) {
       throw new TypeError('owner_user_id must be a positive safe integer')
     }
@@ -200,6 +209,11 @@ export class ArkmeCloudMarketClient {
       ...(cursor === '' ? {} : { cursor }),
       ...(input.ownerUserId === undefined ? {} : { owner_user_id: input.ownerUserId }),
       ...(excludeExtensionId === '' ? {} : { exclude_extension_id: excludeExtensionId }),
+      ...(artifactKind === '' ? {} : { artifact_kind: artifactKind }),
+      ...(input.miniAppKind === undefined ? {} : { miniapp_kind: input.miniAppKind }),
+      ...(input.requiresRoom === undefined ? {} : { requires_room: input.requiresRoom }),
+      ...(input.chatKind === undefined ? {} : { chat_kind: input.chatKind }),
+      ...(input.participantCount === undefined ? {} : { participant_count: input.participantCount }),
       limit: catalogPageLimit(input.limit),
     }, signal)
   }

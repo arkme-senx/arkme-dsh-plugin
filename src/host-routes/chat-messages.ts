@@ -481,6 +481,14 @@ return await service.markSourceRead(
       requestSignal === undefined ? {} : { signal: requestSignal },
     )
   },
+  'source.read-receipts.local-cache': async (ctx) => {
+const { service, params, requestSignal } = ctx
+return await service.messageReadReceiptLocalCache(
+      stringParam(params, 'sourceRef'),
+      messageReadReceiptItemsParam(params),
+      requestSignal === undefined ? {} : { signal: requestSignal },
+    )
+  },
   'source.read-receipts.summary-list': async (ctx) => {
 const { service, params, requestSignal } = ctx
 return await service.messageReadReceiptSummaries(

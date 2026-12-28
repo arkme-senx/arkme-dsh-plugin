@@ -372,6 +372,19 @@ return await service.arkoSubmitClientAction({
       clientResult: (params.clientResult && typeof params.clientResult === 'object' ? params.clientResult : {}) as Record<string, unknown>,
     }, requestSignal)
   },
+  'arko.call.start': async (ctx) => {
+const { service, params, requestSignal } = ctx
+return await service.arkoStartCallAction({
+      sessionId: numberParam(params, 'sessionId', 0),
+      assistantMsgId: numberParam(params, 'assistantMsgId', 0),
+      runUid: stringParam(params, 'runUid'),
+      actionUid: stringParam(params, 'actionUid'),
+      toolCallId: stringParam(params, 'toolCallId'),
+      toolName: stringParam(params, 'toolName') || 'start_call',
+      clientActionKind: stringParam(params, 'clientActionKind') || 'client.call.start.v1',
+      policy: (params.policy && typeof params.policy === 'object' ? params.policy : {}) as Record<string, unknown>,
+    }, requestSignal)
+  },
   'appearance.theme.share.create': async (ctx) => {
 const { service, params, requestSignal } = ctx
 return await service.createAppearanceThemeShare(

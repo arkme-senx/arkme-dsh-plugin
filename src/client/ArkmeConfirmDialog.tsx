@@ -50,6 +50,7 @@ type ArkmeDialogProps = {
   error?: string
   busy: boolean
   closeWhileBusy?: boolean
+  sensitive?: boolean
   cancelLabel?: string
   onClose: () => void
 } & ({
@@ -135,9 +136,15 @@ export function ArkmeConfirmDialog(props: ArkmeDialogProps) {
     }
   }
 
-  const dialog = <div style={styles.backdrop} role="presentation" data-arkme-confirm-dialog-backdrop="true" onMouseDown={event => {
-    if (event.target === event.currentTarget && !closeDisabled) props.onClose()
-  }}>
+  const dialog = <div
+    style={styles.backdrop}
+    role="presentation"
+    data-arkme-confirm-dialog-backdrop="true"
+    {...(props.sensitive ? { 'data-sensitive': 'true', 'data-sentry-block': 'true' } : {})}
+    onMouseDown={event => {
+      if (event.target === event.currentTarget && !closeDisabled) props.onClose()
+    }}
+  >
     <section
       ref={dialogRef}
       role="dialog"

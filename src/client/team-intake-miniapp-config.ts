@@ -9,54 +9,44 @@
  *   `ARKME_TEAM_INTAKE_MINIAPP_PROD_EXTENSION_ID` / `ARKME_TEAM_INTAKE_MINIAPP_TEST_EXTENSION_ID`
  */
 
+import {
+  BUILTIN_MINIAPP_EXTENSION_ID_RE,
+  resolveBuiltinMiniAppEnvironment,
+  resolveBuiltinMiniAppExtensionId,
+  type BuiltinMiniAppEnvironment,
+} from './builtin-miniapp-config-helper.js'
+
 export const TEAM_INTAKE_MINIAPP_TEST_EXTENSION_ID = 'mp-8b46f065b50e4e14a32ebd795339e3b9'
 
 export const TEAM_INTAKE_MINIAPP_PROD_EXTENSION_ID = 'mp-fb9007be85ac40ef86feecd18100ba76'
 
-export const TEAM_INTAKE_MINIAPP_EXTENSION_ID_RE = /^mp-[0-9a-f]{32}$/
+export const TEAM_INTAKE_MINIAPP_EXTENSION_ID_RE = BUILTIN_MINIAPP_EXTENSION_ID_RE
 
-export type TeamIntakeMiniAppEnvironment = 'prod' | 'test'
+export type TeamIntakeMiniAppEnvironment = BuiltinMiniAppEnvironment
 
 export function teamIntakeMiniAppEnvironment(accountKey: string): TeamIntakeMiniAppEnvironment {
-  return accountKey.trim().toLowerCase().startsWith('prod:') ? 'prod' : 'test'
+  return resolveBuiltinMiniAppEnvironment(accountKey, 'test')
 }
 
 export function teamIntakeMiniAppOverrideStorageKey(env: TeamIntakeMiniAppEnvironment): string {
   return `arkme.teamIntakeMiniApp.overrideExtensionId.${env}`
 }
 
-function readEnvExtensionId(env: TeamIntakeMiniAppEnvironment): string {
-  try {
-    const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
-    const raw = env === 'prod'
-      ? proc?.env?.ARKME_TEAM_INTAKE_MINIAPP_PROD_EXTENSION_ID
-      : proc?.env?.ARKME_TEAM_INTAKE_MINIAPP_TEST_EXTENSION_ID
-    return typeof raw === 'string' ? raw.trim() : ''
-  } catch {
-    return ''
-  }
-}
-
 export function resolveTeamIntakeMiniAppExtensionId(
   accountKey: string,
   storage?: Pick<Storage, 'getItem'>,
 ): string | undefined {
-  const env = teamIntakeMiniAppEnvironment(accountKey)
-  try {
-    const store = storage ?? (typeof window === 'undefined' ? undefined : window.localStorage)
-    const override = store?.getItem(teamIntakeMiniAppOverrideStorageKey(env))?.trim() ?? ''
-    if (TEAM_INTAKE_MINIAPP_EXTENSION_ID_RE.test(override)) {
-      return override
-    }
-  } catch {
-    // Restricted environments may block localStorage access.
-  }
-  const envConfigured = readEnvExtensionId(env)
-  if (TEAM_INTAKE_MINIAPP_EXTENSION_ID_RE.test(envConfigured)) {
-    return envConfigured
-  }
-  const configured = (
-    env === 'prod' ? TEAM_INTAKE_MINIAPP_PROD_EXTENSION_ID : TEAM_INTAKE_MINIAPP_TEST_EXTENSION_ID
-  ).trim()
-  return TEAM_INTAKE_MINIAPP_EXTENSION_ID_RE.test(configured) ? configured : undefined
+  return resolveBuiltinMiniAppExtensionId({
+    accountKey,
+    storage,
+    defaultEnv: 'test',
+    overrideStorageKey: teamIntakeMiniAppOverrideStorageKey,
+    prodExtensionId: TEAM_INTAKE_MINIAPP_PROD_EXTENSION_ID,
+    testExtensionId: TEAM_INTAKE_MINIAPP_TEST_EXTENSION_ID,
+    envKeys: {
+      prod: 'ARKME_TEAM_INTAKE_MINIAPP_PROD_EXTENSION_ID',
+      test: 'ARKME_TEAM_INTAKE_MINIAPP_TEST_EXTENSION_ID',
+    },
+    pattern: TEAM_INTAKE_MINIAPP_EXTENSION_ID_RE,
+  })
 }

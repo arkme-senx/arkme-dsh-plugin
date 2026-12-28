@@ -1997,6 +1997,17 @@ body[data-ds-dark-theme] .arkme-contact-directory-surface { background: var(--ds
 .arkme-contact-directory-presence.is-online { color: #22c55e; font-weight: 500; }
 .arkme-contact-directory-letter { padding: 8px 10px 2px; color: var(--dsw-alias-label-tertiary, var(--arkme-muted)); font-size: 11px; line-height: 16px; font-weight: 600; }
 .arkme-contact-directory-alphabetical, .arkme-contact-directory-letter-group { min-width: 0; }
+.arkme-contact-directory-letter-index { display: flex; flex-wrap: wrap; gap: 2px; padding: 2px 8px 4px; }
+.arkme-contact-directory-letter-index button { border: 0; background: transparent; color: var(--dsw-alias-label-tertiary, var(--arkme-muted)); font-size: 10px; line-height: 14px; padding: 2px 4px; cursor: pointer; }
+.arkme-contact-directory-letter-index button:hover { color: var(--dsw-alias-label-primary, #17191c); }
+[data-arkme-directory-unfocused="true"] [data-arkme-home-tour-directory="root"] {
+  opacity: 0.86;
+  transition: opacity 150ms ease;
+}
+[data-arkme-directory-unfocused="true"]:hover [data-arkme-home-tour-directory="root"],
+[data-arkme-directory-unfocused="true"]:focus-within [data-arkme-home-tour-directory="root"] {
+  opacity: 1;
+}
 .arkme-contact-directory-status, .arkme-contact-directory-warning { margin: 3px 8px; padding: 7px 9px; color: var(--dsw-alias-label-secondary, var(--arkme-muted)); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
 .arkme-contact-directory-warning { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--dsw-alias-state-warning-primary, #b45309); background: var(--dsw-alias-state-warning-tertiary, #fff7ed); border-radius: 9px; }
 .arkme-contact-directory-warning button { flex: none; padding: 2px 4px; color: inherit; background: transparent; cursor: pointer; font-weight: 600; }

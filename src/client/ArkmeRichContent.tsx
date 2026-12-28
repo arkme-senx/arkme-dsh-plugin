@@ -1466,7 +1466,12 @@ export function arkmeRelatedRecordingItemFromSharedRecording(item: ArkmeTimeline
     : arkmeRelatedRecordingItemFromSharedRecordingPreview(item.sharedRecording, item)
 }
 
-export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachmentNavigationKey, item, sourceRef, sourceIdentityKey, sourceDisplayName, onLongArticleUpdated, highlightMentions = false, collapseText = true, presentation = 'bubble', readOnly = false, shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, entitySpans, onEntityMentionClick, mediaSelectionIsExplicit = false, onCallDetailOpen, onArticleOpen, onForwardDetailOpen, onStickerClick, onStickerForward, onOpenStickerAuthorProfile, onLaunchStickerWorkshop, onMediaRetry, selectionTarget }: {
+export interface ArkmeMailCardContext {
+  teamRef?: string
+  canReply?: boolean
+}
+
+export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachmentNavigationKey, item, sourceRef, sourceIdentityKey, sourceDisplayName, onLongArticleUpdated, highlightMentions = false, collapseText = true, presentation = 'bubble', readOnly = false, shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, entitySpans, onEntityMentionClick, mediaSelectionIsExplicit = false, onCallDetailOpen, onArticleOpen, onForwardDetailOpen, onStickerClick, onStickerForward, onOpenStickerAuthorProfile, onLaunchStickerWorkshop, onMediaRetry, selectionTarget, mailContext }: {
   sessionAttachmentPreview?: boolean
   attachmentNavigationKey?:string|undefined
   item: ArkmeTimelineItem
@@ -1494,6 +1499,7 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
   onOpenStickerAuthorProfile?: (author: StickerPackAuthorView) => void
   onLaunchStickerWorkshop?: (context: StickerWorkshopStarterContext) => void
   onMediaRetry?: (block: ArkmeContentBlock, attempt: number) => void
+  mailContext?: ArkmeMailCardContext
 }) {
   useArkmeLocale()
   const selectionRef = useMessageTextSelectionTarget(arkmeMessageCopyText(item), readOnly ? undefined : (selectionTarget ?? (
@@ -1585,12 +1591,14 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
       mail && mail.attachmentCount > 0 ? `📎 ${mail.attachmentCount}${mail.firstAttachmentName ? ` · ${mail.firstAttachmentName}` : ''}` : '',
       mail?.repliedByMemberName ? `${mail.repliedByMemberName}${tr('已回复')}` : '',
     ].filter(Boolean).join(' · ')
+    const teamRef = mailContext?.teamRef
+    const canReplyCard = mailContext?.canReply !== false
     return <div
       data-arkme-mail-card={mail?.mailUid ?? ''}
       role="button"
       tabIndex={0}
-      onClick={() => { if (mail?.mailUid) arkmeMailMiniApp.open({ route: 'detail', mail_uid: mail.mailUid }) }}
-      onKeyDown={e => { if ((e.key === 'Enter' || e.key === ' ') && mail?.mailUid) { e.preventDefault(); arkmeMailMiniApp.open({ route: 'detail', mail_uid: mail.mailUid }) } }}
+      onClick={() => { if (mail?.mailUid) arkmeMailMiniApp.open({ route: 'detail', mail_uid: mail.mailUid, ...(teamRef ? { team_ref: teamRef } : {}) }) }}
+      onKeyDown={e => { if ((e.key === 'Enter' || e.key === ' ') && mail?.mailUid) { e.preventDefault(); arkmeMailMiniApp.open({ route: 'detail', mail_uid: mail.mailUid, ...(teamRef ? { team_ref: teamRef } : {}) }) } }}
       style={{
         display: 'grid',
         gap: 6,
@@ -1610,9 +1618,10 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
       {snippet && <div style={{ fontSize: 13, lineHeight: '19px', color: 'var(--arkme-text, #374151)', display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{snippet}</div>}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12, color: 'var(--arkme-secondary, #6b7280)', borderTop: '1px solid var(--arkme-border, #e5e7eb)', paddingTop: 6 }}>
         <span>{meta || tr('点击查看邮件详情')}</span>
-        {mail?.mailUid && <button
+        {mail?.mailUid && canReplyCard && <button
           type="button"
-          onClick={e => { e.stopPropagation(); arkmeMailMiniApp.open({ route: 'reply', mail_uid: mail.mailUid }) }}
+          data-arkme-mail-card-reply={mail.mailUid}
+          onClick={e => { e.stopPropagation(); arkmeMailMiniApp.open({ route: 'reply', mail_uid: mail.mailUid, ...(teamRef ? { team_ref: teamRef } : {}) }) }}
           style={{ border: 'none', background: 'transparent', color: 'var(--arkme-accent, #2563eb)', cursor: 'pointer', fontSize: 12, fontWeight: 500, padding: 0 }}
         >{tr('回复')}</button>}
       </div>

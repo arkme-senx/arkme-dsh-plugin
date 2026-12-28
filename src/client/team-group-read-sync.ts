@@ -1177,10 +1177,11 @@ export function shouldAdvanceConversationRead(input: AdvanceConversationReadDeci
   if (input.readSequence <= confirmed) return false
   if (input.lastSubmittedSequence !== undefined && input.lastSubmittedSequence >= input.readSequence) return false
   if (input.unreadCount > 0 || input.hasUnreadMention === true || input.hasOptimisticRead) return true
-  if (input.accessKind === 'team_delegation') {
-    if (confirmed > 0) return true
-    if (input.knownLatestSequence !== undefined && input.readSequence > normalizedSeq(input.knownLatestSequence)) return true
-  }
+  // Even when a stale directory snapshot reports unreadCount === 0 (e.g. a new message arrived
+  // while the user was already viewing the chat before directory delta settled), advance whenever
+  // the visible row surpasses the confirmed read cursor or previously known latest sequence.
+  if (confirmed > 0) return true
+  if (input.knownLatestSequence !== undefined && input.readSequence > normalizedSeq(input.knownLatestSequence)) return true
   return false
 }
 

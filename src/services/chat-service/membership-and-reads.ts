@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/group-anti-spam-governance.md
 import type { TeamRepresentationSelection } from '../../team-group-contract.js'
 import { commonGroupChanges } from '../common-group-service.js'
 import { sealPersonSourcesCursor, openPersonSourcesCursor, type PersonRecordSourcesPage, type PersonSourcesCursor } from '../../person-records.js'
@@ -14,7 +15,7 @@ import { ARKME_MESSAGE_READ_RECEIPT_MAX_ITEMS } from '../../types.js'
 import { ProfileService } from '../profile-service.js'
 import { ArkmePluginError, objectValue, stringValue } from '../service.js'
 import type { ArkmePrivateChatViewerLabel, ArkmeSourceRefPayload } from '../source-service.js'
-import { type ChatServiceCore, type ArkmeChatMemberRefPayload, type ArkmeJoinRestrictionCursorPayload, type ArkmeMessageActionRefPayload, type ChatMemberProjectionOptions, OFFICIAL_AUTHOR_FALLBACK_DISPLAY_NAME, OFFICIAL_AUTHOR_USER_ID, type OfficialAuthorPrivateChatCreateResult, booleanValue, chatMemberRole, chatMemberStatus, chatRecordOwnerUserId, decodeOpaqueJson, encodeOpaqueJson, firstJoinDisplayName, firstUsableChatMemberName, integerLikeValue, listValue, memberJoinSource, normalizedJoinTimestamp, numberValue, parsedObject, projectArkmeConversationMemberJoinEvents, projectChatMemberDisplayNames, projectChatMemberMentionDisplayNames, resolveChatMemberDisplayNames, sourceChatPost } from './shared.js'
+import { type ChatServiceCore, type ArkmeChatMemberRefPayload, type ArkmeJoinRestrictionCursorPayload, type ArkmeMessageActionRefPayload, type ChatMemberProjectionOptions, OFFICIAL_AUTHOR_FALLBACK_DISPLAY_NAME, OFFICIAL_AUTHOR_USER_ID, type OfficialAuthorPrivateChatCreateResult, booleanValue, chatMemberRole, chatMemberStatus, chatRecordOwnerUserId, decodeOpaqueJson, encodeOpaqueJson, firstJoinDisplayName, firstUsableChatMemberName, integerLikeValue, listValue, memberJoinSource, normalizePurgeStatus, normalizedJoinTimestamp, numberValue, parsedObject, projectArkmeConversationMemberJoinEvents, projectChatMemberDisplayNames, projectChatMemberMentionDisplayNames, resolveChatMemberDisplayNames, sourceChatPost } from './shared.js'
 
 export interface MembershipAndReadsHost extends ChatServiceCore {
   advanceChatReadCursor(sourceRef: string, chatSessionUid: string, readSequence: number, session: ArkmeSessionCredentials, signal?: AbortSignal, identity?: { readAt: number; ackId: string }): Promise<ArkmeSourceReadResult>
@@ -1062,7 +1063,7 @@ export async function setGroupSelfNickname(host: MembershipAndReadsHost, sourceR
     return { sourceRef: sourceRef.trim(), memberRef, nickname: accepted }
   }
 
-export async function removeGroupMember(host: MembershipAndReadsHost, sourceRef: string, memberRef: string, options: { preventRejoin?: boolean; signal?: AbortSignal } = {}): Promise<ArkmeGroupMemberRemoveResult> {
+export async function removeGroupMember(host: MembershipAndReadsHost, sourceRef: string, memberRef: string, options: { preventRejoin?: boolean; purgeMessages?: boolean; clientOperationUid?: string; signal?: AbortSignal } = {}): Promise<ArkmeGroupMemberRemoveResult> {
     const session = await host.runtime.requireSession()
     const normalizedSourceRef = sourceRef.trim()
     const normalizedMemberRef = memberRef.trim()
@@ -1071,6 +1072,12 @@ export async function removeGroupMember(host: MembershipAndReadsHost, sourceRef:
       throw new ArkmePluginError('group-source-invalid', '仅支持移除群聊成员', false)
     }
     const member = await host.openChatMemberRef(normalizedMemberRef, session.userId, source.ownerRef)
+    const explicitClientOperationUid = options.clientOperationUid?.trim() ?? ''
+    const clientOperationUid = explicitClientOperationUid !== ''
+      ? explicitClientOperationUid
+      : options.purgeMessages === true
+        ? randomUUID()
+        : ''
     const data = await sourceChatPost<Record<string, unknown>>(host, source,
       '/api/v1/chats/members/update',
       {
@@ -1078,6 +1085,8 @@ export async function removeGroupMember(host: MembershipAndReadsHost, sourceRef:
         target_user_id: member.targetUserId,
         action: 2,
         prevent_rejoin: options.preventRejoin === true,
+        ...(options.purgeMessages === undefined ? {} : { purge_messages: options.purgeMessages === true }),
+        ...(clientOperationUid === '' ? {} : { client_operation_uid: clientOperationUid }),
       },
       session,
       options.signal,
@@ -1096,11 +1105,21 @@ export async function removeGroupMember(host: MembershipAndReadsHost, sourceRef:
     await host.runtime.stateStore.mergeConversationMembers?.(session.userId, await memberCacheScope(host, source), {
       kind: 'presentation', source: await host.source.sourceItem(source), items: [], removedMemberRefs: [normalizedMemberRef], unavailableProfileMemberRefs: [],
     }).catch(() => undefined)
+    const operationUid = stringValue(item.operation_uid).trim()
+    const purgeMessages = typeof item.purge_messages === 'boolean' ? item.purge_messages : undefined
+    const recalledCount = numberValue(item.recalled_message_count)
+    if (purgeMessages === true && !source.groupDelegation) {
+      host.realtime?.scheduleChatSessionProjection?.(source.ownerRef, 0, undefined, false, true, 0, Date.now())
+    }
     return {
       sourceRef: normalizedSourceRef,
       memberRef: normalizedMemberRef,
       status: 'removed',
       joinRestricted: item.join_restricted,
+      ...(operationUid === '' ? {} : { operationUid }),
+      ...(purgeMessages === undefined ? {} : { purgeMessages }),
+      ...(item.purge_status === undefined ? {} : { purgeStatus: normalizePurgeStatus(item.purge_status) }),
+      ...(Number.isSafeInteger(recalledCount) && recalledCount >= 0 ? { recalledMessageCount: recalledCount } : {}),
     }
   }
 
@@ -1219,19 +1238,124 @@ export async function setGroupJoinRestriction(host: MembershipAndReadsHost, sour
     }
   }
 
+function isReadReceiptAccessRevokedError(error: unknown): boolean {
+  if (!(error instanceof ArkmePluginError)) return false
+  if (error.httpStatus === 401 || error.httpStatus === 403) return true
+  return /not_accessible|revoked|forbidden|denied|membership_stale/u.test(error.code)
+}
+
+export async function messageReadReceiptLocalCache(
+  host: MembershipAndReadsHost,
+  sourceRef: string,
+  rawItems: readonly ArkmeMessageReadReceiptQueryItem[],
+  options: { signal?: AbortSignal } = {},
+): Promise<import('../../contracts/chat-records.js').ArkmeLocalChatReadReceipts & { sourceRef: string; conversationKind: 'private_chat' | 'group_chat' }> {
+  const session = await host.runtime.requireSession()
+  const source = await requireReadReceiptChatSource(host, sourceRef, session.userId)
+  const items = requireReadReceiptItems(host, rawItems)
+  const cache = host.runtime.stateStore.readReceipts
+  if (!cache) {
+    return { sourceRef, conversationKind: source.kind, summaries: [] }
+  }
+  const scopeKey = await memberCacheScope(host, source)
+  let visibleFromSeq: number | undefined
+  if (source.groupDelegation) {
+    try {
+      const grant = await host.source.authorizeGroupDelegation(source, session, options.signal) as { visibleFromSeq?: number } | undefined
+      if (typeof grant?.visibleFromSeq === 'number' && Number.isSafeInteger(grant.visibleFromSeq) && grant.visibleFromSeq > 0) {
+        visibleFromSeq = grant.visibleFromSeq
+      }
+    } catch (error) {
+      if (isReadReceiptAccessRevokedError(error)) {
+        try { cache.purgeChatScope(host.runtime.config.environment, session.userId, scopeKey) } catch {}
+      }
+      throw error
+    }
+  }
+  const local = cache.readChatReceipts(host.runtime.config.environment, session.userId, {
+    conversationKind: source.kind,
+    chatSessionUid: source.ownerRef,
+    scopeKey,
+    items,
+    ...(visibleFromSeq === undefined ? {} : { visibleFromSeq }),
+  })
+  return {
+    sourceRef,
+    conversationKind: source.kind,
+    ...local,
+  }
+}
+
+export async function readLocalChatReadReceiptsForTimeline(
+  host: MembershipAndReadsHost,
+  source: ArkmeSourceRefPayload,
+  session: ArkmeSessionCredentials,
+  items: readonly ArkmeTimelineItem[],
+  options: { readonly cacheOnly?: boolean } = {},
+): Promise<import('../../contracts/chat-records.js').ArkmeLocalChatReadReceipts | undefined> {
+  if (source.kind !== 'private_chat' && source.kind !== 'group_chat') return undefined
+  // Fail-closed: never hydrate cached read receipts for an unverified optimistic team_delegation cacheOnly read
+  // before authorizeGroupDelegation has confirmed active delegated membership.
+  if (source.groupDelegation && options.cacheOnly === true) return undefined
+  const cache = host.runtime.stateStore.readReceipts
+  if (!cache) return undefined
+  const queryItems: ArkmeMessageReadReceiptQueryItem[] = []
+  for (const item of items) {
+    if (!item.isMe || item.status !== 1 || item.localState !== undefined || item.awaitingTimelineProjection === true) continue
+    if (item.sequence === undefined || !Number.isSafeInteger(item.sequence) || item.sequence <= 0) continue
+    if (item.itemUid.trim() === '') continue
+    queryItems.push({ itemUid: item.itemUid, sequence: item.sequence })
+  }
+  if (queryItems.length === 0) {
+    if (source.kind === 'private_chat') {
+      const peerSeq = cache.readDirectPeerWatermark(host.runtime.config.environment, session.userId, source.ownerRef)
+      return peerSeq === undefined ? undefined : { directPeerReadSequence: peerSeq, summaries: [] }
+    }
+    return undefined
+  }
+  const scopeKey = await memberCacheScope(host, source)
+  const rawVisibleFromSeq = (source.groupDelegation as { visibleFromSeq?: unknown } | undefined)?.visibleFromSeq
+  const visibleFromSeq = typeof rawVisibleFromSeq === 'number' && Number.isSafeInteger(rawVisibleFromSeq) && rawVisibleFromSeq > 0
+    ? rawVisibleFromSeq
+    : undefined
+  const local = cache.readChatReceipts(host.runtime.config.environment, session.userId, {
+    conversationKind: source.kind,
+    chatSessionUid: source.ownerRef,
+    scopeKey,
+    items: queryItems,
+    ...(visibleFromSeq === undefined ? {} : { visibleFromSeq }),
+  })
+  if (local.directPeerReadSequence === undefined && local.summaries.length === 0) return undefined
+  return local
+}
+
 export async function messageReadReceiptSummaries(host: MembershipAndReadsHost, sourceRef: string, rawItems: readonly ArkmeMessageReadReceiptQueryItem[], options: { signal?: AbortSignal } = {}): Promise<ArkmeMessageReadReceiptSummaryList> {
     const session = await host.runtime.requireSession()
     const source = await requireReadReceiptChatSource(host, sourceRef, session.userId)
     const items = requireReadReceiptItems(host, rawItems)
-    const data = await sourceChatPost<Record<string, unknown>>(host, source,
-      '/api/v1/chats/read-receipts/summary-list',
-      {
-        chat_session_uid: source.ownerRef,
-        items: items.map(item => ({ record_uid: item.itemUid, seq: item.sequence })),
-      },
-      session,
-      options.signal,
-    )
+    let data: Record<string, unknown>
+    try {
+      data = await sourceChatPost<Record<string, unknown>>(host, source,
+        '/api/v1/chats/read-receipts/summary-list',
+        {
+          chat_session_uid: source.ownerRef,
+          items: items.map(item => ({ record_uid: item.itemUid, seq: item.sequence })),
+        },
+        session,
+        options.signal,
+      )
+    } catch (error) {
+      if (isReadReceiptAccessRevokedError(error) && host.runtime.stateStore.readReceipts) {
+        try {
+          if (source.groupDelegation) {
+            host.runtime.stateStore.readReceipts.purgeChatScope(host.runtime.config.environment, session.userId, await memberCacheScope(host, source))
+          } else {
+            host.runtime.stateStore.readReceipts.purgeChatSession(host.runtime.config.environment, session.userId, source.ownerRef)
+          }
+        } catch {}
+      }
+      throw error
+    }
     if (stringValue(data.chat_session_uid).trim() !== source.ownerRef) {
       throw new ArkmePluginError('message-read-receipt-invalid-response', '消息已读状态服务返回了不匹配的会话', true, 502)
     }
@@ -1267,10 +1391,22 @@ export async function messageReadReceiptSummaries(host: MembershipAndReadsHost, 
     if (summaries.size !== items.length) {
       throw new ArkmePluginError('message-read-receipt-invalid-response', '消息已读状态服务返回不完整', true, 502)
     }
+    const orderedSummaries = items.map(item => summaries.get(readReceiptItemKey(host, item.itemUid, item.sequence))!)
+    if (host.runtime.stateStore.readReceipts) {
+      try {
+        const scopeKey = await memberCacheScope(host, source)
+        host.runtime.stateStore.readReceipts.writeChatSummaries(host.runtime.config.environment, session.userId, {
+          conversationKind: source.kind,
+          chatSessionUid: source.ownerRef,
+          scopeKey,
+          summaries: orderedSummaries,
+        })
+      } catch { /* Local read receipt cache persistence must not disrupt authoritative server response. */ }
+    }
     return {
       sourceRef,
       conversationKind: source.kind,
-      items: items.map(item => summaries.get(readReceiptItemKey(host, item.itemUid, item.sequence))!),
+      items: orderedSummaries,
     }
   }
 
@@ -1338,8 +1474,27 @@ export async function messageReadReceiptDetail(host: MembershipAndReadsHost, sou
           ...(member.readStatus === 'read' && member.readAtMillis > 0 ? { readAtMillis: member.readAtMillis } : {}) })
       }
       const readCount = items.filter(member => member.readStatus === 'read').length
+      const unreadCount = items.length - readCount
+      if (host.runtime.stateStore.readReceipts) {
+        try {
+          const scopeKey = await memberCacheScope(host, source)
+          host.runtime.stateStore.readReceipts.writeChatSummaries(host.runtime.config.environment, session.userId, {
+            conversationKind: source.kind,
+            chatSessionUid: source.ownerRef,
+            scopeKey,
+            summaries: [{
+              itemUid: message!.itemUid,
+              sequence: message!.sequence,
+              readCount,
+              unreadCount,
+              totalMemberCount: items.length,
+              status: items.length === 0 ? 'unread' : unreadCount === 0 ? 'read' : readCount === 0 ? 'unread' : 'partially_read',
+            }],
+          })
+        } catch {}
+      }
       return { sourceRef, itemUid: message!.itemUid, sequence: message!.sequence, items, readCount,
-        unreadCount: items.length - readCount, totalMemberCount: items.length, presentationComplete: false }
+        unreadCount, totalMemberCount: items.length, presentationComplete: false }
     }
     const userIds = receiptMembers.map(item => item.userId)
     const missingRemarkUserIds = receiptMembers
@@ -1376,12 +1531,31 @@ export async function messageReadReceiptDetail(host: MembershipAndReadsHost, sou
       })
     }
     const readCount = members.filter(member => member.readStatus === 'read').length
+    const unreadCount = members.length - readCount
+    if (host.runtime.stateStore.readReceipts) {
+      try {
+        const scopeKey = await memberCacheScope(host, source)
+        host.runtime.stateStore.readReceipts.writeChatSummaries(host.runtime.config.environment, session.userId, {
+          conversationKind: source.kind,
+          chatSessionUid: source.ownerRef,
+          scopeKey,
+          summaries: [{
+            itemUid: message!.itemUid,
+            sequence: message!.sequence,
+            readCount,
+            unreadCount,
+            totalMemberCount: members.length,
+            status: members.length === 0 ? 'unread' : unreadCount === 0 ? 'read' : readCount === 0 ? 'unread' : 'partially_read',
+          }],
+        })
+      } catch {}
+    }
     return {
       sourceRef,
       itemUid: message!.itemUid,
       sequence: message!.sequence,
       readCount,
-      unreadCount: members.length - readCount,
+      unreadCount,
       totalMemberCount: members.length,
       items: members,
     }
@@ -1576,16 +1750,10 @@ export async function projectUnifiedMemberJoins(host: MembershipAndReadsHost, pa
           }
           resolve(value)
         }
-        const budgetTimer = setTimeout(() => {
-          finish(new Map(), true)
-        }, profileBudgetMillis)
-        const onWaitAbort = () => {
-          finish(new Map(), false)
-        }
+        const budgetTimer = setTimeout(() => { finish(new Map(), true) }, profileBudgetMillis)
+        const onWaitAbort = () => { finish(new Map(), false) }
         signal?.addEventListener('abort', onWaitAbort, { once: true })
-        void lookupPromise.then(result => {
-          finish(result, false)
-        })
+        void lookupPromise.then(result => { finish(result, false) })
       })
 
       for (const [id, profile] of profiles) {
@@ -1602,9 +1770,18 @@ export async function projectUnifiedMemberJoins(host: MembershipAndReadsHost, pa
       if (row.userId <= 0) { results.push(undefined); continue }
       const occurredAtMillis = normalizedJoinTimestamp(row.payload.join_at)
       const eventId = `arkme-chat-join-v1.${createHmac('sha256', signingKey).update(`${session.userId}|${source.ownerRef}|${row.userId}|${occurredAtMillis}`).digest('base64url')}`
-      const invitees = [{ memberRef: await host.sealChatMemberRef(session.userId, source.ownerRef, row.userId),
-        displayName: names.get(row.userId) || '群成员', isSelf: row.userId === session.userId }]
-      const base = { eventId, occurredAtMillis, invitees }
+      const inviteeMemberRef = await host.sealChatMemberRef(session.userId, source.ownerRef, row.userId)
+      const inviteeDisplayName = names.get(row.userId) || '群成员'
+      const invitees = [{ memberRef: inviteeMemberRef, displayName: inviteeDisplayName, isSelf: row.userId === session.userId }]
+      const rawWarning = objectValue(row.payload.moderation_warning)
+      const moderationWarning = rawWarning.active === true ? (() => {
+        const selfView = rawWarning.self_view === true
+        const text = (selfView
+          ? stringValue(rawWarning.self_notice_text).trim() || '因你近期多次被移出群聊并撤回消息，本次入群已向群主及全体群成员展示风险提示，请遵守群聊规范'
+          : stringValue(rawWarning.notice_text).trim() || '该用户近期多次因群内消息违规被其他群主移出，请注意甄别')
+        return { active: true, selfView, viewerCanRemove: !selfView && rawWarning.viewer_can_remove === true, text, targetMemberRef: inviteeMemberRef, targetDisplayName: inviteeDisplayName }
+      })() : undefined
+      const base = { eventId, occurredAtMillis, invitees, ...(moderationWarning === undefined ? {} : { moderationWarning }) }
       const inviterId = row.inviter.userId
       results.push(inviterId > 0 || row.inviter.displayName ? {
         ...base, action: row.inviter.action,

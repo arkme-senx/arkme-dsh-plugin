@@ -1,4 +1,5 @@
 import { favoriteChanges } from './recording-favorite-client.js'
+import { outgoingCallRealtimeSignals } from './outgoing-call-runtime.js'
 import { recordingRealtimeSignals } from './recordings/recording-realtime-signal.js'
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
 import { wakeArkmeFileTask } from './file-send-tasks.js'
@@ -46,6 +47,7 @@ import {
 import { arkmeDesktopNotifications } from './desktop-notification-runtime.js'
 import { forgetNavigationProviderInstance } from './navigation-cache.js'
 import { arkmeMessageReadReceipts } from './message-read-receipt-store.js'
+import { clearAllTeamReceiptStores } from './team-read-receipts.js'
 import { arkmeMessagePreparing } from './message-preparing-store.js'
 import {
   reconcileArkmeProviderInstance, recoverArkmeProviderInstanceDirectory,
@@ -136,7 +138,9 @@ export function useArkmeRealtimeClientEvents(
       arkmeInterwovenInvalidation.activateAccount(undefined)
       arkmeAttentionSummary.activateAccount(undefined)
       arkmeMessageReadReceipts.activateAccount(undefined)
+      clearAllTeamReceiptStores()
       recordingRealtimeSignals.reset()
+      outgoingCallRealtimeSignals.reset()
       if (ownsMessagePreparing) arkmeMessagePreparing.activateAccount(undefined)
       return
     }
@@ -155,10 +159,12 @@ export function useArkmeRealtimeClientEvents(
     arkmeInterwovenInvalidation.activateAccount(authenticatedAccountScope)
     arkmeAttentionSummary.activateAccount(authenticatedUserId, authenticatedAccountScope)
     arkmeMessageReadReceipts.activateAccount(authenticatedUserId, authenticatedAccountScope)
+    clearAllTeamReceiptStores(authenticatedAccountScope)
     // Only the persistent runtime owns transient presence; optional surfaces must not clear it.
     if (ownsMessagePreparing) arkmeMessagePreparing.activateAccount(authenticatedAccountScope)
     let stopped = false
     const recordingSignalSource = Symbol('realtime-client-events')
+    const callSignalSource = Symbol('outgoing-call-realtime-events')
     let observedRevision: number | undefined
     let connectedOnce = false
     let initialConnection: Promise<void> | undefined
@@ -210,6 +216,7 @@ export function useArkmeRealtimeClientEvents(
     if (refreshDirectoryBaseline) void refreshUnread().catch(() => undefined)
     const handleOpen = () => {
       if (stopped) return
+      outgoingCallRealtimeSignals.setConnected(authenticatedAccountScope, false, callSignalSource)
       homeTourDiagnostic('realtime-open', { accountKey: authenticatedAccountScope, ownsMessagePreparing, refreshDirectoryBaseline })
       const generation = ++connectionGeneration
       localReconnectGap = observedRevision !== undefined
@@ -272,10 +279,19 @@ export function useArkmeRealtimeClientEvents(
     const handleMessage = (event: MessageEvent<string>) => {
       if (stopped) return
       try {
-        const update = JSON.parse(event.data) as ArkmeChatClientEvent
+        const raw = JSON.parse(event.data) as { type?: unknown; providerInstanceId?: unknown }
+        if (raw.providerInstanceId !== undefined && (typeof raw.providerInstanceId !== 'string'
+          || raw.providerInstanceId.length === 0 || raw.providerInstanceId.length > 160)) return
+        if (raw.type === 'outgoing-call-intent') {
+          if (raw.providerInstanceId !== undefined) {
+            if (arkmeSelfPrivacyAuthority.isRetiredProviderInstance(raw.providerInstanceId)) return
+            if (providerInstanceId !== undefined && raw.providerInstanceId !== providerInstanceId) return
+          }
+          outgoingCallRealtimeSignals.wake(authenticatedAccountScope)
+          return
+        }
+        const update = raw as ArkmeChatClientEvent
         if (!Number.isSafeInteger(update.revision) || update.revision < 0) return
-        if (update.providerInstanceId !== undefined && (typeof update.providerInstanceId !== 'string'
-          || update.providerInstanceId.length === 0 || update.providerInstanceId.length > 160)) return
         if (update.providerInstanceId !== undefined) {
           if (arkmeSelfPrivacyAuthority.isRetiredProviderInstance(update.providerInstanceId)) {
             diagnoseAttention('old-instance', update)
@@ -299,6 +315,8 @@ export function useArkmeRealtimeClientEvents(
             }
             providerInstanceId = update.providerInstanceId
             awaitingBaseline = false
+            const supportsCallPush = (raw as { outgoingCallIntentEvents?: unknown }).outgoingCallIntentEvents === true
+            outgoingCallRealtimeSignals.setConnected(authenticatedAccountScope, supportsCallPush, callSignalSource)
             const deviceConnection = update.loginDevicesConnection
             const connected = deviceConnection?.accountScope === authenticatedAccountScope && typeof deviceConnection.connected === 'boolean'
               ? deviceConnection.connected : undefined
@@ -310,6 +328,8 @@ export function useArkmeRealtimeClientEvents(
           } else if (update.providerInstanceId !== providerInstanceId) { diagnoseAttention('old-instance', update); return }
         } else if (awaitingBaseline && update.type === 'reconcile') {
           awaitingBaseline = false
+          const supportsCallPush = (raw as { outgoingCallIntentEvents?: unknown }).outgoingCallIntentEvents === true
+          outgoingCallRealtimeSignals.setConnected(authenticatedAccountScope, supportsCallPush, callSignalSource)
           if (typeof update.connected === 'boolean' && (observedRevision === undefined || update.revision >= observedRevision)) {
             recordingRealtimeSignals.setConnected(authenticatedAccountScope, update.connected, recordingSignalSource)
           }
@@ -539,7 +559,7 @@ export function useArkmeRealtimeClientEvents(
           return
         }
         if (update.type === 'read-receipts-invalidated') {
-          arkmeMessageReadReceipts.invalidate(update.sourceKey, update.throughSequence)
+          arkmeMessageReadReceipts.invalidate(update.sourceKey, update.throughSequence, update.directPeerReadSequence)
           return
         }
         if (update.type === 'timeline-items') {
@@ -668,6 +688,7 @@ export function useArkmeRealtimeClientEvents(
         onMessage: handleMessage,
         onDisconnect: () => {
           if (stopped) return
+          outgoingCallRealtimeSignals.setConnected(authenticatedAccountScope, false, callSignalSource)
           recordingRealtimeSignals.setConnected(authenticatedAccountScope, false, recordingSignalSource)
           publishLoginDeviceChange(authenticatedAccountScope, false)
           if (ownsMessagePreparing) arkmeMessagePreparing.reset()
@@ -740,6 +761,7 @@ export function useArkmeRealtimeClientEvents(
       if (presencePruneTimer !== undefined) clearInterval(presencePruneTimer)
       recoveryController?.abort()
       if (ownsMessagePreparing) arkmeMessagePreparing.reset()
+      outgoingCallRealtimeSignals.setConnected(authenticatedAccountScope, false, callSignalSource)
       recordingRealtimeSignals.setConnected(authenticatedAccountScope, false, recordingSignalSource)
       disconnectEvents()
       browserDocument?.removeEventListener('visibilitychange', handleVisibilityChange)

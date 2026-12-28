@@ -49,12 +49,15 @@ export type ArkmeTimelineMemberJoinEvent = ArkmeConversationMemberJoinEvent | {
   action: 'join'
   occurredAtMillis: number
   invitees: ArkmeConversationMemberJoinPerson[]
+  moderationWarning?: import('./types.js').ArkmeMemberJoinModerationWarning
 }
 
 export interface RecalledTimelineMessage {
   own: boolean
   timelineItemKey?: string
   snapshotRef?: string
+  recalledByRole?: 'owner'
+  governanceOperationId?: string
 }
 export type ArkmeUnifiedTimelineEvent = ArkmeTimelineEventOrder & (
   | { kind: 'message'; item: ArkmeTimelineItem }
@@ -104,6 +107,23 @@ export function compareUnifiedTimelineEvents(a: ArkmeTimelineEventOrder, b: Arkm
   if (a.source !== b.source) return CHAT_TIMELINE_SOURCES.indexOf(b.source) - CHAT_TIMELINE_SOURCES.indexOf(a.source)
   const tie = a.orderTie < b.orderTie ? -1 : a.orderTie > b.orderTie ? 1 : 0
   return a.source === 'world_public' ? -tie : tie
+}
+
+/** Collapse adjacent consecutive owner-recalled placeholder notices into a single centered notice row. */
+export function collapseConsecutiveOwnerRecallRows<T extends { kind: string; recall?: RecalledTimelineMessage | undefined }>(
+  rows: readonly T[],
+  canCollapseWithPrevious?: (previous: T, current: T) => boolean,
+): T[] {
+  if (rows.length < 2) return [...rows]
+  const out: T[] = []
+  for (const row of rows) {
+    const isOwnerRecall = row.kind === 'notice' && row.recall?.recalledByRole === 'owner'
+    const prev = out[out.length - 1]
+    const prevIsOwnerRecall = prev !== undefined && prev.kind === 'notice' && prev.recall?.recalledByRole === 'owner'
+    if (isOwnerRecall && prevIsOwnerRecall && (canCollapseWithPrevious === undefined || canCollapseWithPrevious(prev, row))) continue
+    out.push(row)
+  }
+  return out
 }
 
 /** Merge only confirmed pages. A refresh's input is the entire completed covered window. */

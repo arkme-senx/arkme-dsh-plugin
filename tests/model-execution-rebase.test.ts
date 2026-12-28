@@ -3,7 +3,6 @@ import { executionMetadata } from '../src/model-execution.js'
 import { projectRecordingSummaryModelConfig } from '../src/recording-presentation.js'
 import { arkoModelChoices, mergeModelChoices, modelAvailable, modelSceneBilling, recordingModelChoices } from '../src/model-directory.js'
 import { exploreModelChoices } from '../src/explore-models.js'
-import { catalogModelScenes, filterCatalogModels, officialCatalogModels } from '../src/client/model-catalog.js'
 
 const route = 'user-api/019a4c10-0000-7000-8000-000000000001'
 
@@ -45,18 +44,4 @@ it('never uses an account route or a similar official route to join different pu
   const one = { ...base, id: '["published","1","11","shared"]', arko: route }
   const two = { ...base, id: '["published","1","12","shared"]', exploreRouteKey: route }
   expect(mergeModelChoices([one, two], [{ ...base, id: 'own', origin: 'user-provided', exploreRouteKey: route }])).toHaveLength(3)
-})
-
-it('shows only scene-owned applicability in the read-only catalog and keeps different offering prices apart', () => {
-  const one = { id: 'offering-one', origin: 'official' as const, name: '同名模型', channel: '官方', identifier: 'shared',
-    dsh: { provider: 'arkme-managed', model: 'shared' }, catalogRevision: '1', offeringRevision: '11',
-    availabilityByScene: { 'recording-summary': { available: true }, 'explore-goal': { available: true } },
-    billingByScene: { 'explore-goal': 'arkme-points' as const } }
-  const two = { ...one, id: 'offering-two', offeringRevision: '12' }
-  expect(officialCatalogModels([one, two])).toHaveLength(2)
-  expect(catalogModelScenes(one)).toEqual(['dsh', 'recording-summary', 'explore-goal'])
-  expect(filterCatalogModels(officialCatalogModels([one]), 'recording', '')).toHaveLength(1)
-  expect(filterCatalogModels(officialCatalogModels([one]), 'analysis', '')).toHaveLength(1)
-  expect(modelSceneBilling(one, 'explore-goal')).toBe('arkme-points')
-  expect(modelAvailable(one, 'explore-goal')).toBe(false)
 })

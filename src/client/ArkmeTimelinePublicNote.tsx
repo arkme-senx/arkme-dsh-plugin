@@ -1,5 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/chat-world-update-card.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
 import { ChatCircleText } from '@phosphor-icons/react/dist/icons/ChatCircleText'
@@ -64,6 +64,15 @@ export interface ArkmeTimelinePublicNoteProps {
   store?: TimelineWorldCardStore
   fallbackPreviewText?: string
   onOpenAuthor?: () => void
+  renderAvatar?: ((
+    defaultAvatarNode: JSX.Element,
+    context: {
+      effectiveIsOwn: boolean
+      resolvedAuthorName: string
+      nearViewport: boolean
+      loadedItem?: ArkmeWorldFeedItem | undefined
+    },
+  ) => ReactNode) | undefined
   onOpenDetail?: (item: ArkmeWorldFeedItem, timelineRecordRef: string) => void
 }
 
@@ -374,6 +383,7 @@ export function ArkmeTimelinePublicNote({
   store = timelineWorldCardStore,
   fallbackPreviewText,
   onOpenAuthor,
+  renderAvatar,
   onOpenDetail,
 }: ArkmeTimelinePublicNoteProps) {
   useArkmeLocale()
@@ -613,23 +623,34 @@ export function ArkmeTimelinePublicNote({
         ...(effectiveIsOwn ? arkmeConversationMessageLayout.messageLineMe : {}),
         width: 'min(100%, 400px)',
       }}>
-        {showAvatar && (
-          <div style={arkmeConversationMessageLayout.messageAvatar}>
-            {onOpenAuthor ? (
-              <button
-                type="button"
-                aria-label={tr('进入 {v0} 的世界', { v0: resolvedAuthorName })}
-                title={tr('进入 {v0} 的世界', { v0: resolvedAuthorName })}
-                onClick={event => { event.stopPropagation(); onOpenAuthor() }}
-                style={{ padding: 0, border: 0, background: 'transparent', borderRadius: 999, cursor: 'pointer', display: 'inline-flex' }}
-              >
-                <WorldTimelineAvatar item={loadedItem} fallbackAvatarRef={avatarRef} label={resolvedAuthorName} allowAvatarLoad={nearViewport} />
-              </button>
-            ) : (
-              <WorldTimelineAvatar item={loadedItem} fallbackAvatarRef={avatarRef} label={resolvedAuthorName} allowAvatarLoad={nearViewport} />
-            )}
-          </div>
-        )}
+        {showAvatar && (() => {
+          const defaultAvatarNode = (
+            <WorldTimelineAvatar item={loadedItem} fallbackAvatarRef={avatarRef} label={resolvedAuthorName} allowAvatarLoad={nearViewport} />
+          )
+          if (renderAvatar) {
+            return renderAvatar(defaultAvatarNode, {
+              effectiveIsOwn,
+              resolvedAuthorName,
+              nearViewport,
+              loadedItem,
+            })
+          }
+          return (
+            <div style={arkmeConversationMessageLayout.messageAvatar}>
+              {onOpenAuthor ? (
+                <button
+                  type="button"
+                  aria-label={tr('进入 {v0} 的世界', { v0: resolvedAuthorName })}
+                  title={tr('进入 {v0} 的世界', { v0: resolvedAuthorName })}
+                  onClick={event => { event.stopPropagation(); onOpenAuthor() }}
+                  style={{ padding: 0, border: 0, background: 'transparent', borderRadius: 999, cursor: 'pointer', display: 'inline-flex' }}
+                >
+                  {defaultAvatarNode}
+                </button>
+              ) : defaultAvatarNode}
+            </div>
+          )
+        })()}
         <div style={{
           ...arkmeConversationMessageLayout.messageBody,
           ...(effectiveIsOwn ? arkmeConversationMessageLayout.messageBodyMe : {}),

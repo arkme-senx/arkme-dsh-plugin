@@ -1140,6 +1140,22 @@ export class ArkmeRecordInputCaptureOwner {
     this.reconcile(state)
   }
 
+  /** Pause an existing active draft without reactivating a deactivated owner or creating empty sessions. */
+  pauseDraft(draftKeyValue: string | undefined): void {
+    if (this.disposed || !this.activated) return
+    const draftKey = draftKeyValue?.trim()
+    if (draftKey === undefined || draftKey === '') return
+    if (this.activeDraftKey === draftKey) this.activeDraftKey = undefined
+    const state = this.sessions.get(draftKey)
+    if (state === undefined) return
+    if (state.isActive) {
+      this.pauseMetadata(state)
+      state.isActive = false
+      state.wasRecordable = this.shouldRecord(state)
+      this.reconcile(state)
+    }
+  }
+
   /** Real input prewarms metadata; permission prompts belong to explicit settings actions. */
   beginUserInput(draftKeyValue: string | undefined): void {
     if (!this.disposed && draftKeyValue?.trim()) this.sampleMetadata(this.session(draftKeyValue.trim()))

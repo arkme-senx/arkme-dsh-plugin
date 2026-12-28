@@ -442,6 +442,11 @@ export class ExtensionPublishClient {
     limit?: number
     owner_user_id?: number
     exclude_extension_id?: string
+    artifact_kind?: string
+    miniapp_kind?: 'app' | 'game'
+    requires_room?: boolean
+    chat_kind?: 'direct' | 'group'
+    participant_count?: number
   } = {}, signal?: AbortSignal): Promise<ArkmeExtensionCatalogPage> {
     return await this.post('/api/public/v1/extensions/list', input, signal)
   }

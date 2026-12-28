@@ -27,7 +27,7 @@ import {
   createBillingClientRequestId,
   createBillingOrderWithProcessingRetry,
 } from './arkme-billing.js'
-import { AlipayIcon, WechatIcon, formatArkmeBillingPrice } from './ArkmeBillingSettings.js'
+import { AlipayIcon, WechatIcon, formatArkmeBillingPrice } from './arkme-payment-primitives.js'
 import { useArkmeEffectiveTimeZone } from './display-time-zone.js'
 import { arkmeIntlLocale, tr, useArkmeLocale } from './locale.js'
 import { unifiedModelStore } from './use-unified-models.js'

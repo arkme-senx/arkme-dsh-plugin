@@ -4,6 +4,7 @@ import { ArrowLeft } from '@phosphor-icons/react/dist/icons/ArrowLeft'
 import { ArrowsClockwise } from '@phosphor-icons/react/dist/icons/ArrowsClockwise'
 import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
 import { CheckCircle } from '@phosphor-icons/react/dist/icons/CheckCircle'
+import { GameController } from '@phosphor-icons/react/dist/icons/GameController'
 import { MagnifyingGlass } from '@phosphor-icons/react/dist/icons/MagnifyingGlass'
 import { MusicNote } from '@phosphor-icons/react/dist/icons/MusicNote'
 import { Palette } from '@phosphor-icons/react/dist/icons/Palette'
@@ -59,6 +60,7 @@ import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-draft-store.js'
 import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
+import { ArkmeExtensionAvatar } from './ArkmeExtensionAvatar.js'
 import { useDesktopDshEngine } from './desktop-engine-store.js'
 import { ArkmeExtensionPublishDialog, type ArkmeExtensionPublishFormValue } from './ArkmeExtensionPublishDialog.js'
 import { ArkmeExtensionDetailModal } from './ArkmeExtensionDetailModal.js'
@@ -181,7 +183,10 @@ import {
 } from './ui-controller.js'
 import {
   deleteLocalThemeRecord,
+  formatMiniAppRoomBadge,
   isMiniAppCatalogOrOwned,
+  isMiniAppGameCatalog,
+  isMyExtensionGame,
   isMyExtensionMiniApp,
   loadLocalThemeLibraryEnvelope,
   matchesHighlight,
@@ -195,6 +200,7 @@ import {
   type UnifiedMarketCategory,
   type UnifiedMarketConcreteCategory,
   type UnifiedMarketHighlightTarget,
+  type UnifiedMarketMiniAppKind,
   type UnifiedMarketSection,
 } from './unified-market-model.js'
 
@@ -739,6 +745,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
   const [allMiniAppsCursor, setAllMiniAppsCursor] = useState<{ cursor?: string; hasMore: boolean }>({ hasMore: false })
   const [allMusic, setAllMusic] = useState<MusicWorkSummaryView[]>([])
   const [allMusicCursor, setAllMusicCursor] = useState<{ cursor?: string; hasMore: boolean }>({ hasMore: false })
+  const [publishedGamesStrip, setPublishedGamesStrip] = useState<ArkmeExtensionCatalogItem[]>([])
   const [publishedAllLoading, setPublishedAllLoading] = useState(false)
   const [publishedAllLoadingMore, setPublishedAllLoadingMore] = useState(false)
   const [publishedAllError, setPublishedAllError] = useState('')
@@ -747,6 +754,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
   // 2) Filtered/sorted MiniApps tab (已上架 → 小程序)
   const [miniAppQuery, setMiniAppQuery] = useState('')
   const [miniAppSort, setMiniAppSort] = useState<MarketplaceSort>('published_at')
+  const [miniAppKind, setMiniAppKind] = useState<UnifiedMarketMiniAppKind>('all')
   const [miniAppsItems, setMiniAppsItems] = useState<ArkmeExtensionCatalogItem[]>([])
   const [miniAppsCursor, setMiniAppsCursor] = useState<{ cursor?: string; hasMore: boolean }>({ hasMore: false })
   const [miniAppsLoading, setMiniAppsLoading] = useState(false)
@@ -909,7 +917,10 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     const controller = new AbortController()
     pubAllAbortRef.current = controller
     const seq = ++pubAllSeqRef.current
-    if (!options?.silent) setPublishedAllLoading(true)
+    if (!options?.silent) {
+      setPublishedAllLoading(true)
+      setPublishedGamesStrip([])
+    }
     setPublishedAllError('')
 
     const results = await Promise.allSettled([
@@ -949,12 +960,30 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
       okCount += 1
       const page = miniAppsRes.value
       const rawItems = Array.isArray(page?.items) ? page.items : []
-      setAllMiniApps(rawItems.filter(item => isMiniAppCatalogOrOwned(item)))
+      const miniAppItems = rawItems.filter(item => isMiniAppCatalogOrOwned(item))
+      setAllMiniApps(miniAppItems)
+      setPublishedGamesStrip(miniAppItems.filter(item => isMiniAppGameCatalog(item)).slice(0, 8))
       const nextCursor = page?.next_cursor?.trim() || undefined
       setAllMiniAppsCursor({
         hasMore: nextCursor !== undefined,
         ...(nextCursor ? { cursor: nextCursor } : {}),
       })
+      if (nextCursor !== undefined) {
+        void callArkme<ArkmeExtensionCatalogPage>('extensions.catalog.list', {
+          artifactKind: 'arkme-miniapp',
+          miniAppKind: 'game',
+          sort: 'opens',
+          limit: 8,
+        }, controller.signal).then(gamesPage => {
+          if (controller.signal.aborted || !mountedRef.current || seq !== pubAllSeqRef.current) return
+          const gItems = (Array.isArray(gamesPage?.items) ? gamesPage.items : []).filter(
+            item => isMiniAppCatalogOrOwned(item) && isMiniAppGameCatalog(item),
+          )
+          if (gItems.length > 0) setPublishedGamesStrip(gItems)
+        }).catch(() => undefined)
+      }
+    } else if (!options?.silent) {
+      setPublishedGamesStrip([])
     }
     if (musicRes.status === 'fulfilled') {
       okCount += 1
@@ -979,6 +1008,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
   const loadPublishedMiniApps = useCallback(async (
     queryText: string,
     sortVal: MarketplaceSort,
+    kindVal: UnifiedMarketMiniAppKind,
     options?: { cursor?: string; append?: boolean },
   ) => {
     miniAppsAbortRef.current?.abort()
@@ -991,11 +1021,17 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
       const page = await callArkme<ArkmeExtensionCatalogPage>('extensions.catalog.list', {
         sort: sortVal,
         limit: 40,
+        ...(kindVal !== 'all' ? { artifactKind: 'arkme-miniapp', miniAppKind: kindVal } : {}),
         ...(queryText.trim() !== '' ? { query: queryText.trim() } : {}),
         ...(options?.cursor ? { cursor: options.cursor } : {}),
       }, controller.signal)
       if (controller.signal.aborted || !mountedRef.current || seq !== miniAppsSeqRef.current) return
-      const incoming = (Array.isArray(page?.items) ? page.items : []).filter(item => isMiniAppCatalogOrOwned(item))
+      const incoming = (Array.isArray(page?.items) ? page.items : []).filter(item => {
+        if (!isMiniAppCatalogOrOwned(item)) return false
+        if (kindVal === 'game') return isMiniAppGameCatalog(item)
+        if (kindVal === 'app') return !isMiniAppGameCatalog(item)
+        return true
+      })
       setMiniAppsItems(curr => options?.append ? dedupeByKey(curr, incoming, i => i.extension_id) : incoming)
       const nextCursor = page?.next_cursor?.trim() || undefined
       setMiniAppsCursor({
@@ -1350,10 +1386,10 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
   useEffect(() => {
     if (legacyDshMode || section !== 'published' || category !== 'miniapp') return
     const timer = window.setTimeout(() => {
-      void loadPublishedMiniApps(miniAppQuery, miniAppSort)
+      void loadPublishedMiniApps(miniAppQuery, miniAppSort, miniAppKind)
     }, miniAppQuery.trim() === '' ? 0 : 220)
     return () => { window.clearTimeout(timer) }
-  }, [legacyDshMode, section, category, miniAppQuery, miniAppSort, loadPublishedMiniApps])
+  }, [legacyDshMode, section, category, miniAppQuery, miniAppSort, miniAppKind, loadPublishedMiniApps])
 
   // Load for 已上架 → 音乐
   useEffect(() => {
@@ -1521,6 +1557,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
         ? { ...row, published: { ...row.published, visibility: updated.visibility ?? 'private' } }
         : row))
       setAllMiniApps(curr => curr.filter(row => row.extension_id !== extensionId))
+      setPublishedGamesStrip(curr => curr.filter(row => row.extension_id !== extensionId))
       setMiniAppsItems(curr => curr.filter(row => row.extension_id !== extensionId))
       setNotice(tr('已下架小程序「{v0}」', { v0: item.name }))
     } catch (caught) {
@@ -1672,6 +1709,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     const prompts: Record<Exclude<UnifiedMarketConcreteCategory, 'sticker'>, string> = {
       theme: '帮我设计一套适合桌面端的聊天主题：',
       miniapp: '帮我做一个实用的小程序：',
+      game: '帮我创作一款好玩的小游戏（可支持单人或私聊/群聊好友对战）：',
       music: '帮我创作一首原创音乐：',
     }
     const prompt = prompts[target]
@@ -1745,12 +1783,17 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     : (myMiniAppsUpgradeSummary?.pending_app_count ?? 0)
 
   const visibleMyMiniApps = useMemo(() => {
-    if (!upgradeOnly) return myMiniApps
-    if (!upgradeCapabilityFilter) return pendingUpgradeMiniApps
-    return pendingUpgradeMiniApps.filter(item => pendingUpgradesForMyMiniApp(item).some(
-      cap => cap.capability_id === upgradeCapabilityFilter,
-    ))
-  }, [upgradeOnly, upgradeCapabilityFilter, myMiniApps, pendingUpgradeMiniApps, pendingUpgradesForMyMiniApp])
+    const base = !upgradeOnly
+      ? myMiniApps
+      : !upgradeCapabilityFilter
+        ? pendingUpgradeMiniApps
+        : pendingUpgradeMiniApps.filter(item => pendingUpgradesForMyMiniApp(item).some(
+          cap => cap.capability_id === upgradeCapabilityFilter,
+        ))
+    if (miniAppKind === 'game') return base.filter(item => isMyExtensionGame(item))
+    if (miniAppKind === 'app') return base.filter(item => !isMyExtensionGame(item))
+    return base
+  }, [upgradeOnly, upgradeCapabilityFilter, myMiniApps, pendingUpgradeMiniApps, pendingUpgradesForMyMiniApp, miniAppKind])
 
   const pendingUpgradeSummaryHint = myMiniAppsUpgradeSummary?.capabilities
     ?.map(cap => cap.author_upgrade_hint?.trim() || cap.title)
@@ -1899,7 +1942,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
       return
     }
     if (category === 'miniapp') {
-      void loadPublishedMiniApps(miniAppQuery, miniAppSort)
+      void loadPublishedMiniApps(miniAppQuery, miniAppSort, miniAppKind)
       return
     }
     if (category === 'music') {
@@ -2005,7 +2048,8 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
             {([
               { id: 'theme' as const, label: '创作主题', desc: '让 Arko 定制专属桌面与聊天外观', Icon: Palette, color: '#4E63D9' },
               { id: 'sticker' as const, label: '创作表情包', desc: '打开表情包工坊，批量生成聊天贴纸', Icon: Smiley, color: '#D97706' },
-              { id: 'miniapp' as const, label: '创作小程序', desc: '让 Arko 写一个小工具或小游戏', Icon: SquaresFour, color: '#16A34A' },
+              { id: 'miniapp' as const, label: '创作小程序', desc: '让 Arko 写一个实用工具或效率看板', Icon: SquaresFour, color: '#16A34A' },
+              { id: 'game' as const, label: '创作小游戏', desc: '让 Arko 制作单人或私聊/群聊联机小游戏', Icon: GameController, color: '#7C3AED' },
               { id: 'music' as const, label: '创作音乐', desc: '让 Arko 谱写一首原创旋律或歌曲', Icon: MusicNote, color: '#DB2777' },
             ]).map(({ id, label, desc, Icon, color }) => (
               <button
@@ -2061,6 +2105,32 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
       </div>
 
       <div style={styles.toolbarRight}>
+        {category === 'miniapp' && (
+          <div role="group" aria-label={tr('小程序细分品类')} data-unified-market-miniapp-kind-bar="true" style={styles.sortGroup}>
+            {([
+              { id: 'all' as const, label: '全部' },
+              { id: 'app' as const, label: '实用工具' },
+              { id: 'game' as const, label: '小游戏' },
+            ]).map(opt => (
+              <button
+                key={opt.id}
+                type="button"
+                data-unified-market-miniapp-kind={opt.id}
+                aria-pressed={miniAppKind === opt.id}
+                style={{
+                  ...styles.sortBtn,
+                  ...(miniAppKind === opt.id
+                    ? {
+                        ...styles.sortBtnActive,
+                        ...(opt.id === 'game' ? { color: '#7C3AED', background: 'rgba(124, 58, 237, 0.14)' } : {}),
+                      }
+                    : {}),
+                }}
+                onClick={() => setMiniAppKind(opt.id)}
+              >{tr(opt.label)}</button>
+            ))}
+          </div>
+        )}
         {section === 'published' && category === 'miniapp' && (
           <>
             <label style={styles.searchWrap}>
@@ -2217,6 +2287,76 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
       {/* ===================== PUBLISHED SECTION ===================== */}
       {!isCurrentViewLoading && section === 'published' && category === 'all' && (
         <>
+          {publishedGamesStrip.length > 0 && (
+            <section
+              data-unified-market-games-spotlight="true"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+                padding: '12px 14px',
+                borderRadius: 14,
+                border: `1px solid ${arkmeTheme.borderSoft}`,
+                background: arkmeTheme.layer1,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 13.5, fontWeight: 700, color: arkmeTheme.text }}>
+                  <GameController size={16} weight="fill" color="#7C3AED" aria-hidden />
+                  <span>{tr('小游戏专区')}</span>
+                  <span style={{ fontSize: 11.5, fontWeight: 500, color: arkmeTheme.secondary }}>{tr('休闲单人 · 好友对战')}</span>
+                </div>
+                <button
+                  type="button"
+                  data-unified-market-games-view-all="true"
+                  style={{ ...styles.subtleBtn, height: 26, fontSize: 12, color: '#7C3AED' }}
+                  onClick={() => {
+                    setMiniAppKind('game')
+                    setCategory('miniapp')
+                  }}
+                >
+                  <span>{tr('全部小游戏')}</span>
+                  <CaretRight size={12} weight="bold" aria-hidden />
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 10, overflowX: 'auto', paddingBottom: 2 }}>
+                {publishedGamesStrip.map(game => {
+                  const badge = formatMiniAppRoomBadge(game.room_summary, { isGame: true })
+                  return (
+                    <button
+                      key={game.extension_id}
+                      type="button"
+                      data-unified-market-game-spotlight-card={game.extension_id}
+                      onClick={() => { void openMiniAppExperience(game.extension_id, game.share?.url) }}
+                      style={{
+                        flex: '0 0 184px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 10,
+                        padding: 10,
+                        borderRadius: 12,
+                        border: `1px solid ${arkmeTheme.borderSoft}`,
+                        background: arkmeTheme.base,
+                        textAlign: 'left',
+                        cursor: 'pointer',
+                        color: arkmeTheme.text,
+                      }}
+                    >
+                      <ArkmeExtensionAvatar extensionId={game.extension_id} iconRef={game.icon_ref} size={36} />
+                      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 650, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {game.name}
+                        </span>
+                        <span style={{ fontSize: 11, fontWeight: 600, color: '#7C3AED', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {tr(badge || '小游戏')}
+                        </span>
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            </section>
+          )}
           {mergedPublishedAll.entries.length === 0 ? (
             <div style={styles.empty} data-unified-market-empty="published-all">
               <Sparkle size={26} color={arkmeTheme.tertiary} aria-hidden />
@@ -2433,7 +2573,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
                 style={styles.loadMoreBtn}
                 onClick={() => {
                   const cursor = miniAppsCursor.cursor
-                  if (cursor) void loadPublishedMiniApps(miniAppQuery, miniAppSort, { cursor, append: true })
+                  if (cursor) void loadPublishedMiniApps(miniAppQuery, miniAppSort, miniAppKind, { cursor, append: true })
                 }}
               >{tr('加载更多小程序')}</button>
             </div>
@@ -2869,6 +3009,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
           setMyMiniApps(curr => curr.filter(item => item.published?.extensionId !== extensionId))
           setMiniAppsItems(curr => curr.filter(item => item.extension_id !== extensionId))
           setAllMiniApps(curr => curr.filter(item => item.extension_id !== extensionId))
+          setPublishedGamesStrip(curr => curr.filter(item => item.extension_id !== extensionId))
           if (deleteResult.restartRequired) {
             setNotice(tr('已删除小程序；请手动重启 DSH，使当前进程卸载残留的 Client/原生能力。'))
           }

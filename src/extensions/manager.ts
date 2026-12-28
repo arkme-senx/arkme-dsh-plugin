@@ -674,10 +674,16 @@ export class ArkmeExtensionManager {
     limit?: number
     ownerUserId?: number
     excludeExtensionId?: string
+    artifactKind?: string
+    miniAppKind?: 'app' | 'game'
+    requiresRoom?: boolean
+    chatKind?: 'direct' | 'group'
+    participantCount?: number
   } = {}, signal?: AbortSignal): Promise<ArkmeExtensionCatalogPage> {
     const query = input.query?.trim() ?? ''
     const cursor = input.cursor?.trim() ?? ''
     const excludeExtensionId = input.excludeExtensionId?.trim() ?? ''
+    const artifactKind = input.artifactKind?.trim() ?? ''
     if (input.ownerUserId !== undefined && (!Number.isSafeInteger(input.ownerUserId) || input.ownerUserId <= 0)) {
       throw new TypeError('owner_user_id must be a positive safe integer')
     }
@@ -687,6 +693,11 @@ export class ArkmeExtensionManager {
       ...(cursor === '' ? {} : { cursor }),
       ...(input.ownerUserId === undefined ? {} : { owner_user_id: input.ownerUserId }),
       ...(excludeExtensionId === '' ? {} : { exclude_extension_id: excludeExtensionId }),
+      ...(artifactKind === '' ? {} : { artifact_kind: artifactKind }),
+      ...(input.miniAppKind === undefined ? {} : { miniapp_kind: input.miniAppKind }),
+      ...(input.requiresRoom === undefined ? {} : { requires_room: input.requiresRoom }),
+      ...(input.chatKind === undefined ? {} : { chat_kind: input.chatKind }),
+      ...(input.participantCount === undefined ? {} : { participant_count: input.participantCount }),
       limit: extensionCatalogPageLimit(input.limit),
     }, signal)
   }

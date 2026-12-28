@@ -231,7 +231,7 @@ export async function arkoAsk(
     } : {}),
     client_capabilities: [
       'dsh.arko.v1',
-      ...(options.delegated === undefined ? ['screen_screenshot_share.v1'] : []),
+      ...(options.delegated === undefined ? ['screen_screenshot_share.v1', 'call_start.v1'] : []),
       ...(attachments.length ? ['dsh.arko.images.v1'] : []),
       ...(uploadedInputFile ? ['dsh.arko.input-attachment.v1'] : []),
     ],

@@ -1,8 +1,10 @@
 import { formatArkmeTime } from './display-time-zone.js'
 import { arkmeIntlLocale, tr } from './locale.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
+import { ArkmePresenceDot } from './ArkmePresenceDot.js'
 import { arkmeTheme } from './arkme-theme.js'
-import type { ArkmeCallParticipant, ArkmeCallVideoPerspective } from '../types.js'
+import { isArkmePresenceDotVisible } from '../presence.js'
+import type { ArkmeCallParticipant, ArkmeCallVideoPerspective, ArkmeCounterpartPresence } from '../types.js'
 const CALL_ASSET_ROOT = '/arkme-self/api/call'
 
 export function callVideoPerspectiveLabel(perspective: ArkmeCallVideoPerspective | undefined, participants: readonly ArkmeCallParticipant[], peerName = '', fallback = '视频'): string {
@@ -48,18 +50,45 @@ export function cleanAvatarRef(value: string | undefined): string | undefined {
   return normalized === '' ? undefined : normalized
 }
 
-export function CallAvatar({ name, avatarRef, assetUrl, size = 40 }: { name: string; avatarRef?: string | undefined; assetUrl?: string | undefined; size?: number }) {
-  if (assetUrl !== undefined) return <span style={{
-    width: size, height: size, flex: 'none', display: 'grid', placeItems: 'center', overflow: 'hidden',
-    borderRadius: 999, background: arkmeTheme.layer2,
-  }} aria-label={tr("{v0}头像", { v0: name })}>
-    <img src={assetUrl} alt="" draggable={false} style={{ width: '100%', height: '100%', display: 'block', objectFit: 'cover' }} />
-  </span>
+export function CallAvatar({
+  name,
+  avatarRef,
+  assetUrl,
+  size = 40,
+  presence,
+  presenceSize,
+  presenceRingColor,
+}: {
+  name: string
+  avatarRef?: string | undefined
+  assetUrl?: string | undefined
+  size?: number
+  presence?: ArkmeCounterpartPresence | null | undefined
+  presenceSize?: number | undefined
+  presenceRingColor?: string | undefined
+}) {
   const normalizedRef = cleanAvatarRef(avatarRef)
-  return <ArkmeUserAvatar
-    {...(normalizedRef === undefined ? {} : { avatarRef: normalizedRef })}
-    size={size}
-    fallback={{ kind: 'phone_default', colorIndex: name.length, label: name.slice(0, 1) || '即' }}
-    label={tr("{v0}头像", { v0: name })}
-  />
+  const avatar = assetUrl !== undefined
+    ? <span style={{
+      width: size, height: size, flex: 'none', display: 'grid', placeItems: 'center', overflow: 'hidden',
+      borderRadius: 999, background: arkmeTheme.layer2,
+    }} aria-label={tr("{v0}头像", { v0: name })}>
+      <img src={assetUrl} alt="" draggable={false} style={{ width: '100%', height: '100%', display: 'block', objectFit: 'cover' }} />
+    </span>
+    : <ArkmeUserAvatar
+      {...(normalizedRef === undefined ? {} : { avatarRef: normalizedRef })}
+      size={size}
+      fallback={{ kind: 'phone_default', colorIndex: name.length, label: name.slice(0, 1) || '即' }}
+      label={tr("{v0}头像", { v0: name })}
+    />
+  if (!isArkmePresenceDotVisible(presence)) return avatar
+  const dotSize = presenceSize ?? (size <= 32 ? 9 : size >= 44 ? 11 : 10)
+  return <span style={{ position: 'relative', display: 'inline-flex', flex: 'none', width: size, height: size }}>
+    {avatar}
+    <ArkmePresenceDot
+      presence={presence}
+      size={dotSize}
+      ringColor={presenceRingColor ?? arkmeTheme.base}
+    />
+  </span>
 }

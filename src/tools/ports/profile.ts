@@ -1,6 +1,6 @@
 import type { ArkmeCapabilitySettings, ArkmeCapabilityUpdate } from '../../capabilities.js'
 import type { ArkmeAiPointsAccount, ArkmeAiPointsPage, ArkmeAiPointsQuery } from '../../ai-points.js'
-import type { ArkmeBackgroundSoundPreference, ArkmeIdMutationResult, ArkmeProviderCapabilities, ArkmeUserProfileSnapshot } from '../../types.js'
+import type { ArkmeBackgroundSoundPreference, ArkmeIdMutationResult, ArkmeProviderCapabilities, ArkmeProviderState, ArkmeUserProfileSnapshot } from '../../types.js'
 
 export interface ArkmeProfileToolPort {
   automaticCapabilities(expectedScope?: string, signal?: AbortSignal): Promise<ArkmeCapabilitySettings>
@@ -20,6 +20,7 @@ export interface ArkmeProfileToolPort {
   purchaseAiPointsWithBeans(input: import('../../jiwo-beans.js').ArkmeBeansPurchaseAiPointsInput, expectedScope?: string, signal?: AbortSignal): Promise<import('../../jiwo-beans.js').ArkmeBeansPurchaseAiPointsResult>
   beansSpendOrderStatus(orderId: string, expectedScope?: string, signal?: AbortSignal): Promise<import('../../jiwo-beans.js').ArkmeBeansSpendOrder>
   providerCapabilities(): ArkmeProviderCapabilities
+  providerState?(): Promise<ArkmeProviderState>
   cachedProfile(): Promise<ArkmeUserProfileSnapshot>
   refreshProfile(): Promise<ArkmeUserProfileSnapshot>
   setArkmeIdOnce(name: string): Promise<ArkmeIdMutationResult>

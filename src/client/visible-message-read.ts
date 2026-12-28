@@ -13,12 +13,21 @@ export function visibleMessageReadSequence(viewport: HTMLElement, loadedTailSequ
   // Offscreen chunks may be unmounted; the caller supplies the confirmed readable window's frontier.
   if (Number.isSafeInteger(loadedTailSequence) && loadedTailSequence > 0 && bottom - top >= viewport.clientHeight - 0.5
     && viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 0.5) return loadedTailSequence
+  const viewportHeight = bottom - top
   let sequence = 0
   for (const row of viewport.querySelectorAll<HTMLElement>('[data-arkme-read-sequence]')) {
     const candidate = Number(row.dataset.arkmeReadSequence)
     if (!Number.isSafeInteger(candidate) || candidate <= sequence) continue
     const rect = row.getBoundingClientRect()
-    if (rect.bottom > rect.top && rect.bottom > top && rect.bottom <= bottom + 0.5) sequence = candidate
+    const rowHeight = rect.bottom - rect.top
+    if (rowHeight <= 0) continue
+    const bottomVisible = rect.bottom > top && rect.bottom <= bottom + 0.5
+    // Tall/clipped messages (e.g. long articles, tall images, multi-quote replies) can exceed or
+    // fill the viewport so their bottom edge sits below the fold while the user is reading them.
+    const overlap = Math.min(rect.bottom, bottom) - Math.max(rect.top, top)
+    const tallMostlyVisible = rowHeight >= viewportHeight * 0.75
+      && overlap >= Math.min(rowHeight, viewportHeight) * 0.5
+    if (bottomVisible || tallMostlyVisible) sequence = candidate
   }
   return sequence
 }

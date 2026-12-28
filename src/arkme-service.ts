@@ -1,5 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/arko-activity-ledger.md (跨端对齐必读：个人行为账本持久化、账号隔离与退出恢复)
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { AccountResetRegistry } from './account-reset-registry.js'
 import { withNotWrittenOutcome } from './services/service-error.js'
 import { ARKME_PROTECTED_MESSAGE_PREVIEW, arkmeTimelineConversationPreview } from './message-preview.js'
@@ -1093,7 +1093,7 @@ export class ArkmeService {
     this.offlineContexts = new OfflineContextService(this.runtime,this.source,this.media, async userId => await this.realtime.invalidateOfflineContextProjection(userId))
     this.recordingFavoriteService = new RecordingFavoriteService(this.runtime, this.media)
     this.recordingWorkflowService = new RecordingWorkflowService(this.runtime)
-    this.officialNotifications = new OfficialNotificationService(this.runtime)
+    this.officialNotifications = new OfficialNotificationService(this.runtime, { includeGovernanceNotices: true })
     this.miniAppNotifications = new MiniAppNotificationService(this.runtime)
     this.docs = new DocsService(this.runtime)
     this.archives = new ArchiveService(this.runtime, this.source)
@@ -1517,6 +1517,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
         this.lastHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
         this.pendingHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
         this.stateStore.selfFeed?.invalidate(this.config.environment, userId)
+        try { this.stateStore.readReceipts?.clearUser(this.config.environment, userId) } catch {}
         void this.fileTransfers?.clearToolStagingSnapshotsForUser(userId)
         this.recordManifestImport?.clearUser(userId)
       }
@@ -1543,6 +1544,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.accountResetRegistry.register('native-annotations', () => { this.nativeAnnotationService.clearAccountState() })
     this.accountResetRegistry.register('search', () => { this.search.clearAccountState() })
     this.accountResetRegistry.register('recording', () => { this.recording.clearAccountState() })
+    this.accountResetRegistry.register('arko-call-start', () => { this.outgoingCall.clearArkoCallStartState() })
   }
   private filesOwner(): FileTransfers {
     if (!this.fileTransfers) throw new ArkmePluginError('file-flow-unavailable', '当前宿主不支持本地文件流程，请升级插件', false, 501)
@@ -2279,6 +2281,7 @@ recordingAnalysisV1: true,
   }
 
   async listCallHistory(options: ArkmeCallHistoryOptions = {}, signal?: AbortSignal): Promise<ArkmeCallHistoryPage> { return await this.callHistory.listCallHistory(options, signal) }
+  async callsPresenceBatch(presenceRefs: readonly string[], signal?: AbortSignal): Promise<import('./types.js').ArkmeCallPresenceBatch> { return await this.callHistory.callsPresenceBatch(presenceRefs, signal) }
   async callDetail(callRef: string, signal?: AbortSignal): Promise<ArkmeCallDetail> { return await this.callHistory.callDetail(callRef, signal) }
   async callShareLink(callRef: string, signal?: AbortSignal) { return await this.callHistory.shareLink(callRef, signal) }
   async callShareViewers(callRef: string, cursor = '', signal?: AbortSignal) { return await this.callHistory.shareViewers(callRef, cursor, signal) }
@@ -2919,6 +2922,23 @@ recordingAnalysisV1: true,
     return await this.arko.arkoSubmitClientAction(input, signal)
   }
 
+  async arkoStartCallAction(input: {
+    sessionId: number
+    assistantMsgId: number
+    runUid: string
+    actionUid: string
+    toolCallId: string
+    toolName: string
+    clientActionKind: string
+    policy: Record<string, unknown>
+  }, signal?: AbortSignal): Promise<{ ok: boolean; status: string }> {
+    return await this.outgoingCall.runArkoCallStartAction(
+      input,
+      (payload, submitSignal) => this.arko.arkoSubmitClientAction(payload, submitSignal),
+      signal,
+    )
+  }
+
   async createAppearanceThemeShare(
     theme: Record<string, unknown>,
     cardLayout?: Record<string, unknown>,
@@ -2979,15 +2999,17 @@ recordingAnalysisV1: true,
   async publishMusicWork(
     input: import('./music-work-contract.js').MusicWorkPublishInput,
     signal?: AbortSignal,
+    expectedAccountScope?: string,
   ): Promise<import('./music-work-contract.js').MusicWorkPublishResult> {
-    return await new MusicWorkService(this.runtime).publish(input, signal)
+    return await new MusicWorkService(this.runtime).publish(input, signal, expectedAccountScope)
   }
 
   async unpublishMusicWork(
     workId: string,
     signal?: AbortSignal,
+    expectedAccountScope?: string,
   ): Promise<import('./music-work-contract.js').MusicWorkDetailView | undefined> {
-    return await new MusicWorkService(this.runtime).unpublish(workId, signal)
+    return await new MusicWorkService(this.runtime).unpublish(workId, signal, expectedAccountScope)
   }
 
   async arkoModelCatalog(signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {
@@ -3212,7 +3234,11 @@ recordingAnalysisV1: true,
     return await this.profile.setArkmeIdOnce(name)
   }
 
-  async createTopic(titleInput: string, parentSourceRef?: string, options: { contextSourceRef?: string; signal?: AbortSignal } = {}): Promise<ArkmeTopicCreateResult> {
+  async createTopic(
+    titleInput: string,
+    parentSourceRef?: string,
+    options: { contextSourceRef?: string; signal?: AbortSignal; expectedAccountScope?: string } = {},
+  ): Promise<ArkmeTopicCreateResult> {
     return await this.source.createTopic(titleInput, parentSourceRef, options)
   }
 
@@ -4254,7 +4280,14 @@ recordingAnalysisV1: true,
         this.messageSync.preferConversation(session.userId, source.ownerRef, page.unified?.newerHasMore !== true)
       }
       if (!options.cursor?.unified?.cacheOnly && options.cursor?.unified?.mode !== 'older' && !source.groupDelegation && !options.signal?.aborted) this.directory.rememberTimelinePreview(session.userId, page)
-      return await this.withSelfRoleSnapshots(page, session.userId)
+      const hydratedPage = await this.withSelfRoleSnapshots(page, session.userId)
+      const localReadReceipts = await this.chat.readLocalChatReadReceiptsForTimeline(
+        source,
+        session,
+        hydratedPage.items,
+        { cacheOnly: options.cursor?.unified?.cacheOnly === true },
+      ).catch(() => undefined)
+      return localReadReceipts === undefined ? hydratedPage : { ...hydratedPage, localReadReceipts }
     }
     this.lastAuthenticatedUserId = session.userId
     const selfFeed = source.kind === 'send_to_self' ? this.runtime.stateStore.selfFeed : undefined
@@ -4749,12 +4782,17 @@ recordingAnalysisV1: true,
     const window = page.unified!
     const anchor = findConversationRecord(page.items, { itemUid, recordOwnerUserId }, item => item)
     const anchorIndex = anchor ? page.items.indexOf(anchor) : -1
-    return await this.withSelfRoleSnapshots({ source: page.source, items: page.items, unified: window, cache: page.cache,
+    const sourcePayload = await this.source.openSourceRef(sourceRef, session.userId).catch(() => undefined)
+    const hydratedAround = await this.withSelfRoleSnapshots({ source: page.source, items: page.items, unified: window, cache: page.cache,
       anchorItemUid: itemUid, anchorIndex, anchorSequence: page.items[anchorIndex]?.sequence ?? 0,
       olderHasMore: window.olderHasMore, newerHasMore: window.newerHasMore,
       ...(window.olderCursor ? { olderCursor: { unified: { mode: 'older' as const, cursor: window.olderCursor } } } : {}),
       ...(window.newerCursor ? { newerCursor: { unified: { mode: 'newer' as const, cursor: window.newerCursor } } } : {}),
     }, session.userId)
+    const localReadReceipts = sourcePayload
+      ? await this.chat.readLocalChatReadReceiptsForTimeline(sourcePayload, session, hydratedAround.items).catch(() => undefined)
+      : undefined
+    return localReadReceipts === undefined ? hydratedAround : { ...hydratedAround, localReadReceipts }
   }
   async sharedRecordingDetail(detailRef: string, options: { sourceRef?: string; signal?: AbortSignal } = {}): Promise<ArkmeSharedRecordingPreview> {
     return await this.chat.sharedRecordingDetail(detailRef, options)
@@ -4787,6 +4825,13 @@ recordingAnalysisV1: true,
 
   async changeChatMessage(sourceRef: string, actionRef: string, action: 'delete' | 'recall', signal?: AbortSignal) {
     const { sourceKey, throughSequence, ...result } = await this.chat.changeChatMessage(sourceRef, actionRef, action, signal)
+    try {
+      const session = await this.runtime.accountScopedSession()
+      if (session) {
+        const opened = await this.source.openSourceRef(sourceRef, session.userId)
+        this.stateStore.readReceipts?.purgeChatSnapshots(this.config.environment, session.userId, opened.ownerRef)
+      }
+    } catch {}
     this.realtime.emitChatClientEvent({
       type: 'timeline-changed', revision: this.realtime.nextChatClientRevision(), sourceKey,
       timelineItemKey: result.timelineItemKey, changeKind: 'deleted', changeVersion: result.changedAtMillis,
@@ -4813,6 +4858,7 @@ recordingAnalysisV1: true,
   async messageSnapshotDetail(sourceRef: string, actionRef: string, options: { signal?: AbortSignal; includeAttachments?: boolean } = {}): Promise<ArkmeMessageSnapshotDetail> { return await this.chat.messageSnapshotDetail(sourceRef, actionRef, options) }
   async saveMessageLocation(sourceRef: string, itemUid: string, location: ArkmeRecordLocationCapture, recordVersion?: number, options: { signal?: AbortSignal } = {}): Promise<void> { await this.chat.saveMessageLocation(sourceRef, itemUid, location, recordVersion, options) }
 
+  async messageReadReceiptLocalCache(sourceRef: string, items: readonly ArkmeMessageReadReceiptQueryItem[], options: { signal?: AbortSignal } = {}) { return await this.chat.messageReadReceiptLocalCache(sourceRef, items, options) }
   async messageReadReceiptSummaries(sourceRef: string, items: readonly ArkmeMessageReadReceiptQueryItem[], options: { signal?: AbortSignal } = {}): Promise<ArkmeMessageReadReceiptSummaryList> { return await this.chat.messageReadReceiptSummaries(sourceRef, items, options) }
   async messageReadReceiptDetail(sourceRef: string, itemUid: string, sequence: number, options: { signal?: AbortSignal; basicOnly?: boolean } = {}): Promise<ArkmeMessageReadReceiptDetail> { return await this.chat.messageReadReceiptDetail(sourceRef, itemUid, sequence, options) }
 
@@ -4844,7 +4890,9 @@ recordingAnalysisV1: true,
   async groupSelfNickname(sourceRef: string, signal?: AbortSignal): Promise<ArkmeGroupSelfNickname> { return await this.chat.groupSelfNickname(sourceRef, signal) }
   async setGroupSelfNickname(sourceRef: string, nickname: string, signal?: AbortSignal): Promise<ArkmeGroupSelfNickname> { return await this.chat.setGroupSelfNickname(sourceRef, nickname, signal) }
 
-  async removeGroupMember(sourceRef: string, memberRef: string, options: { preventRejoin?: boolean; signal?: AbortSignal } = {}): Promise<ArkmeGroupMemberRemoveResult> { return await this.chat.removeGroupMember(sourceRef, memberRef, options) }
+  async removeGroupMember(sourceRef: string, memberRef: string, options: { preventRejoin?: boolean; purgeMessages?: boolean; clientOperationUid?: string; signal?: AbortSignal } = {}): Promise<ArkmeGroupMemberRemoveResult> { return await this.chat.removeGroupMember(sourceRef, memberRef, options) }
+  async purgeGroupMemberMessages(sourceRef: string, options: { memberRef?: string; retroactivePurgeRef?: string; clientOperationUid?: string; signal?: AbortSignal } = {}): Promise<import('./types.js').ArkmeGroupMemberMessagesPurgeResult> { return await this.chat.purgeGroupMemberMessages(sourceRef, options) }
+  async listGroupModerationLogs(sourceRef: string, options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}): Promise<import('./types.js').ArkmeGroupModerationLogPage> { return await this.chat.listGroupModerationLogs(sourceRef, options) }
   async listGroupJoinRestrictions(sourceRef: string, options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}): Promise<ArkmeGroupJoinRestrictionPage> { return await this.chat.listGroupJoinRestrictions(sourceRef, options) }
   async setGroupJoinRestriction(sourceRef: string, memberRef: string, restricted: boolean, options: { signal?: AbortSignal } = {}): Promise<ArkmeGroupJoinRestrictionMutationResult> { return await this.chat.setGroupJoinRestriction(sourceRef, memberRef, restricted, options) }
   async copySourceMessageLink(sourceRef: string, actionRefs: readonly string[], options: { signal?: AbortSignal } = {}): Promise<ArkmeMessageCopyLinkResult> { return await this.chat.copySourceMessageLink(sourceRef, actionRefs, options) }
@@ -5852,8 +5900,11 @@ recordingAnalysisV1: true,
     return await this.arrangement.markArrangementRemindersRead(eventRefs, signal)
   }
 
-  async markAllArrangementRemindersRead(signal?: AbortSignal): Promise<ArkmeArrangementReminderWriteResult> {
-    return await this.arrangement.markAllArrangementRemindersRead(signal)
+  async markAllArrangementRemindersRead(
+    signal?: AbortSignal,
+    expectedAccountScope?: string,
+  ): Promise<ArkmeArrangementReminderWriteResult> {
+    return await this.arrangement.markAllArrangementRemindersRead(signal, expectedAccountScope)
   }
 
   async clearArrangementReminders(signal?: AbortSignal): Promise<ArkmeArrangementReminderWriteResult> {

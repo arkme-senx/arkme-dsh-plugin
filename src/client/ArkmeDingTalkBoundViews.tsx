@@ -9,7 +9,9 @@ import type {
   ArkmeDingTalkPeerAction,
 } from '../types.js'
 import { callArkme } from './api.js'
+import { ArkmeConfirmDialog } from './ArkmeConfirmDialog.js'
 import { arkmeTheme } from './arkme-theme.js'
+import { registerClientAccountReset } from './client-account-reset.js'
 import { tr, useArkmeLocale } from './locale.js'
 
 // Short-TTL (60s) bounded LRU negative cache for confirmed empty lists only (never caches transient network errors).
@@ -49,6 +51,24 @@ export function clearDingTalkBoundNegativeCacheForSession(key?: string) {
     emptySpeakerBindingsCache.clear()
   }
 }
+
+export function clearDingTalkBoundNegativeCacheForAccount(scope: string) {
+  const normalized = scope.trim()
+  if (!normalized) return
+  const fullPrefix = `${normalized}:`
+  const sep = normalized.lastIndexOf(':')
+  const numericUserId = sep >= 0 ? normalized.slice(sep + 1) : normalized
+  const userPrefix = /^\d+$/.test(numericUserId) ? `${numericUserId}:` : undefined
+  for (const cache of [emptySessionBindingsCache, emptySpeakerBindingsCache]) {
+    for (const key of [...cache.keys()]) {
+      if (key.startsWith(fullPrefix) || (userPrefix !== undefined && key.startsWith(userPrefix))) {
+        cache.delete(key)
+      }
+    }
+  }
+}
+
+registerClientAccountReset(scope => { clearDingTalkBoundNegativeCacheForAccount(scope) })
 
 function formatDateOnly(ts: number): string {
   if (!ts || ts <= 0) return ''
@@ -108,6 +128,7 @@ export function ArkmeDingTalkBoundReaderModal({
   const [error, setError] = useState('')
   const [query, setQuery] = useState('')
   const [busyAction, setBusyAction] = useState(false)
+  const [confirmState, setConfirmState] = useState<'report_wrong_person' | 'unbind' | undefined>()
   const committedQueryRef = useRef('')
   const genRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
@@ -203,15 +224,12 @@ export function ArkmeDingTalkBoundReaderModal({
     }
   }, [bindingId]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handlePeerAction = async (action: ArkmeDingTalkPeerAction) => {
+  const executePeerAction = async (action: ArkmeDingTalkPeerAction) => {
     if (busyAction) return
-    if (action === 'report_wrong_person') {
-      const confirmed = window.confirm(tr('确认不是我并立即撤销此钉钉历史记录关联？撤销后双方将立即停止共享，并通知对方。'))
-      if (!confirmed) return
-    }
     setBusyAction(true)
     try {
       const updated = await callArkme<ArkmeDingTalkBoundStatusItem>('dingtalk.bound.peer-action', { bindingId, action })
+      setConfirmState(undefined)
       setStatus(updated)
       onStatusChanged?.(updated)
       if (action === 'report_wrong_person' || action === 'hide' || !updated.isActive) {
@@ -223,18 +241,28 @@ export function ArkmeDingTalkBoundReaderModal({
         void loadPage(true)
       }
     } catch (caught) {
+      setConfirmState(undefined)
       setError(caught instanceof Error ? caught.message : tr('操作失败，请稍后重试'))
     } finally {
       setBusyAction(false)
     }
   }
 
-  const handleUnbind = async () => {
+  const handlePeerAction = (action: ArkmeDingTalkPeerAction) => {
     if (busyAction) return
-    if (!window.confirm(tr('确认取消此钉钉历史记录关联？取消后对方将立即失去查阅权限。'))) return
+    if (action === 'report_wrong_person') {
+      setConfirmState('report_wrong_person')
+      return
+    }
+    void executePeerAction(action)
+  }
+
+  const executeUnbind = async () => {
+    if (busyAction) return
     setBusyAction(true)
     try {
       await callArkme('dingtalk.bound.unbind', { bindingId })
+      setConfirmState(undefined)
       if (status) {
         const revoked: ArkmeDingTalkBoundStatusItem = { ...status, status: 'unbound_by_owner', isActive: false, canView: false }
         setStatus(revoked)
@@ -242,10 +270,16 @@ export function ArkmeDingTalkBoundReaderModal({
       }
       onClose()
     } catch (caught) {
+      setConfirmState(undefined)
       setError(caught instanceof Error ? caught.message : tr('取消关联失败'))
     } finally {
       setBusyAction(false)
     }
+  }
+
+  const handleUnbind = () => {
+    if (busyAction) return
+    setConfirmState('unbind')
   }
 
   const resolvedIsOwner = status ? (status.isOwner || viewerIsOwnerHint === true) : viewerIsOwnerHint === true
@@ -387,6 +421,25 @@ export function ArkmeDingTalkBoundReaderModal({
           )}
         </div>
       </div>
+      {confirmState && (
+        <ArkmeConfirmDialog
+          sensitive
+          titleId="arkme-dingtalk-reader-confirm-title"
+          title={confirmState === 'report_wrong_person' ? tr('不是我 / 立即撤销') : tr('取消关联')}
+          description={confirmState === 'report_wrong_person'
+            ? tr('确认不是我并立即撤销此钉钉历史记录关联？撤销后双方将立即停止共享，并通知对方。')
+            : tr('确认取消此钉钉历史记录关联？取消后对方将立即失去查阅权限。')}
+          confirmLabel={confirmState === 'report_wrong_person' ? tr('确认撤销') : tr('确认取消')}
+          busyLabel={tr('处理中…')}
+          confirmTone="danger"
+          busy={busyAction}
+          onClose={() => { if (!busyAction) setConfirmState(undefined) }}
+          onConfirm={() => {
+            if (confirmState === 'report_wrong_person') void executePeerAction('report_wrong_person')
+            else void executeUnbind()
+          }}
+        />
+      )}
     </div>
   )
 
@@ -405,6 +458,7 @@ export function ArkmeDingTalkBindNoticeCard({
   const [readerOpen, setReaderOpen] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
   const [actionError, setActionError] = useState('')
+  const [confirmRevoke, setConfirmRevoke] = useState(false)
 
   useEffect(() => {
     if (notice.kind !== 'bound') return
@@ -428,11 +482,8 @@ export function ArkmeDingTalkBindNoticeCard({
     (liveStatus?.latestAt ?? 0) > 0 ? liveStatus!.latestAt : notice.latestAt,
   )
 
-  const runPeerAction = async (action: ArkmeDingTalkPeerAction) => {
+  const executePeerAction = async (action: ArkmeDingTalkPeerAction) => {
     if (actionBusy) return
-    if (action === 'report_wrong_person') {
-      if (!window.confirm(tr('确认不是我并立即撤销？撤销后双方将立即停止共享此钉钉历史记录，并通知对方。'))) return
-    }
     setActionBusy(true)
     setActionError('')
     try {
@@ -440,12 +491,23 @@ export function ArkmeDingTalkBindNoticeCard({
         bindingId: notice.bindingId,
         action,
       })
+      setConfirmRevoke(false)
       setLiveStatus(updated)
     } catch (caught) {
+      setConfirmRevoke(false)
       setActionError(caught instanceof Error ? caught.message : tr('操作失败，请重试'))
     } finally {
       setActionBusy(false)
     }
+  }
+
+  const runPeerAction = (action: ArkmeDingTalkPeerAction) => {
+    if (actionBusy) return
+    if (action === 'report_wrong_person') {
+      setConfirmRevoke(true)
+      return
+    }
+    void executePeerAction(action)
   }
 
   return (
@@ -523,6 +585,20 @@ export function ArkmeDingTalkBindNoticeCard({
             </div>
           )}
         </>
+      )}
+      {confirmRevoke && (
+        <ArkmeConfirmDialog
+          sensitive
+          titleId="arkme-dingtalk-card-revoke-title"
+          title={tr('不是我 / 撤销')}
+          description={tr('确认不是我并立即撤销？撤销后双方将立即停止共享此钉钉历史记录，并通知对方。')}
+          confirmLabel={tr('确认撤销')}
+          busyLabel={tr('处理中…')}
+          confirmTone="danger"
+          busy={actionBusy}
+          onClose={() => { if (!actionBusy) setConfirmRevoke(false) }}
+          onConfirm={() => { void executePeerAction('report_wrong_person') }}
+        />
       )}
       {readerOpen && (
         <ArkmeDingTalkBoundReaderModal
@@ -680,6 +756,7 @@ export function ArkmeSpeakerDingTalkBoundSection({
   const [bindings, setBindings] = useState<ArkmeDingTalkBoundStatusItem[]>([])
   const [active, setActive] = useState<ArkmeDingTalkBoundStatusItem | undefined>()
   const [upgradingId, setUpgradingId] = useState('')
+  const [confirmUpgradeItem, setConfirmUpgradeItem] = useState<ArkmeDingTalkBoundStatusItem | undefined>()
   const [feedback, setFeedback] = useState('')
   const [error, setError] = useState('')
 
@@ -713,11 +790,13 @@ export function ArkmeSpeakerDingTalkBoundSection({
 
   if (bindings.length === 0) return null
 
-  const handleUpgrade = async (item: ArkmeDingTalkBoundStatusItem) => {
+  const handleUpgrade = (item: ArkmeDingTalkBoundStatusItem) => {
     if (upgradingId !== '' || item.upgradeCounterpartUserId <= 0) return
-    const name = item.upgradeCounterpartName || speakerName
-    const ok = window.confirm(tr('确认将「{v0}」已确认批次的钉钉历史记录升级同步到私聊并通知对方？', { v0: name }))
-    if (!ok) return
+    setConfirmUpgradeItem(item)
+  }
+
+  const executeUpgrade = async (item: ArkmeDingTalkBoundStatusItem) => {
+    if (upgradingId !== '' || item.upgradeCounterpartUserId <= 0) return
     setUpgradingId(item.bindingId)
     setError('')
     setFeedback('')
@@ -726,10 +805,12 @@ export function ArkmeSpeakerDingTalkBoundSection({
         bindingId: item.bindingId,
         counterpartUserId: item.upgradeCounterpartUserId,
       })
+      setConfirmUpgradeItem(undefined)
       setBindings(prev => prev.map(b => (b.bindingId === updated.bindingId ? updated : b)))
       clearDingTalkBoundNegativeCacheForSession()
       setFeedback(tr('已升级同步到私聊并通知对方'))
     } catch (caught) {
+      setConfirmUpgradeItem(undefined)
       setError(caught instanceof Error ? caught.message : tr('升级同步失败，请稍后重试'))
     } finally {
       setUpgradingId('')
@@ -786,6 +867,19 @@ export function ArkmeSpeakerDingTalkBoundSection({
       </div>
       {feedback && <p style={{ fontSize: 12, color: arkmeTheme.success, marginTop: 6 }}>{feedback}</p>}
       {error && <p style={{ fontSize: 12, color: arkmeTheme.danger, marginTop: 6 }}>{error}</p>}
+      {confirmUpgradeItem && (
+        <ArkmeConfirmDialog
+          sensitive
+          titleId="arkme-dingtalk-upgrade-confirm-title"
+          title={tr('同步给对方')}
+          description={tr('确认将「{v0}」已确认批次的钉钉历史记录升级同步到私聊并通知对方？', { v0: confirmUpgradeItem.upgradeCounterpartName || speakerName })}
+          confirmLabel={tr('确认同步')}
+          busyLabel={tr('同步中...')}
+          busy={upgradingId !== ''}
+          onClose={() => { if (upgradingId === '') setConfirmUpgradeItem(undefined) }}
+          onConfirm={() => { void executeUpgrade(confirmUpgradeItem) }}
+        />
+      )}
       {active && (
         <ArkmeDingTalkBoundReaderModal
           bindingId={active.bindingId}

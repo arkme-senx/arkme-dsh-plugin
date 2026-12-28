@@ -3,7 +3,6 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { selectArkmeSettingsSection } from '../src/client/settings-navigation.js'
 import { ArkmeUiController } from '../src/client/ui-controller.js'
 import { ArkmeDataManagementSettings } from '../src/client/ArkmeDataManagementSettings.js'
 import { ArkmeAccountUsageSettings } from '../src/client/ArkmeAccountUsageSettings.js'
@@ -37,15 +36,6 @@ describe('profile/settings navigation', () => {
     const open = vi.fn(); ui.bindSettingsOpener(open); ui.openDshSettings('arkme-usage')
     expect(open).toHaveBeenCalledWith('arkme-usage')
   })
-  it('selects only the settings nav, not identical text in arbitrary dialogs/content', () => {
-    host.innerHTML = '<button>用量与额度</button><div role="dialog"><nav><button>用量与额度</button></nav></div><div role="dialog"><nav><span data-slot="settings.header">设置</span><button>我的账户</button><button>用量与额度</button></nav><button>用量与额度</button></div>'
-    const buttons = [...host.querySelectorAll('button')], clicks = buttons.map(() => vi.fn())
-    buttons.forEach((b, i) => b.addEventListener('click', clicks[i]!))
-    expect(selectArkmeSettingsSection('arkme-usage')).toBe(true)
-    expect(clicks.map(f => f.mock.calls.length)).toEqual([0, 0, 0, 1, 0])
-    expect(selectArkmeSettingsSection('arkme-data')).toBe(false)
-    host.innerHTML = ''
-  })
   it('keeps data and usage next to account without a second profile usage modal', () => {
     const index = readFileSync(`${process.cwd()}/src/client/index.tsx`, 'utf8')
     expect(index).toContain('installArkmeSettingsDialog(ctx)')
@@ -65,7 +55,7 @@ describe('profile/settings navigation', () => {
     await act(async () => root.render(<ArkmeDataManagementSettings />))
     expect(mocks.call).toHaveBeenCalledExactlyOnceWith('recordings.ai-deletion.settings', { accountScope: 'prod:11' }, expect.any(AbortSignal))
     expect(host.querySelector<HTMLInputElement>('input[role="switch"]')?.checked).toBe(false)
-    expect([...host.querySelectorAll('.arkme-data-entries button')].map(b => b.textContent)).toEqual(['已归档', '最近删除', '导入数据', '导出数据'])
+    expect([...host.querySelectorAll('.arkme-data-entries button')].map(b => b.textContent)).toEqual(['小程序缓存管理', '已归档', '最近删除', '导入数据', '导出数据'])
     expect(host.querySelector('.arkme-data-open-platform a')?.getAttribute('href')).toBe('https://openapi.jotmo.cc/docs')
     await act(async () => button('导入数据').click())
     expect(host.querySelector('a')?.href).toBe('https://jiwo.cc/import')

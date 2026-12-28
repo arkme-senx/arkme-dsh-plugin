@@ -166,25 +166,27 @@ describe('preparing production wiring', () => {
 
   it('wires only genuine composer edits and a scoped successful submit intent', () => {
     const sidebar = readFileSync(new URL('../src/client/ArkmeSidebar.tsx', import.meta.url), 'utf8')
-    expect(sidebar).toContain('const messagePreparing = useMessagePreparing({')
-    expect(sidebar).toContain('enabled: activeConversation && activeRecordReeditComposer === undefined && !directAdmission.blocked')
-    expect(sidebar).toMatch(/onInputActivity=\{text => \{\s*messagePreparing\.input\(text\)/)
-    expect(sidebar).toContain('if (sameTargetComposer()) messagePreparing.stop()')
-    const submit = sidebar.slice(sidebar.indexOf('const send = async'), sidebar.indexOf('const updateComposerText ='))
+    const composer = readFileSync(new URL('../src/client/ArkmeConversationComposer.tsx', import.meta.url), 'utf8')
+    expect(composer).toContain('const messagePreparing = useMessagePreparing({')
+    expect(composer).toContain('enabled: activeConversation && activeRecordReeditComposer === undefined && !directAdmission.blocked')
+    expect(composer).toMatch(/onInputActivity=\{text => \{\s*messagePreparing\.input\(text\)/)
+    expect(composer).toContain('stopMessagePreparing: () => { messagePreparing.stop() }')
+    expect(sidebar).toContain('if (sameTargetComposer()) composerHandleRef.current?.stopMessagePreparing()')
+    const submit = sidebar.slice(sidebar.indexOf('const send = async'), sidebar.indexOf('const retryAiPolish ='))
     const normalSendStart = submit.indexOf('const targetSource = source')
     expect(normalSendStart).toBeGreaterThan(0)
     const articleSend = submit.slice(0, normalSendStart)
     const articleGuard = articleSend.indexOf("if (!sameComposerAsyncScope(scope) || auth?.status !== 'authenticated') return")
-    const articleStop = articleSend.indexOf('messagePreparing.stop()')
+    const articleStop = articleSend.indexOf('composerHandleRef.current?.stopMessagePreparing()')
     expect(articleGuard).toBeGreaterThan(0)
     expect(articleStop).toBeGreaterThan(articleGuard)
     expect(articleSend.indexOf('composerArticleStore.send(')).toBeGreaterThan(articleStop)
     const normalSend = submit.slice(normalSendStart)
     const emptyGuard = normalSend.indexOf("if (textContent === '' && readyDraft.attachments.length === 0) return")
     expect(emptyGuard).toBeGreaterThan(0)
-    expect(normalSend.indexOf('if (sameTargetComposer()) messagePreparing.stop()')).toBeGreaterThan(emptyGuard)
+    expect(normalSend.indexOf('if (sameTargetComposer()) composerHandleRef.current?.stopMessagePreparing()')).toBeGreaterThan(emptyGuard)
     expect(sidebar).toContain('<ArkmeMessagePreparingIndicator sourceKey={source.sourceKey} accountScope={authenticatedAccountKey} />')
-    const atomicEdits = sidebar.slice(sidebar.indexOf('const insertMemberMentionAt'), sidebar.indexOf('const updateComposerRichTrigger'))
+    const atomicEdits = composer.slice(composer.indexOf('const insertMemberMentionAt'), composer.indexOf('const updateComposerRichTrigger'))
     // Check each edit owner. An added business action must not invalidate an
     // unrelated global call count (thought suggestions are also genuine edits).
     for (const [start, end] of [
@@ -195,23 +197,23 @@ describe('preparing production wiring', () => {
       ['insertMentionCandidate', 'insertHashTagCandidate'],
       ['insertHashTagCandidate', 'updateComposerRichTrigger'],
     ]) {
-      const edit = sidebar.slice(sidebar.indexOf(`const ${start} =`), sidebar.indexOf(`const ${end} =`))
+      const edit = composer.slice(composer.indexOf(`const ${start} =`), composer.indexOf(`const ${end} =`))
       expect(edit, start).toMatch(/focusEditedComposer\((cursor|caretIndex)\)/)
     }
     const botAvatarEdit = atomicEdits.slice(atomicEdits.indexOf('const insertBotMention'), atomicEdits.indexOf('const insertMentionCandidate'))
     expect(botAvatarEdit).toContain('focusEditedComposer(cursor)')
-    const deletionStart = sidebar.indexOf('const caret = arkmeComposerDraftStore.deleteMentionAtSelection')
-    const deletion = sidebar.slice(deletionStart, sidebar.indexOf('if (event.key === \'Enter\' && !event.shiftKey', deletionStart))
+    const deletionStart = composer.indexOf('const caret = arkmeComposerDraftStore.deleteMentionAtSelection')
+    const deletion = composer.slice(deletionStart, composer.indexOf('if (event.key === \'Enter\' && !event.shiftKey', deletionStart))
     expect(deletion.includes('focusEditedComposer(caret)')).toBe(true)
-    const editCompletion = sidebar.slice(sidebar.indexOf('const focusEditedComposer'), sidebar.indexOf('const insertMemberMentionAt'))
+    const editCompletion = composer.slice(composer.indexOf('const focusEditedComposer'), composer.indexOf('const insertMemberMentionAt'))
     // Caret placement is now consumed by the editor after its document commit,
     // rather than a parent animation frame. Keep draft/account scoping explicit.
-    expect(editCompletion).toContain('scope: composerAsyncScopeRef.current')
+    expect(editCompletion).toContain('scope: captureComposerAsyncScope()')
     expect(editCompletion).toContain('request: { text, start: cursor, end: cursor }')
     expect(editCompletion.indexOf('messagePreparing.input(text)')).toBeGreaterThan(editCompletion.indexOf('setEditedComposerSelection('))
-    expect(sidebar).toContain('editedComposerSelection?.scope === composerAsyncScopeRef.current')
-    expect(sidebar).toContain('authenticatedAccountKey === editedComposerSelection.scope.accountKey')
-    expect(sidebar).toContain('? editedComposerSelection.request : undefined')
-    expect(sidebar.includes('messagePreparing.focus(true); setComposerInputFocused(true)')).toBe(true)
+    expect(composer).toContain('sameComposerAsyncScopeValue(editedComposerSelection.scope, composerAsyncScope)')
+    expect(composer).toContain('authenticatedAccountKey === editedComposerSelection.scope.accountKey')
+    expect(composer).toContain('? editedComposerSelection.request : undefined')
+    expect(composer.includes('messagePreparing.focus(true); setComposerInputFocused(true)')).toBe(true)
   })
 })

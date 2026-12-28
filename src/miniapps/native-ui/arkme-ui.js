@@ -125,6 +125,361 @@
   };
   api.onBack = function (fn) { listeners.push(fn); var off = window.mp && typeof window.mp.onEvent === 'function' ? window.mp.onEvent('nav.back', fn) : null; return function () { listeners = listeners.filter(function (f) { return f !== fn; }); if (typeof off === 'function') off(); }; };
   api.stopPullRefresh = function () { return window.mp && window.mp.ui && typeof window.mp.ui.stopPullRefresh === 'function' ? window.mp.ui.stopPullRefresh() : Promise.resolve({ stopped: false }); };
+
+  /* Unified rebuildable SWR cache helpers (prefers dedicated mp['cache'] on >=2.6.0 hosts,
+     gracefully falls back to __cache__:-prefixed keys on <=2.5.0 mp.local hosts, and
+     strictly no-ops for privacy_tier="strict_isolated" containers). */
+  var CACHE_PREFIX = '__cache__:';
+  var DEFAULT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+  var LEGACY_MAX_VALUE_BYTES = 48 * 1024;
+  var cacheEpoch = 0;
+  var hostCacheEpoch = (typeof window.__ARKME_BOOT_CACHE_EPOCH__ === 'number' && isFinite(window.__ARKME_BOOT_CACHE_EPOCH__))
+    ? window.__ARKME_BOOT_CACHE_EPOCH__
+    : null;
+  var bootMapParsed = null;
+  var bootMapSourceRef = undefined;
+
+  function isStrictIsolatedRuntime() {
+    return window.__JOTMO_COMPANION_STRICT_ISOLATED__ === true;
+  }
+  function getNativeCacheBridge() {
+    var m = window.mp;
+    if (!m || isStrictIsolatedRuntime()) return null;
+    var c = m['cache'];
+    return c && typeof c.get === 'function' && typeof c.set === 'function' ? c : null;
+  }
+  function getLegacyLocalBridge() {
+    var m = window.mp;
+    if (!m || isStrictIsolatedRuntime()) return null;
+    var l = m.local;
+    return l && typeof l.get === 'function' && typeof l.set === 'function' ? l : null;
+  }
+  function normalizeCacheKey(raw) {
+    if (typeof raw !== 'string') return '';
+    var k = raw.trim();
+    if (!k || k.length > 96 || k.indexOf('\0') >= 0) return '';
+    return k;
+  }
+  function observeHostEpoch(res) {
+    if (res && typeof res.epoch === 'number' && isFinite(res.epoch)) {
+      if (typeof hostCacheEpoch === 'number' && res.epoch > hostCacheEpoch) {
+        bootMapParsed = Object.create(null);
+        bootMapSourceRef = window.__ARKME_BOOT_CACHE__;
+      }
+      hostCacheEpoch = res.epoch;
+    }
+  }
+  function getBootSnapshotMap() {
+    if (isStrictIsolatedRuntime()) return null;
+    var raw = window.__ARKME_BOOT_CACHE__;
+    if (bootMapParsed !== null && raw === bootMapSourceRef) return bootMapParsed;
+    bootMapSourceRef = raw;
+    if (!raw) { bootMapParsed = Object.create(null); return bootMapParsed; }
+    if (typeof raw === 'string') {
+      try { raw = JSON.parse(raw); } catch (e) { raw = null; }
+    }
+    bootMapParsed = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : Object.create(null);
+    return bootMapParsed;
+  }
+  function unpackEnvelope(raw, opts) {
+    if (raw === null || raw === undefined) return null;
+    var obj = raw;
+    if (typeof raw === 'string') {
+      try { obj = JSON.parse(raw); } catch (e) { return null; }
+    }
+    if (!obj || typeof obj !== 'object' || !Object.prototype.hasOwnProperty.call(obj, 'payload')) return null;
+    var wantVersion = opts && typeof opts.version === 'number' ? opts.version : 1;
+    if ((typeof obj.v === 'number' ? obj.v : 1) !== wantVersion) return null;
+    var savedAt = typeof obj.saved_at === 'number' && isFinite(obj.saved_at) ? obj.saved_at : 0;
+    if (savedAt <= 0) return null;
+    var ttlMs = opts && typeof opts.ttlMs === 'number' && isFinite(opts.ttlMs)
+      ? opts.ttlMs
+      : (typeof obj.ttl_ms === 'number' && isFinite(obj.ttl_ms) ? obj.ttl_ms : DEFAULT_CACHE_TTL_MS);
+    if (ttlMs <= 0) return null;
+    if ((Date.now() - savedAt) > ttlMs) return null;
+    return { data: obj.payload, savedAt: savedAt, stale: true };
+  }
+  function utf8ByteLength(str) {
+    try { return new Blob([str]).size; } catch (e) { return str.length * 2; }
+  }
+  function parseSavedAtFromLegacyItem(raw) {
+    if (!raw) return 0;
+    if (typeof raw === 'object') {
+      return typeof raw.saved_at === 'number' && isFinite(raw.saved_at) ? raw.saved_at : 0;
+    }
+    if (typeof raw === 'string') {
+      try {
+        var parsed = JSON.parse(raw);
+        return parsed && typeof parsed.saved_at === 'number' && isFinite(parsed.saved_at) ? parsed.saved_at : 0;
+      } catch (e) {}
+    }
+    return 0;
+  }
+  async function evictOldLegacyCacheKeys(localBridge) {
+    if (!localBridge || typeof localBridge.listKeys !== 'function' || typeof localBridge.remove !== 'function') return;
+    try {
+      var res = await localBridge.listKeys({ prefix: CACHE_PREFIX });
+      var keys = res && Array.isArray(res.keys) ? res.keys.filter(function (k) { return typeof k === 'string' && k.indexOf(CACHE_PREFIX) === 0; }) : [];
+      if (!keys.length) return;
+      var sample = keys.slice(0, 18);
+      var timestamps = Object.create(null);
+      // Read in small batches (<= 3 keys) so legacy hosts with 192 KiB batch response caps
+      // never fail with payload_too_large when entries approach 48 KiB.
+      for (var i = 0; i < sample.length; i += 3) {
+        var chunk = sample.slice(i, i + 3);
+        try {
+          var got = await localBridge.get({ keys: chunk });
+          var items = (got && got.items) || {};
+          for (var j = 0; j < chunk.length; j += 1) {
+            timestamps[chunk[j]] = parseSavedAtFromLegacyItem(items[chunk[j]]);
+          }
+        } catch (chunkErr) {
+          for (var m = 0; m < chunk.length; m += 1) {
+            timestamps[chunk[m]] = 0;
+          }
+        }
+      }
+      sample.sort(function (a, b) {
+        return (timestamps[a] || 0) - (timestamps[b] || 0);
+      });
+      var dropCount = Math.max(1, Math.ceil(sample.length / 3));
+      await localBridge.remove({ keys: sample.slice(0, dropCount) });
+    } catch (e) {}
+  }
+
+  var cacheApi = {
+    isAvailable: function () {
+      return !!(getNativeCacheBridge() || getLegacyLocalBridge());
+    },
+    readBoot: function (key, opts) {
+      var k = normalizeCacheKey(key);
+      if (!k || isStrictIsolatedRuntime()) return null;
+      var map = getBootSnapshotMap();
+      if (!map || !Object.prototype.hasOwnProperty.call(map, k)) return null;
+      var hit = unpackEnvelope(map[k], opts);
+      if (!hit) return null;
+      hit.source = 'boot';
+      return hit;
+    },
+    get: async function (key, opts) {
+      var k = normalizeCacheKey(key);
+      if (!k || isStrictIsolatedRuntime()) return null;
+      var nativeCache = getNativeCacheBridge();
+      if (nativeCache) {
+        try {
+          var res = await nativeCache.get({ keys: [k] });
+          observeHostEpoch(res);
+          var raw = res && res.items ? res.items[k] : null;
+          var parsed = unpackEnvelope(raw, opts);
+          if (parsed) { parsed.source = 'cache'; return parsed; }
+          var bmapMiss = getBootSnapshotMap();
+          if (bmapMiss && Object.prototype.hasOwnProperty.call(bmapMiss, k)) delete bmapMiss[k];
+          return null;
+        } catch (e) {
+          if (!e || !['method_not_found', 'not_supported', 'bridge_unsupported'].includes(e.code)) return null;
+        }
+      }
+      var localBridge = getLegacyLocalBridge();
+      if (localBridge) {
+        try {
+          var lres = await localBridge.get({ keys: [CACHE_PREFIX + k] });
+          var lraw = lres && lres.items ? lres.items[CACHE_PREFIX + k] : null;
+          var lparsed = unpackEnvelope(lraw, opts);
+          if (lparsed) { lparsed.source = 'local_fallback'; return lparsed; }
+          var lmapMiss = getBootSnapshotMap();
+          if (lmapMiss && Object.prototype.hasOwnProperty.call(lmapMiss, k)) delete lmapMiss[k];
+        } catch (e) {}
+        return null;
+      }
+      return cacheApi.readBoot(k, opts);
+    },
+    set: async function (key, data, opts) {
+      var k = normalizeCacheKey(key);
+      if (!k || isStrictIsolatedRuntime()) return false;
+      var startEpoch = cacheEpoch;
+      var expectedHostEpoch = (opts && typeof opts.expectedHostEpoch === 'number' && isFinite(opts.expectedHostEpoch))
+        ? opts.expectedHostEpoch
+        : hostCacheEpoch;
+      var ttlMs = opts && typeof opts.ttlMs === 'number' && isFinite(opts.ttlMs)
+        ? opts.ttlMs
+        : DEFAULT_CACHE_TTL_MS;
+      if (ttlMs <= 0) return false;
+      var version = opts && typeof opts.version === 'number' ? opts.version : 1;
+      var isBoot = !!(opts && opts.boot);
+      var serialized;
+      try {
+        serialized = JSON.stringify({ v: version, saved_at: Date.now(), ttl_ms: ttlMs, payload: data });
+      } catch (e) { return false; }
+      var nativeCache = getNativeCacheBridge();
+      if (nativeCache) {
+        if (startEpoch !== cacheEpoch) return false;
+        try {
+          if (typeof expectedHostEpoch !== 'number' && typeof nativeCache.getMeta === 'function') {
+            try {
+              var metaRes = await nativeCache.getMeta();
+              observeHostEpoch(metaRes);
+              if (startEpoch !== cacheEpoch) return false;
+              if (typeof hostCacheEpoch === 'number') expectedHostEpoch = hostCacheEpoch;
+            } catch (metaErr) {}
+          }
+          if (startEpoch !== cacheEpoch) return false;
+          var items = {}; items[k] = serialized;
+          var req = { items: items, ttl_ms: ttlMs };
+          if (isBoot) req.boot_keys = [k];
+          if (typeof expectedHostEpoch === 'number') req.epoch = expectedHostEpoch;
+          var setRes = await nativeCache.set(req);
+          observeHostEpoch(setRes);
+          if (setRes && setRes.ignored_stale_epoch === true) {
+            bootMapParsed = Object.create(null);
+            bootMapSourceRef = window.__ARKME_BOOT_CACHE__;
+            return false;
+          }
+          if (startEpoch !== cacheEpoch) return false;
+          var bmap = getBootSnapshotMap();
+          if (bmap) {
+            if (isBoot) bmap[k] = serialized;
+            else delete bmap[k];
+          }
+          return true;
+        } catch (e) {
+          if (!e || !['method_not_found', 'not_supported', 'bridge_unsupported'].includes(e.code)) return false;
+        }
+      }
+      var localBridge = getLegacyLocalBridge();
+      if (!localBridge || utf8ByteLength(serialized) > LEGACY_MAX_VALUE_BYTES) return false;
+      if (startEpoch !== cacheEpoch) return false;
+      var legacyItems = {}; legacyItems[CACHE_PREFIX + k] = serialized;
+      for (var attempt = 0; attempt < 3; attempt += 1) {
+        if (startEpoch !== cacheEpoch) return false;
+        try {
+          await localBridge.set({ items: legacyItems });
+          if (startEpoch !== cacheEpoch) {
+            try { await localBridge.remove({ keys: [CACHE_PREFIX + k] }); } catch (eClean) {}
+            return false;
+          }
+          var lmap = getBootSnapshotMap();
+          if (lmap) {
+            if (isBoot) lmap[k] = serialized;
+            else delete lmap[k];
+          }
+          return true;
+        } catch (e) {
+          if (e && e.code === 'quota_exceeded' && attempt < 2) {
+            await evictOldLegacyCacheKeys(localBridge);
+            continue;
+          }
+          return false;
+        }
+      }
+      return false;
+    },
+    remove: async function (key) {
+      var k = normalizeCacheKey(key);
+      if (!k) return;
+      var map = getBootSnapshotMap();
+      if (map) delete map[k];
+      var nativeCache = getNativeCacheBridge();
+      if (nativeCache && typeof nativeCache.remove === 'function') {
+        try {
+          var rres = await nativeCache.remove({ keys: [k] });
+          observeHostEpoch(rres);
+        } catch (e) {}
+      }
+      var localBridge = getLegacyLocalBridge();
+      if (localBridge && typeof localBridge.remove === 'function') {
+        try { await localBridge.remove({ keys: [CACHE_PREFIX + k] }); } catch (e) {}
+      }
+    },
+    clear: async function () {
+      cacheEpoch += 1;
+      bootMapParsed = Object.create(null);
+      try { window.__ARKME_BOOT_CACHE__ = {}; } catch (e) {}
+      bootMapSourceRef = window.__ARKME_BOOT_CACHE__;
+      var nativeCache = getNativeCacheBridge();
+      if (nativeCache && typeof nativeCache.clear === 'function') {
+        try {
+          var cres = await nativeCache.clear();
+          observeHostEpoch(cres);
+        } catch (e) {}
+      }
+      var localBridge = getLegacyLocalBridge();
+      if (localBridge && typeof localBridge.listKeys === 'function' && typeof localBridge.remove === 'function') {
+        try {
+          var res = await localBridge.listKeys({ prefix: CACHE_PREFIX });
+          var keys = res && Array.isArray(res.keys) ? res.keys.filter(function (k) { return typeof k === 'string' && k.indexOf(CACHE_PREFIX) === 0; }) : [];
+          for (var i = 0; i < keys.length; i += 20) {
+            await localBridge.remove({ keys: keys.slice(i, i + 20) });
+          }
+        } catch (e) {}
+      }
+    }
+  };
+
+  api.cache = Object.freeze(cacheApi);
+  api.swr = async function (key, fetcher, opts) {
+    if (typeof fetcher !== 'function') throw error('invalid_request', 'fetcher 须为函数');
+    var options = opts || {};
+    var epochAtStart = cacheEpoch;
+    var hostEpochAtStart = hostCacheEpoch;
+    var hasCached = false;
+    var cachedEntry = null;
+    var freshSettled = false;
+
+    var bootHit = cacheApi.readBoot(key, options);
+    if (bootHit) {
+      hasCached = true;
+      cachedEntry = bootHit;
+      if (typeof options.onCached === 'function') {
+        try { options.onCached(bootHit.data, { savedAt: bootHit.savedAt, fromBoot: true, source: bootHit.source }); } catch (e) {}
+      }
+    }
+
+    var asyncCachePromise = hasCached ? Promise.resolve(null) : cacheApi.get(key, options).then(function (hit) {
+      if (hostEpochAtStart === null && typeof hostCacheEpoch === 'number') {
+        hostEpochAtStart = hostCacheEpoch;
+      }
+      if (hit && !freshSettled && epochAtStart === cacheEpoch) {
+        hasCached = true;
+        cachedEntry = hit;
+        if (typeof options.onCached === 'function') {
+          try { options.onCached(hit.data, { savedAt: hit.savedAt, fromBoot: false, source: hit.source }); } catch (e) {}
+        }
+      }
+      return hit;
+    }).catch(function () { return null; });
+
+    try {
+      var freshData = await fetcher();
+      freshSettled = true;
+      if (epochAtStart === cacheEpoch) {
+        var writeOpts = Object.assign({}, options);
+        if (typeof hostEpochAtStart === 'number') {
+          writeOpts.expectedHostEpoch = hostEpochAtStart;
+        }
+        cacheApi.set(key, freshData, writeOpts).catch(function () {});
+        if (typeof options.onFresh === 'function') {
+          try { options.onFresh(freshData, { savedAt: Date.now(), hadCached: hasCached }); } catch (e) {}
+        }
+      }
+      return { data: freshData, stale: false, cached: hasCached, savedAt: Date.now() };
+    } catch (err) {
+      await asyncCachePromise;
+      var clearedDuringFetch = (epochAtStart !== cacheEpoch)
+        || (typeof hostEpochAtStart === 'number' && typeof hostCacheEpoch === 'number' && hostCacheEpoch !== hostEpochAtStart);
+      if (clearedDuringFetch) {
+        hasCached = false;
+        cachedEntry = null;
+      }
+      if (typeof options.onError === 'function') {
+        try { options.onError(err, { hadCached: hasCached }); } catch (e) {}
+      }
+      if (hasCached && options.fallbackToCache !== false) {
+        return { data: cachedEntry.data, stale: true, cached: true, savedAt: cachedEntry.savedAt, error: err };
+      }
+      throw err;
+    }
+  };
+
   document.addEventListener('visibilitychange', function () { if (document.hidden && active) active(); });
   window.addEventListener('pagehide', function () { if (active) active(); });
   window.arkmeUI = Object.freeze(api);

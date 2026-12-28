@@ -9,6 +9,7 @@ import {
   ARKME_CONVERSATIONAL_CONFIRMATION_PROMPT,
   ArkmeConversationalConfirmation,
   arkmeConfirmationContextHooks,
+  bindConversationalConfirmationLifecycle,
 } from '../shared/conversational-confirmation.js'
 import { registerGroupGovernanceConfirmation, type GroupGovernancePresentation } from './group-governance-confirmation.js'
 import { arkmeToolCatalog } from './catalog.js'
@@ -47,6 +48,16 @@ const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_bot_conversation_pin',
   'arkme_direct_message_refusal_set',
   'arkme_topic_home_visibility',
+  'arkme_topic_create',
+  'arkme_topic_move',
+  'arkme_docs_notifications_read',
+  'arkme_music_work_publish_change',
+  'arkme_arrangement_edit',
+  'arkme_arrangement_mutate',
+  'arkme_arrangement_reminder_set',
+  'arkme_arrangement_reminders_mark_read',
+  'arkme_bot_manage_update',
+  'arkme_bot_manage_delete',
   'arkme_archive_set',
   'arkme_official_notifications_read',
   'arkme_background_sound_disable',
@@ -231,6 +242,84 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
   if (name === 'arkme_topic_home_visibility') return args.show_in_home === true
     ? '是否确认将这个主题的快记展示在首页？'
     : '是否确认在首页隐藏这个主题的快记？主题与快记不会被删除。'
+  if (name === 'arkme_topic_create') {
+    const parentRef = cleanArgument(args.parent_source_ref, 128)
+    const location = parentRef === '' ? '根主题' : `父主题 ${parentRef}`
+    return `是否确认在${location}下创建主题“${cleanArgument(args.title, 80)}”？`
+  }
+  if (name === 'arkme_topic_move') {
+    const sourceRef = cleanArgument(args.source_ref, 128)
+    const nextParent = cleanArgument(args.next_parent_source_ref, 128)
+    const insertBefore = cleanArgument(args.insert_before_source_ref, 128)
+    const targetDesc = nextParent === '' ? '根层级' : `父主题 ${nextParent}`
+    const orderDesc = insertBefore === '' ? '' : `，并排在主题 ${insertBefore} 之前`
+    return `是否确认将主题 ${sourceRef} 移动到${targetDesc}${orderDesc}？`
+  }
+  if (name === 'arkme_docs_notifications_read') {
+    return args.mark_all === true
+      ? '是否确认将全部即我文档通知标记为已读？'
+      : '是否确认将选定的即我文档通知标记为已读？'
+  }
+  if (name === 'arkme_music_work_publish_change') {
+    const workId = cleanArgument(args.work_id, 64)
+    if (args.action !== 'publish') {
+      return `是否确认下架音乐作品 ${workId} 并转为仅自己可见？`
+    }
+    const publisher = args.publisher_type === 'team'
+      ? `以团队身份（team_id=${String(args.team_id ?? '未指定')}）`
+      : '以个人身份'
+    const changes: string[] = []
+    if (typeof args.title === 'string') changes.push(`标题=“${cleanArgument(args.title, 80)}”`)
+    if (typeof args.description === 'string') changes.push(`简介=“${cleanArgument(args.description, 100)}”`)
+    if (typeof args.cover_style === 'string') changes.push(`封面风格=${cleanArgument(args.cover_style, 40)}`)
+    if (typeof args.cover_url === 'string') changes.push('更新封面图')
+    if (Array.isArray(args.style_tags) && args.style_tags.length > 0) {
+      changes.push(`标签=${args.style_tags.map(tag => cleanArgument(tag, 24)).filter(Boolean).join('、')}`)
+    }
+    const summary = changes.length === 0 ? '' : `（变更字段：${changes.join('；')}）`
+    return `是否确认${publisher}将音乐作品 ${workId} 提交审核并公开发布${summary}？`
+  }
+  if (name === 'arkme_arrangement_edit') {
+    const ref = cleanArgument(args.arrangement_ref, 128)
+    const parts: string[] = []
+    if (typeof args.title === 'string') parts.push(`标题改为“${cleanArgument(args.title, 80)}”`)
+    if (typeof args.remind_at_millis === 'number' && Number.isFinite(args.remind_at_millis)) {
+      parts.push(`提醒时间改为 ${new Date(args.remind_at_millis).toISOString()}`)
+    }
+    return `是否确认修改安排 ${ref}${parts.length === 0 ? '' : `：${parts.join('，')}`}？`
+  }
+  if (name === 'arkme_arrangement_mutate') {
+    const ref = cleanArgument(args.arrangement_ref, 128)
+    const labels: Record<string, string> = {
+      'start-follow': `是否确认开始跟进安排 ${ref}？`,
+      'cancel-follow': `是否确认取消跟进安排 ${ref}？`,
+      complete: `是否确认将安排 ${ref} 标记为已完成？`,
+      'cancel-complete': `是否确认重开安排 ${ref}（取消完成状态）？`,
+      delete: `是否确认删除安排 ${ref}？`,
+    }
+    return labels[String(args.intent)] ?? `是否确认变更安排 ${ref} 状态？`
+  }
+  if (name === 'arkme_arrangement_reminder_set') {
+    return args.enabled === true ? '是否确认开启该安排的推送提醒？' : '是否确认关闭该安排的推送提醒？'
+  }
+  if (name === 'arkme_arrangement_reminders_mark_read') {
+    return args.all === true ? '是否确认将全部安排提醒标记为已读？' : '是否确认将选定的安排提醒标记为已读？'
+  }
+  if (name === 'arkme_bot_manage_update') {
+    const botRef = cleanArgument(args.bot_ref, 128)
+    const fields: string[] = [
+      `名称=“${cleanArgument(args.name, 50)}”`,
+      `简介=“${cleanArgument(args.description, 100)}”`,
+    ]
+    if (typeof args.avatar === 'string' && args.avatar.trim() !== '') fields.push('更新头像')
+    if (typeof args.mention_entry_enabled === 'boolean') {
+      fields.push(`@提及入口=${args.mention_entry_enabled ? '开启' : '关闭'}`)
+    }
+    return `是否确认更新 Bot ${botRef} 配置（${fields.join('；')}）？`
+  }
+  if (name === 'arkme_bot_manage_delete') {
+    return `是否确认永久删除 Bot“${cleanArgument(args.confirmation_name, 50)}”？删除后将无法恢复。`
+  }
   if (name === 'arkme_disable_automatic_ai') return `是否关闭自动 AI 功能“${cleanArgument(args.key, 40)}”？关闭后不再开始新的模型调用，已经发出的调用可能完成并产生费用。`
   if (name === 'arkme_background_sound_disable') return '是否确认关闭当前 Arkme 账号的文字背景音？这不会删除已经发送的背景音。'
   if (name === 'arkme_user_ban') return '是否确认封禁这个私聊用户？确认后将无法重新登录；Backend、聊天和录音请求立即受限；其他仅离线验 JWT 的服务中，旧 Access Token 最迟约 1 小时失效。'
@@ -421,6 +510,31 @@ function coreConfirmationAllowedActions(name: string, args: Record<string, unkno
       return args.refused === true ? ['拒收'] : ['解除拒收', '取消拒收']
     case 'arkme_topic_home_visibility':
       return args.show_in_home === true ? ['展示'] : ['隐藏']
+    case 'arkme_topic_create':
+      return ['创建']
+    case 'arkme_topic_move':
+      return ['移动']
+    case 'arkme_docs_notifications_read':
+    case 'arkme_arrangement_reminders_mark_read':
+      return ['已读']
+    case 'arkme_music_work_publish_change':
+      return args.action === 'publish' ? ['发布', '公开', '上架'] : ['下架', '设为私有', '取消公开']
+    case 'arkme_arrangement_edit':
+    case 'arkme_bot_manage_update':
+      return ['修改', '更新', '保存']
+    case 'arkme_arrangement_mutate':
+      switch (args.intent) {
+        case 'start-follow': return ['跟进', '开始跟进']
+        case 'cancel-follow': return ['取消跟进']
+        case 'complete': return ['完成']
+        case 'cancel-complete': return ['取消完成']
+        case 'delete': return ['删除']
+        default: return []
+      }
+    case 'arkme_arrangement_reminder_set':
+      return args.enabled === true ? ['开启', '启用'] : ['关闭', '停用']
+    case 'arkme_bot_manage_delete':
+      return ['删除']
     case 'arkme_team_notification_policy_set':
       return args.muted === true ? ['开启'] : ['关闭']
     case 'arkme_group_join_restriction_set':
@@ -681,9 +795,9 @@ function withCoreConversationalConfirmation(
         ...(hooks?.verifyPresentedPrompt === undefined ? {} : { verifyPresentedPrompt: (assistantTexts, preparedContext) => hooks.verifyPresentedPrompt!(assistantTexts, preparedContext) }),
         ...(hooks?.verifyUserReply === undefined ? {} : { verifyUserReply: (messages, preparedContext) => hooks.verifyUserReply!(messages, preparedContext) }),
         ...(hooks?.onDiscard === undefined ? {} : { onDiscard: preparedContext => hooks.onDiscard!(preparedContext) }),
-        execute: async preparedContext => hooks === undefined
+        execute: async (preparedContext, confirmedAccountScope) => hooks === undefined
           ? await definition.execute(args, exec)
-          : await hooks.execute(args, exec, preparedContext),
+          : await hooks.execute(args, exec, preparedContext, confirmedAccountScope),
       })
       return typeof result === 'string' ? result : JSON.stringify(result, undefined, 2)
     },
@@ -716,21 +830,21 @@ export function registerArkmeTools(
       text: () => ARKME_CONVERSATIONAL_CONFIRMATION_PROMPT,
     })
   }
-  const coreConversation = new ArkmeConversationalConfirmation()
-  if (typeof ctx.effect === 'function') {
-    ctx.effect(() => () => { coreConversation.dispose() })
+  const resolveAccountScope = async (): Promise<string | undefined> => {
+    if (typeof ports.providerState === 'function') {
+      const state = await ports.providerState()
+      return state.userId === undefined ? undefined : `${state.environment}:${String(state.userId)}`
+    }
+    if (presentation?.currentAccount !== undefined) {
+      const userId = await presentation.currentAccount()
+      if (userId === undefined) return undefined
+      const env = typeof ports.providerCapabilities === 'function' ? ports.providerCapabilities().environment : ''
+      return env === '' ? String(userId) : `${env}:${String(userId)}`
+    }
+    return undefined
   }
-  if (typeof ctx.on === 'function') {
-    ctx.on('session/event', (session, event) => {
-      coreConversation.observeSessionEvent(session, event)
-    }, { global: true })
-    ctx.on('agent/disposed', ({ agent }) => {
-      coreConversation.discardAgent(String(agent.id))
-    }, { global: true })
-    ctx.on('session/disposed', session => {
-      coreConversation.discardAgent(String(session.id))
-    }, { global: true })
-  }
+  const coreConversation = new ArkmeConversationalConfirmation({ currentAccountScope: resolveAccountScope })
+  bindConversationalConfirmationLifecycle(ctx, coreConversation)
   registerGroupGovernanceConfirmation(ctx, coreConversation, presentation)
   const registerDefinition = (targetCtx: Context, definition: ToolDefinition) => {
     targetCtx.tools.register(withCoreConversationalConfirmation(definition, coreConversation))

@@ -11,7 +11,10 @@ import {
 } from '../../creation-context.js'
 import type { ArkmeMiniAppNotificationPort } from '../../miniapp-notification-contract.js'
 import type { ArkmeToolProfile } from '../contract/module.js'
-import { ArkmeConversationalConfirmation } from '../shared/conversational-confirmation.js'
+import {
+  ArkmeConversationalConfirmation,
+  bindConversationalConfirmationLifecycle,
+} from '../shared/conversational-confirmation.js'
 import { taggedJSON, TEXT_OUTPUT } from '../shared/output.js'
 import {
   ARKME_MINIAPP_ARKO_SKILL_MD,
@@ -145,6 +148,7 @@ export function registerArkmeMiniAppTools(
 
   const publisher = new MiniAppPublishClient(post, fetchImpl)
   const visibilityConfirmation = new ArkmeConversationalConfirmation()
+  bindConversationalConfirmationLifecycle(ctx, visibilityConfirmation)
 
   const requireToolAgent = (exec: { agent?: Agent }): Agent => {
     if (exec.agent === undefined) {

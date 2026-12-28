@@ -157,6 +157,7 @@ export interface ArkmeCallHistoryItem {
   peerDisplayName: string
   peerUserId?: number
   peerAvatarRef?: string
+  peerPresenceRef?: string
   mediaType: ArkmeCallMediaType
   startedAtMillis: number
   acceptedAtMillis: number
@@ -179,7 +180,14 @@ export interface ArkmeCallRecentContact {
   userId: number
   displayName: string
   avatarRef?: string
+  presenceRef?: string
   sharedTopicId?: number
+}
+
+export interface ArkmeCallPresenceBatch {
+  displayMode: string
+  items: Record<string, import('./shared.js').ArkmeCounterpartPresence>
+  failedRefs: string[]
 }
 
 export interface ArkmeCallHistoryPage {

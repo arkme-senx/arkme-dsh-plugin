@@ -19,6 +19,7 @@ import { ARKO_INPUT_FILE_MAX_BYTES, isAllowedArkoInputFileMime } from '../arko-t
 import { createArkmeSdk } from '../sdk/index.js'
 import type { ArkmeArkoAskResult, ArkmeArkoProfile, ArkmeArkoRunStatus } from '../types.js'
 import type { ArkmeArkoMessagePage } from '../arko-history-contract.js'
+import { ARKO_CALL_START_CLIENT_ACTION_KIND, handleArkoCallStartClientAction } from './arko-call-start-action.js'
 import { callArkme } from './api.js'
 import { ArkoThinkingModePill } from './ArkoComposerModePills.js'
 import { useArkoThinkingMode } from './arko-execution-preferences.js'
@@ -148,6 +149,12 @@ export interface ArkmeFloatingArkoCompanionProps {
     summary?: string
     stateSnapshot?: Record<string, string>
   }
+  /** Optional async pre-send context resolver (e.g. bounded on-demand MiniApp DOM probe + signal ring). */
+  resolveContextBeforeSend?: ((context: { signal: AbortSignal }) => Promise<{
+    screenContext?: Record<string, unknown> | undefined
+    dropTargetContext?: boolean | undefined
+    suppressed?: boolean | undefined
+  }>) | undefined
   /** Host-triggered task/form mount request (e.g. miniapp mp.ui.openTaskForm). */
   pendingTaskMount?: { shareCode: string; nonce: number; fallbackUrl?: string } | undefined
   /** Reports live mount eligibility (auth + server eligible + unsuppressed) back to host shells. */
@@ -160,6 +167,7 @@ export function ArkmeFloatingArkoCompanion({
   surface,
   suppressed = false,
   contextMeta,
+  resolveContextBeforeSend,
   pendingTaskMount,
   onEligibilityChange,
   onTaskMountResult,
@@ -866,6 +874,22 @@ export function ArkmeFloatingArkoCompanion({
     }
 
     try {
+      let outboundScreenContext: Record<string, unknown> | undefined = screenContext
+      if (resolveContextBeforeSend) {
+        try {
+          const resolvedCtx = await resolveContextBeforeSend({ signal: controller.signal })
+          if (accountKeyRef.current !== turnOwner) return
+          if (controller.signal.aborted) { finalizeAborted(); return }
+          if (resolvedCtx?.suppressed || resolvedCtx?.dropTargetContext) {
+            outboundScreenContext = undefined
+          } else if (resolvedCtx?.screenContext) {
+            outboundScreenContext = resolvedCtx.screenContext
+          }
+        } catch {
+          // Probe failure/timeout must never block user message submission.
+          outboundScreenContext = screenContext
+        }
+      }
       const result = await callArkme<ArkmeArkoAskResult>('arko.ask', {
         text: content,
         waitSeconds: 55,
@@ -873,7 +897,7 @@ export function ArkmeFloatingArkoCompanion({
         ...(imageFileRefs.length > 0 ? { imageFileRefs } : {}),
         ...(inputFileRef ? { inputFileRef } : {}),
         thinkingMode: thinking.mode,
-        companionScreenContext: screenContext,
+        ...(outboundScreenContext ? { companionScreenContext: outboundScreenContext } : {}),
       }, controller.signal)
       if (accountKeyRef.current !== turnOwner) return
       if (controller.signal.aborted) { finalizeAborted(); return }
@@ -933,7 +957,15 @@ export function ArkmeFloatingArkoCompanion({
             }
             const st = String(runStatus.status || '').trim().toLowerCase()
             if (st === 'waiting_tool') {
-              if (attempt >= 1) {
+              const rawAction = runStatus.clientAction as Record<string, unknown> | undefined
+              if (rawAction && rawAction.kind === ARKO_CALL_START_CLIENT_ACTION_KIND) {
+                void handleArkoCallStartClientAction({
+                  sessionId: result.sessionId,
+                  assistantMsgId: runStatus.surfaceAssistantMsgId || result.assistantMsgId,
+                  runUid: result.runUid,
+                  clientAction: rawAction,
+                })
+              } else if (attempt >= 1) {
                 settled = true
                 finalError = finalError || tr('当前操作需在完整 Arko 对话中继续处理，可点击右上角「完整对话 ↗」查看。')
                 break
@@ -1042,7 +1074,7 @@ export function ArkmeFloatingArkoCompanion({
         setSending(false)
       }
     }
-  }, [clearAttachments, draft, handleSendDesktopTaskTurn, isAuthenticated, openDesktopLinkPreview, screenContext, taskPhase, userId])
+  }, [clearAttachments, draft, handleSendDesktopTaskTurn, isAuthenticated, openDesktopLinkPreview, resolveContextBeforeSend, screenContext, taskPhase, userId])
 
   if (!isAuthenticated) {
     if (surface === 'quick-window') {

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/arko-call-and-call-hub-presence.md
 import { arkmeDayDelta, formatArkmeTime, formatArkmeDate } from './display-time-zone.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { tr, useArkmeLocale, arkmeIntlLocale } from './locale.js'
@@ -6,7 +7,7 @@ import { ArkmeCallDetailContent } from './ArkmeCallDetailContent.js'
 import { ArkmeCallHistorySummary } from './ArkmeCallHistorySummary.js'
 import { ArkmeOverlayScrollArea } from './ArkmeOverlayScrollArea.js'
 import { CallAvatar, cleanAvatarRef, formatDuration, sampleAvatarUrl } from './call-detail-presentation.js'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { MagnifyingGlass } from '@phosphor-icons/react/dist/icons/MagnifyingGlass'
 import { PhoneCall } from '@phosphor-icons/react/dist/icons/PhoneCall'
@@ -23,13 +24,19 @@ import type {
   ArkmeCallMediaType,
   ArkmeCallRecentContact,
   ArkmeContactSearchResult,
+  ArkmeCounterpartPresence,
   ArkmeOfficialAuthorProfile,
   ArkmeOpenPrivateChatResult,
   ArkmeSourceItem,
   ArkmeSourceList,
 } from '../types.js'
+import {
+  ARKME_PRESENCE_DOT_COLORS,
+  arkmePresenceContactLabel,
+} from '../presence.js'
 import { callArkme, ArkmeClientError } from './api.js'
 import { arkmeTheme } from './arkme-theme.js'
+import { useCallPresence, useCallPresenceDisabled, useCallPresenceTargets } from './call-presence-store.js'
 import { outgoingCallUi } from './outgoing-call-ui-controller.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeUi } from './ui-controller.js'
@@ -43,12 +50,96 @@ interface CallTarget {
   sample?: boolean | undefined
   avatarRef?: string | undefined
   peerUserId?: number | undefined
+  presenceRef?: string | undefined
   contactRef?: string | undefined
   contactCanOpen?: boolean | undefined
   source?: ArkmeSourceItem
   officialAuthor?: boolean | undefined
   identityKey?: string | undefined
 }
+
+interface FallbackPresenceSnapshot {
+  presence: ArkmeCounterpartPresence
+  observedAtMillis?: number | undefined
+}
+
+const CallPresenceAvatar = memo(function CallPresenceAvatar({
+  accountKey,
+  presenceRef,
+  fallbackPresence,
+  enabled = true,
+  name,
+  avatarRef,
+  assetUrl,
+  size = 40,
+  ringColor,
+}: {
+  accountKey: string | undefined
+  presenceRef?: string | undefined
+  fallbackPresence?: FallbackPresenceSnapshot | undefined
+  enabled?: boolean
+  name: string
+  avatarRef?: string | undefined
+  assetUrl?: string | undefined
+  size?: number
+  ringColor?: string | undefined
+}) {
+  const presence = useCallPresence(
+    enabled ? accountKey : undefined,
+    enabled ? presenceRef : undefined,
+    enabled ? fallbackPresence?.presence : undefined,
+    enabled ? fallbackPresence?.observedAtMillis : undefined,
+  )
+  return <CallAvatar
+    name={name}
+    avatarRef={avatarRef}
+    assetUrl={assetUrl}
+    size={size}
+    presence={enabled ? presence : undefined}
+    presenceRingColor={ringColor}
+  />
+})
+
+const CallPresenceInlineBadge = memo(function CallPresenceInlineBadge({
+  accountKey,
+  presenceRef,
+  fallbackPresence,
+  enabled = true,
+  prefix = ' · ',
+}: {
+  accountKey: string | undefined
+  presenceRef?: string | undefined
+  fallbackPresence?: FallbackPresenceSnapshot | undefined
+  enabled?: boolean
+  prefix?: string
+}) {
+  const presence = useCallPresence(
+    enabled ? accountKey : undefined,
+    enabled ? presenceRef : undefined,
+    enabled ? fallbackPresence?.presence : undefined,
+    enabled ? fallbackPresence?.observedAtMillis : undefined,
+  )
+  if (!enabled) return null
+  const label = arkmePresenceContactLabel(presence, tr)
+  if (!label) return null
+  const color = label.tone === 'online' ? ARKME_PRESENCE_DOT_COLORS.online : ARKME_PRESENCE_DOT_COLORS.push_reachable
+  return <span style={{ color, fontWeight: 500 }} data-arkme-call-presence-label={label.tone}>{prefix}{label.text}</span>
+})
+
+const CallPresenceLegend = memo(function CallPresenceLegend({ accountKey }: { accountKey: string | undefined }) {
+  const disabled = useCallPresenceDisabled(accountKey)
+  if (!accountKey || disabled) return null
+  return <span style={styles.presenceLegend} aria-label={tr("联系人在线状态图例")} data-arkme-call-presence-legend="true">
+    <span style={styles.presenceLegendItem}>
+      <span style={{ ...styles.presenceLegendDot, background: ARKME_PRESENCE_DOT_COLORS.online }} aria-hidden="true" />
+      {tr("在线")}
+    </span>
+    <span style={styles.presenceLegendItem}>
+      <span style={{ ...styles.presenceLegendDot, background: ARKME_PRESENCE_DOT_COLORS.push_reachable }} aria-hidden="true" />
+      {tr("可收通知")}
+    </span>
+  </span>
+})
 
 export interface ArkmeCallSurfaceProps {
   active?: boolean
@@ -223,6 +314,10 @@ const styles: Record<string, CSSProperties> = {
     color: arkmeTheme.onPrimaryAction, cursor: 'pointer', font: 'inherit', fontSize: 13, fontWeight: 650,
   },
   sectionLabel: { margin: '0 0 11px 2px', color: arkmeTheme.tertiary, fontSize: 12, lineHeight: '17px', fontWeight: 650 },
+  sectionHeaderRow: { margin: '0 0 11px 2px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  presenceLegend: { display: 'inline-flex', alignItems: 'center', gap: 8, color: arkmeTheme.tertiary, fontSize: 11, lineHeight: '15px', fontWeight: 500 },
+  presenceLegendItem: { display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' },
+  presenceLegendDot: { width: 6, height: 6, borderRadius: 999, flex: 'none', display: 'inline-block' },
   contacts: { height: 56, margin: '0 0 13px', display: 'grid', gridTemplateColumns: 'repeat(5, minmax(0, 1fr))', gap: 8 },
   contact: {
     minWidth: 0, width: '100%', maxWidth: 64, height: 56, justifySelf: 'center', boxSizing: 'border-box',
@@ -463,6 +558,7 @@ function targetForContact(contact: ArkmeCallRecentContact, options: { relation?:
     ...(options.usingSampleContacts ? { sample: true } : {}),
     ...(cleanAvatarRef(contact.avatarRef) === undefined ? {} : { avatarRef: cleanAvatarRef(contact.avatarRef) }),
     ...(peerUserId === undefined ? {} : { peerUserId, identityKey: userIdentityKey(peerUserId) }),
+    ...(!options.usingSampleContacts && contact.presenceRef ? { presenceRef: contact.presenceRef } : {}),
   }
 }
 
@@ -801,18 +897,30 @@ export function ArkmeCallSurface({ active = true, initialPickerOpen = false, pre
     setOpeningPrivateChat(false)
   }, [active])
 
+  const accountKey = auth.auth?.status === 'authenticated'
+    ? `${auth.auth.environment}:${auth.auth.userId}`
+    : undefined
+
   useEffect(() => {
-    let active = true
+    setPage(undefined)
+    setSources([])
+    setSelectedRef('')
+    setDetail(undefined)
+  }, [accountKey])
+
+  useEffect(() => {
+    if (!active && !pickerOpen) return
+    let mounted = true
     const controller = new AbortController()
     void callArkme<ArkmeSourceList>('sources.list', { directory: 'root', limit: 100 }, controller.signal)
       .then(value => {
-        if (!active || controller.signal.aborted) return
+        if (!mounted || controller.signal.aborted) return
         const privateChats = value.items.filter(item => item.kind === 'private_chat')
         setSources(privateChats)
       })
       .catch(() => undefined)
-    return () => { active = false; controller.abort() }
-  }, [])
+    return () => { mounted = false; controller.abort() }
+  }, [active, pickerOpen, accountKey])
 
   useEffect(() => {
     if (!pickerOpen || officialAuthorProfile !== undefined) return
@@ -874,6 +982,44 @@ export function ArkmeCallSurface({ active = true, initialPickerOpen = false, pre
   const contacts: readonly ArkmeCallRecentContact[] = historyState === 'loading'
     ? []
     : recentContacts.length > 0 ? recentContacts : SAMPLE_CONTACTS
+  const presenceRefByUserId = useMemo(() => {
+    const map = new Map<number, string>()
+    if (!usingSampleContacts) {
+      for (const contact of recentContacts) {
+        if (contact.userId > 0 && contact.presenceRef) map.set(contact.userId, contact.presenceRef)
+      }
+    }
+    for (const item of realItems) {
+      if (item.peerUserId !== undefined && item.peerUserId > 0 && item.peerPresenceRef && !map.has(item.peerUserId)) {
+        map.set(item.peerUserId, item.peerPresenceRef)
+      }
+    }
+    return map
+  }, [recentContacts, realItems, usingSampleContacts])
+  const sourcePresenceByUserId = useMemo(() => {
+    const map = new Map<number, FallbackPresenceSnapshot>()
+    for (const source of sources) {
+      if (source.kind !== 'private_chat' || source.peerUserId === undefined || source.peerUserId <= 0) continue
+      const presence = source.counterpartPresence
+      if (presence && (presence.tier === 'online' || presence.tier === 'push_reachable')) {
+        map.set(source.peerUserId, { presence, observedAtMillis: source.presenceObservedAtMillis })
+      }
+    }
+    return map
+  }, [sources])
+  const trackedPresenceRefs = useMemo(() => {
+    const refs: string[] = []
+    if (!usingSampleContacts) {
+      for (const contact of recentContacts) {
+        if (contact.presenceRef) refs.push(contact.presenceRef)
+      }
+    }
+    for (const item of realItems) {
+      if (item.peerPresenceRef) refs.push(item.peerPresenceRef)
+    }
+    return refs
+  }, [recentContacts, realItems, usingSampleContacts])
+  useCallPresenceTargets(accountKey, trackedPresenceRefs, active || pickerOpen)
   const filteredItems = useMemo(() => {
     const normalized = query.trim().toLowerCase()
     if (normalized === '') return realItems
@@ -1159,12 +1305,15 @@ export function ArkmeCallSurface({ active = true, initialPickerOpen = false, pre
       relation: matchedSource === undefined ? '最近联系人' : '私聊联系人',
       ...(avatarRef === undefined ? {} : { avatarRef }),
       ...(hasRealPeerUserId ? { peerUserId: contact.userId, identityKey: userIdentityKey(contact.userId) } : {}),
+      ...(!usingSampleContacts && contact.presenceRef ? { presenceRef: contact.presenceRef } : {}),
       ...(matchedSource === undefined ? {} : { source: matchedSource }),
     }
   }
 
   const renderCallRow = (item: ArkmeCallHistoryItem, sample: boolean) => {
     const selected = callHistoryIdentity(item) === selectedRef
+    const rowPresenceRef = sample ? undefined : (item.peerPresenceRef ?? (item.peerUserId ? presenceRefByUserId.get(item.peerUserId) : undefined))
+    const rowFallbackPresence = sample ? undefined : (item.peerUserId ? sourcePresenceByUserId.get(item.peerUserId) : undefined)
     return <li key={callKey(item)} data-arkme-call-row={callHistoryIdentity(item)}>
       <button data-arkme-feedback="neutral"
         type="button"
@@ -1177,7 +1326,16 @@ export function ArkmeCallSurface({ active = true, initialPickerOpen = false, pre
         }}
       >
         <span style={{ gridColumn: 1, gridRow: '1 / 3' }}>
-          <CallAvatar name={item.peerDisplayName} avatarRef={sample ? undefined : avatarRefForCall(item)} assetUrl={sample ? sampleAvatarUrl(item.peerDisplayName) : undefined} />
+          <CallPresenceAvatar
+            accountKey={accountKey}
+            presenceRef={rowPresenceRef}
+            fallbackPresence={rowFallbackPresence}
+            enabled={!sample}
+            name={item.peerDisplayName}
+            avatarRef={sample ? undefined : avatarRefForCall(item)}
+            assetUrl={sample ? sampleAvatarUrl(item.peerDisplayName) : undefined}
+            ringColor={selected ? arkmeTheme.active : arkmeTheme.base}
+          />
         </span>
         <span style={styles.callNameLine}>
           <strong style={styles.callName}>{item.peerDisplayName}</strong>
@@ -1186,6 +1344,12 @@ export function ArkmeCallSurface({ active = true, initialPickerOpen = false, pre
         <span style={styles.callMeta}>
           {item.mediaType === 'video' ? <CallVideoIcon size={14} /> : <PhoneCall size={14} />}
           {mediaLabel(item.mediaType)} · {formatDuration(item.durationSeconds)}
+          <CallPresenceInlineBadge
+            accountKey={accountKey}
+            presenceRef={rowPresenceRef}
+            fallbackPresence={rowFallbackPresence}
+            enabled={!sample}
+          />
         </span>
         <time style={styles.callTime}>{sample ? item.resultLabel : shortTime(item.startedAtMillis)}</time>
         <ArkmeCallHistorySummary item={item} style={styles.callSummary} textStyle={styles.callSummaryText} />
@@ -1216,7 +1380,10 @@ export function ArkmeCallSurface({ active = true, initialPickerOpen = false, pre
       </header>
       <button data-arkme-feedback="neutral" type="button" data-arkme-call-tour-target="start" style={styles.startWide} aria-haspopup="dialog" aria-expanded={pickerOpen} onClick={handleOpenPicker}>
         <PhoneCall size={17} />{tr("发起通话")}</button>
-      <p style={styles.sectionLabel}>{tr("最近联系人")}</p>
+      <div style={styles.sectionHeaderRow}>
+        <p style={{ ...styles.sectionLabel, margin: 0 }}>{tr("最近联系人")}</p>
+        {!usingSampleContacts && contacts.length > 0 && <CallPresenceLegend accountKey={accountKey} />}
+      </div>
       <div style={styles.contacts} aria-label={tr("最近联系人")} data-arkme-call-recent-contacts="rail">
         {contacts.slice(0, 5).map(contact => <button data-arkme-feedback="neutral"
           key={`${String(contact.userId)}:${contact.displayName}`}
@@ -1228,7 +1395,16 @@ export function ArkmeCallSurface({ active = true, initialPickerOpen = false, pre
           aria-disabled={usingSampleContacts || undefined}
           onClick={usingSampleContacts ? undefined : event => { openContact(contact, event) }}
         >
-          <CallAvatar name={contact.displayName} avatarRef={cleanAvatarRef(contact.avatarRef) ?? avatarRefForName(contact.displayName)} assetUrl={usingSampleContacts ? sampleAvatarUrl(contact.displayName) : undefined} size={30} />
+          <CallPresenceAvatar
+            accountKey={accountKey}
+            presenceRef={usingSampleContacts ? undefined : contact.presenceRef}
+            fallbackPresence={usingSampleContacts ? undefined : sourcePresenceByUserId.get(contact.userId)}
+            enabled={!usingSampleContacts}
+            name={contact.displayName}
+            avatarRef={cleanAvatarRef(contact.avatarRef) ?? avatarRefForName(contact.displayName)}
+            assetUrl={usingSampleContacts ? sampleAvatarUrl(contact.displayName) : undefined}
+            size={30}
+          />
           <span style={styles.contactName}>{contact.displayName}</span>
         </button>)}
       </div>
@@ -1285,10 +1461,27 @@ export function ArkmeCallSurface({ active = true, initialPickerOpen = false, pre
       </div> : <>
         <header style={styles.detailHeader}>
           <div style={styles.detailIdentity}>
-            <CallAvatar name={selectedItem.peerDisplayName} avatarRef={selectedIsSample ? undefined : avatarRefForCall(selectedItem)} assetUrl={selectedSampleAvatarUrl} size={45} />
+            <CallPresenceAvatar
+              accountKey={accountKey}
+              presenceRef={selectedIsSample ? undefined : (selectedItem.peerPresenceRef ?? (selectedItem.peerUserId ? presenceRefByUserId.get(selectedItem.peerUserId) : undefined))}
+              fallbackPresence={selectedIsSample ? undefined : (selectedItem.peerUserId ? sourcePresenceByUserId.get(selectedItem.peerUserId) : undefined)}
+              enabled={!selectedIsSample}
+              name={selectedItem.peerDisplayName}
+              avatarRef={selectedIsSample ? undefined : avatarRefForCall(selectedItem)}
+              assetUrl={selectedSampleAvatarUrl}
+              size={45}
+            />
             <span style={styles.detailTitleBlock}>
               <h2 style={styles.detailTitle}>{selectedItem.peerDisplayName}</h2>
-              <p style={styles.detailSub}>{detailSubtitle(selectedItem)}</p>
+              <p style={styles.detailSub}>
+                {detailSubtitle(selectedItem)}
+                <CallPresenceInlineBadge
+                  accountKey={accountKey}
+                  presenceRef={selectedIsSample ? undefined : (selectedItem.peerPresenceRef ?? (selectedItem.peerUserId ? presenceRefByUserId.get(selectedItem.peerUserId) : undefined))}
+                  fallbackPresence={selectedIsSample ? undefined : (selectedItem.peerUserId ? sourcePresenceByUserId.get(selectedItem.peerUserId) : undefined)}
+                  enabled={!selectedIsSample}
+                />
+              </p>
             </span>
           </div>
           {!selectedIsSample && <div style={styles.detailActions}>
@@ -1361,6 +1554,12 @@ export function ArkmeCallSurface({ active = true, initialPickerOpen = false, pre
               {filteredPickerTargets.length > 0 ? filteredPickerTargets.map(target => {
                 const unavailable = !targetCanResolve(target)
                 const sample = target.sample === true
+                const targetPresenceRef = sample ? undefined : (target.presenceRef ?? (target.peerUserId ? presenceRefByUserId.get(target.peerUserId) : undefined))
+                const targetFallbackPresence: FallbackPresenceSnapshot | undefined = sample
+                  ? undefined
+                  : (target.source?.counterpartPresence
+                    ? { presence: target.source.counterpartPresence, observedAtMillis: target.source.presenceObservedAtMillis }
+                    : (target.peerUserId ? sourcePresenceByUserId.get(target.peerUserId) : undefined))
                 return <div key={target.key} style={styles.pickerRowFrame}>
                   <button data-arkme-feedback="neutral"
                     type="button"
@@ -1370,13 +1569,30 @@ export function ArkmeCallSurface({ active = true, initialPickerOpen = false, pre
                     disabled={sample}
                     onClick={sample ? undefined : event => { openTargetTypePicker(target, event?.currentTarget, { keepPickerOpen: true }) }}
                   >
-                    <CallAvatar name={target.displayName} avatarRef={target.avatarRef} assetUrl={sample ? sampleAvatarUrl(target.displayName) : undefined} size={36} />
+                    <CallPresenceAvatar
+                      accountKey={accountKey}
+                      presenceRef={targetPresenceRef}
+                      fallbackPresence={targetFallbackPresence}
+                      enabled={!sample}
+                      name={target.displayName}
+                      avatarRef={target.avatarRef}
+                      assetUrl={sample ? sampleAvatarUrl(target.displayName) : undefined}
+                      size={36}
+                    />
                     <span style={styles.pickerText}>
                       <span style={styles.pickerNameLine}>
                         <strong style={styles.pickerName}>{target.displayName}</strong>
                         {sample && <em style={styles.sampleBadge}>{tr("示例")}</em>}
                       </span>
-                      <small style={styles.pickerSub}>{targetSubtitle(target)}</small>
+                      <small style={styles.pickerSub}>
+                        {targetSubtitle(target)}
+                        <CallPresenceInlineBadge
+                          accountKey={accountKey}
+                          presenceRef={targetPresenceRef}
+                          fallbackPresence={targetFallbackPresence}
+                          enabled={!sample}
+                        />
+                      </small>
                     </span>
                   </button>
                   <span style={styles.pickerActions}>
@@ -1407,10 +1623,35 @@ export function ArkmeCallSurface({ active = true, initialPickerOpen = false, pre
       >
         <section style={typePickerStyle} role="dialog" aria-modal="true" aria-label={tr("选择和{v0}的通话方式", { v0: typeTarget.displayName })} data-arkme-call-type-picker-placement={typePickerPlacement.kind}>
           <header style={styles.typeHeader}>
-            <CallAvatar name={typeTarget.displayName} avatarRef={typeTarget.avatarRef} size={38} />
+            <CallPresenceAvatar
+              accountKey={accountKey}
+              presenceRef={typeTarget.sample ? undefined : (typeTarget.presenceRef ?? (typeTarget.peerUserId ? presenceRefByUserId.get(typeTarget.peerUserId) : undefined))}
+              fallbackPresence={typeTarget.sample
+                ? undefined
+                : (typeTarget.source?.counterpartPresence
+                  ? { presence: typeTarget.source.counterpartPresence, observedAtMillis: typeTarget.source.presenceObservedAtMillis }
+                  : (typeTarget.peerUserId ? sourcePresenceByUserId.get(typeTarget.peerUserId) : undefined))}
+              enabled={!typeTarget.sample}
+              name={typeTarget.displayName}
+              avatarRef={typeTarget.avatarRef}
+              size={38}
+              ringColor={arkmeTheme.menu}
+            />
             <span style={styles.pickerText}>
               <strong style={styles.pickerName}>{typeTarget.displayName}</strong>
-	              <small style={styles.pickerSub}>{targetSubtitle(typeTarget)}</small>
+              <small style={styles.pickerSub}>
+                {targetSubtitle(typeTarget)}
+                <CallPresenceInlineBadge
+                  accountKey={accountKey}
+                  presenceRef={typeTarget.sample ? undefined : (typeTarget.presenceRef ?? (typeTarget.peerUserId ? presenceRefByUserId.get(typeTarget.peerUserId) : undefined))}
+                  fallbackPresence={typeTarget.sample
+                    ? undefined
+                    : (typeTarget.source?.counterpartPresence
+                      ? { presence: typeTarget.source.counterpartPresence, observedAtMillis: typeTarget.source.presenceObservedAtMillis }
+                      : (typeTarget.peerUserId ? sourcePresenceByUserId.get(typeTarget.peerUserId) : undefined))}
+                  enabled={!typeTarget.sample}
+                />
+              </small>
             </span>
             <ArkmeCloseButton data-arkme-feedback="neutral" type="button" style={styles.closeButton} aria-label={tr("关闭通话方式选择")} onClick={() => { setTypeTarget(undefined) }} />
           </header>

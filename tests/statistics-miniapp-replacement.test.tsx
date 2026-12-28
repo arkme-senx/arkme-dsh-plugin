@@ -440,18 +440,18 @@ describe('Official Statistics MiniApp Desktop Replacement', () => {
         grants: [{ scope: 'record:read', range: 'all' }],
       })
       activeBundle = v201NoActivity
-      const s2a = await runtime.openCloud({ extensionId: STATISTICS_MINIAPP_PROD_EXTENSION_ID })
+      const s2a = await runtime.openCloud({ extensionId: STATISTICS_MINIAPP_PROD_EXTENSION_ID, bypassLocalCache: true })
       expect(s2a.grantsConfirmed).toBe(true)
       expect(s2a.grantedPermissions).toEqual([{ scope: 'record:read', range: 'all' }])
 
       activeBundle = v202ReDeclaredActivity
-      const s2b = await runtime.openCloud({ extensionId: STATISTICS_MINIAPP_PROD_EXTENSION_ID })
+      const s2b = await runtime.openCloud({ extensionId: STATISTICS_MINIAPP_PROD_EXTENSION_ID, bypassLocalCache: true })
       expect(s2b.grantsConfirmed).toBe(true)
       expect(s2b.grantedPermissions).toEqual([{ scope: 'record:read', range: 'all' }])
 
       // 3. Release declaring an unallowlisted scope (chat:read) MUST fall back to ConsentSheet (grantsConfirmed: false)
       activeBundle = v210Extra
-      const s3 = await runtime.openCloud({ extensionId: STATISTICS_MINIAPP_PROD_EXTENSION_ID })
+      const s3 = await runtime.openCloud({ extensionId: STATISTICS_MINIAPP_PROD_EXTENSION_ID, bypassLocalCache: true })
       expect(s3.grantsConfirmed).toBe(false)
 
       // 4. Installation grant lock deterministically serializes concurrent confirmGrants narrowing with openCloud upgrade
@@ -470,7 +470,7 @@ describe('Official Statistics MiniApp Desktop Replacement', () => {
       const upgradeFetched = new Promise<void>((resolve) => {
         notifyNextFetchCompleted = resolve
       })
-      const upgradePromise = runtime.openCloud({ extensionId: STATISTICS_MINIAPP_PROD_EXTENSION_ID })
+      const upgradePromise = runtime.openCloud({ extensionId: STATISTICS_MINIAPP_PROD_EXTENSION_ID, bypassLocalCache: true })
       await upgradeFetched
       await new Promise((r) => setTimeout(r, 25))
       // Upgrade MUST still be waiting behind withInstallationGrantLock before narrowPromise commits

@@ -1026,8 +1026,16 @@ export class SourceService {
     }
   }
 
-  async createTopic(titleInput: string, parentSourceRef?: string, options: { contextSourceRef?: string; signal?: AbortSignal } = {}): Promise<ArkmeTopicCreateResult> {
+  async createTopic(
+    titleInput: string,
+    parentSourceRef?: string,
+    options: { contextSourceRef?: string; signal?: AbortSignal; expectedAccountScope?: string } = {},
+  ): Promise<ArkmeTopicCreateResult> {
     const session = await this.runtime.requireSession()
+    const currentAccountScope = `${this.runtime.config.environment}:${String(session.userId)}`
+    if (options.expectedAccountScope !== undefined && options.expectedAccountScope !== currentAccountScope) {
+      throw new ArkmePluginError('account-changed', '账号已切换，请重新创建主题', false, 409)
+    }
     if (options.contextSourceRef !== undefined) await this.openSourceRef(options.contextSourceRef, session.userId)
     const title = titleInput.trim()
     if (title === '' || Array.from(title).length > 100) {
@@ -1043,7 +1051,10 @@ export class SourceService {
       parentTopicUid = parent.ownerRef
     }
 
-    if ((await this.runtime.requireSession()).userId !== session.userId) {
+    const finalSession = await this.runtime.requireSession()
+    const finalAccountScope = `${this.runtime.config.environment}:${String(finalSession.userId)}`
+    if (finalSession.userId !== session.userId
+      || (options.expectedAccountScope !== undefined && options.expectedAccountScope !== finalAccountScope)) {
       throw new ArkmePluginError('account-changed', '账号已切换，请重新创建主题', false, 409)
     }
     options.signal?.throwIfAborted()

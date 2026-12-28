@@ -2,7 +2,6 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { connectArkmeLocale } from '../src/client/locale.js'
 import { setArkmeDisplayTimeZone } from '../src/client/display-time-zone.js'
 import { recordingDisplayName } from '../src/client/recordings/recording-display-name.js'
-import { dayActivityMetadata } from '../src/client/day-activity-presentation.js'
 
 const locale = (active: string) => connectArkmeLocale({ getLocale: () => ({ active }), subscribe: () => () => {} })()
 afterEach(() => { setArkmeDisplayTimeZone('system'); locale('zh'); vi.restoreAllMocks(); vi.unstubAllEnvs() })
@@ -64,15 +63,4 @@ it('uses the selected display zone on both sides of midnight', () => {
   expect(recordingDisplayName(row)).toBe('录音 2026/11/17 00:00:00')
   setArkmeDisplayTimeZone('UTC')
   expect(recordingDisplayName(row)).toBe('录音 2026/11/16 16:00:00')
-})
-
-it('does not change the existing English calendar recording-duration label', () => {
-  locale('en')
-  const start = Date.parse('2026-11-16T10:00:00Z')
-  expect(dayActivityMetadata({
-    id: 'recording', kind: 'recording', title: '', sourceName: '', sourceIdentity: 'recording',
-    access: 'available', participation: 'self', preview: '', recordCount: 0,
-    startAtMillis: start, endAtMillis: start + 5000,
-  }, 'UTC', start, start + 86400000)).toBe('Recorded 0:05')
-  expect(recordingDisplayName({ fileName: '', startAtMillis: start })).toMatch(/^Recording /)
 })

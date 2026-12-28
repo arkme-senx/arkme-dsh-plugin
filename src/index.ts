@@ -651,6 +651,7 @@ export function apply(ctx: Context, config: Config): void {
     webPort,
     environment: config.environment,
     stateDirectory,
+    cacheOwner: 'dsh-plugin',
     trustedSigningKeysInput: config.extensionTrustedSigningKeys,
   })
   registerArkmeMiniAppTools(

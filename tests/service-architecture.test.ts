@@ -104,7 +104,7 @@ const expectedPublicMethods = [
   'listExternalAiGrants', 'revokeExternalAiGrant', 'connectExternalAiLocalClient', 'getExternalAiPendingOAuthRequest', 'decideExternalAiOAuth',
   'resolveOutgoingCallIntent', 'prepareOutgoingCall', 'heartbeatOutgoingCall', 'releaseOutgoingCall',
   'createShareCallLink', 'prepareCallReceiver', 'claimIncomingCall',
-  'listCallHistory', 'callDetail', 'callShareLink', 'callShareViewers', 'retryCallSummary',
+  'listCallHistory', 'callDetail', 'callShareLink', 'callShareViewers', 'callsPresenceBatch', 'retryCallSummary',
   'dingTalkArchiveSummary', 'dingTalkArchiveChats', 'dingTalkArchiveMessages', 'dingTalkArchiveContext',
   'dingTalkBoundStatus', 'dingTalkBoundListBySession', 'dingTalkBoundListBySpeaker', 'dingTalkBoundMessages', 'dingTalkBoundPeerAction', 'dingTalkBoundUpgrade', 'dingTalkBoundUnbind',
   'dingTalkArchiveHistory', 'dingTalkArchiveRollbackPreview', 'dingTalkArchiveRollbackExecute', 'chatImportDataPost',
@@ -131,7 +131,7 @@ const expectedPublicMethods = [
   'arkoPendingTurns', 'arkoPrepareTurn', 'arkoAcknowledgeTurn',
   'arkoLocalMarkCapabilities', 'arkoLocalMarks', 'changeArkoLocalMark',
   'arkoAsk', 'arkoRunStatus', 'arkoCancel', 'arkoProductGuide',
-  'arkoConversationsList', 'arkoConversationRename', 'arkoConversationDelete', 'arkoConversationsMarkRead', 'arkoConversationPresence', 'arkoSubmitClientAction',
+  'arkoConversationsList', 'arkoConversationRename', 'arkoConversationDelete', 'arkoConversationsMarkRead', 'arkoConversationPresence', 'arkoSubmitClientAction', 'arkoStartCallAction',
   'createAppearanceThemeShare', 'resolveAppearanceThemeShare', 'queryAppearanceThemeMarket', 'publishAppearanceThemeMarket', 'unpublishAppearanceThemeMarket',
   'onMemoryChanged', 'memorySearch', 'memoryWriteFacts', 'memoryDelete', 'memoryCorrect', 'memorySummarySnapshot', 'aiLetterUnread', 'listAiLetters', 'markAiLettersRead', 'aiVideoResolveSelection', 'aiVideoPreflight', 'aiVideoCreate', 'aiVideoStatus',
   'aiVideoList', 'queryFileAssets', 'textAiVideoPreflight', 'textAiVideoCreate',
@@ -143,12 +143,12 @@ const expectedPublicMethods = [
   'readGroupAiPolishNotices', 'generateGroupAiPolishRuleForSource', 'generateGroupAiPolishRule',
   'prepareEnableGroupAiPolish', 'prepareEnableGroupAiPolishRuleForSource', 'confirmEnableGroupAiPolish', 'prepareDisableGroupAiPolishForSource', 'prepareDisableGroupAiPolish',
   'confirmDisableGroupAiPolish', 'listGroupMembers', 'listGroupMemberCandidates', 'groupInvitePreview', 'addGroupMembers',
-  'groupSelfNickname', 'setGroupSelfNickname', 'removeGroupMember', 'listGroupJoinRestrictions', 'setGroupJoinRestriction',
+  'groupSelfNickname', 'setGroupSelfNickname', 'removeGroupMember', 'purgeGroupMemberMessages', 'listGroupModerationLogs', 'listGroupJoinRestrictions', 'setGroupJoinRestriction',
   'createGroup', 'groupSettings', 'setGroupMessageDnd', 'conversationNotification',
   'renameGroup', 'leaveGroup', 'dissolveGroup', 'reportGroup', 'userCard',
   'userBanStatus', 'banPrivateChatUser', 'unbanPrivateChatUser',
   'memberEvents', 'memberEventProfile', 'memberEventPrivateChat',
-  'openPrivateChatFromUser', 'openPrivateChatFromContact', 'officialAuthorProfile', 'openOfficialAuthorPrivateChat', 'openPrivateChatFromWorldAuthor', 'openPrivateChatFromMember', 'readSource', 'readSourceAround', 'messageReadReceiptSummaries', 'messageReadReceiptDetail', 'messageSnapshotDetail', 'saveMessageLocation', 'sharedRecordingDetail', 'relatedRecordingEligibility', 'relatedRecordings',
+  'openPrivateChatFromUser', 'openPrivateChatFromContact', 'officialAuthorProfile', 'openOfficialAuthorPrivateChat', 'openPrivateChatFromWorldAuthor', 'openPrivateChatFromMember', 'readSource', 'readSourceAround', 'messageReadReceiptLocalCache', 'messageReadReceiptSummaries', 'messageReadReceiptDetail', 'messageSnapshotDetail', 'saveMessageLocation', 'sharedRecordingDetail', 'relatedRecordingEligibility', 'relatedRecordings',
   'recordRelatedRecordingsToolEvent', 'shareRelatedRecording', 'withdrawRelatedRecording', 'reportMessage', 'withdrawGroupMessage', 'copySourceMessageLink', 'createAgentArrangement', 'copyMessageActionsLink', 'copyNativeChatLink', 'resolveMessageCopyLink', 'resolveMiniAppTeamGrantRefs', 'resolveMiniAppTeamGrantRefGroups', 'extendMessageCopyLink', 'sourceMessageExtensionContext', 'extendSourceMessage', 'forwardSourceMessages', 'forwardMessageActions', 'forwardNativeChat',
   'sendSourceText', 'retryGroupAiPolish',
   'sendSourceRich', 'favoriteStickers', 'addFavoriteSticker', 'manageFavoriteSticker', 'sendFavoriteSticker', 'sendPackSticker', 'stickerPackDetail', 'stickerPackMarketList', 'stickerPackVisibilityUpdate', 'stickerPackSubscriptionsList', 'stickerPackSubscriptionsMutate', 'stickerPackAuthorList', 'stickerPackDerivativesList', 'stickerWorkshopJobQuery', 'longArticleDetail', 'ownLongArticle', 'updateLongArticle', 'getLongArticleDraft',
@@ -453,9 +453,11 @@ describe('Arkme service architecture', () => {
   it('keeps transport outcome translation behind the file-send port adapter', () => {
     const owner = readFileSync(join(root, 'src/file-transfer-owner.ts'), 'utf8')
     const transfers = readFileSync(join(root, 'src/services/file-transfers.ts'), 'utf8')
-    const schedule = transfers.slice(transfers.indexOf('private schedule('), transfers.indexOf('async reception('))
+    const coordinator = readFileSync(join(root, 'src/services/file-transfers/reception-and-upload.ts'), 'utf8')
+    const schedule = coordinator.slice(coordinator.indexOf('schedule('), coordinator.indexOf('async reception('))
     expect(owner).toContain('writeOutcomeUnknown')
     expect(transfers).not.toContain('writeOutcomeUnknown')
+    expect(coordinator).not.toContain('writeOutcomeUnknown')
     expect(schedule).not.toMatch(/task\.state\s*===\s*['"]sending['"]/u)
   })
 

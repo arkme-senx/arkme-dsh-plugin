@@ -54,7 +54,14 @@ export function publicGroupJoinLabel(group: PublicGroup): string {
   return '申请加入'
 }
 
-export interface PublicJoinRequest { requestRef: string; displayName: string; status: 1; requestAt: number }
+export interface PublicJoinRequest {
+  requestRef: string
+  displayName: string
+  status: 1
+  requestAt: number
+  moderationWarningNote?: string
+  platformNotes?: readonly string[]
+}
 export interface PublicJoinRequestPage { items: PublicJoinRequest[]; hasMore: boolean; nextCursor?: string }
 export interface PublicSocialReadInput { operation: 'groups' | 'people' | 'person' | 'settings' | 'requests'; accountScope?: string; reference?: string; ownerTeamRef?: string; query?: string; cursor?: string }
 export interface PublicSocialWriteInput { operation: 'join' | 'chat' | 'listing' | 'group' | 'showcase' | 'resolve'; accountScope: string; reference?: string; requestId?: string; requestRef?: string; joinAsTeamRef?: string; inviteNote?: string; enabled?: boolean; introduction?: string }

@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from 'vitest'
 
 const arkoSource = readFileSync(new URL('../src/client/ArkmeArkoSurface.tsx', import.meta.url), 'utf8')
 const sidebarSource = readFileSync(new URL('../src/client/ArkmeSidebar.tsx', import.meta.url), 'utf8')
+const composerSource = readFileSync(new URL('../src/client/ArkmeConversationComposer.tsx', import.meta.url), 'utf8')
+const conversationSource = `${sidebarSource}\n${composerSource}`
 const emojiPickerSource = readFileSync(new URL('../src/client/ArkmeEmojiPicker.tsx', import.meta.url), 'utf8')
 const toolButtonSource = readFileSync(new URL('../src/client/ArkmeComposerToolButton.tsx', import.meta.url), 'utf8')
 const toolIconSource = readFileSync(new URL('../src/client/ArkmeComposerToolIcon.tsx', import.meta.url), 'utf8')
@@ -14,23 +16,23 @@ const inputCaptureModuleUrl = new URL('../src/client/record-input-capture.ts', i
 describe('Arkme conversation composer presentation', () => {
   it('owns a stable input card so skins never reparent the rich editor', () => {
     const redesignCss = readFileSync(new URL('../src/client/redesign/arkme-redesign.css', import.meta.url), 'utf8')
-    expect(sidebarSource).toContain('<div className="arkme-conversation-input-card">')
+    expect(composerSource).toContain('<div className="arkme-conversation-input-card">')
     expect(redesignCss).toContain('.arkme-conversation-input-card { display: contents; }')
     expect(redesignCss).toContain('.arkme-conversation-input-card.arkme-conversation-input-card.arkme-conversation-tools')
     expect(redesignCss).toContain('display: flex !important;')
   })
 
   it('keeps file selection in the existing menu instead of exposing the internal cache', () => {
-    const menu = sidebarSource.slice(sidebarSource.indexOf('{addMenuOpen &&'), sidebarSource.indexOf('<input ref={fileInputRef}'))
+    const menu = composerSource.slice(composerSource.indexOf('{addMenuOpen &&'), composerSource.indexOf('<input ref={fileInputRef}'))
     expect(menu).toContain('<ArkmeActionMenu')
     expect(menu.match(/id: '/gu)).toHaveLength(5)
     expect([...menu.matchAll(/label: '([^']+)'/gu)].map(match => match[1])).toEqual(['本地文件', '云端文件', '即我文档', '视图库', '邮件'])
     expect(menu).not.toContain('采集本次位置')
-    expect(sidebarSource).not.toContain('开启位置记录')
+    expect(conversationSource).not.toContain('开启位置记录')
     expect(menu).not.toContain('本地附件')
-    expect(sidebarSource).not.toContain('files.local.list')
-    expect(sidebarSource).not.toContain('添加到草稿')
-    expect(sidebarSource).not.toContain('移除本地任务')
+    expect(conversationSource).not.toContain('files.local.list')
+    expect(conversationSource).not.toContain('添加到草稿')
+    expect(conversationSource).not.toContain('移除本地任务')
   })
 
   it('supports default location capture without rendering a composer control', async () => {
@@ -90,11 +92,11 @@ describe('Arkme conversation composer presentation', () => {
     }
     expect(inputCapture.arkmeSourceSupportsRecordInputCapture('bot')).toBe(false)
     expect(sidebarSource).toContain('new ArkmeRecordInputCaptureOwner')
-    expect(sidebarSource).toContain('recordInputCaptureOwner.sync({')
+    expect(composerSource).toContain('recordInputCaptureOwner.sync({')
     expect(sidebarSource).toContain('recordInputCaptureOwner.finishForSubmit(targetDraftKey)')
-    expect(sidebarSource).toContain('<ArkmeBackgroundSoundWaveform')
+    expect(composerSource).toContain('<ArkmeBackgroundSoundWaveform')
     expect(sidebarSource).toContain('backgroundSound: { fileRefs: backgroundSoundFileRefs, amplitudes: backgroundSoundAmplitudes }')
-    expect(sidebarSource).not.toContain('function arkmeComposerCaptureContext')
+    expect(conversationSource).not.toContain('function arkmeComposerCaptureContext')
   })
 
   it('defines the private and group chat sizing contract once', async () => {
@@ -133,7 +135,7 @@ describe('Arkme conversation composer presentation', () => {
   })
 
   it('keeps Agent behavior in the Arko surface while both surfaces consume shared presentation', () => {
-    for (const source of [sidebarSource, arkoSource]) {
+    for (const source of [composerSource, arkoSource]) {
       expect(source).toContain("from './conversation-composer-presentation.js'")
       expect(source).toContain('...arkmeConversationComposerLayout.composer')
       expect(source).toContain('...arkmeConversationComposerLayout.composerInner')
@@ -142,10 +144,10 @@ describe('Arkme conversation composer presentation', () => {
       expect(source).not.toMatch(/Math\.min\(textarea\.scrollHeight,\s*(180|336)\)/)
     }
     expect(arkoSource).toContain('<ArkmeDocumentComposerInput')
-    expect(sidebarSource).toContain('<ArkmeRichComposerInput')
-    expect(sidebarSource).toContain('onSelectionChange={updateComposerRichTrigger}')
-    expect(sidebarSource).toContain("callArkme<ArkmeRecordTagList>('records.tags.list'")
-    expect(sidebarSource).not.toContain('<ArkmeMentionTextarea')
+    expect(composerSource).toContain('<ArkmeRichComposerInput')
+    expect(composerSource).toContain('onSelectionChange={updateComposerRichTrigger}')
+    expect(composerSource).toContain("callArkme<ArkmeRecordTagList>('records.tags.list'")
+    expect(conversationSource).not.toContain('<ArkmeMentionTextarea')
 
     expect(arkoSource).toContain("callArkme<ArkmeArkoAskResult>('arko.ask'")
     expect(arkoSource).toContain("callArkme<ArkmeArkoCancelResult>('arko.cancel'")
@@ -153,16 +155,16 @@ describe('Arkme conversation composer presentation', () => {
   })
 
   it('centers the composer tool icons in shared button geometry', () => {
-    expect(sidebarSource).toContain('<ArkmeComposerToolButton ref={addMenuTriggerRef}')
-    expect(sidebarSource).toContain('activeRecordReeditComposer !== undefined && preparingReeditFiles ? <ArkmeFilePreparingIndicator /> : <ArkmeComposerPlusIcon />')
-    expect(sidebarSource).not.toContain('aria-label={`前移')
-    expect(sidebarSource).not.toContain('aria-label={`后移')
-    expect(sidebarSource).not.toContain('正在保存 ${file.name}')
-    expect(sidebarSource).not.toContain('style={styles.plus}')
+    expect(composerSource).toContain('<ArkmeComposerToolButton ref={addMenuTriggerRef}')
+    expect(composerSource).toContain('activeRecordReeditComposer !== undefined && preparingReeditFiles ? <ArkmeFilePreparingIndicator /> : <ArkmeComposerPlusIcon />')
+    expect(conversationSource).not.toContain('aria-label={`前移')
+    expect(conversationSource).not.toContain('aria-label={`后移')
+    expect(conversationSource).not.toContain('正在保存 ${file.name}')
+    expect(conversationSource).not.toContain('style={styles.plus}')
     expect(emojiPickerSource).toContain('<ArkmeComposerToolButton')
     expect(emojiPickerSource).toContain("triggerIcon: { width: 20, height: 20, display: 'block' }")
     expect(emojiPickerSource).toContain('<span style={styles.triggerIcon}><ArkmeComposerEmojiIcon /></span>')
-    expect(sidebarSource).not.toContain('onBeforeToggle={() => { textareaRef.current?.focus({ preventScroll: true }) }}')
+    expect(conversationSource).not.toContain('onBeforeToggle={() => { textareaRef.current?.focus({ preventScroll: true }) }}')
     expect(toolButtonSource).toContain("width: 34")
     expect(toolButtonSource).toContain("height: 34")
     expect(toolButtonSource).toContain('data-arkme-feedback="neutral"')

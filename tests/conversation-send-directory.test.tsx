@@ -1627,6 +1627,9 @@ describe('conversation send directory projection', () => {
   })
 
   it.each([true, false])('uses one down button for unread navigation without a divider before or after acknowledgement (seek supported=%s)', async seekSupported => {
+    activeSource = { ...target, latestSequence: 50 }
+    arkmeChatDirectory.publish([activeSource])
+    arkmeUi.selectSource(activeSource)
     const body = await mountBottomControl()
     const first = { ...timeline[0]!, itemUid: 'bottom-history', sequence: 11, sendAtMillis: 11, recordOwnerUserId: 7 }
     const unreadSource = { ...target, readSequence: 10, latestSequence: 50, unreadCount: 2 }

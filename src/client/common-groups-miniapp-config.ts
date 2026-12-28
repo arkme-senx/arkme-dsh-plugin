@@ -14,6 +14,11 @@ import {
   isOfficialCommonGroupsMiniAppExtensionId,
 } from '../miniapps/official-conversation-tools.js'
 import {
+  resolveBuiltinMiniAppEnvironment,
+  resolveBuiltinMiniAppExtensionId,
+  type BuiltinMiniAppEnvironment,
+} from './builtin-miniapp-config-helper.js'
+import {
   arkmeConversationCalendarMiniAppPref,
   isOfficialConversationCalendarMiniAppId,
 } from './conversation-calendar-miniapp-config.js'
@@ -21,6 +26,7 @@ import {
   arkmeConversationStatisticsMiniAppPref,
   isOfficialConversationStatisticsMiniAppId,
 } from './conversation-statistics-miniapp-config.js'
+import { publishMiniAppHostEvent } from './miniapp-window.js'
 
 export {
   COMMON_GROUPS_MINIAPP_DISPLAY_NAME,
@@ -30,12 +36,10 @@ export {
 }
 export const COMMON_GROUPS_MINIAPP_CHANGED_EVENT = 'arkme:conversation-miniapps-changed'
 
-export type CommonGroupsMiniAppEnvironment = 'prod' | 'test'
+export type CommonGroupsMiniAppEnvironment = BuiltinMiniAppEnvironment
 
 export function commonGroupsMiniAppEnvironment(accountKey?: string): CommonGroupsMiniAppEnvironment {
-  const normalized = (accountKey ?? '').trim().toLowerCase()
-  if (normalized.startsWith('test:')) return 'test'
-  return 'prod'
+  return resolveBuiltinMiniAppEnvironment(accountKey, 'prod')
 }
 
 export function commonGroupsMiniAppOverrideStorageKey(env: CommonGroupsMiniAppEnvironment): string {
@@ -50,20 +54,16 @@ export function resolveCommonGroupsMiniAppExtensionId(
   accountKey?: string,
   storage?: Pick<Storage, 'getItem'>,
 ): string | undefined {
-  const env = commonGroupsMiniAppEnvironment(accountKey)
-  try {
-    const store = storage ?? (typeof window === 'undefined' ? undefined : window.localStorage)
-    const override = store?.getItem(commonGroupsMiniAppOverrideStorageKey(env))?.trim().toLowerCase() ?? ''
-    if (COMMON_GROUPS_MINIAPP_EXTENSION_ID_RE.test(override)) {
-      return override
-    }
-  } catch {
-    // Restricted environments may block localStorage access.
-  }
-  const configured = (
-    env === 'prod' ? COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID : COMMON_GROUPS_MINIAPP_TEST_EXTENSION_ID
-  ).trim().toLowerCase()
-  return COMMON_GROUPS_MINIAPP_EXTENSION_ID_RE.test(configured) ? configured : undefined
+  return resolveBuiltinMiniAppExtensionId({
+    accountKey,
+    storage,
+    defaultEnv: 'prod',
+    overrideStorageKey: commonGroupsMiniAppOverrideStorageKey,
+    prodExtensionId: COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID,
+    testExtensionId: COMMON_GROUPS_MINIAPP_TEST_EXTENSION_ID,
+    lowercase: true,
+    pattern: COMMON_GROUPS_MINIAPP_EXTENSION_ID_RE,
+  })
 }
 
 export function isOfficialCommonGroupsMiniAppId(
@@ -102,6 +102,15 @@ export interface CommonGroupsMiniAppChangedDetail {
 export function notifyCommonGroupsMiniAppChanged(detail?: CommonGroupsMiniAppChangedDetail): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent<CommonGroupsMiniAppChangedDetail>(COMMON_GROUPS_MINIAPP_CHANGED_EVENT, detail === undefined ? {} : { detail }))
+  }
+  const accountKey = detail?.accountKey?.trim()
+  if (accountKey) {
+    publishMiniAppHostEvent({
+      type: 'conversation-miniapps-changed',
+      accountKey,
+      ...(detail?.extensionId ? { extensionId: detail.extensionId } : {}),
+      ...(detail?.action ? { action: detail.action } : {}),
+    })
   }
 }
 

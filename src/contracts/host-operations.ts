@@ -193,6 +193,8 @@ export type ArkmeChatClientEvent = {
   /** Account-bound conversation identity; raw Chat session and reader identities stay in Host memory. */
   sourceKey: string
   throughSequence: number
+  /** Present only for confirmed direct chats when peer's monotonic read cursor advanced (enables 0-RTT read flip). */
+  directPeerReadSequence?: number
 } | {
   type: 'chat-pins-reconciled'
   revision: number
@@ -672,6 +674,7 @@ export type ArkmePluginOperation =
   | 'source.mark-read'
   | 'source.message-preparing.report'
   | 'source.message-preparing.cancel'
+  | 'source.read-receipts.local-cache'
   | 'source.read-receipts.summary-list'
   | 'source.read-receipts.detail'
   | 'source.message-report'
@@ -719,6 +722,8 @@ export type ArkmePluginOperation =
   | 'group.self-nickname'
   | 'group.self-nickname.set'
   | 'group.member-remove'
+  | 'group.moderation.purge-member-messages'
+  | 'group.moderation.logs'
   | 'group.join-restrictions'
   | 'group.join-restriction.set'
   | 'group.bots'
@@ -797,6 +802,7 @@ export type ArkmePluginOperation =
   | 'calls.outgoing.release'
   | 'calls.outgoing.diag'
   | 'calls.history.list'
+  | 'calls.presence.batch'
   | 'calls.history.detail'
   | 'calls.share.ensure'
   | 'calls.share.viewers'
@@ -1001,6 +1007,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'arko.conversations.presence'
   | 'arko.conversations.mark-read'
   | 'arko.client-action.submit'
+  | 'arko.call.start'
   | 'appearance.theme.share.create'
   | 'appearance.theme.share.resolve'
   | 'appearance.theme.market.query'
@@ -1070,6 +1077,9 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'miniapps.desktop.bridge'
   | 'miniapps.desktop.wait-changes'
   | 'miniapps.desktop.notification-decline'
+  | 'miniapps.desktop.storage-summary'
+  | 'miniapps.desktop.clear-cache'
+  | 'miniapps.desktop.clear-bundle'
   | 'extensions.delete'
   | 'extensions.updates'
   | 'extensions.install.preview'

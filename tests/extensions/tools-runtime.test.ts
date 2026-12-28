@@ -1,4 +1,4 @@
-import { recordToolResults, sessionEvents } from '../helpers/tool-session.js'
+import { appendAssistantQuestion, recordToolResults, sessionEvents } from '../helpers/tool-session.js'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId as CallId } from '@deepseek-ai/dsh-llm'
@@ -90,6 +90,7 @@ describe('Arkme extension tools in the DSH ToolRuntime', () => {
     expect(sameTurn).toMatchObject({ isError: true })
     expect(publish).not.toHaveBeenCalled()
 
+    appendAssistantQuestion(events, prepare)
     events.push(
       { seq: 3, type: 'turn/end', data: { turn: 1, reason: 'completed' } },
       { seq: 4, type: 'turn/start', data: { turn: 2 } },
@@ -144,6 +145,7 @@ describe('Arkme extension tools in the DSH ToolRuntime', () => {
     const preview = JSON.parse(prepare.isError ? '{}' : prepare.value) as { question?: string }
     expect(preview.question).toContain('更新已有扩展 ext-existing')
 
+    appendAssistantQuestion(events, prepare)
     events.push(
       { seq: 2, type: 'turn/end', data: { turn: 1, reason: 'completed' } },
       { seq: 3, type: 'turn/start', data: { turn: 2 } },

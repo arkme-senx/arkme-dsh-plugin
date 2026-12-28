@@ -28,7 +28,23 @@ export function PublicGroupJoinRequests({ accountScope, sourceRef, disabled, onB
     {error && <p role="alert" style={s.error}>{error}</p>}{notice && <p role="status" style={s.secondary}>{notice}</p>}
     {loading && <p role="status" style={s.secondary}>{tr('正在读取入群申请…')}</p>}
     {!loading && !error && items.length === 0 && <p style={s.secondary}>{tr('暂无待处理的入群申请')}</p>}
-    {items.map(request => <article key={request.requestRef} style={s.row}><span style={s.identity}>{request.displayName || tr('即我用户')}</span><button type="button" style={s.button} disabled={disabled || busy || loading} onClick={() => resolve(request, true)}>{tr('同意')}</button><button type="button" style={s.button} disabled={disabled || busy || loading} onClick={() => resolve(request, false)}>{tr('拒绝')}</button></article>)}
+    {items.map(request => {
+      const notes = request.platformNotes && request.platformNotes.length > 0
+        ? request.platformNotes
+        : request.moderationWarningNote ? [request.moderationWarningNote] : []
+      return <article key={request.requestRef} style={{ ...s.row, alignItems: 'flex-start' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, flex: 1, minWidth: 0 }}>
+          <span style={s.identity}>{request.displayName || tr('即我用户')}</span>
+          {notes.map((note, idx) => <span
+            key={`${request.requestRef}:note:${idx}`}
+            data-arkme-join-moderation-warning="true"
+            style={{ fontSize: 12, lineHeight: '17px', color: '#d97706' }}
+          >{note.startsWith('⚠️') ? note : `⚠️ ${note}`}</span>)}
+        </div>
+        <button type="button" style={s.button} disabled={disabled || busy || loading} onClick={() => resolve(request, true)}>{tr('同意')}</button>
+        <button type="button" style={s.button} disabled={disabled || busy || loading} onClick={() => resolve(request, false)}>{tr('拒绝')}</button>
+      </article>
+    })}
     {cursor && <button type="button" style={s.button} disabled={disabled || loading || busy} onClick={() => load(cursor)}>{tr('加载更多申请')}</button>}
   </section>
 }

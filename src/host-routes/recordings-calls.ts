@@ -819,6 +819,13 @@ return await service.listCallHistory({
       includeRecentContacts: params.includeRecentContacts !== false,
     })
   },
+  'calls.presence.batch': async (ctx) => {
+const { service, params, requestSignal } = ctx
+const refs = Array.isArray(params.presenceRefs)
+      ? params.presenceRefs.filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+      : []
+return await service.callsPresenceBatch(refs, requestSignal)
+  },
   'calls.history.detail': async (ctx) => {
 const { service, params } = ctx
 return await service.callDetail(

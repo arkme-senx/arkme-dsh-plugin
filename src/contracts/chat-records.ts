@@ -1211,12 +1211,19 @@ export interface ArkmeMessageCopyLinkResolveResult {
   recordContext?: ArkmeMessageCopyLinkRecordContext
 }
 
+export interface ArkmeLocalChatReadReceipts {
+  directPeerReadSequence?: number
+  summaries: ArkmeMessageReadReceiptSummary[]
+}
+
 export interface ArkmeTimelinePage {
   /** Cache state is independent of source completeness and never a server sync/ack cursor. */
   cache?: { origin: 'local' | 'network'; persistence: 'committed' | 'unavailable' | 'deferred'; revision?: number; stale: boolean; memberProfilesPending?: boolean; /** @internal */ windowGeneration?: string }
   unified?: import('../unified-chat-timeline.js').ArkmeUnifiedTimelineWindow
   source: ArkmeSourceItem
   items: ArkmeTimelineItem[]
+  /** Pure-local SQLite read receipt cache snapshot hydrated synchronously alongside timeline rows (zero remote I/O). */
+  localReadReceipts?: ArkmeLocalChatReadReceipts
   aiPolishNotices?: ArkmeGroupAiPolishNotice[]
   aiPolishSettings?: ArkmeGroupAiPolishSnapshot
   hasMore: boolean
@@ -1231,6 +1238,7 @@ export interface ArkmeTimelineAroundPage {
   unified?: import('../unified-chat-timeline.js').ArkmeUnifiedTimelineWindow
   source: ArkmeSourceItem
   items: ArkmeTimelineItem[]
+  localReadReceipts?: ArkmeLocalChatReadReceipts
   anchorItemUid: string
   anchorSequence: number
   anchorIndex: number
@@ -1391,11 +1399,64 @@ export interface ArkmeGroupSelfNickname {
   nickname: string
 }
 
+export type ArkmeGroupModerationPurgeStatus = 'none' | 'completed' | 'purging'
+
 export interface ArkmeGroupMemberRemoveResult {
   sourceRef: string
   memberRef: string
   status: 'removed'
   joinRestricted: boolean
+  operationUid?: string
+  purgeMessages?: boolean
+  purgeStatus?: ArkmeGroupModerationPurgeStatus
+  recalledMessageCount?: number
+}
+
+export interface ArkmeGroupMemberMessagesPurgeResult {
+  sourceRef: string
+  memberRef?: string
+  operationUid: string
+  purgeStatus: ArkmeGroupModerationPurgeStatus
+  recalledMessageCount: number
+  alreadyPurged: boolean
+}
+
+export type ArkmeGroupModerationActionKind =
+  | 'remove_and_purge'
+  | 'remove_only'
+  | 'retroactive_purge'
+  | 'withdraw_single'
+  | (string & {})
+
+export interface ArkmeGroupModerationLogItem {
+  operationUid: string
+  actionKind: ArkmeGroupModerationActionKind
+  memberRef?: string
+  targetDisplayName: string
+  actorDisplayName: string
+  purgeMessages: boolean
+  purgeStatus: ArkmeGroupModerationPurgeStatus
+  recalledMessageCount: number
+  preventRejoin: boolean
+  canRetroactivePurge: boolean
+  retroactivePurgeRef?: string
+  occurredAtMillis: number
+}
+
+export interface ArkmeGroupModerationLogPage {
+  sourceRef: string
+  items: ArkmeGroupModerationLogItem[]
+  hasMore: boolean
+  nextCursor?: string
+}
+
+export interface ArkmeMemberJoinModerationWarning {
+  active: boolean
+  selfView: boolean
+  viewerCanRemove: boolean
+  text: string
+  targetMemberRef?: string
+  targetDisplayName?: string
 }
 
 export interface ArkmeGroupJoinRestrictionItem {
@@ -1434,6 +1495,7 @@ export interface ArkmeConversationMemberJoinEvent {
   occurredAtMillis: number
   inviter: ArkmeConversationMemberJoinPerson
   invitees: ArkmeConversationMemberJoinPerson[]
+  moderationWarning?: ArkmeMemberJoinModerationWarning
 }
 
 export interface ArkmeConversationMemberList {

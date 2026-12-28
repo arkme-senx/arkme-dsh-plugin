@@ -62,6 +62,12 @@ export type MiniAppHostBroadcastEvent =
       accountKey: string
       sessionId: string
     }
+  | {
+      type: 'conversation-miniapps-changed'
+      accountKey: string
+      extensionId?: string
+      action?: 'installed' | 'uninstalled' | 'dismissed' | 'restored'
+    }
 
 export type DesktopMiniAppOpenConversationContext =
   | { kind: 'direct'; sourceRef: string; titleHint?: string }
@@ -239,6 +245,7 @@ export function readLatestOfficialStatsLaunchParams(
 }
 
 const localMiniAppHostEventListeners = new Set<(event: MiniAppHostBroadcastEvent) => void>()
+const HOST_EVENT_SENDER_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 
 export function publishMiniAppHostEvent(event: MiniAppHostBroadcastEvent): void {
   for (const listener of localMiniAppHostEventListeners) {
@@ -251,7 +258,7 @@ export function publishMiniAppHostEvent(event: MiniAppHostBroadcastEvent): void 
   if (typeof BroadcastChannel !== 'function') return
   try {
     const channel = new BroadcastChannel(MINIAPP_HOST_EVENTS_CHANNEL)
-    channel.postMessage(event)
+    channel.postMessage({ __arkmeHostEventSender: HOST_EVENT_SENDER_ID, event })
     channel.close()
   } catch {
     // Restricted environments without BroadcastChannel fall back to in-process listeners.
@@ -267,9 +274,17 @@ export function subscribeMiniAppHostEvents(
     try {
       channel = new BroadcastChannel(MINIAPP_HOST_EVENTS_CHANNEL)
       channel.onmessage = (msg: MessageEvent) => {
-        const data = msg.data as MiniAppHostBroadcastEvent | null
-        if (!data || typeof data !== 'object' || typeof data.type !== 'string') return
-        listener(data)
+        const raw = msg.data as { __arkmeHostEventSender?: unknown; event?: MiniAppHostBroadcastEvent } | MiniAppHostBroadcastEvent | null
+        if (!raw || typeof raw !== 'object') return
+        if ('__arkmeHostEventSender' in raw) {
+          if (raw.__arkmeHostEventSender === HOST_EVENT_SENDER_ID) return
+          const wrapped = raw.event
+          if (!wrapped || typeof wrapped !== 'object' || typeof wrapped.type !== 'string') return
+          listener(wrapped)
+          return
+        }
+        if (!('type' in raw) || typeof raw.type !== 'string') return
+        listener(raw)
       }
     } catch {
       channel = undefined

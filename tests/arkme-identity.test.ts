@@ -20,14 +20,16 @@ describe('Arkme plugin identity', () => {
     ]))
   })
 
-  it('embeds the transparent Arkme application mark', () => {
+  it('embeds the Arkme English application icon mark matching assets/branding/arkme-mark.png', () => {
     const source = readFileSync(join(root, 'src/client/arkme-assets.ts'), 'utf8')
     const encoded = source.match(/base64,([^']+)'/)?.[1]
 
     expect(encoded).toBeDefined()
     const image = Buffer.from(encoded ?? '', 'base64')
-    expect(image).toHaveLength(18_781)
+    const asset = readFileSync(join(root, 'assets/branding/arkme-mark.png'))
+    expect(image).toEqual(asset)
+    expect(image).toHaveLength(14_515)
     expect(createHash('sha256').update(image).digest('hex'))
-      .toBe('a5cb368d40afb15ca3b59259a2abb30a2f98defdacbd2cecdaf663d549ef44da')
+      .toBe('4b6e6dd0d10ce5242028ddda94ddbb60142c2958ba11ba58f8b8455d90fb2c00')
   })
 })

@@ -1,5 +1,6 @@
 import { ArkmeSdkRecordingsCalls } from './recordings-calls.js'
 import { ArkmeClientError, ArkmeSdkCore } from '../core.js'
+import type { ArkmePluginOperation } from '../../types.js'
 import type { PublicSocialReadInput, PublicSocialWriteInput, PublicSocialReadResult, PublicSocialWriteResult } from '../../public-social-contract.js'
 import type { ExploreQuery, ExplorePage, ExploreDetail } from '../../explore-contract.js'
 import type { ArkmeImagePayload, ArkmeOfficialAuthorProfile, ArkmeOpenPrivateChatResult, ArkmeWorldAuthorLabel, ArkmeWorldFeedPage, ArkmeWorldFeedItem, ArkmeWorldVoiceprintAvailability, ArkmeWorldVoiceprintInviteResult, ArkmeWorldVoiceprintPlaybackChunk, ArkmeWorldVoiceprintSocialContext, ArkmeWorldInteractionCreateResult, ArkmeWorldInteractionPage, ArkmeWorldRepliesPage, ArkmeWorldCommentNotificationPage, ArkmeWorldInteractionSummary, ArkmeWorldPublishFileAssetsInput, ArkmeWorldPublishResult, ArkmeWorldPublishTextInput } from '../../types.js'
@@ -272,5 +273,56 @@ export class ArkmeSdkWorldSocial extends ArkmeSdkRecordingsCalls {
   async worldReactionArchive<R extends import('../../world-reaction-contract.js').WorldReactionArchiveRequest>(input: R, signal?: AbortSignal): Promise<import('../../reaction-contract.js').ReactionResponse<R>> {
     await requireWorldReactions(this, signal)
     return await this.call('world.reactions.archive', input, signal)
+  }
+
+  // Music Works
+  async listPublicMusicWorks(
+    options: { sort?: import('../../music-work-contract.js').MusicWorkPublicSort; query?: string; cursor?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<import('../../music-work-contract.js').MusicWorkListPage> {
+    return await this.call('music-works.public.list' as ArkmePluginOperation, {
+      ...(options.sort === undefined ? {} : { sort: options.sort }),
+      ...(options.query === undefined ? {} : { query: options.query }),
+      ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
+      ...(options.limit === undefined ? {} : { limit: options.limit }),
+    }, signal)
+  }
+
+  async listMyMusicWorks(
+    options: { visibility?: '' | 'all' | 'public' | 'private'; cursor?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<import('../../music-work-contract.js').MusicWorkListPage> {
+    return await this.call('music-works.mine.list' as ArkmePluginOperation, {
+      ...(options.visibility === undefined ? {} : { visibility: options.visibility }),
+      ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
+      ...(options.limit === undefined ? {} : { limit: options.limit }),
+    }, signal)
+  }
+
+  async musicWorkDetail(
+    workId: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../music-work-contract.js').MusicWorkDetailView> {
+    const trimmed = workId.trim()
+    if (trimmed === '') throw new TypeError('Arkme music workId must not be empty')
+    return await this.call('music-works.detail' as ArkmePluginOperation, { work_id: trimmed }, signal)
+  }
+
+  async publishMusicWork(
+    input: import('../../music-work-contract.js').MusicWorkPublishInput,
+    signal?: AbortSignal,
+  ): Promise<import('../../music-work-contract.js').MusicWorkPublishResult> {
+    const workId = input.work_id.trim()
+    if (workId === '') throw new TypeError('Arkme music work_id must not be empty')
+    return await this.call('music-works.publish' as ArkmePluginOperation, { ...input, work_id: workId }, signal)
+  }
+
+  async unpublishMusicWork(
+    workId: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../music-work-contract.js').MusicWorkDetailView | undefined> {
+    const trimmed = workId.trim()
+    if (trimmed === '') throw new TypeError('Arkme music workId must not be empty')
+    return await this.call('music-works.unpublish' as ArkmePluginOperation, { work_id: trimmed }, signal)
   }
 }

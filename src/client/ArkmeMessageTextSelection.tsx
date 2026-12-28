@@ -318,7 +318,38 @@ export function ArkmeMessageTextSelectionToolbar({ replySourceRef, onReply, repl
     const observer = new MutationObserver(() => {
       if (current.current === snapshot && !stillValid(snapshot)) setSnapshot(undefined)
     })
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-arkme-text-selection'] })
+    const scopedRoots = new Set<HTMLElement>()
+    const ancestorRoots = new Set<HTMLElement>()
+    let hasNarrowContainer = false
+    for (const node of [snapshot.start, snapshot.end]) {
+      const container = node.closest<HTMLElement>(scopeSelector)
+        ?? (node.parentElement && node.parentElement !== document.body && node.parentElement !== document.documentElement
+          ? node.parentElement
+          : null)
+      if (container && container !== document.body && container !== document.documentElement) {
+        hasNarrowContainer = true
+        scopedRoots.add(container)
+        let ancestor = container.parentElement
+        while (ancestor && ancestor !== document.body && ancestor !== document.documentElement) {
+          ancestorRoots.add(ancestor)
+          ancestor = ancestor.parentElement
+        }
+        if (ancestor === document.body) {
+          // Only watch direct children so removal of the container itself dismisses the toolbar without subtree churn.
+          observer.observe(document.body, { childList: true, subtree: false })
+        }
+      }
+    }
+    if (hasNarrowContainer) {
+      for (const root of scopedRoots) {
+        observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-arkme-text-selection'] })
+      }
+      for (const ancestor of ancestorRoots) {
+        if (!scopedRoots.has(ancestor)) observer.observe(ancestor, { childList: true, subtree: false })
+      }
+    } else {
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-arkme-text-selection'] })
+    }
     return () => observer.disconnect()
   }, [snapshot, setSnapshot])
   useLayoutEffect(() => {

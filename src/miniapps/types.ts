@@ -325,6 +325,7 @@ export interface MiniAppDisplayDeclaration {
   theme?: 'auto' | 'light' | 'dark'
   navigation_title?: string
   immersive?: boolean
+  scroll_policy?: 'explicit'
   orientation?: 'portrait' | 'landscape' | 'auto'
   disable_bounce?: boolean
   disable_selection?: boolean
@@ -334,6 +335,23 @@ export interface MiniAppDisplayDeclaration {
   presentation?: 'fullscreen' | 'sheet'
   sheet_expandable?: boolean
   layout?: MiniAppDisplayLayout
+  boot_cache?: 'swr' | 'none'
+}
+
+/**
+ * Single source of truth for whether host pull-to-refresh is active across Desktop, validator, and live audit.
+ * Legacy immersive apps (omitted `scroll_policy`) disable pull-to-refresh; custom-topbar apps declaring
+ * `scroll_policy: 'explicit'` opt back in unless landscape, horizontal_scroll, or disable_bounce is set.
+ */
+export function isMiniAppPullToRefreshEffective(display?: MiniAppDisplayDeclaration | null): boolean {
+  if (!display || display.pull_to_refresh !== true) return false
+  const explicitScroll = display.scroll_policy === 'explicit'
+  return (
+    (display.immersive !== true || explicitScroll)
+    && display.orientation !== 'landscape'
+    && display.horizontal_scroll !== true
+    && display.disable_bounce !== true
+  )
 }
 
 export const ARKME_MINIAPP_AI_SLOTS = [
@@ -474,6 +492,7 @@ export interface MiniAppManifestV0 {
   description: string
   entry: 'index.html'
   icon: string
+  miniapp_kind?: 'app' | 'game'
   age_rating?: '4+' | '9+' | '12+' | '17+'
   privacy_tier?: MiniAppPrivacyTier
   pages?: MiniAppPageDeclaration[]

@@ -138,6 +138,10 @@ export function ArkmeBotConversationSurface({
       }]
   )), [messages, bot.botRef])
   const messageActions = useArkmeMessageActions({ scopeKey: bot.botRef, items: messageActionItems })
+  const messageActionItemById = useMemo(
+    () => new Map(messageActionItems.map(item => [item.id, item])),
+    [messageActionItems],
+  )
 
   useEffect(() => {
     activeRef.current = true
@@ -248,7 +252,7 @@ export function ArkmeBotConversationSurface({
       {loading ? <div role="status" style={styles.loading}>{tr("正在加载 Bot 对话…")}</div>
         : messages.length === 0 ? (error === '' && <div style={styles.empty}>{emptyMessage}</div>)
           : <div style={styles.messages} data-arkme-message-selecting={messageActions.selecting}>{messages.map((message, index) => {
-            const actionItem = messageActionItems.find(candidate => candidate.id === message.messageId)
+            const actionItem = messageActionItemById.get(message.messageId)
             const selectedForAction = messageActions.selectedIds.has(message.messageId)
             return <div
             key={message.messageId || `${message.role}:${message.createdAtMillis}:${index}`}
