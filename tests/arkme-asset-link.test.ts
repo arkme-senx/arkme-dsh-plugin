@@ -743,6 +743,94 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
     }
   })
 
+  it('never coalesces concurrent controlled re-authorizations so post-revocation copy/save always hits Record and fails closed', async () => {
+    let resolveCount = 0
+    let ossFetches = 0
+    let releaseFirstResolve!: () => void
+    const firstResolveStarted = new Promise<void>(resolve => {
+      releaseFirstResolve = resolve
+    })
+    let finishFirstResolve!: () => void
+    const firstResolveGate = new Promise<void>(resolve => {
+      finishFirstResolve = resolve
+    })
+    let revoked = false
+    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/api/v1/files/assets/context-resolve')) {
+        resolveCount += 1
+        const callNo = resolveCount
+        if (callNo === 2) {
+          // Simulate Save As passing live check before revocation, then pausing mid-flight before returning URL.
+          releaseFirstResolve()
+          await firstResolveGate
+        } else if (callNo >= 3 && revoked) {
+          return new Response(JSON.stringify({ code: 404, msg: '已撤销', error_code: 'shared_asset_revoked' }), {
+            status: 410,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          message: 'success',
+          data: {
+            file_asset_uid: 'fa_ctrl_race',
+            file_name: 'photo.png',
+            mime_type: 'image/png',
+            file_kind: 1,
+            size: 7,
+            scope_kind: 'copy_link',
+            grant_expires_at: nowMs + 600_000,
+            download_url: `https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/10536/photo.png?Expires=${String(Math.floor((nowMs + 300_000) / 1000))}&x-oss-signature=sig-${String(callNo)}`,
+            download_url_expires_at: nowMs + 300_000,
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      ossFetches += 1
+      return new Response('PNGDATA', { status: 200, headers: { 'content-type': 'image/png' } })
+    }) as unknown as typeof fetch
+
+    const { media } = createMediaHarness(fetchImpl, 20002)
+    try {
+      const resolved = await media.resolveAssetLink({
+        url: 'https://record.example.com/asset/v1.raceTok.raceSig#arkme_asset=fa_ctrl_race',
+      })
+      // Start request #1 (e.g., Save As) before revocation; it pauses inside Record after passing check.
+      const firstFetchPromise = media.fetchMedia(resolved.block.mediaRef)
+      await firstResolveStarted
+
+      // Revoke the share while request #1 is still in-flight!
+      revoked = true
+
+      // Start request #2 (e.g., Copy Image or second Save As) after revocation:
+      // MUST issue its OWN Record call (resolveCount -> 3), NOT join request #1, and MUST fail with 410!
+      await expect(media.fetchMedia(resolved.block.mediaRef)).rejects.toMatchObject({
+        code: 'asset-link-revoked',
+        retryable: false,
+        httpStatus: 410,
+      })
+      expect(resolveCount).toBe(3)
+      expect(ossFetches).toBe(0)
+
+      // Release request #1; only request #1 (which passed before revocation) may finish, and subsequent calls stay revoked.
+      finishFirstResolve()
+      const firstResult = await firstFetchPromise
+      expect(await firstResult.response.text()).toBe('PNGDATA')
+      expect(ossFetches).toBe(1)
+
+      await expect(media.fetchMedia(resolved.block.mediaRef)).rejects.toMatchObject({
+        code: 'media-ref-invalid',
+        retryable: false,
+        httpStatus: 404,
+      })
+      expect(ossFetches).toBe(1)
+    } finally {
+      media.dispose()
+    }
+  })
+
   it('isolates distinct grantTokens for the same fileAssetUid so revoking one never breaks another', async () => {
     let token2Revoked = false
     const seenTokens: string[] = []

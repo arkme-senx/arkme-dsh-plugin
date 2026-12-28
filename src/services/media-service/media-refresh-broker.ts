@@ -499,6 +499,42 @@ export class MediaRefreshBroker {
     return itemsByUid
   }
 
+  /**
+   * Uncoalesced live Record re-authorization for controlled shared/forwarded asset links.
+   * Never shares an in-flight refresh promise across concurrent callers so a revocation
+   * between an earlier Save As / preview request and a later Copy / Save As always rejects.
+   */
+  async authorizeControlledAssetLinkUrl(
+    descriptor: StoredMediaDescriptor,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    const target = descriptor.refreshTarget
+    if (target === undefined || target.kind !== 'asset_link' || descriptor.viewerUserId !== session.userId) {
+      return undefined
+    }
+    signal?.throwIfAborted()
+    const resolved = await this.resolveAssetLinkPayload({
+      fileAssetUid: target.fileAssetUid,
+      ...(target.grantToken === undefined ? {} : { grantToken: target.grantToken }),
+      ...(target.forwardContext === undefined ? {} : { forwardContext: target.forwardContext }),
+    }, session, signal)
+    signal?.throwIfAborted()
+    if ((await this.runtime.requireSession()).userId !== session.userId) return undefined
+    const nextGrantExp = Math.trunc(numberValue(resolved.grant_expires_at))
+    if (nextGrantExp > 0) {
+      if (nextGrantExp <= Date.now()) {
+        throw new ArkmePluginError('asset-link-expired', '访问链接已过期', false, 410)
+      }
+      descriptor.grantExpiresAtMillis = nextGrantExp
+    }
+    const nextUrl = this.pickRefreshedItemUrl(resolved, target.preferPreview, target.videoVariant)
+    if (nextUrl !== undefined && descriptor.remoteUrl !== undefined) {
+      descriptor.remoteUrl = nextUrl
+    }
+    return nextUrl
+  }
+
   async refreshRemoteMediaUrl(
     descriptor: StoredMediaDescriptor,
     session: ArkmeSessionCredentials,

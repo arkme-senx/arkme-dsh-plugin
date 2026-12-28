@@ -170,7 +170,9 @@ export class MediaService {
     }
     let refreshedUrl: string | undefined
     try {
-      refreshedUrl = await this.refBroker.refreshRemoteMediaUrl(descriptor, session, signal)
+      refreshedUrl = descriptor.refreshTarget.kind === 'asset_link'
+        ? await this.refBroker.authorizeControlledAssetLinkUrl(descriptor, session, signal)
+        : await this.refBroker.refreshRemoteMediaUrl(descriptor, session, signal)
     } catch (error) {
       if (signal?.aborted) throw error
       if (error instanceof ArkmePluginError && !error.retryable) {
