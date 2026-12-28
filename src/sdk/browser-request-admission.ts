@@ -31,6 +31,8 @@ const localFastOperations = new Set([
   'recordings.cache.surface-state',
   'source.read-receipts.local-cache',
   'team.app.receipt-summaries.local-cache',
+  'sources.self-target',
+  'files.capabilities',
 ])
 const imageOperations = new Set([
   'image.read',
