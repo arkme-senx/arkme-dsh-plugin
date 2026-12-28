@@ -2548,6 +2548,7 @@ recordingAnalysisV1: true,
     input:
       | { kind: 'direct'; sourceRef: string; titleHint?: string }
       | { kind: 'group'; sourceRef: string; titleHint?: string }
+      | { kind: 'quick_note'; sourceRef: string; titleHint?: string }
       | { kind: 'team_channel'; conversationRef: string; teamSide?: 'team' | 'external'; titleHint?: string },
     signal?: AbortSignal,
   ): Promise<import('./miniapps/types.js').DesktopMiniAppConversationContext> {
@@ -2555,6 +2556,15 @@ recordingAnalysisV1: true,
     const session = await this.runtime.requireSession()
     signal?.throwIfAborted()
     const titleHint = input.titleHint?.trim() || undefined
+    if (input.kind === 'quick_note') {
+      const sourceRef = input.sourceRef.trim()
+      const resolved = await this.calendar.resolveQuickNoteMiniAppSource(sourceRef, session, signal)
+      return {
+        kind: 'quick_note',
+        sourceRef,
+        ...(titleHint ? { titleHint } : resolved.displayName ? { titleHint: resolved.displayName } : {}),
+      }
+    }
     if (input.kind === 'direct' || input.kind === 'group') {
       const sourceRef = input.sourceRef.trim()
       if (!sourceRef) {
@@ -5748,6 +5758,7 @@ recordingAnalysisV1: true,
     timezone?: string
     sourceRef?: string
     background?: boolean
+    selfStatistics?: boolean
     activity?: {
       source: 'record' | 'chat' | 'call' | 'audio' | 'arko' | 'bot'
       mode: 'buckets' | 'details' | 'coverage' | 'transcripts'
@@ -5756,6 +5767,15 @@ recordingAnalysisV1: true,
     signal?: AbortSignal
   }): Promise<ArkmeCalendarBucketPage> {
     if (options.activity !== undefined) return await this.calendar.activity({ ...options.activity, ...(options.signal === undefined ? {} : { signal: options.signal }) }) as ArkmeCalendarBucketPage
+    if (options.selfStatistics === true) {
+      if (options.sourceRef === undefined) throw new ArkmePluginError('calendar-source-invalid', '缺少快记日历数据源', false, 400)
+      return await this.calendar.selfStatistics({
+        sourceRef: options.sourceRef,
+        ...(options.timezone === undefined ? {} : { timezone: options.timezone }),
+        ...(options.background === undefined ? {} : { background: options.background }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      })
+    }
     if (options.startDate === undefined || options.endDate === undefined) throw new Error('calendar range is required')
     return await this.calendar.bucketPage({
       startDate: options.startDate,

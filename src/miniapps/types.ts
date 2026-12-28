@@ -148,6 +148,7 @@ export interface DesktopMiniAppConversationContext {
   titleHint?: string
   sourceRef?: string
   readingDate?: string
+  timezone?: string
   isStandaloneEntry?: boolean
 }
 

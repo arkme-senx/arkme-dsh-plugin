@@ -922,4 +922,244 @@ describe('Host API group conversation MiniApp resolve/hide/open & readingDate fo
     expect(delegatedResp.parsed.ok).toBe(false)
     expect(delegatedResp.parsed.error?.message).toContain('仅普通群聊支持该上下文')
   })
+
+  it('supports quick_note binding for official conversation-calendar MiniApp with strict chat fence and oldest-first date locate', async () => {
+    const keyPair = makeSignedKeyPair()
+    const calBundle = buildSignedBundle({
+      extensionId: OFFICIAL_CONVERSATION_CALENDAR_PROD_ID,
+      name: '对话日历',
+      version: '2.0.2',
+      keyPair,
+    })
+    const otherBundle = buildSignedBundle({
+      extensionId: OFFICIAL_CONVERSATION_STATISTICS_PROD_ID,
+      name: '对话统计',
+      version: '1.0.0',
+      keyPair,
+    })
+
+    const runtimeInvokeCalls: Array<Record<string, unknown>> = []
+    const loadBoundConversationStats = vi.fn(async ({ conversationContext }) => {
+      expect(conversationContext.kind).toBe('quick_note')
+      expect(conversationContext.sourceRef).toBe('self-source-ref')
+      return {
+        session_kind: 'quick_note' as const,
+        message_count: 9,
+        active_days: 2,
+        mutual_active_days: 0,
+        daily_data: [
+          { date: '2026-12-20', count: 4 },
+          { date: '2026-12-27', count: 5 },
+        ],
+      }
+    })
+
+    const extensionPost = vi.fn(async (apiPath: string, body: Record<string, unknown>) => {
+      if (apiPath === '/api/v1/extensions/resolve-install') {
+        const extId = String(body.extension_id ?? '')
+        if (extId === OFFICIAL_CONVERSATION_CALENDAR_PROD_ID) {
+          return {
+            ...calBundle.resolution,
+            // Simulate live PROD server returning open_policy=legacy so manual consent is triggered.
+            open_policy: { policy_version: 'v2', mode: 'legacy', redline_safe: true },
+          } as never
+        }
+        return otherBundle.resolution as never
+      }
+      if (apiPath === '/api/v1/miniapps/grants/list') return { items: [] } as never
+      if (apiPath === '/api/v1/miniapps/grants/upsert') return { ok: true } as never
+      throw new Error(`unexpected extensionPost: ${apiPath}`)
+    })
+
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost,
+      runtimeInvoke: async (body) => {
+        runtimeInvokeCalls.push(body as unknown as Record<string, unknown>)
+        return { ok: true, result: { leaked: true } }
+      },
+      currentUserId: async () => 2002,
+      environment: 'prod',
+      trustedSigningKeys: { [keyPair.keyId]: keyPair.pubPem },
+      cacheDirectory: makeTempDir('arkme-qn-cal-cache-'),
+      loadBoundConversationStats,
+      fetchImpl: (async (url: string | URL) => {
+        const u = String(url)
+        const buf = u.includes(OFFICIAL_CONVERSATION_CALENDAR_PROD_ID) ? calBundle.zipBuffer : otherBundle.zipBuffer
+        return new Response(new Uint8Array(buf), { status: 200 })
+      }) as typeof fetch,
+    })
+    activeRuntimes.push(runtime)
+
+    // 1. Non-calendar direct/group-only MiniApp MUST still be rejected for quick_note.
+    await expect(runtime.openCloud({
+      extensionId: OFFICIAL_CONVERSATION_STATISTICS_PROD_ID,
+      conversationContext: { kind: 'quick_note', sourceRef: 'self-source-ref', titleHint: '发给自己' },
+    })).rejects.toThrow(/未声明支持 quick_note/)
+
+    // 2. Official 对话日历 (manifest supported_kinds=["direct","group"]) opens cleanly in quick_note.
+    const opened = await runtime.openCloud({
+      extensionId: OFFICIAL_CONVERSATION_CALENDAR_PROD_ID,
+      launchSource: 'desktop_quick_note_calendar',
+      conversationContext: {
+        kind: 'quick_note',
+        sourceRef: 'self-source-ref',
+        titleHint: '发给自己',
+        readingDate: '2026-12-27',
+      },
+    })
+    expect(opened.grantsConfirmed).toBe(false)
+    expect(opened.conversationKind).toBe('quick_note')
+    expect(opened.conversationChatReadAuthorized).toBe(false)
+
+    // 3. Grant with conversation:mount range="conversation" and even direct_only chat:read (parity with iOS quick_note).
+    const granted = await runtime.confirmGrants({
+      sessionId: opened.sessionId,
+      grants: [
+        { scope: 'conversation:mount', range: 'conversation' },
+        { scope: 'chat:read', range: 'direct_only' },
+      ],
+    })
+    expect(granted.grantsConfirmed).toBe(true)
+    expect(granted.conversationChatReadAuthorized).toBe(true)
+
+    // 4. mp.conversation.getContext returns quick_note + reading_date.
+    const ctxCall = await runtime.handleBridgeCall({
+      sessionId: opened.sessionId,
+      envelope: { v: 1, type: 'request', id: 'req-qn-ctx', method: 'mp.conversation.getContext', params: {} },
+    })
+    expect((ctxCall.reply as { result: { ok: boolean; data: Record<string, unknown> } }).result).toMatchObject({
+      ok: true,
+      data: {
+        mounted_in_conversation: true,
+        conversation_kind: 'quick_note',
+        conversation_title: '发给自己',
+        reading_date: '2026-12-27',
+      },
+    })
+
+    // 5. mp.data.chat.stats uses localBoundConversationStats and returns session_kind="quick_note".
+    const statsCall = await runtime.handleBridgeCall({
+      sessionId: opened.sessionId,
+      envelope: { v: 1, type: 'request', id: 'req-qn-stats', method: 'mp.data.chat.stats', params: {} },
+    })
+    expect(loadBoundConversationStats).toHaveBeenCalledTimes(1)
+    expect((statsCall.reply as { result: { ok: boolean; data: Record<string, unknown> } }).result).toMatchObject({
+      ok: true,
+      data: {
+        session_kind: 'quick_note',
+        message_count: 9,
+        active_days: 2,
+        mutual_active_days: 0,
+        daily_data: [
+          { date: '2026-12-20', count: 4 },
+          { date: '2026-12-27', count: 5 },
+        ],
+      },
+    })
+
+    // 6. Strict fail-closed fence: non-stats chat methods or explicit chat_session_uid are blocked and NEVER hit runtimeInvoke.
+    const queryCall = await runtime.handleBridgeCall({
+      sessionId: opened.sessionId,
+      envelope: { v: 1, type: 'request', id: 'req-qn-q', method: 'mp.data.chat.queryMessages', params: {} },
+    })
+    expect((queryCall.reply as { result: { ok: boolean; error: { code: string } } }).result).toMatchObject({
+      ok: false,
+      error: { code: 'permission_denied' },
+    })
+    const spoofCall = await runtime.handleBridgeCall({
+      sessionId: opened.sessionId,
+      envelope: { v: 1, type: 'request', id: 'req-qn-spoof', method: 'mp.data.chat.stats', params: { chat_session_uid: 'chat-secret' } },
+    })
+    expect((spoofCall.reply as { result: { ok: boolean; error: { code: string } } }).result).toMatchObject({
+      ok: false,
+      error: { code: 'permission_denied' },
+    })
+    expect(runtimeInvokeCalls).toHaveLength(0)
+
+    // 7. Host route miniapps.desktop.resolve-conversation-locate resolves quick_note date via oldestFirst calendarRecords, and blocks analysis_source.
+    const calendarRecords = vi.fn(async () => ({
+      scope: 'send_to_self',
+      bucketDate: '2026-12-20',
+      timezone: 'Asia/Shanghai',
+      refreshedAtMillis: Date.now(),
+      items: [{ recordUid: 'rec-oldest-1', sendAtMillis: 1797724800000 }],
+      hasMore: false,
+    }))
+    const hostApiHandler = createArkmeHostApi(
+      { calendarRecords } as never,
+      { expectedPort: 39123, miniAppDesktopRuntime: () => runtime },
+    )
+    const callHostApi = async (operation: string, params: Record<string, unknown>) => {
+      const req = Object.assign(
+        Readable.from([Buffer.from(JSON.stringify({ operation, params }), 'utf8')]),
+        { method: 'POST', url: '/arkme-self/api', headers: { 'content-type': 'application/json' }, socket: { remoteAddress: '127.0.0.1' } },
+      )
+      let statusCode = 200
+      let rawBody = ''
+      const res = {
+        statusCode: 200,
+        writableEnded: false,
+        once: () => {},
+        off: () => {},
+        setHeader: () => {},
+        getHeader: () => undefined,
+        writeHead: (code: number) => { statusCode = code },
+        end: (chunk?: string | Buffer) => {
+          if (chunk) rawBody += chunk.toString()
+          res.writableEnded = true
+        },
+      }
+      await hostApiHandler(req as never, res as never)
+      return { statusCode: res.statusCode !== 200 ? res.statusCode : statusCode, parsed: JSON.parse(rawBody || '{}') }
+    }
+
+    const locateResp = await callHostApi('miniapps.desktop.resolve-conversation-locate', {
+      sessionId: opened.sessionId,
+      mode: 'date',
+      date: '2026-12-20',
+      timezone: 'Asia/Shanghai',
+    })
+    expect(locateResp.statusCode).toBe(200)
+    expect(calendarRecords).toHaveBeenCalledWith(expect.objectContaining({
+      sourceRef: 'self-source-ref',
+      bucketDate: '2026-12-20',
+      timezone: 'Asia/Shanghai',
+      limit: 1,
+      oldestFirst: true,
+    }))
+    expect(locateResp.parsed.value).toEqual({
+      mode: 'date',
+      date: '2026-12-20',
+      messageUid: 'rec-oldest-1',
+      sendAtMillis: 1797724800000,
+    })
+
+    const analysisResp = await callHostApi('miniapps.desktop.resolve-conversation-locate', {
+      sessionId: opened.sessionId,
+      mode: 'analysis_source',
+      scope: 'conversation_words',
+      resultId: 'res-1',
+      messageSourceRef: 'src-1',
+    })
+    expect(analysisResp.parsed.ok).toBe(false)
+    expect(analysisResp.parsed.error?.code).toBe('miniapp-locate-mode-unsupported')
+
+    // Empty date on quick_note returns 404 miniapp-locate-date-empty.
+    calendarRecords.mockResolvedValueOnce({
+      scope: 'send_to_self',
+      bucketDate: '2026-12-21',
+      timezone: 'Asia/Shanghai',
+      refreshedAtMillis: Date.now(),
+      items: [],
+      hasMore: false,
+    })
+    const emptyDateResp = await callHostApi('miniapps.desktop.resolve-conversation-locate', {
+      sessionId: opened.sessionId,
+      mode: 'date',
+      date: '2026-12-21',
+      timezone: 'Asia/Shanghai',
+    })
+    expect(emptyDateResp.statusCode).toBe(404)
+    expect(emptyDateResp.parsed.error?.code).toBe('miniapp-locate-date-empty')
+  })
 })

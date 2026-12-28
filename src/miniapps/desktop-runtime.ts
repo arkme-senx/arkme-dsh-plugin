@@ -330,16 +330,21 @@ export class ArkmeDesktopMiniAppRuntime {
   }
 
   /**
-   * Authoritative synchronous check: whether `session` is bound to a `direct` or `group`
-   * conversation AND currently holds confirmed `chat:read` authorization whose grant range
-   * covers that exact bound conversation.
+   * Authoritative synchronous check: whether `session` is bound to a `direct`, `group`,
+   * or `quick_note` conversation AND currently holds confirmed `chat:read` authorization
+   * whose grant range covers that exact bound conversation.
    */
   private hasBoundConversationChatRead(session: DesktopMiniAppSessionInternal): boolean {
     const convCtx = session.conversationContext
-    if (!convCtx || (convCtx.kind !== 'direct' && convCtx.kind !== 'group')) return false
+    if (!convCtx || (convCtx.kind !== 'direct' && convCtx.kind !== 'group' && convCtx.kind !== 'quick_note')) return false
     if (!session.grantsConfirmed) return false
     const chatGrant = session.grantedPermissions.find((g) => g.scope === 'chat:read')
     if (!chatGrant) return false
+    if (convCtx.kind === 'quick_note') {
+      // Parity with iOS NativeQuickNoteCalendarMiniAppHost.hasLiveChatReadGrant:
+      // quick_note reads only host-sanitized personal daily counts, never peer chats.
+      return true
+    }
     if (
       (chatGrant.range === 'direct_only' && convCtx.kind !== 'direct') ||
       (chatGrant.range === 'group_only' && convCtx.kind !== 'group') ||
@@ -1311,7 +1316,7 @@ export class ArkmeDesktopMiniAppRuntime {
       // Non-fatal: local preview should never fail because static audit threw
     }
 
-    const validatedConversationContext = this.validateManifestConversationContext(manifest, input.conversationContext)
+    const validatedConversationContext = this.validateManifestConversationContext(manifest, input.conversationContext, extensionId)
 
     // First-time open never auto-grants; reopening the same installation restores previously confirmed grants.
     return this.registerSession(port, {
@@ -1981,7 +1986,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const pendingCapabilityUpgrades = resolved.pending_capability_upgrades !== undefined
       ? (normalizePendingCapabilityUpgrades(resolved.pending_capability_upgrades) ?? [])
       : (platformCapabilities !== undefined ? [] : undefined)
-    const validatedConversationContext = this.validateManifestConversationContext(manifest, input.conversationContext)
+    const validatedConversationContext = this.validateManifestConversationContext(manifest, input.conversationContext, extensionId)
     const rootDir = await fsp.realpath(extractDir)
     input.signal?.throwIfAborted()
     if (this.accountEpoch !== expectedAccountEpoch) {
@@ -3235,8 +3240,9 @@ export class ArkmeDesktopMiniAppRuntime {
   private validateManifestConversationContext(
     manifest: Record<string, unknown>,
     ctx?: DesktopMiniAppConversationContext,
+    extensionId?: string,
   ): DesktopMiniAppConversationContext | undefined {
-    return validateManifestConversationContext(manifest, ctx)
+    return validateManifestConversationContext(manifest, ctx, extensionId)
   }
 
   private pruneExpiredConfirmations(): void {

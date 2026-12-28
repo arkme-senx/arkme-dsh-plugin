@@ -72,6 +72,7 @@ export type MiniAppHostBroadcastEvent =
 export type DesktopMiniAppOpenConversationContext =
   | { kind: 'direct'; sourceRef: string; titleHint?: string }
   | { kind: 'group'; sourceRef: string; titleHint?: string }
+  | { kind: 'quick_note'; sourceRef: string; titleHint?: string }
   | { kind: 'team_channel'; conversationRef: string; teamSide?: 'team' | 'external'; titleHint?: string }
 
 const conversationBoundWindowSessionIds = new Set<string>()
@@ -531,7 +532,7 @@ export function buildMiniAppWindowKey(
 
 function canonicalConversationWindowKey(ctx?: DesktopMiniAppOpenConversationContext): string {
   if (!ctx) return ''
-  if (ctx.kind === 'direct' || ctx.kind === 'group') {
+  if (ctx.kind === 'direct' || ctx.kind === 'group' || ctx.kind === 'quick_note') {
     const ref = ctx.sourceRef.trim()
     return ref ? `${ctx.kind}:${fnv1aHex64(ref)}` : ''
   }

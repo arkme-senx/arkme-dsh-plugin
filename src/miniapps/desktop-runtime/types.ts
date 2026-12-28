@@ -583,7 +583,7 @@ export interface ArkmeDesktopMiniAppRuntimeOptions {
     },
     signal?: AbortSignal,
   ) => Promise<{
-    session_kind: 'direct' | 'group'
+    session_kind: 'direct' | 'group' | 'quick_note'
     message_count: number
     active_days: number
     mutual_active_days: number

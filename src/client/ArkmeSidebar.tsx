@@ -10171,6 +10171,18 @@ export function ArkmeSurface({
     source !== undefined &&
     (source.kind === 'private_chat' || (source.kind === 'group_chat' && source.accessKind !== 'team_delegation')) &&
     source.privacyLocked !== true
+  const selfCalendarMiniAppEligible =
+    source !== undefined &&
+    isArkmeSelfWorkspaceSource(source) &&
+    source.privacyLocked !== true &&
+    !archiveReadOnly
+  const sidebarMiniAppEligible = conversationMiniAppEligible || selfCalendarMiniAppEligible
+  useEffect(() => {
+    if (selfCalendarMiniAppEligible) setSelfCalendarOpen(false)
+  }, [selfCalendarMiniAppEligible])
+  useEffect(() => {
+    if (!sidebarMiniAppEligible) setSidebarMiniApp(undefined)
+  }, [sidebarMiniAppEligible])
   const miniAppEnv = auth?.environment ?? authStoreSnapshot.config?.environment
   const openConversationSheetApp = useCallback((item: { extensionId: string; name: string; iconRef?: string }) => {
     if (!authenticatedAccountKey) return
@@ -11087,33 +11099,35 @@ export function ArkmeSurface({
             exportProcessed={conversationExport?.processed ?? 0}
           />}
           {authenticated && activeConversation && isArkmeSelfWorkspaceSource(source) && <div style={{ ...ARKME_CONVERSATION_HEADER_ACTIONS_STYLE, gridColumn: 3, gridRow: 1, justifySelf: 'end' }}>
-            <ArkmeConversationHeaderIconButton
-              label={tr("按日期查看发给自己")}
-              buttonRef={selfCalendarButtonRef}
-              hasPopup="dialog"
-              expanded={selfCalendarOpen}
-              onClick={() => {
-                setRelatedMenuOpen(false)
-                setSelfMenuOpen(false)
-                setSelfHeaderPanel(undefined)
-                if (!selfCalendarOpen) calendarNavigation.cancel()
-                setSelfCalendarOpen(value => !value)
-              }}
-            ><CalendarBlank size={24} aria-hidden /></ArkmeConversationHeaderIconButton>
-            <ArkmeSelfCalendarPopover
-              key={`self-calendar:${authenticatedAccountKey}:${conversationKey}`}
-              accountScope={authenticatedAccountKey}
-              scopeKey={source.kind === 'topic' ? conversationKey : source.kind}
-              sourceRef={source.sourceRef}
-              open={selfCalendarOpen}
-              getReadingDate={getCalendarReadingDate}
-              anchor={selfCalendarButtonRef}
-              onClose={() => { setSelfCalendarOpen(false) }}
-              onSelectDate={calendarNavigation.select}
-              onSelectRecord={(item: ArkmeCalendarRecordItem) => {
-                arkmeUi.showConversationTarget(source, item.recordUid, item.sendAtMillis)
-              }}
-            />
+            {!selfCalendarMiniAppEligible && <>
+              <ArkmeConversationHeaderIconButton
+                label={tr("按日期查看发给自己")}
+                buttonRef={selfCalendarButtonRef}
+                hasPopup="dialog"
+                expanded={selfCalendarOpen}
+                onClick={() => {
+                  setRelatedMenuOpen(false)
+                  setSelfMenuOpen(false)
+                  setSelfHeaderPanel(undefined)
+                  if (!selfCalendarOpen) calendarNavigation.cancel()
+                  setSelfCalendarOpen(value => !value)
+                }}
+              ><CalendarBlank size={24} aria-hidden /></ArkmeConversationHeaderIconButton>
+              <ArkmeSelfCalendarPopover
+                key={`self-calendar:${authenticatedAccountKey}:${conversationKey}`}
+                accountScope={authenticatedAccountKey}
+                scopeKey={source.kind === 'topic' ? conversationKey : source.kind}
+                sourceRef={source.sourceRef}
+                open={selfCalendarOpen}
+                getReadingDate={getCalendarReadingDate}
+                anchor={selfCalendarButtonRef}
+                onClose={() => { setSelfCalendarOpen(false) }}
+                onSelectDate={calendarNavigation.select}
+                onSelectRecord={(item: ArkmeCalendarRecordItem) => {
+                  arkmeUi.showConversationTarget(source, item.recordUid, item.sendAtMillis)
+                }}
+              />
+            </>}
             <ArkmeConversationSearch key={`self-search:${authenticatedAccountKey}:${conversationOverlayKey}`}
               source={source} host={panelRef} accountKey={authenticatedAccountKey ?? ''} label={tr('搜索发给自己')}
               open={selfHeaderPanel === 'search'} onOpenChange={open => openSelfHeaderPanel('search', open)} />
@@ -11588,6 +11602,7 @@ export function ArkmeSurface({
             conversationMemberReady={conversationMemberSnapshot.ready}
             conversationArrangementRevision={conversationArrangementRevision}
             conversationMiniAppEligible={conversationMiniAppEligible}
+            selfCalendarMiniAppEligible={selfCalendarMiniAppEligible}
             activeSidebarMiniAppExtensionId={activeSidebarMiniApp?.extensionId}
             onOpenConversationSheetApp={openConversationSheetApp}
             quoteNavigation={quoteNavigation}
@@ -12098,12 +12113,13 @@ export function ArkmeSurface({
           </section>
         </div>}
       </section>
-      {activeConversation && activeSidebarMiniApp !== undefined && conversationMiniAppEligible && source !== undefined && authenticatedAccountKey && (() => {
+      {activeConversation && activeSidebarMiniApp !== undefined && sidebarMiniAppEligible && source !== undefined && authenticatedAccountKey && (() => {
         const isOfficialCalendar = isOfficialConversationCalendarMiniAppId(activeSidebarMiniApp.extensionId, miniAppEnv)
         const isOfficialStatistics = isOfficialConversationStatisticsMiniAppId(activeSidebarMiniApp.extensionId, miniAppEnv)
         const isOfficialCommonGroups = isOfficialCommonGroupsMiniAppId(activeSidebarMiniApp.extensionId, authenticatedAccountKey)
+        const isSelfWorkspace = isArkmeSelfWorkspaceSource(source)
         const launchSource = isOfficialCalendar
-          ? 'desktop_conversation_calendar'
+          ? (isSelfWorkspace ? 'desktop_quick_note_calendar' : 'desktop_conversation_calendar')
           : isOfficialStatistics
             ? 'desktop_conversation_statistics'
             : 'conversation_sidebar'
@@ -12114,7 +12130,11 @@ export function ArkmeSurface({
           title={activeSidebarMiniApp.name}
           launchSource={launchSource}
           conversationContext={{
-            kind: source.kind === 'private_chat' ? 'direct' : 'group',
+            kind: source.kind === 'private_chat'
+              ? 'direct'
+              : source.kind === 'group_chat'
+                ? 'group'
+                : 'quick_note',
             sourceRef: source.sourceRef,
             ...(source.displayName ? { titleHint: source.displayName } : {}),
           }}

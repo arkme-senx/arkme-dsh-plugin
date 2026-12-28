@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/conversation-calendar-and-statistics-miniapps.md (跨端对齐必读：conversation:mount/state 须提交 range="conversation"，room:* 须提交 range="room")
 import { tr } from '../locale.js'
 import type {
   DesktopMiniAppGrantInput,
@@ -6,6 +7,8 @@ import type {
 import {
   isAllOnlyGrantScope,
   isChatRangeGrantScope,
+  isConversationRangeGrantScope,
+  isRoomRangeGrantScope,
   isTeamRangeGrantScope,
   type SelectedGrantEntry,
   type SelectedGrantRange,
@@ -74,6 +77,12 @@ export function buildLegacyGrantsSubmission(
       const existing = currentByScope.get(p.scope)
       const selected = selectedGrants[p.scope]
       const selectedRange = selected?.range
+      if (isConversationRangeGrantScope(p.scope)) {
+        return { scope: p.scope, range: 'conversation' as const }
+      }
+      if (isRoomRangeGrantScope(p.scope)) {
+        return { scope: p.scope, range: 'room' as const }
+      }
       if (isChatRangeGrantScope(p.scope)) {
         return buildChatGrantInput(p.scope, resolveFallbackGrantRange(p, selected, existing), selected, existing)
       }
@@ -130,7 +139,11 @@ export function buildSingleCardGrantsSubmission(
     const existing = session.grantedPermissions.find((g) => g.scope === scope)
     const selected = selectedGrants[scope]
     const selectedRange = selected?.range
-    if (isTeamRangeGrantScope(scope)) {
+    if (isConversationRangeGrantScope(scope)) {
+      pickerGrants.push({ scope, range: 'conversation' })
+    } else if (isRoomRangeGrantScope(scope)) {
+      pickerGrants.push({ scope, range: 'room' })
+    } else if (isTeamRangeGrantScope(scope)) {
       const effectiveRange = selectedRange ?? (perm.default_range === 'all' ? 'all' : 'selected_teams')
       if (effectiveRange === 'selected_teams') {
         const refs = selected?.allowedTeamRefs ?? []
