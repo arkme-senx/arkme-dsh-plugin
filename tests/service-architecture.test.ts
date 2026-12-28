@@ -181,7 +181,7 @@ const expectedPublicMethods = [
   'bindSelfRole', 'unbindSelfRole', 'rebindSelfRole',
   'retryPending', 'extensionPost', 'extensionRuntimeInvoke', 'memoryContext', 'recordingSnapshot',
   'resolveMiniAppDeepLinkTeamHint', 'resolveContactsMiniAppTarget', 'resolveMiniAppConversationContext',
-  'resolveConversationMiniAppContext', 'resolveCommonGroupMiniAppTarget',
+  'resolveConversationMiniAppContext', 'resolveCommonGroupMiniAppTarget', 'resolveAssetLink',
   'resolveManagedAccessSessionCredential', 'refreshManagedAccessSessionCredential', 'refreshRealtimeAccessSession',
   'deviceEnvironment', 'requestDeviceUsbFirmwarePlan', 'downloadDeviceFirmwareBinary',
 ].sort()
