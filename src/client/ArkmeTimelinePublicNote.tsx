@@ -15,6 +15,12 @@ import { createArkmeSdk } from '../sdk/index.js'
 import { ArkmeUserAvatar, phoneDefaultAvatarBackground } from './ArkmeAvatar.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { isWorldStickerPackPublication, WorldCard } from './ArkmeWorldSurface.js'
+import {
+  isWorldMiniAppPublication,
+  worldMiniAppCategoryLabel,
+  worldMiniAppEffectiveHook,
+  WorldMiniAppPreviewCard,
+} from './WorldMiniAppPreviewCard.js'
 import { arkmeUi } from './ui-controller.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
@@ -132,6 +138,9 @@ export function worldTimelineCardVisibleText(item: ArkmeWorldFeedItem): string {
     return item.textContent.trim()
   }
   if (item.extensionPublication) {
+    if (isWorldMiniAppPublication(item.extensionPublication)) {
+      return worldMiniAppEffectiveHook(item.extensionPublication)
+    }
     return stripTrailingShareUrl(item.textContent, item.extensionPublication.share?.url)
   }
   if (item.themePublication || hasTrailingThemeShareLink(item.textContent)) {
@@ -157,6 +166,10 @@ export function worldTimelineCardLinkChip(item: ArkmeWorldFeedItem): WorldTimeli
     const name = item.extensionPublication.name.trim()
     if (isWorldStickerPackPublication(item.extensionPublication)) {
       return { kind: 'sticker', label: name || tr('表情包') }
+    }
+    if (isWorldMiniAppPublication(item.extensionPublication)) {
+      const cat = worldMiniAppCategoryLabel(item.extensionPublication)
+      return { kind: 'plugin', label: name ? `${cat}「${name}」` : cat }
     }
     return { kind: 'plugin', label: name || tr('插件') }
   }
@@ -501,7 +514,41 @@ export function ArkmeTimelinePublicNote({
     const ariaLabel = `${accessibilitySummary ? `${accessibilityLead}：${accessibilitySummary}` : accessibilityLead}${replyAriaSuffix}`
     const isHotReply = replyCount >= WORLD_REPLY_HOT_THRESHOLD
 
-    cardNode = (
+    const miniAppPublication = isWorldMiniAppPublication(loadedItem.extensionPublication)
+      ? loadedItem.extensionPublication
+      : undefined
+    const replyBadgeNode = replyCount > 0
+      ? (
+        <span
+          data-arkme-world-reply-count={String(replyCount)}
+          data-arkme-world-reply-heat={isHotReply ? 'hot' : 'normal'}
+          style={isHotReply ? styles.footerCountHot : styles.footerCount}
+        >
+          <ChatCircleText size={13} weight={isHotReply ? 'fill' : 'regular'} aria-hidden />
+          <span>{replyDisplayCount}</span>
+        </span>
+      )
+      : <span />
+
+    cardNode = miniAppPublication !== undefined ? (
+      <div
+        ref={cardRef as React.RefObject<HTMLDivElement>}
+        role="group"
+        data-world-record-ref={loadedItem.recordRef}
+        data-arkme-world-timeline-card="loaded"
+        aria-label={ariaLabel}
+        style={cardSurfaceStyle}
+      >
+        <WorldMiniAppPreviewCard
+          publication={miniAppPublication}
+          variant="chat"
+          headerSlot={header}
+          footerLeftSlot={replyBadgeNode}
+          onOpenDetail={openDetail}
+          {...(resolvedAccountKey ? { accountKey: resolvedAccountKey } : {})}
+        />
+      </div>
+    ) : (
       <button
         ref={cardRef as React.RefObject<HTMLButtonElement>}
         type="button"
@@ -537,18 +584,7 @@ export function ArkmeTimelinePublicNote({
         )}
         {isEmptyContent && <div style={styles.fallbackText}>{tr('发布了一条内容')}</div>}
         <div style={styles.footer}>
-          {replyCount > 0
-            ? (
-              <span
-                data-arkme-world-reply-count={String(replyCount)}
-                data-arkme-world-reply-heat={isHotReply ? 'hot' : 'normal'}
-                style={isHotReply ? styles.footerCountHot : styles.footerCount}
-              >
-                <ChatCircleText size={13} weight={isHotReply ? 'fill' : 'regular'} aria-hidden />
-                <span>{replyDisplayCount}</span>
-              </span>
-            )
-            : <span />}
+          {replyBadgeNode}
           <span style={styles.footerAction}>
             <span>{tr('查看')}</span>
             <CaretRight size={11} weight="bold" aria-hidden />
