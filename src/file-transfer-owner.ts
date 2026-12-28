@@ -113,6 +113,10 @@ export function createArkmeFileTransfers(options: {
       }
       return await options.media.fetchMedia(ref, undefined, signal, true)
     },
+    verifyControlledMediaAccess: async (ref, signal) => {
+      if (ref.startsWith('team-app-media.')) return false
+      return await options.media.verifyControlledMediaAccess(ref, signal)
+    },
     ...(options.openPath === undefined ? {} : { openPath: options.openPath }),
     reconcile: async (input, signal) => {
       const exact=await options.chat.confirmSourceSend(input,signal)

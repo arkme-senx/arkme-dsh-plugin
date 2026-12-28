@@ -15,6 +15,7 @@ import {
 import { createArkmeHostApi } from '../src/host-api.js'
 import { projectForwardRecordsPreview } from '../src/forward-records-presentation.js'
 import { createArkmeSdk, parseArkmeAssetLink as sdkParseArkmeAssetLink } from '../src/sdk/index.js'
+import { chatTimelineItems } from '../src/services/chat-service/timeline-reader.js'
 import { FileTransfers } from '../src/services/file-transfers.js'
 import { MediaService } from '../src/services/media-service.js'
 import { ProfileService } from '../src/services/profile-service.js'
@@ -586,6 +587,15 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
     }) as unknown as typeof fetch
 
     const { media } = createMediaHarness(fetchImpl, 20002, {}, { fileStateDirectory: dir })
+    const filesOwner = new FileTransfers(dir, {
+      currentUser: async () => 20002,
+      retainedFileRefs: async () => [],
+      validateSource: async () => {},
+      upload: async () => { throw new Error('unused') },
+      send: async () => { throw new Error('unused') },
+      fetchMedia: (ref, signal) => media.fetchMedia(ref, undefined, signal, true),
+      verifyControlledMediaAccess: (ref, signal) => media.verifyControlledMediaAccess(ref, signal),
+    })
     try {
       const resolved = await media.resolveAssetLink({
         url: 'https://record.example.com/asset/v1.payloadShared.sigShared#arkme_asset=fa_shared_1',
@@ -595,17 +605,34 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
       expect(await first.response.text()).toBe('%PDF-1.7\n')
       expect(ossFetches).toBe(1)
 
-      // Revoke the share and advance clock past OSS signature expiry -> must re-check Record and reject, never hit disk cache!
+      // Auto-preview via files.receive completes into local storage while valid (without persisting originals[mediaRef]).
+      let rec = await filesOwner.reception(resolved.block.originalRef!, true)
+      for (let i = 0; i < 20 && rec.state === 'receiving'; i += 1) {
+        await new Promise(resolve => setTimeout(resolve, 15))
+        rec = await filesOwner.reception(resolved.block.originalRef!, false)
+      }
+      expect(rec.state).toBe('ready')
+      expect(rec.file?.fileRef).toMatch(/^arkme-file-v1\./)
+
+      // Revoke the share IMMEDIATELY while the OSS signature is STILL fresh (no clock advance!):
+      // BOTH files.receive (status + start) AND fetchMedia MUST reject with asset-link-revoked and drop the preview copy.
       revoked = true
-      nowMs += 130_000
-      await expect(media.fetchMedia(resolved.block.originalRef!)).rejects.toMatchObject({
+      await expect(filesOwner.reception(resolved.block.originalRef!, false)).rejects.toMatchObject({
         code: 'asset-link-revoked',
         retryable: false,
       })
-      expect(contextResolveCalls).toBe(2)
-      expect(ossFetches).toBe(1)
+      await expect(media.fetchMedia(resolved.block.originalRef!)).rejects.toMatchObject({
+        code: 'media-ref-invalid',
+        retryable: false,
+      })
+      // Even after advancing past OSS signature expiry, the previously auto-received preview copy is unreachable.
+      nowMs += 130_000
+      const afterExpiry = await filesOwner.reception(resolved.block.originalRef!, false)
+      expect(afterExpiry.state).toBe('missing')
+      expect(contextResolveCalls).toBeGreaterThanOrEqual(4)
     } finally {
       nowSpy.mockRestore()
+      await filesOwner.dispose()
       media.dispose()
       await rmAsync(dir, { recursive: true, force: true })
     }
@@ -766,6 +793,84 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
         url: 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/old.xlsx#arkme_asset=fa_fwd_legacy',
         forwardContextRef: fwdRef,
       })).rejects.toMatchObject({ code: 'asset-link-unauthorized', retryable: false, httpStatus: 403 })
+
+      // 4) Ordinary private chat timeline projection (without groupDelegation mediaSource) also emits assetForwardContextRef.
+      forwardAuthorized = true
+      const privateChatTimeline = await chatTimelineItems(
+        {
+          runtime: {
+            config: { environment: 'prod' },
+            stateStore: { uniqueCode: async () => 'test-signing-key' },
+          },
+          source: {
+            chatTimelineItemKey: async () => 'item-key-1',
+          },
+          senderProfiles: {
+            read: async () => new Map(),
+          },
+          media,
+          profile: {
+            sealProfileImageRef: async () => undefined,
+            cachedMemberProfile: () => undefined,
+            ensureMemberProfiles: async () => new Map(),
+            cachedPublicProfile: () => undefined,
+          },
+          callHistory: {
+            timelineCallRecord: async () => undefined,
+          },
+          arko: { currentUserAgentSourceFallback: (_uid: number, src: unknown) => src },
+          aiPolish: { timelineAiPolish: () => undefined },
+          timelineExtensionProjection: () => ({}),
+          timelineMentionTargets: async () => undefined,
+          hydrateTimelineExtensionParents: () => {},
+          sealMessageActionRef: () => 'action-ref-1',
+          messageActionRefPayload: (p: unknown) => p,
+          sealChatMemberRef: async () => 'member-ref-1',
+        } as never,
+        {
+          items: [
+            {
+              relation: {
+                record_uid: 'rec-priv-1',
+                rel_uid: 'rel-9',
+                sender_user_id: 10536,
+                attach_at: Date.now(),
+              },
+              record: {
+                status: 1,
+                payload: {
+                  record_uid: 'rec-priv-1',
+                  send_at: Date.now(),
+                  content_payload: {
+                    render_kind: 'forward_records',
+                    forward_id: 'fwd-77',
+                    title: '私聊转发记录',
+                    items: [
+                      {
+                        owner_id: 10536,
+                        owner_name: 'Alice',
+                        source_type: 'agent',
+                        render_format: 'markdown',
+                        text: '[📄 报表.xlsx](https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/old.xlsx#arkme_asset=fa_fwd_legacy)',
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+        },
+        { userId: 20002, accessToken: 'tok', refreshToken: 'ref' },
+        'chat-1',
+        'private_chat',
+      )
+      const privFwdRef = privateChatTimeline[0]?.forwardRecords?.items[0]?.assetForwardContextRef
+      expect(privFwdRef).toMatch(/^arkme-fwdctx-v1\./)
+      const resolvedPriv = await media.resolveAssetLink({
+        url: 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/old.xlsx#arkme_asset=fa_fwd_legacy',
+        forwardContextRef: privFwdRef,
+      })
+      expect(resolvedPriv.scopeKind).toBe('forward')
     } finally {
       media.dispose()
     }

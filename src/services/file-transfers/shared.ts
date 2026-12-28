@@ -75,7 +75,8 @@ export interface FileTransferPorts {
     signal: AbortSignal,
     pending?: PendingAttachment[],
   ): Promise<FileTransferSendOutcome>
-  fetchMedia(ref: string, signal: AbortSignal): Promise<{ response: Response; descriptor: Metadata }>
+  fetchMedia(ref: string, signal: AbortSignal): Promise<{ response: Response; descriptor: Metadata & { controlledGrant?: true } }>
+  verifyControlledMediaAccess?(ref: string, signal?: AbortSignal): Promise<boolean>
   openPath?(path: string, signal: AbortSignal): Promise<void>
   /** null is an exact negative owner receipt; undefined is inconclusive. */
   reconcile?(input: ArkmeFileSendInput, signal: AbortSignal): Promise<ArkmeSourceSendResult | undefined | null>

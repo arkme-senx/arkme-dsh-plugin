@@ -15,9 +15,15 @@ function listValue(value: unknown): unknown[] {
   return Array.isArray(value) ? value : []
 }
 
+export interface ForwardChatContext {
+  readonly chatSessionUid: string
+  readonly relationUid: string
+}
+
 export async function projectForwardRecordsWithAvatars(
   contentPayload: Record<string, unknown>, viewerUserId: number, fallbackCreatedAtMillis: number,
   media: Pick<MediaService, 'forwardContentBlocks'> & Partial<Pick<MediaService, 'issueForwardContextRef'>>, profile: Pick<ProfileService, 'sealProfileImageRef'>, source?: ArkmeChatMediaSource,
+  forwardChatContext?: ForwardChatContext,
 ): Promise<ArkmeForwardRecordsPreview | undefined> {
   const senders = new Map<number, ArkmeForwardRecordPreviewItem[]>()
   const preview = projectForwardRecordsPreview(contentPayload, viewerUserId, fallbackCreatedAtMillis, media,
@@ -25,7 +31,7 @@ export async function projectForwardRecordsWithAvatars(
       const items = senders.get(userId) ?? []
       items.push(item)
       senders.set(userId, items)
-    }, source)
+    }, source, forwardChatContext)
   for (const [userId, items] of senders) {
     const avatarRef = await profile.sealProfileImageRef(viewerUserId, userId)
     for (const item of items) item.avatarRef = avatarRef
@@ -41,6 +47,7 @@ export function projectForwardRecordsPreview(
   media: Pick<MediaService, 'forwardContentBlocks'> & Partial<Pick<MediaService, 'issueForwardContextRef'>>,
   onSender?: (item: ArkmeForwardRecordPreviewItem, userId: number) => void,
   source?: ArkmeChatMediaSource,
+  forwardChatContext?: ForwardChatContext,
 ): ArkmeForwardRecordsPreview | undefined {
   const nested = objectValue(contentPayload.forward_records ?? contentPayload.forwardRecords)
   const payload = Object.keys(nested).length > 0 ? nested : contentPayload
@@ -152,16 +159,17 @@ export function projectForwardRecordsPreview(
       const rawOwnerUserId = Math.trunc(numberValue(item.owner_id ?? item.ownerId ?? sourceSender))
       const containsAssetLink = textContent.includes('#arkme_asset=') || textContent.includes('/asset/v1.')
         || title.includes('#arkme_asset=') || title.includes('/asset/v1.')
+      const chatCtx = source ?? forwardChatContext
       const assetForwardContextRef = containsAssetLink
         && !ownerBlind
-        && source !== undefined
-        && source.chatSessionUid !== ''
-        && source.relationUid !== ''
+        && chatCtx !== undefined
+        && chatCtx.chatSessionUid !== ''
+        && chatCtx.relationUid !== ''
         && topForwardId !== ''
         && rawOwnerUserId > 0
         ? media.issueForwardContextRef?.(viewerUserId, {
-            chatSessionUid: source.chatSessionUid,
-            relationUid: source.relationUid,
+            chatSessionUid: chatCtx.chatSessionUid,
+            relationUid: chatCtx.relationUid,
             forwardId: topForwardId,
             ownerUserId: rawOwnerUserId,
           })

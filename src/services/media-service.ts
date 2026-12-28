@@ -150,6 +150,35 @@ export class MediaService {
   }
 
   /**
+   * Re-verifies live Record authorization for controlled shared/forwarded media refs.
+   * Returns `true` if `mediaRef` is a valid controlled grant, `false` for ordinary own refs.
+   * Evicts the ref and rethrows immediately on definitive revocation/expiry/unauthorized errors.
+   */
+  async verifyControlledMediaAccess(mediaRef: string, signal?: AbortSignal): Promise<boolean> {
+    const session = await this.runtime.requireSession()
+    const descriptor = this.refBroker.get(mediaRef)
+    if (descriptor === undefined) return false
+    if (!descriptor.controlledGrant) return false
+    if (descriptor.viewerUserId !== session.userId) {
+      this.refBroker.deleteIfSame(mediaRef, descriptor)
+      throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
+    }
+    if (descriptor.refreshTarget === undefined) return true
+    try {
+      const refreshedUrl = await this.refBroker.refreshRemoteMediaUrl(descriptor, session, signal)
+      if (refreshedUrl !== undefined) descriptor.remoteUrl = refreshedUrl
+      return true
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (error instanceof ArkmePluginError && !error.retryable) {
+        this.refBroker.evictMediaRef(mediaRef)
+        throw error
+      }
+      throw new ArkmePluginError('media-fetch-failed', '媒体授权校验失败，请重试', true, 502, { cause: error })
+    }
+  }
+
+  /**
    * Single Host business owner for resolving `#arkme_asset=<uid>` and `/asset/v1.<token>` links.
    * Re-signs through `jotmo-record` under the active authenticated account and issues only opaque
    * local `mediaRef`/`originalRef` handles (never returning raw OSS URLs or grant tokens).
@@ -547,7 +576,10 @@ export class MediaService {
     const effectiveExpiry = signedExpiry !== undefined && grantExpiry !== undefined
       ? Math.min(signedExpiry, grantExpiry)
       : (signedExpiry ?? grantExpiry)
-    if (!refreshedBeforeFetch && descriptor.refreshTarget !== undefined && effectiveExpiry !== undefined && effectiveExpiry <= Date.now() + 30_000) {
+    const shouldRefreshBeforeFetch = !refreshedBeforeFetch
+      && descriptor.refreshTarget !== undefined
+      && (descriptor.controlledGrant === true || (effectiveExpiry !== undefined && effectiveExpiry <= Date.now() + 30_000))
+    if (shouldRefreshBeforeFetch) {
       refreshedBeforeFetch = true
       try {
         const refreshedUrl = await this.refBroker.refreshRemoteMediaUrl(descriptor, session, signal)
@@ -557,7 +589,7 @@ export class MediaService {
         }
       } catch (error) {
         if (signal?.aborted) throw error
-        if (descriptor.refreshTarget.kind === 'asset_link' && error instanceof ArkmePluginError && !error.retryable) {
+        if (descriptor.refreshTarget?.kind === 'asset_link' && error instanceof ArkmePluginError && !error.retryable) {
           this.refBroker.evictMediaRef(mediaRef)
           throw error
         }
@@ -583,7 +615,7 @@ export class MediaService {
         }
       } catch (error) {
         if (signal?.aborted) throw error
-        if (descriptor.refreshTarget.kind === 'asset_link' && error instanceof ArkmePluginError && !error.retryable) {
+        if (descriptor.refreshTarget?.kind === 'asset_link' && error instanceof ArkmePluginError && !error.retryable) {
           this.refBroker.evictMediaRef(mediaRef)
           throw error
         }
