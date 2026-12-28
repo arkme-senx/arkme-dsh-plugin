@@ -70,6 +70,7 @@ export class FileTransfers {
       saveText: (userId, state) => this.saveText(userId, state),
       saveTask: (userId, state, task) => this.saveTask(userId, state, task),
       writeState: (userId, name, snapshot, options) => this.writeState(userId, name, snapshot, options),
+      maxControlledBytes: options.maxControlledBytes ?? Math.min(Math.max(maxBytes * 2, 512 * 1024 * 1024), 1024 * 1024 * 1024),
     })
     this.toolStaging = new ToolStagingStore({
       directory,

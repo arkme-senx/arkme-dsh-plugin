@@ -94,6 +94,7 @@ export interface ToolStagingBatchLedger {
 
 export interface FileTransfersOptions {
   toolStagingTtlMs?: number
+  maxControlledBytes?: number
   now?: () => number
 }
 

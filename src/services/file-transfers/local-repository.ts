@@ -35,6 +35,7 @@ export interface LocalFileRepositoryHost {
   ports: FileTransferPorts
   policy: ArkmeFilePolicy
   controllers: Set<AbortController>
+  maxControlledBytes?: number
   assertUser(userId: number, signal?: AbortSignal): Promise<void>
   isUploading(userId: number, fileRef: string): boolean
   pruneToolStagingSnapshots(userId: number): Promise<void>
@@ -55,7 +56,7 @@ export interface LocalFileRepositoryHost {
  */
 export class LocalFileRepository {
   private readonly states = new Map<number, Promise<FileState>>()
-  private readonly controlledFiles = new Map<string, { userId: number; mediaRef: string; file: ArkmeLocalFile; path: string }>()
+  private readonly controlledFiles = new Map<string, { userId: number; mediaRef: string; file: ArkmeLocalFile; path: string; openCopyBytes: number }>()
   private readonly controlledUsers = new Set<number>()
   writes: Promise<void> = Promise.resolve()
   textWrites: Promise<void> = Promise.resolve()
@@ -411,9 +412,34 @@ export class LocalFileRepository {
     })
   }
 
+  private controlledBudgetBytes(): number {
+    return Math.max(1, Math.trunc(this.host.maxControlledBytes ?? Math.min(Math.max(this.host.policy.maxFileBytes * 2, 512 * 1024 * 1024), 1024 * 1024 * 1024)))
+  }
+
+  private controlledUsedBytes(): number {
+    let total = 0
+    for (const entry of this.controlledFiles.values()) {
+      total += entry.file.size + entry.openCopyBytes
+    }
+    return total
+  }
+
+  private async evictControlledForBytes(additionalBytes: number, preserveRef?: string): Promise<void> {
+    const budget = this.controlledBudgetBytes()
+    while (this.controlledFiles.size > 0 && this.controlledUsedBytes() + additionalBytes > budget) {
+      const candidate = [...this.controlledFiles.keys()].find(key => key !== preserveRef)
+      if (candidate === undefined) break
+      await this.purgeControlledFile(candidate)
+    }
+    if (this.controlledUsedBytes() + additionalBytes > budget) {
+      throw fail('file-cache-full', '受控预览缓存空间不足，请稍后重试')
+    }
+  }
+
   /**
    * Ephemeral storage for controlled shared/forwarded previews.
-   * Never persisted to `state.json`, swept on startup/dispose, and re-authorized live on every read/open.
+   * Never persisted to `state.json`, swept on startup/dispose, bounded by byte budget (including native-open copies),
+   * and re-authorized live on every read/open.
    */
   async stageControlledLocal(
     temporaryPath: string,
@@ -430,6 +456,7 @@ export class LocalFileRepository {
     const info = await stat(temporaryPath)
     if (!info.isFile() || info.size !== metadata.size) throw fail('file-size-mismatch', '本地文件不完整')
     await this.host.assertUser(userId, options?.signal)
+    await this.evictControlledForBytes(normalizedMetadata.size)
     const ref = `arkme-file-v1.${randomUUID()}`
     const fileKind = arkmePickedFileKind(normalizedMetadata.mimeType, normalizedMetadata.fileName)
     const file: ArkmeLocalFile = {
@@ -458,7 +485,7 @@ export class LocalFileRepository {
       throw error
     }
     this.controlledUsers.add(userId)
-    this.controlledFiles.set(ref, { userId, mediaRef, file, path: targetPath })
+    this.controlledFiles.set(ref, { userId, mediaRef, file, path: targetPath, openCopyBytes: 0 })
     while (this.controlledFiles.size > 128) {
       const oldestRef = this.controlledFiles.keys().next().value as string | undefined
       if (oldestRef === undefined || oldestRef === ref) break
@@ -577,7 +604,7 @@ export class LocalFileRepository {
       try {
         verified = await this.host.ports.verifyControlledMediaAccess(controlled.mediaRef, options.signal)
       } catch (error) {
-        if (!(error instanceof ArkmePluginError && error.retryable)) {
+        if (!options.signal?.aborted && !(error instanceof ArkmePluginError && error.retryable)) {
           await this.purgeControlledFile(ref)
         }
         throw error
@@ -626,9 +653,14 @@ export class LocalFileRepository {
             await this.purgeControlledFile(ref)
             throw fail('file-local-missing', '本地文件已不存在，请重新添加或接收')
           }
+          if (controlled.openCopyBytes === 0) {
+            await this.evictControlledForBytes(controlled.file.size, ref)
+          }
+          const openPath = await this.nativeOpenPathFrom(controlled.path, this.controlledOpenDirectory(userId, ref), controlled.file)
+          controlled.openCopyBytes = controlled.file.size
           return {
             file: publicFile(controlled.file),
-            path: await this.nativeOpenPathFrom(controlled.path, this.controlledOpenDirectory(userId, ref), controlled.file),
+            path: openPath,
           }
         }
         const state = await this.state(userId)

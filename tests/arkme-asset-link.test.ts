@@ -795,6 +795,59 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
     }
   })
 
+  it('bounds ephemeral controlled preview cache (including native-open copies) by byte budget and preserves files on cancelled reads', async () => {
+    const dir = await mkdtempAsync(join(tmpdir(), 'arkme-ctrl-budget-'))
+    const payloadA = 'A'.repeat(60)
+    const payloadB = 'B'.repeat(60)
+    const openedPaths: string[] = []
+    const filesOwner = new FileTransfers(dir, {
+      currentUser: async () => 20002,
+      retainedFileRefs: async () => [],
+      validateSource: async () => {},
+      upload: async () => { throw new Error('unused') },
+      send: async () => { throw new Error('unused') },
+      fetchMedia: async ref => {
+        const body = ref.endsWith('.a') ? payloadA : payloadB
+        return {
+          response: new Response(body, { status: 200, headers: { 'content-length': String(body.length) } }),
+          descriptor: { fileName: `${ref.slice(-1)}.txt`, mimeType: 'text/plain', size: body.length, controlledGrant: true },
+        }
+      },
+      verifyControlledMediaAccess: async (_ref, signal) => {
+        signal?.throwIfAborted()
+        return true
+      },
+      openPath: async path => { openedPaths.push(path) },
+    }, 1024, { maxControlledBytes: 120 })
+    try {
+      const waitReady = async (mediaRef: string) => {
+        let rec = await filesOwner.reception(mediaRef, true)
+        for (let i = 0; i < 20 && rec.state === 'receiving'; i += 1) {
+          await new Promise(resolve => setTimeout(resolve, 10))
+          rec = await filesOwner.reception(mediaRef, false)
+        }
+        expect(rec.state).toBe('ready')
+        return rec.file!.fileRef
+      }
+      const refA = await waitReady('arkme-media-v1.a')
+      // Aborting a controlled read must NOT evict/delete the still-authorized preview copy.
+      const abortCtrl = new AbortController()
+      abortCtrl.abort(new Error('client-cancelled'))
+      await expect(filesOwner.readLocal(refA, { allowControlled: true, signal: abortCtrl.signal })).rejects.toThrow('client-cancelled')
+      expect((await filesOwner.readLocal(refA, { allowControlled: true })).file.fileRef).toBe(refA)
+
+      // Opening refA natively creates a 60B open copy (total 120B == budget); staging refB (60B) must evict refA!
+      await filesOwner.openLocal(refA)
+      expect(openedPaths.length).toBe(1)
+      const refB = await waitReady('arkme-media-v1.b')
+      await expect(filesOwner.readLocal(refA, { allowControlled: true })).rejects.toMatchObject({ code: 'file-ref-invalid' })
+      expect((await filesOwner.readLocal(refB, { allowControlled: true })).file.fileRef).toBe(refB)
+    } finally {
+      filesOwner.dispose()
+      await rmAsync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('isolates distinct grantTokens for the same fileAssetUid so revoking one never breaks another', async () => {
     let token2Revoked = false
     const seenTokens: string[] = []
