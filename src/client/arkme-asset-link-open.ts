@@ -33,6 +33,7 @@ export type ArkmeAssetLinkViewState =
       readonly message: string
       readonly retryable: boolean
       readonly anchorId?: string
+      readonly forwardContextRef?: string
     }
 
 export type ArkmeAssetLinkStandaloneOpener = (resolved: ArkmeResolvedAssetLink, accountKey: string) => boolean
@@ -75,6 +76,25 @@ function isInsideMessageSelectionMode(event: Pick<MiniAppDeepLinkClickEvent, 'cu
     }
   }
   return false
+}
+
+function readClosestForwardContextRef(
+  event: Pick<MiniAppDeepLinkClickEvent, 'currentTarget' | 'target'>,
+): string | undefined {
+  for (const candidate of [event.currentTarget, event.target]) {
+    if (
+      candidate !== null
+      && candidate !== undefined
+      && typeof candidate === 'object'
+      && 'closest' in candidate
+      && typeof (candidate as Element).closest === 'function'
+    ) {
+      const host = (candidate as Element).closest('[data-arkme-asset-forward-context-ref]')
+      const ref = host?.getAttribute('data-arkme-asset-forward-context-ref')?.trim()
+      if (ref) return ref
+    }
+  }
+  return undefined
 }
 
 function isAbortError(error: unknown): boolean {
@@ -174,6 +194,7 @@ export async function openArkmeAssetLink(
   label?: string,
   options?: {
     readonly anchorId?: string
+    readonly forwardContextRef?: string
     readonly resolve?: ArkmeAssetLinkResolverFn
     readonly standaloneOpener?: ArkmeAssetLinkStandaloneOpener
   },
@@ -204,6 +225,7 @@ export async function openArkmeAssetLink(
   try {
     const resolved = await resolveFn({
       url: ref.rawUrl,
+      ...(options?.forwardContextRef === undefined ? {} : { forwardContextRef: options.forwardContextRef }),
       ...(ref.fileNameHint === undefined && ref.title !== '' ? { fileNameHint: ref.title } : {}),
       ...(ref.mimeHint === undefined ? {} : { mimeHint: ref.mimeHint }),
     }, controller.signal)
@@ -249,6 +271,7 @@ export async function openArkmeAssetLink(
       message,
       retryable,
       ...(options?.anchorId === undefined ? {} : { anchorId: options.anchorId }),
+      ...(options?.forwardContextRef === undefined ? {} : { forwardContextRef: options.forwardContextRef }),
     })
     return false
   }
@@ -256,8 +279,11 @@ export async function openArkmeAssetLink(
 
 export function retryArkmeAssetLinkOpen(): void {
   if (state.status !== 'error') return
-  const { href, title, anchorId } = state
-  void openArkmeAssetLink(href, title, anchorId === undefined ? undefined : { anchorId })
+  const { href, title, anchorId, forwardContextRef } = state
+  void openArkmeAssetLink(href, title, {
+    ...(anchorId === undefined ? {} : { anchorId }),
+    ...(forwardContextRef === undefined ? {} : { forwardContextRef }),
+  })
 }
 
 /**
@@ -276,9 +302,13 @@ export function tryInterceptArkmeAssetLinkClick(
   if (isInsideMessageSelectionMode(event)) return false
   const resolved = resolveArkmeAssetLinkForCurrentAccount(href, label)
   if (!resolved) return false
+  const forwardContextRef = readClosestForwardContextRef(event)
   event.preventDefault()
   event.stopPropagation()
-  void openArkmeAssetLink(href, label, anchorId === undefined ? undefined : { anchorId })
+  void openArkmeAssetLink(href, label, {
+    ...(anchorId === undefined ? {} : { anchorId }),
+    ...(forwardContextRef === undefined ? {} : { forwardContextRef }),
+  })
   return true
 }
 

@@ -36,6 +36,7 @@ import {
   stripSensitiveRedirectHeaders,
   trustedCdnRedirectTarget,
   type ArkmeChatMediaSource,
+  type ArkmeForwardAssetContext,
   type ArkmeMediaRefreshContext,
   type ArkmeRecordIdentity,
   type IssuableMediaDescriptor,
@@ -57,6 +58,7 @@ interface PendingRecoveryItem {
 export class MediaRefreshBroker {
   private readonly mediaRefs = new Map<string, StoredMediaDescriptor>()
   private readonly stableMediaRefs = new Map<string, string>()
+  private readonly forwardContextRefs = new Map<string, { readonly viewerUserId: number; readonly context: ArkmeForwardAssetContext }>()
   private readonly pendingMediaRefRecovery = new Map<string, PendingRecoveryItem>()
   private readonly flushingMediaRefRecovery = new Map<string, PendingRecoveryItem>()
   private mediaRefRecoveryTimer: ReturnType<typeof setTimeout> | undefined
@@ -74,6 +76,7 @@ export class MediaRefreshBroker {
   dispose(): void {
     this.mediaRefs.clear()
     this.stableMediaRefs.clear()
+    this.forwardContextRefs.clear()
     clearTimeout(this.mediaRefRecoveryTimer)
     this.mediaRefRecoveryTimer = undefined
     this.pendingMediaRefRecovery.clear()
@@ -87,6 +90,42 @@ export class MediaRefreshBroker {
 
   get(mediaRef: string): StoredMediaDescriptor | undefined {
     return this.mediaRefs.get(mediaRef)
+  }
+
+  evictMediaRef(mediaRef: string): void {
+    const existing = this.mediaRefs.get(mediaRef)
+    this.mediaRefs.delete(mediaRef)
+    if (existing?.stableKey !== undefined && this.stableMediaRefs.get(existing.stableKey) === mediaRef) {
+      this.stableMediaRefs.delete(existing.stableKey)
+    }
+  }
+
+  issueForwardContextRef(viewerUserId: number, context: ArkmeForwardAssetContext): string {
+    const normalized: ArkmeForwardAssetContext = {
+      chatSessionUid: context.chatSessionUid.trim(),
+      relationUid: context.relationUid.trim(),
+      forwardId: context.forwardId.trim(),
+      ownerUserId: Math.trunc(context.ownerUserId),
+    }
+    const digest = createHash('sha256')
+      .update(`${String(viewerUserId)}\0${normalized.chatSessionUid}\0${normalized.relationUid}\0${normalized.forwardId}\0${String(normalized.ownerUserId)}`)
+      .digest('base64url')
+      .slice(0, 32)
+    const ref = `arkme-fwdctx-v1.${digest}`
+    this.forwardContextRefs.delete(ref)
+    this.forwardContextRefs.set(ref, { viewerUserId, context: normalized })
+    while (this.forwardContextRefs.size > 2_048) {
+      const oldest = this.forwardContextRefs.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      this.forwardContextRefs.delete(oldest)
+    }
+    return ref
+  }
+
+  resolveForwardContextRef(viewerUserId: number, ref: string): ArkmeForwardAssetContext | undefined {
+    const entry = this.forwardContextRefs.get(ref.trim())
+    if (entry === undefined || entry.viewerUserId !== viewerUserId) return undefined
+    return entry.context
   }
 
   promote(mediaRef: string, descriptor: StoredMediaDescriptor): void {
@@ -215,7 +254,13 @@ export class MediaRefreshBroker {
       const tokenHash = target.grantToken === undefined || target.grantToken === ''
         ? ''
         : createHash('sha256').update(target.grantToken).digest('base64url').slice(0, 16)
-      return `asset-link\0${String(viewerUserId)}\0${target.fileAssetUid}\0${tokenHash}`
+      const fwdHash = target.forwardContext === undefined
+        ? ''
+        : createHash('sha256')
+            .update(`${target.forwardContext.chatSessionUid}\0${target.forwardContext.relationUid}\0${target.forwardContext.forwardId}\0${String(target.forwardContext.ownerUserId)}`)
+            .digest('base64url')
+            .slice(0, 16)
+      return `asset-link\0${String(viewerUserId)}\0${target.fileAssetUid}\0${tokenHash}\0${fwdHash}`
     }
     return `record\0${String(viewerUserId)}\0${target.recordUid}`
   }
@@ -226,20 +271,25 @@ export class MediaRefreshBroker {
    * `/api/v1/files/assets/query` when `fileAssetUid` is present).
    */
   async resolveAssetLinkPayload(
-    input: { readonly fileAssetUid?: string; readonly grantToken?: string },
+    input: { readonly fileAssetUid?: string; readonly grantToken?: string; readonly forwardContext?: ArkmeForwardAssetContext },
     session: ArkmeSessionCredentials,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const fileAssetUid = input.fileAssetUid?.trim() ?? ''
     const grantToken = input.grantToken?.trim() ?? ''
+    const forwardContext = input.forwardContext
     if (fileAssetUid === '' && grantToken === '') {
       throw new ArkmePluginError('asset-link-invalid', '访问链接无效', false, 400)
     }
-    const body: Record<string, unknown> = {
-      ...(fileAssetUid === '' ? {} : { file_asset_uid: fileAssetUid }),
-      ...(grantToken === '' ? {} : { grant_token: grantToken }),
-    }
-    try {
+    const serializedForwardContext = forwardContext === undefined
+      ? undefined
+      : {
+          chat_session_uid: forwardContext.chatSessionUid,
+          relation_uid: forwardContext.relationUid,
+          forward_id: forwardContext.forwardId,
+          owner_user_id: forwardContext.ownerUserId,
+        }
+    const postContextResolve = async (body: Record<string, unknown>): Promise<Record<string, unknown>> => {
       const data = objectValue(await this.runtime.authenticatedPost<Record<string, unknown>>(
         '/api/v1/files/assets/context-resolve',
         body,
@@ -256,7 +306,8 @@ export class MediaRefreshBroker {
         throw new ArkmePluginError('asset-link-not-found', '文件不存在或已被删除', false, 404)
       }
       return data
-    } catch (error) {
+    }
+    const mapContextResolveError = async (error: unknown, allowExpiredForwardRetry: boolean): Promise<Record<string, unknown>> => {
       if (signal?.aborted) throw error
       if (error instanceof ArkmePluginError) {
         if (['auth-http-401', 'auth-http-403', 'auth-required', 'asset-link-invalid', 'asset-link-not-found'].includes(error.code)) {
@@ -268,6 +319,16 @@ export class MediaRefreshBroker {
         const reason = (error.reason ?? '').trim()
         const status = error.upstreamStatus ?? error.httpStatus
         if (reason === 'shared_asset_expired') {
+          if (allowExpiredForwardRetry && fileAssetUid !== '' && serializedForwardContext !== undefined) {
+            try {
+              return await postContextResolve({
+                file_asset_uid: fileAssetUid,
+                forward_context: serializedForwardContext,
+              })
+            } catch (retryError) {
+              return await mapContextResolveError(retryError, false)
+            }
+          }
           throw new ArkmePluginError('asset-link-expired', '访问链接已过期', false, 410, { cause: error, upstreamStatus: 410 })
         }
         if (reason === 'shared_asset_revoked') {
@@ -276,8 +337,14 @@ export class MediaRefreshBroker {
         if (reason === 'shared_asset_not_found') {
           throw new ArkmePluginError('asset-link-not-found', '文件不存在或已被删除', false, 404, { cause: error, upstreamStatus: 404 })
         }
-        if (reason === 'shared_asset_unauthorized' || status === 403) {
+        if (reason === 'shared_asset_unauthorized' || status === 403 || error.code === 'arkme-code-40003') {
           throw new ArkmePluginError('asset-link-unauthorized', '暂无权限访问该文件', false, 403, { cause: error, upstreamStatus: 403 })
+        }
+        if (error.code === 'arkme-code-40001') {
+          throw new ArkmePluginError('asset-link-invalid', error.message || '访问链接无效', false, 400, { cause: error, upstreamStatus: 400 })
+        }
+        if (error.code === 'arkme-code-40004') {
+          throw new ArkmePluginError('asset-link-not-found', error.message || '文件不存在或已被删除', false, 404, { cause: error, upstreamStatus: 404 })
         }
         if (status === 410) {
           throw new ArkmePluginError('asset-link-expired', error.message || '访问链接已过期或已失效', false, 410, { cause: error, upstreamStatus: 410 })
@@ -298,10 +365,10 @@ export class MediaRefreshBroker {
             return matched
           }
           throw new ArkmePluginError(
-            grantToken !== '' ? 'asset-link-unauthorized' : 'asset-link-not-found',
-            grantToken !== '' ? '当前服务暂不支持该转发链接或暂无权限访问' : '文件不存在或已被删除',
+            grantToken !== '' || serializedForwardContext !== undefined ? 'asset-link-unauthorized' : 'asset-link-not-found',
+            grantToken !== '' || serializedForwardContext !== undefined ? '当前服务暂不支持该转发链接或暂无权限访问' : '文件不存在或已被删除',
             false,
-            grantToken !== '' ? 403 : 404,
+            grantToken !== '' || serializedForwardContext !== undefined ? 403 : 404,
           )
         }
         if (status === 400 || (!error.retryable && error.code.startsWith('arkme-code-'))) {
@@ -312,6 +379,16 @@ export class MediaRefreshBroker {
         }
       }
       throw new ArkmePluginError('asset-link-resolve-failed', '文件链接解析失败，请稍后重试', true, 502, { cause: error })
+    }
+    const primaryBody: Record<string, unknown> = {
+      ...(fileAssetUid === '' ? {} : { file_asset_uid: fileAssetUid }),
+      ...(grantToken === '' ? {} : { grant_token: grantToken }),
+      ...(grantToken === '' && serializedForwardContext !== undefined ? { forward_context: serializedForwardContext } : {}),
+    }
+    try {
+      return await postContextResolve(primaryBody)
+    } catch (error) {
+      return await mapContextResolveError(error, grantToken !== '')
     }
   }
 
@@ -374,6 +451,7 @@ export class MediaRefreshBroker {
           const resolved = await this.resolveAssetLinkPayload({
             fileAssetUid: target.fileAssetUid,
             ...(target.grantToken === undefined ? {} : { grantToken: target.grantToken }),
+            ...(target.forwardContext === undefined ? {} : { forwardContext: target.forwardContext }),
           }, session)
           const resolvedUid = stringValue(resolved.file_asset_uid).trim() || target.fileAssetUid
           if (resolvedUid !== '') itemsByUid.set(resolvedUid, resolved)
@@ -439,7 +517,15 @@ export class MediaRefreshBroker {
       const siblingUrl = this.pickRefreshedItemUrl(siblingItem, candidate.refreshTarget.preferPreview, candidate.refreshTarget.videoVariant)
       if (siblingUrl !== undefined) {
         candidate.remoteUrl = siblingUrl
-        candidate.expiresAtMillis = Math.max(candidate.expiresAtMillis, Date.now() + 24 * 60 * 60_000)
+        const nextGrantExp = Math.trunc(numberValue(siblingItem.grant_expires_at))
+        if (candidate.controlledGrant && nextGrantExp > 0) {
+          candidate.grantExpiresAtMillis = nextGrantExp
+          candidate.expiresAtMillis = Math.min(Date.now() + 24 * 60 * 60_000, nextGrantExp)
+        } else if (candidate.controlledGrant && candidate.grantExpiresAtMillis !== undefined) {
+          candidate.expiresAtMillis = Math.min(Date.now() + 24 * 60 * 60_000, candidate.grantExpiresAtMillis)
+        } else {
+          candidate.expiresAtMillis = Math.max(candidate.expiresAtMillis, Date.now() + 24 * 60 * 60_000)
+        }
       }
     }
     const matched = itemsByUid.get(target.fileAssetUid)

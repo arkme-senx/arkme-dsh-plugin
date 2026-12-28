@@ -92,6 +92,7 @@ export class ArkmeSdkMediaFiles extends ArkmeSdkArkoAi {
       ...(normalized.url === undefined ? {} : { url: normalized.url }),
       ...(normalized.fileAssetUid === undefined ? {} : { fileAssetUid: normalized.fileAssetUid }),
       ...(normalized.grantToken === undefined ? {} : { grantToken: normalized.grantToken }),
+      ...(normalized.forwardContextRef === undefined ? {} : { forwardContextRef: normalized.forwardContextRef }),
       ...(normalized.fileNameHint === undefined ? {} : { fileNameHint: normalized.fileNameHint }),
       ...(normalized.mimeHint === undefined ? {} : { mimeHint: normalized.mimeHint }),
     }, signal)

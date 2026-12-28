@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createRoot, type Root } from 'react-dom/client'
 import { act } from 'react'
+import { ArkmeClientError } from '../src/client/api.js'
 import { ArkmeAssetLinkHost } from '../src/client/ArkmeAssetLinkHost.js'
 import {
   arkmeAssetLinkStore,
@@ -282,5 +283,42 @@ describe('Arkme asset link UI interception & viewer host', () => {
       status: 'ready',
       title: 'deck.pptx',
     })
+  })
+
+  it('hides retry button on non-retryable permanent errors and forwards data-arkme-asset-forward-context-ref', async () => {
+    callArkmeMock.mockRejectedValueOnce(new ArkmeClientError({
+      code: 'asset-link-invalid',
+      message: '访问链接无效',
+      retryable: false,
+    }, 400))
+
+    await act(async () => {
+      root.render(
+        <div>
+          <ArkmeAssetLinkHost />
+          <div data-arkme-asset-forward-context-ref="arkme-fwdctx-v1.abc123">
+            <ArkmeLinkText text="请看 https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/old.pdf#arkme_asset=fa_fwd_ui" />
+          </div>
+        </div>,
+      )
+    })
+
+    const anchor = container.querySelector('a')!
+    await act(async () => {
+      anchor.click()
+    })
+
+    expect(callArkmeMock).toHaveBeenCalledWith(
+      'files.asset.resolve',
+      expect.objectContaining({
+        url: 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/old.pdf#arkme_asset=fa_fwd_ui',
+        forwardContextRef: 'arkme-fwdctx-v1.abc123',
+      }),
+      expect.any(AbortSignal),
+    )
+    const errorOverlay = document.body.querySelector('[data-arkme-asset-link-overlay="error"]')
+    expect(errorOverlay?.textContent).toContain('访问链接无效')
+    const retryButton = Array.from(errorOverlay!.querySelectorAll('button')).find(btn => btn.textContent === '重试')
+    expect(retryButton).toBeUndefined()
   })
 })

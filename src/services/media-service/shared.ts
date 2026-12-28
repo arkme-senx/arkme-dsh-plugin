@@ -54,8 +54,18 @@ export interface ArkmeUnmarkedSpeakerSegmentResolver {
   resolveSegmentForMedia(segmentRef: string, candidateRef: string): Promise<ArkmeUnmarkedSpeakerMediaTuple>
 }
 
+export interface ArkmeForwardAssetContext {
+  readonly chatSessionUid: string
+  readonly relationUid: string
+  readonly forwardId: string
+  readonly ownerUserId: number
+}
+
 export interface ArkmeMediaDescriptor {
   sourceBound?: boolean
+  /** True for non-owner shared/forwarded grants: skips local disk cache and enforces live revocation re-checks. */
+  controlledGrant?: true
+  grantExpiresAtMillis?: number
   purpose?: 'original' | 'thumbnail'
   viewerUserId: number
   mimeType: string
@@ -90,6 +100,7 @@ export type ArkmeMediaRefreshContext =
   | {
       kind: 'asset_link'
       grantToken?: string
+      forwardContext?: ArkmeForwardAssetContext
     }
 
 export type VideoVariantTag = 'h264' | 'hevc' | 'poster'

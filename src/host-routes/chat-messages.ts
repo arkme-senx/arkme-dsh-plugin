@@ -1062,12 +1062,14 @@ const { service, params, requestSignal } = ctx
 const url = stringParam(params, 'url')
 const fileAssetUid = stringParam(params, 'fileAssetUid')
 const grantToken = stringParam(params, 'grantToken')
+const forwardContextRef = stringParam(params, 'forwardContextRef')
 const fileNameHint = stringParam(params, 'fileNameHint')
 const mimeHint = stringParam(params, 'mimeHint')
 return await service.resolveAssetLink({
       ...(url === '' ? {} : { url }),
       ...(fileAssetUid === '' ? {} : { fileAssetUid }),
       ...(grantToken === '' ? {} : { grantToken }),
+      ...(forwardContextRef === '' ? {} : { forwardContextRef }),
       ...(fileNameHint === '' ? {} : { fileNameHint }),
       ...(mimeHint === '' ? {} : { mimeHint }),
     }, requestSignal)

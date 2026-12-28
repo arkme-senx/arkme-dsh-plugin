@@ -3,6 +3,7 @@ import type { ArkmeContentBlock } from './types.js'
 
 const SAFE_FILE_ASSET_UID_RE = /^[A-Za-z0-9._-]{1,200}$/
 const SAFE_GRANT_TOKEN_RE = /^v1\.[A-Za-z0-9_-]{1,4096}\.[A-Za-z0-9_-]{1,512}$/
+const SAFE_FORWARD_CONTEXT_REF_RE = /^arkme-fwdctx-v1\.[A-Za-z0-9_-]{1,128}$/
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g
 const UNSAFE_FILENAME_CHARS_RE = /[\\/:*?"<>|\u0000-\u001f\u007f]/g
 const DISPLAY_TITLE_PREFIXES = ['📄 ', '📄', '🎬 ', '🎬', '🖼️ ', '🖼️', '🎵 ', '🎵'] as const
@@ -20,6 +21,7 @@ export interface ArkmeAssetLinkResolveInput {
   readonly url?: string
   readonly fileAssetUid?: string
   readonly grantToken?: string
+  readonly forwardContextRef?: string
   readonly fileNameHint?: string
   readonly mimeHint?: string
 }
@@ -27,6 +29,7 @@ export interface ArkmeAssetLinkResolveInput {
 export interface NormalizedArkmeAssetLinkResolveInput {
   readonly fileAssetUid?: string
   readonly grantToken?: string
+  readonly forwardContextRef?: string
   readonly fileNameHint?: string
   readonly mimeHint?: string
 }
@@ -47,6 +50,11 @@ export function isValidArkmeAssetUid(value: string): boolean {
 export function isValidArkmeAssetGrantToken(value: string): boolean {
   const trimmed = value.trim()
   return trimmed !== '' && SAFE_GRANT_TOKEN_RE.test(trimmed)
+}
+
+export function isValidArkmeForwardContextRef(value: string): boolean {
+  const trimmed = value.trim()
+  return trimmed !== '' && SAFE_FORWARD_CONTEXT_REF_RE.test(trimmed)
 }
 
 export function cleanArkmeAssetDisplayTitle(raw?: string): string {
@@ -81,13 +89,37 @@ export function sanitizeArkmeAssetMimeHint(raw?: string): string | undefined {
   return cleaned.split(';', 1)[0]!.trim()
 }
 
-function decodeFragmentValue(raw: string): string {
-  const plusDecoded = raw.replace(/\+/g, ' ')
+function decodePercentOnce(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+function decodeFragmentValue(raw: string, unwrapLegacyDoubleEncoding = false): string {
+  const normalized = unwrapLegacyDoubleEncoding ? decodePercentOnce(raw) : raw
+  const plusDecoded = normalized.replace(/\+/g, ' ')
   try {
     return decodeURIComponent(plusDecoded)
   } catch {
     return plusDecoded
   }
+}
+
+/**
+ * Legacy jotmo-sandbox versions assigned `url.QueryEscape(...)` to Go's `URL.Fragment`,
+ * causing `URL.String()` to double-escape `%` into `%25` (notably turning MIME `/`
+ * into `%252F`). Detect that signature on `mime` so historical links decode cleanly
+ * without corrupting literal `%` in canonical single-encoded filenames.
+ */
+function isLegacyDoubleEncodedSandboxFragment(parts: ReadonlyArray<readonly [string, string]>): boolean {
+  for (const [key, rawVal] of parts) {
+    if (key !== 'mime' || !/%252f/i.test(rawVal)) continue
+    const decoded = decodeFragmentValue(rawVal, true).trim()
+    if (sanitizeArkmeAssetMimeHint(decoded) !== undefined) return true
+  }
+  return false
 }
 
 /**
@@ -116,11 +148,15 @@ export function parseArkmeAssetLink(rawUrl: string, label?: string): ArkmeAssetL
 
   const rawHash = parsed.hash.startsWith('#') ? parsed.hash.slice(1) : parsed.hash
   if (rawHash !== '') {
+    const rawParts: Array<readonly [string, string]> = []
     for (const part of rawHash.split('&')) {
       const eqIndex = part.indexOf('=')
       if (eqIndex <= 0) continue
-      const key = part.slice(0, eqIndex)
-      const val = decodeFragmentValue(part.slice(eqIndex + 1)).trim()
+      rawParts.push([part.slice(0, eqIndex), part.slice(eqIndex + 1)])
+    }
+    const legacyDoubleEncoded = isLegacyDoubleEncodedSandboxFragment(rawParts)
+    for (const [key, rawVal] of rawParts) {
+      const val = decodeFragmentValue(rawVal, legacyDoubleEncoded && (key === 'mime' || key === 'name')).trim()
       if (val === '') continue
       if (key === 'arkme_asset' && isValidArkmeAssetUid(val)) {
         fileAssetUid = val
@@ -180,6 +216,10 @@ export function normalizeArkmeAssetLinkResolveInput(
   if (rawToken !== '' && !isValidArkmeAssetGrantToken(rawToken)) {
     return { ok: false, message: '文件访问令牌无效' }
   }
+  const rawForwardContextRef = typeof input.forwardContextRef === 'string' ? input.forwardContextRef.trim() : ''
+  if (rawForwardContextRef !== '' && !isValidArkmeForwardContextRef(rawForwardContextRef)) {
+    return { ok: false, message: '转发来源引用无效' }
+  }
 
   if (fromUrl?.fileAssetUid !== undefined && rawUid !== '' && fromUrl.fileAssetUid !== rawUid) {
     return { ok: false, message: '文件链接与资产标识不一致' }
@@ -210,6 +250,7 @@ export function normalizeArkmeAssetLinkResolveInput(
     value: {
       ...(fileAssetUid === undefined ? {} : { fileAssetUid }),
       ...(grantToken === undefined ? {} : { grantToken }),
+      ...(rawForwardContextRef === '' ? {} : { forwardContextRef: rawForwardContextRef }),
       ...(fileNameHint === '' ? {} : { fileNameHint }),
       ...(mimeHint === undefined ? {} : { mimeHint }),
     },

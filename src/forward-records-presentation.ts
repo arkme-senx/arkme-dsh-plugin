@@ -17,7 +17,7 @@ function listValue(value: unknown): unknown[] {
 
 export async function projectForwardRecordsWithAvatars(
   contentPayload: Record<string, unknown>, viewerUserId: number, fallbackCreatedAtMillis: number,
-  media: Pick<MediaService, 'forwardContentBlocks'>, profile: Pick<ProfileService, 'sealProfileImageRef'>, source?: ArkmeChatMediaSource,
+  media: Pick<MediaService, 'forwardContentBlocks'> & Partial<Pick<MediaService, 'issueForwardContextRef'>>, profile: Pick<ProfileService, 'sealProfileImageRef'>, source?: ArkmeChatMediaSource,
 ): Promise<ArkmeForwardRecordsPreview | undefined> {
   const senders = new Map<number, ArkmeForwardRecordPreviewItem[]>()
   const preview = projectForwardRecordsPreview(contentPayload, viewerUserId, fallbackCreatedAtMillis, media,
@@ -38,7 +38,7 @@ export function projectForwardRecordsPreview(
   contentPayload: Record<string, unknown>,
   viewerUserId: number,
   fallbackCreatedAtMillis: number,
-  media: Pick<MediaService, 'forwardContentBlocks'>,
+  media: Pick<MediaService, 'forwardContentBlocks'> & Partial<Pick<MediaService, 'issueForwardContextRef'>>,
   onSender?: (item: ArkmeForwardRecordPreviewItem, userId: number) => void,
   source?: ArkmeChatMediaSource,
 ): ArkmeForwardRecordsPreview | undefined {
@@ -49,6 +49,7 @@ export function projectForwardRecordsPreview(
       (files, longArticle) => media.forwardContentBlocks(files, viewerUserId, { longArticle, source }))
   }
   if (stringValue(payload.render_kind ?? payload.renderKind).trim() !== 'forward_records') return undefined
+  const topForwardId = stringValue(payload.forward_id ?? payload.forwardId).trim()
 
   let remainingItems = 100
   let remainingSegments = 2_000
@@ -148,6 +149,23 @@ export function projectForwardRecordsPreview(
           : fileCount > 0 ? fileName === undefined ? '[文件]' : `[文件] ${fileName}`
             : stringValue(item.availability).trim() !== '' ? '原快记暂不可查看' : undefined
       const sourceTeam=objectValue(item.source_representation),originTeam=objectValue(item.origin_representation)
+      const rawOwnerUserId = Math.trunc(numberValue(item.owner_id ?? item.ownerId ?? sourceSender))
+      const containsAssetLink = textContent.includes('#arkme_asset=') || textContent.includes('/asset/v1.')
+        || title.includes('#arkme_asset=') || title.includes('/asset/v1.')
+      const assetForwardContextRef = containsAssetLink
+        && !ownerBlind
+        && source !== undefined
+        && source.chatSessionUid !== ''
+        && source.relationUid !== ''
+        && topForwardId !== ''
+        && rawOwnerUserId > 0
+        ? media.issueForwardContextRef?.(viewerUserId, {
+            chatSessionUid: source.chatSessionUid,
+            relationUid: source.relationUid,
+            forwardId: topForwardId,
+            ownerUserId: rawOwnerUserId,
+          })
+        : undefined
       projectedItems.push({
         senderName,
         ...(stringValue(sourceTeam.name)&&stringValue(sourceTeam.jotmo_id)?{sourceTeam:{name:stringValue(sourceTeam.name),jotmoId:stringValue(sourceTeam.jotmo_id)}}:{}),
@@ -156,6 +174,7 @@ export function projectForwardRecordsPreview(
         // Only a resolved other account gets an actionable identity; the
         // viewer's own id and unresolved senders stay off the wire.
         ...(senderUserId > 0 && senderUserId !== viewerUserId ? { senderUserId } : {}),
+        ...(assetForwardContextRef === undefined ? {} : { assetForwardContextRef }),
         sendAtMillis: recordingSegments.length > 0 ? numberValue(item.send_at ?? item.sendAt) : sendAtMillis,
         title,
         textContent,

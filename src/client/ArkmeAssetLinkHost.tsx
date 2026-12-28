@@ -196,9 +196,11 @@ export function ArkmeAssetLinkOverlay({ onlyAnchorId }: { onlyAnchorId?: string 
             {state.message}
           </p>
           <div style={{ display: 'flex', gap: 10, justifyContent: 'center' }}>
-            <button type="button" style={primaryBtnStyle} onClick={retryArkmeAssetLinkOpen}>
-              {tr('重试')}
-            </button>
+            {state.retryable && (
+              <button type="button" style={primaryBtnStyle} onClick={retryArkmeAssetLinkOpen}>
+                {tr('重试')}
+              </button>
+            )}
             <button type="button" style={secondaryBtnStyle} onClick={closeArkmeAssetLinkOverlay}>
               {tr('关闭')}
             </button>

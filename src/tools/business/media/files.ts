@@ -286,6 +286,7 @@ export const fileToolModules = [
         url: { type: 'string', description: 'Full asset link URL containing `#arkme_asset=<uid>` and/or `/asset/v1.<token>`.' },
         file_asset_uid: { type: 'string', description: 'Explicit file_asset_uid when not passing a URL.' },
         grant_token: { type: 'string', description: 'Optional controlled share/forward grant token (`v1.<payload>.<sig>`).' },
+        forward_context_ref: { type: 'string', description: 'Optional opaque Host-issued forward context reference (`arkme-fwdctx-v1.*`).' },
         file_name_hint: { type: 'string', description: 'Optional fallback file name hint.' },
         mime_hint: { type: 'string', description: 'Optional fallback MIME type hint.' },
       },
@@ -295,6 +296,7 @@ export const fileToolModules = [
           ...(args.url === undefined ? {} : { url: args.url }),
           ...(args.file_asset_uid === undefined ? {} : { fileAssetUid: args.file_asset_uid }),
           ...(args.grant_token === undefined ? {} : { grantToken: args.grant_token }),
+          ...(args.forward_context_ref === undefined ? {} : { forwardContextRef: args.forward_context_ref }),
           ...(args.file_name_hint === undefined ? {} : { fileNameHint: args.file_name_hint }),
           ...(args.mime_hint === undefined ? {} : { mimeHint: args.mime_hint }),
         }, exec?.signal)

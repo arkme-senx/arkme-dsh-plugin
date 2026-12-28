@@ -13,6 +13,7 @@ import {
   parseArkmeAssetLink,
 } from '../src/arkme-asset-link.js'
 import { createArkmeHostApi } from '../src/host-api.js'
+import { projectForwardRecordsPreview } from '../src/forward-records-presentation.js'
 import { createArkmeSdk, parseArkmeAssetLink as sdkParseArkmeAssetLink } from '../src/sdk/index.js'
 import { FileTransfers } from '../src/services/file-transfers.js'
 import { MediaService } from '../src/services/media-service.js'
@@ -58,6 +59,7 @@ function createMediaHarness(
   fetchImpl: typeof fetch,
   initialUserId = 10536,
   stateStoreOverrides: Partial<StateStore> = {},
+  configOverrides: Partial<ArkmeServiceConfig> = {},
 ) {
   const sessionStore = createMemorySessionStore({
     userId: initialUserId,
@@ -69,7 +71,7 @@ function createMediaHarness(
     saveMediaRefRecoveries,
     ...stateStoreOverrides,
   } as unknown as StateStore
-  const runtime = new ServiceRuntime(createTestConfig(), sessionStore, stateStore, fetchImpl)
+  const runtime = new ServiceRuntime(createTestConfig(configOverrides), sessionStore, stateStore, fetchImpl)
   const profile = new ProfileService(runtime)
   const media = new MediaService(
     runtime,
@@ -92,6 +94,26 @@ describe('parseArkmeAssetLink & normalizeArkmeAssetLinkResolveInput', () => {
       rawUrl: url,
     })
     expect(sdkParseArkmeAssetLink(url, '📄 Q4 报表.xlsx')).toEqual(parsed)
+  })
+
+  it('decodes legacy double-encoded sandbox fragments while preserving literal % in single-encoded names', () => {
+    const legacyDouble = 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/10536/doc.pdf?x-oss-signature=old#arkme_asset=fa_legacy_1&mime=application%252Fpdf&name=50%2525%25E6%258A%2598%25E6%2589%25A3+%2526+%25E8%2580%2583%25E5%258B%25A4+%2528Q4%2529.pdf'
+    expect(parseArkmeAssetLink(legacyDouble)).toEqual({
+      fileAssetUid: 'fa_legacy_1',
+      title: '50%折扣 & 考勤 (Q4).pdf',
+      mimeHint: 'application/pdf',
+      fileNameHint: '50%折扣 & 考勤 (Q4).pdf',
+      rawUrl: legacyDouble,
+    })
+
+    const singleWithPercent = 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/10536/doc.pdf?x-oss-signature=fresh#arkme_asset=fa_new_1&mime=application%2Fpdf&name=50%25%E6%8A%98%E6%89%A3+%26+%E8%80%83%E5%8B%A4+%28Q4%29.pdf'
+    expect(parseArkmeAssetLink(singleWithPercent)).toEqual({
+      fileAssetUid: 'fa_new_1',
+      title: '50%折扣 & 考勤 (Q4).pdf',
+      mimeHint: 'application/pdf',
+      fileNameHint: '50%折扣 & 考勤 (Q4).pdf',
+      rawUrl: singleWithPercent,
+    })
   })
 
   it('parses controlled /asset/v1.<payload>.<sig> share links with or without #arkme_asset fragment', () => {
@@ -520,5 +542,263 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
     const program = ts.createProgram([consumerPath], { ...parsedConfig.options, noEmit: true }, host)
     const diagnostics = ts.getPreEmitDiagnostics(program, program.getSourceFile(consumerPath))
     expect(diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n'))).toEqual([])
+  })
+
+  it('bypasses original disk cache and enforces revocation on controlled share grants while direct assets keep caching', async () => {
+    const dir = await mkdtempAsync(join(tmpdir(), 'arkme-asset-revoke-'))
+    let nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+    let revoked = false
+    let contextResolveCalls = 0
+    let ossFetches = 0
+
+    const makeSignedUrl = (path: string, expiresAtMs: number, sig: string) =>
+      `https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/${path}?Expires=${String(Math.floor(expiresAtMs / 1000))}&x-oss-signature=${sig}`
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/api/v1/files/assets/context-resolve')) {
+        contextResolveCalls += 1
+        if (revoked) {
+          return new Response(JSON.stringify({ code: 404, msg: '该转发或分享已失效', error_code: 'shared_asset_revoked' }), {
+            status: 410,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          message: 'success',
+          data: {
+            file_asset_uid: 'fa_shared_1',
+            file_name: 'shared.pdf',
+            mime_type: 'application/pdf',
+            file_kind: 4,
+            size: 9,
+            scope_kind: 'copy_link',
+            grant_expires_at: nowMs + 600_000,
+            download_url: makeSignedUrl('10536/shared.pdf', nowMs + 120_000, 'sig-1'),
+            download_url_expires_at: nowMs + 120_000,
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      ossFetches += 1
+      return new Response('%PDF-1.7\n', { status: 200, headers: { 'content-type': 'application/pdf' } })
+    }) as unknown as typeof fetch
+
+    const { media } = createMediaHarness(fetchImpl, 20002, {}, { fileStateDirectory: dir })
+    try {
+      const resolved = await media.resolveAssetLink({
+        url: 'https://record.example.com/asset/v1.payloadShared.sigShared#arkme_asset=fa_shared_1',
+      })
+      const first = await media.fetchMedia(resolved.block.originalRef!)
+      expect(first.descriptor.controlledGrant).toBe(true)
+      expect(await first.response.text()).toBe('%PDF-1.7\n')
+      expect(ossFetches).toBe(1)
+
+      // Revoke the share and advance clock past OSS signature expiry -> must re-check Record and reject, never hit disk cache!
+      revoked = true
+      nowMs += 130_000
+      await expect(media.fetchMedia(resolved.block.originalRef!)).rejects.toMatchObject({
+        code: 'asset-link-revoked',
+        retryable: false,
+      })
+      expect(contextResolveCalls).toBe(2)
+      expect(ossFetches).toBe(1)
+    } finally {
+      nowSpy.mockRestore()
+      media.dispose()
+      await rmAsync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('isolates distinct grantTokens for the same fileAssetUid so revoking one never breaks another', async () => {
+    let token2Revoked = false
+    const seenTokens: string[] = []
+    let nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/api/v1/files/assets/context-resolve')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        const tok = String(body.grant_token ?? '')
+        seenTokens.push(tok)
+        if (tok === 'v1.shareTwo.sig2' && token2Revoked) {
+          return new Response(JSON.stringify({ code: 404, msg: 'revoked', error_code: 'shared_asset_revoked' }), {
+            status: 410,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          message: 'success',
+          data: {
+            file_asset_uid: 'fa_same_img',
+            file_name: 'photo.png',
+            mime_type: 'image/png',
+            file_kind: 1,
+            size: 16,
+            scope_kind: 'copy_link',
+            grant_expires_at: nowMs + 3_600_000,
+            download_url: `https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/10536/photo.png?Expires=${String(Math.floor((nowMs + 60_000) / 1000))}&x-oss-signature=sig-${tok}`,
+            preview_url: `https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/10536/photo-thumb.png?Expires=${String(Math.floor((nowMs + 60_000) / 1000))}&x-oss-signature=thumb-${tok}`,
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('PNGDATA', { status: 200, headers: { 'content-type': 'image/png' } })
+    }) as unknown as typeof fetch
+
+    const { media } = createMediaHarness(fetchImpl, 20002)
+    try {
+      const res1 = await media.resolveAssetLink({ url: 'https://record.example.com/asset/v1.shareOne.sig1#arkme_asset=fa_same_img' })
+      const res2 = await media.resolveAssetLink({ url: 'https://record.example.com/asset/v1.shareTwo.sig2#arkme_asset=fa_same_img' })
+      expect(res1.block.originalRef).not.toBe(res2.block.originalRef)
+      expect(res1.block.mediaRef).not.toBe(res2.block.mediaRef)
+
+      token2Revoked = true
+      nowMs += 70_000
+      // Token 1 must still refresh with its own token1 credentials, unaffected by token2 revocation.
+      const fetched1 = await media.fetchMedia(res1.block.originalRef!)
+      expect(await fetched1.response.text()).toBe('PNGDATA')
+      expect(seenTokens.at(-1)).toBe('v1.shareOne.sig1')
+
+      // Token 2 must be rejected as revoked.
+      await expect(media.fetchMedia(res2.block.originalRef!)).rejects.toMatchObject({ code: 'asset-link-revoked' })
+    } finally {
+      nowSpy.mockRestore()
+      media.dispose()
+    }
+  })
+
+  it('issues opaque forwardContextRef for forwarded cards and resolves legacy/expired-token links via forward_context', async () => {
+    const seenBodies: Array<Record<string, unknown>> = []
+    let forwardAuthorized = true
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      seenBodies.push(body)
+      if (body.grant_token === 'v1.expiredFwd.sig') {
+        return new Response(JSON.stringify({ code: 404, msg: '访问链接已过期', error_code: 'shared_asset_expired' }), {
+          status: 410,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      const fc = body.forward_context as Record<string, unknown> | undefined
+      if (!fc || !forwardAuthorized || fc.chat_session_uid !== 'chat-1' || fc.relation_uid !== 'rel-9' || fc.forward_id !== 'fwd-77' || fc.owner_user_id !== 10536) {
+        return new Response(JSON.stringify({ code: 403, msg: '暂无权限访问该文件', error_code: 'shared_asset_unauthorized' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({
+        code: 0,
+        message: 'success',
+        data: {
+          file_asset_uid: 'fa_fwd_legacy',
+          file_name: 'forwarded.xlsx',
+          mime_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          file_kind: 4,
+          size: 2048,
+          scope_kind: 'forward',
+          download_url: 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/10536/forwarded.xlsx?x-oss-signature=ok',
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as unknown as typeof fetch
+
+    const { media } = createMediaHarness(fetchImpl, 20002)
+    try {
+      const preview = projectForwardRecordsPreview(
+        {
+          render_kind: 'forward_records',
+          forward_id: 'fwd-77',
+          title: '聊天记录',
+          items: [
+            {
+              owner_id: 10536,
+              owner_name: 'Alice',
+              source_type: 'agent',
+              render_format: 'markdown',
+              text: '[📄 报表.xlsx](https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/old.xlsx#arkme_asset=fa_fwd_legacy)',
+            },
+          ],
+        },
+        20002,
+        Date.now(),
+        media,
+        undefined,
+        {
+          accessRef: 'acc-1',
+          chatSessionUid: 'chat-1',
+          relationUid: 'rel-9',
+          recordOwnerUserId: 10536,
+          recordUid: 'rec-1',
+          version: 1,
+          audienceKey: 'aud',
+        },
+      )
+      const fwdRef = preview?.items[0]?.assetForwardContextRef
+      expect(fwdRef).toMatch(/^arkme-fwdctx-v1\./)
+      expect(fwdRef).not.toContain('10536')
+      expect(fwdRef).not.toContain('fwd-77')
+
+      // 1) Legacy link without grant_token resolves via forward_context.
+      const resolvedNoToken = await media.resolveAssetLink({
+        url: 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/old.xlsx#arkme_asset=fa_fwd_legacy',
+        forwardContextRef: fwdRef,
+      })
+      expect(resolvedNoToken.scopeKind).toBe('forward')
+      expect(seenBodies[0]?.forward_context).toEqual({
+        chat_session_uid: 'chat-1',
+        relation_uid: 'rel-9',
+        forward_id: 'fwd-77',
+        owner_user_id: 10536,
+      })
+
+      // 2) Expired grant_token automatically retries with forward_context when card is still valid.
+      const resolvedExpiredToken = await media.resolveAssetLink({
+        url: 'https://record.example.com/asset/v1.expiredFwd.sig#arkme_asset=fa_fwd_legacy',
+        forwardContextRef: fwdRef,
+      })
+      expect(resolvedExpiredToken.scopeKind).toBe('forward')
+
+      // 3) Revoked / unauthorized forward card is rejected with 403.
+      forwardAuthorized = false
+      await expect(media.resolveAssetLink({
+        url: 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/old.xlsx#arkme_asset=fa_fwd_legacy',
+        forwardContextRef: fwdRef,
+      })).rejects.toMatchObject({ code: 'asset-link-unauthorized', retryable: false, httpStatus: 403 })
+    } finally {
+      media.dispose()
+    }
+  })
+
+  it('maps Record HTTP 200 business code 40001 to non-retryable asset-link-invalid and 50001 to retryable 502', async () => {
+    let businessCode = 40001
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
+      code: businessCode,
+      message: businessCode === 40001 ? '访问链接无效' : 'server busy',
+      data: null,
+    }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch
+
+    const { media } = createMediaHarness(fetchImpl, 10536)
+    try {
+      await expect(media.resolveAssetLink({
+        url: 'https://record.example.com/asset/v1.corrupted.sig',
+      })).rejects.toMatchObject({
+        code: 'asset-link-invalid',
+        retryable: false,
+        httpStatus: 400,
+      })
+
+      businessCode = 50001
+      await expect(media.resolveAssetLink({
+        url: 'https://record.example.com/asset/v1.corrupted.sig',
+      })).rejects.toMatchObject({
+        code: 'asset-link-resolve-failed',
+        retryable: true,
+        httpStatus: 502,
+      })
+    } finally {
+      media.dispose()
+    }
   })
 })
