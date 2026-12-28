@@ -21,7 +21,7 @@ import { ArkmeDetailShell } from './ArkmeDetailShell.js'
 import { ArkmeWideConversation } from './ArkmeWideConversation.js'
 import {
   Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
-  type CSSProperties,
+  type CSSProperties, type MutableRefObject,
 } from 'react'
 import { CaretDownIcon } from '@phosphor-icons/react/dist/csr/CaretDown'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
@@ -29,7 +29,53 @@ import {
   DesktopScreenshotConfirmCard,
   parseDesktopScreenshotActionFromRaw,
   type DesktopPendingScreenshotAction,
-} from './ArkmeFloatingArkoCompanion.js'
+} from './arko/DesktopScreenshotConfirmCard.js'
+import { abortableSleep } from './arko/arko-polling.js'
+import {
+  arkoHistoryHasTerminalRun,
+  arkoRunActivityLabel,
+  arkoSurfaceColors as colors,
+  arkoSurfaceStyles as baseStyles,
+  errorMessage,
+  historyMessage,
+  isActiveRunStatus,
+  isActivityPlaceholderText,
+  isExpiredArkoCursorError,
+  isImageTurnDraft,
+  latestActiveRun,
+  latestContinuation,
+  mergeCachedMessages,
+  mergeHistory,
+  resultText,
+  selectedModelName,
+  shouldShowArkoThinking,
+  type ActiveArkoRun,
+  type ArkoMessage,
+  type ArkoMessageStatus,
+  arkoQuestionMaxLength,
+} from './arko/arko-surface-helpers.js'
+
+const styles: Record<string, CSSProperties> = {
+  ...baseStyles,
+  composer: { ...arkmeConversationComposerLayout.composer, boxSizing: 'border-box' },
+  composerInner: {
+    ...arkmeConversationComposerLayout.composerInner,
+    cursor: 'text', background: 'var(--arkme-primary-composer-idle, #f6f6f6)', boxShadow: 'none', transition: 'background-color 140ms ease',
+  },
+  textarea: {
+    ...arkmeConversationComposerLayout.textarea,
+    background: 'transparent', color: colors.text, boxShadow: 'none', appearance: 'none', WebkitAppearance: 'none',
+  },
+  tools: arkmeConversationComposerLayout.tools,
+}
+export {
+  arkoHistoryHasTerminalRun,
+  arkoRunActivityLabel,
+  latestActiveRun,
+  mergeCachedMessages,
+  mergeHistory,
+  shouldShowArkoThinking,
+}
 import { ArkmeConversationBottomControl } from './ArkmeConversationBottomControl.js'
 import { useScrollBottomVisibility } from './use-scroll-bottom-visibility.js'
 import { arkmeConversationAnchorOffset, arkmeConversationViewport } from './conversation-viewport.js'
@@ -173,425 +219,6 @@ import {
 import { useHarnessActivity } from './use-harness-activity.js'
 import { arkmeUi } from './ui-controller.js'
 
-type ArkoMessageRole = 'user' | 'assistant' | 'divider'
-type ArkoMessageStatus = 'sending' | 'done' | 'error'
-const arkoQuestionMaxLength = 60 * 1024
-
-type ArkoMessage = import('../arko-timeline-contract.js').ArkoTimelineMessage
-
-interface ArkoContinuationTarget {
-  assistantMsgId: number
-  runUid: string
-}
-
-interface ActiveArkoRun extends ArkoContinuationTarget {
-  sessionId: number
-}
-
-const ACTIVE_RUN_STATUSES = new Set(['accepted', 'queued', 'running', 'stream_timeout', 'waiting_tool'])
-
-const colors = {
-  text: arkmeTheme.text,
-  secondary: arkmeTheme.secondary,
-  border: arkmeTheme.border,
-  active: arkmeTheme.accentSoft,
-  accent: arkmeTheme.accent,
-  danger: arkmeTheme.danger,
-}
-
-const styles: Record<string, CSSProperties> = {
-  shell: { position: 'relative', height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' },
-  body: { flex: 1, minHeight: 0, overflowY: 'auto', padding: '22px 22px 12px' },
-  header: { ...arkmeConversationMessageLayout.header, minWidth: 0, background: arkmeTheme.base },
-  headerAvatar: { width: 34, height: 34, flex: 'none', display: 'grid', placeItems: 'center' },
-  headerCopy: { minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'center' },
-  headerTitle: {
-    minWidth: 0, margin: 0,
-    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-    color: colors.text, fontSize: 15, lineHeight: '21px', fontWeight: 600,
-  },
-  aiDisclaimer: {
-    minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-    color: colors.secondary, fontSize: 11, lineHeight: '15px',
-  },
-
-  records: { width: '100%', listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 0 },
-  row: { width: '100%', display: 'flex' },
-  rowMe: { justifyContent: 'flex-end' },
-  rowArko: { justifyContent: 'flex-start' },
-  line: arkmeConversationMessageLayout.messageLine,
-  lineMe: { flexDirection: 'row-reverse' },
-  avatar: arkmeConversationMessageLayout.messageAvatar,
-  messageBody: { minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 7 },
-  messageBodyMe: { alignItems: 'flex-end' },
-  sender: { color: colors.text, fontSize: 12, fontWeight: 600 },
-  bubble: arkmeConversationMessageLayout.bubble,
-  bubbleMe: arkmeConversationMessageLayout.bubbleMe,
-  bubbleArko: arkmeConversationMessageLayout.bubbleOther,
-  bubbleError: { background: arkmeTheme.dangerSoft, color: colors.danger },
-  detailAuthor: { display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 },
-  detailAuthorContent: { flex: 1, minWidth: 0 },
-  detailName: { overflowWrap: 'anywhere', color: arkmeTheme.secondary, fontSize: 12, fontWeight: 600 },
-  detailMeta: { color: arkmeTheme.tertiary, fontSize: 11, lineHeight: '18px' },
-  detailText: { margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word', fontSize: 14, lineHeight: 1.62 },
-  text: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 14, lineHeight: '22px' },
-  reasoning: {
-    margin: '8px 0 0', paddingTop: 8, borderTop: `1px solid ${colors.border}`,
-    color: colors.secondary, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 13, lineHeight: '20px',
-  },
-  thinking: {
-    width: 'min(440px, 100%)', padding: 10, boxSizing: 'border-box', borderRadius: 12,
-    background: arkmeTheme.input, border: `1px solid ${colors.border}`,
-  },
-  thinkingHeader: {
-    width: '100%', display: 'flex', alignItems: 'center', gap: 8, padding: 0, border: 0,
-    background: 'transparent', color: colors.secondary, cursor: 'pointer', font: 'inherit', textAlign: 'left',
-  },
-  thinkingTitle: { flex: 1, minWidth: 0, fontSize: 12, lineHeight: '18px' },
-  thinkingDuration: { flex: 'none', color: arkmeTheme.tertiary, fontSize: 12, lineHeight: '18px' },
-  thinkingDetail: {
-    margin: '8px 0 0', color: colors.text, whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-    fontSize: 13, lineHeight: '18px',
-  },
-  empty: { width: 'min(720px,100%)', margin: '28px auto', color: colors.secondary, textAlign: 'center', fontSize: 13 },
-  historySentinel: { width: '100%', height: 1 },
-  historyLoading: { width: 'min(780px,100%)', margin: '0 auto 12px', color: colors.secondary, textAlign: 'center', fontSize: 12 },
-  error: { width: 'min(780px,100%)', margin: '0 auto 12px', padding: '10px 12px', borderRadius: 8, background: arkmeTheme.dangerSoft, color: colors.danger, fontSize: 13 },
-  notice: { width: 'min(780px,100%)', margin: '0 auto 12px', padding: '10px 12px', borderRadius: 8, background: colors.active, color: arkmeTheme.accent, fontSize: 13 },
-  feedbackRow: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
-  retryButton: {
-    flex: 'none', height: 30, padding: '0 10px', border: `1px solid ${colors.border}`, borderRadius: 7,
-    background: arkmeTheme.elevated, color: colors.text, cursor: 'pointer', font: 'inherit', fontSize: 12,
-  },
-  divider: { alignSelf: 'center', color: colors.secondary, fontSize: 12, lineHeight: '18px' },
-  backdrop: {
-    position: 'fixed', inset: 0, zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center',
-    padding: 16, boxSizing: 'border-box', background: 'var(--dsw-alias-bg-mask-1, rgba(23,25,28,.34))',
-  },
-  dialog: {
-    width: 'min(680px, 100%)', maxHeight: 'min(720px, calc(100vh - 32px))', overflowY: 'auto',
-    padding: 20, boxSizing: 'border-box', borderRadius: 8,
-    background: arkmeTheme.layer2, color: colors.text,
-    boxShadow: '0 18px 48px rgba(23,25,28,.18)',
-  },
-  dialogTitle: { margin: 0, fontSize: 22, lineHeight: '29px', fontWeight: 700 },
-  dialogContent: { margin: '6px 0 18px', color: colors.secondary, fontSize: 14, lineHeight: '20px' },
-  dialogActions: { marginTop: 20, display: 'flex', justifyContent: 'flex-end', gap: 8 },
-  dialogButton: {
-    minWidth: 76, height: 36, border: `1px solid ${colors.border}`, borderRadius: 8,
-    background: arkmeTheme.elevated, color: colors.text, font: 'inherit', cursor: 'pointer',
-  },
-  dialogPrimary: { border: 0, background: arkmeTheme.info, color: arkmeTheme.foreground },
-  composer: { ...arkmeConversationComposerLayout.composer, boxSizing: 'border-box' },
-  composerInner: {
-    ...arkmeConversationComposerLayout.composerInner,
-    cursor: 'text', background: 'var(--arkme-primary-composer-idle, #f6f6f6)', boxShadow: 'none', transition: 'background-color 140ms ease',
-  },
-  textarea: {
-    ...arkmeConversationComposerLayout.textarea,
-    background: 'transparent', color: colors.text, boxShadow: 'none', appearance: 'none', WebkitAppearance: 'none',
-  },
-  tools: arkmeConversationComposerLayout.tools,
-  hintRow: {
-    flex: '1 1 0', minWidth: 0, display: 'flex', alignItems: 'center', gap: 8,
-    marginLeft: 4, overflow: 'hidden',
-  },
-  hint: {
-    color: colors.secondary, fontSize: 12, lineHeight: '18px',
-    flex: '0 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-  },
-  pendingActions: { display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' },
-  pendingRetryButton: {
-    display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none',
-    height: 24, padding: '0 10px', borderRadius: 999,
-    border: `1px solid color-mix(in srgb, ${arkmeTheme.accent} 24%, transparent)`,
-    background: colors.active, color: colors.accent,
-    cursor: 'pointer', font: 'inherit', fontSize: 12, lineHeight: '16px', fontWeight: 500, whiteSpace: 'nowrap',
-  },
-  pendingDiscardButton: {
-    display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none',
-    height: 24, padding: '0 9px', borderRadius: 999,
-    border: `1px solid ${colors.border}`,
-    background: 'transparent', color: colors.secondary,
-    cursor: 'pointer', font: 'inherit', fontSize: 12, lineHeight: '16px', fontWeight: 400, whiteSpace: 'nowrap',
-  },
-  modelTrigger: {
-    display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '60%',
-    padding: '4px 0', border: 0, borderRadius: 6,
-    background: 'transparent', color: colors.secondary, font: 'inherit', fontSize: 13, cursor: 'pointer',
-  },
-  modelLabel: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-  stop: { background: colors.danger },
-  homeCanvas: {
-    flex: 1,
-    minHeight: 0,
-    overflowY: 'auto',
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: '24px 24px 48px',
-    boxSizing: 'border-box',
-  },
-  homeColumn: {
-    width: 'min(740px, 100%)',
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'stretch',
-  },
-  homeComposerCard: {
-    borderRadius: 16,
-    padding: '9px 12px 8px',
-    gap: 6,
-    boxShadow: '0 8px 28px rgba(23, 25, 28, .06)',
-  },
-  homeComposerPlaceholder: {
-    height: 58,
-    borderRadius: 16,
-    border: `1px solid ${arkmeTheme.borderSoft}`,
-    background: arkmeTheme.input,
-    opacity: 0.45,
-    pointerEvents: 'none',
-  },
-  homeTaskStripWrap: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    padding: '7px 12px',
-    marginBottom: 10,
-    borderRadius: 12,
-    border: `1px solid ${arkmeTheme.border}`,
-    background: arkmeTheme.elevated,
-    boxShadow: '0 6px 18px rgba(23, 25, 28, .06)',
-  },
-  homeTaskStripMain: {
-    flex: 1,
-    minWidth: 0,
-    display: 'flex',
-    alignItems: 'center',
-    gap: 8,
-    padding: 0,
-    border: 0,
-    background: 'transparent',
-    color: colors.text,
-    font: 'inherit',
-    fontSize: 12.5,
-    textAlign: 'left',
-    cursor: 'pointer',
-  },
-  homeTaskStripDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 999,
-    flex: 'none',
-  },
-  homeTaskStripTitle: {
-    fontWeight: 600,
-    whiteSpace: 'nowrap',
-    flex: 'none',
-  },
-  homeTaskStripSnippet: {
-    flex: 1,
-    minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    color: colors.secondary,
-    fontSize: 12,
-  },
-  homeTaskStripDismiss: {
-    width: 22,
-    height: 22,
-    borderRadius: 6,
-    border: 0,
-    background: 'transparent',
-    color: colors.secondary,
-    display: 'grid',
-    placeItems: 'center',
-    cursor: 'pointer',
-    flex: 'none',
-  },
-  homeModalBackdrop: {
-    position: 'fixed',
-    inset: 0,
-    zIndex: 980,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: '24px 20px',
-    boxSizing: 'border-box',
-    background: 'var(--dsw-alias-bg-mask-1, rgba(23, 25, 28, .36))',
-    backdropFilter: 'blur(3px)',
-  },
-  homeModalDialog: {
-    width: 'min(820px, calc(100vw - 40px))',
-    height: 'min(78vh, 720px)',
-    minHeight: 'min(420px, calc(100vh - 48px))',
-    maxHeight: 'calc(100vh - 48px)',
-    display: 'flex',
-    flexDirection: 'column',
-    borderRadius: 18,
-    border: `1px solid ${arkmeTheme.border}`,
-    background: arkmeTheme.base,
-    color: colors.text,
-    boxShadow: '0 24px 64px rgba(15, 23, 42, .22)',
-    overflow: 'hidden',
-    position: 'relative',
-    boxSizing: 'border-box',
-  },
-  homeModalHeader: {
-    flex: 'none',
-    minHeight: 52,
-    padding: '10px 16px',
-    borderBottom: `1px solid ${arkmeTheme.borderSoft}`,
-    background: arkmeTheme.base,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-    boxSizing: 'border-box',
-  },
-  homeModalHeaderLeft: {
-    minWidth: 0,
-    display: 'flex',
-    alignItems: 'center',
-    gap: 10,
-  },
-  homeModalHeaderRight: {
-    flex: 'none',
-    display: 'flex',
-    alignItems: 'center',
-    gap: 8,
-  },
-  homeModalModeBadge: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    height: 20,
-    padding: '0 7px',
-    borderRadius: 999,
-    fontSize: 11,
-    fontWeight: 600,
-    background: 'color-mix(in srgb, #5686fe 12%, transparent)',
-    color: '#3b6ce6',
-    whiteSpace: 'nowrap',
-  },
-  homeModalActionBtn: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 5,
-    height: 28,
-    padding: '0 10px',
-    borderRadius: 8,
-    border: `1px solid ${arkmeTheme.borderSoft}`,
-    background: arkmeTheme.elevated,
-    color: colors.text,
-    font: 'inherit',
-    fontSize: 12,
-    fontWeight: 500,
-    cursor: 'pointer',
-    whiteSpace: 'nowrap',
-  },
-  homeModalCloseBtn: {
-    width: 28,
-    height: 28,
-    borderRadius: 8,
-    border: `1px solid ${arkmeTheme.borderSoft}`,
-    background: 'transparent',
-    color: colors.secondary,
-    display: 'grid',
-    placeItems: 'center',
-    cursor: 'pointer',
-    flex: 'none',
-  },
-  visitEarlierWrap: {
-    display: 'flex',
-    justifyContent: 'center',
-    padding: '4px 0 14px',
-  },
-  visitEarlierButton: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 6,
-    height: 30,
-    padding: '0 14px',
-    border: `1px solid ${arkmeTheme.borderSoft}`,
-    borderRadius: 999,
-    background: arkmeTheme.input,
-    color: colors.secondary,
-    font: 'inherit',
-    fontSize: 12,
-    cursor: 'pointer',
-  },
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof ArkmeClientError) return error.body.message
-  return error instanceof Error ? error.message : String(error)
-}
-
-function isExpiredArkoCursorError(error: unknown): boolean {
-  if (!(error instanceof ArkmeClientError)) return false
-  return error.body.code === 'arkme-code-1001'
-    || error.body.code === 'arko-invalid_or_expired_cursor'
-    || error.body.code === 'arko-history-invalid'
-    || error.body.code === 'arko-interaction-unavailable'
-}
-
-export function arkoRunActivityLabel(status: string | undefined): string | undefined {
-  if (status === 'accepted' || status === 'queued') return '正在思考'
-  if (status === 'running' || status === 'stream_timeout') return tr("正在处理")
-  if (status === 'waiting_tool') return '等待客户端操作'
-  if (status === 'waiting_user') return '等待你的补充'
-  if (status === 'partial') return '已部分完成'
-  if (status === 'completed') return tr("已完成")
-  if (status === 'cancelled') return '已停止'
-  if (status === 'expired') return '任务已过期'
-  if (status === 'failed') return tr("处理失败")
-  return undefined
-}
-
-export function shouldShowArkoThinking(status: ArkoMessageStatus, reasoning?: string): boolean {
-  return status === 'sending' || (reasoning !== undefined && reasoning.trim() !== '')
-}
-
-function isActiveRunStatus(status: string | undefined): boolean {
-  return status !== undefined && ACTIVE_RUN_STATUSES.has(status)
-}
-
-function isActivityPlaceholderText(value: string): boolean {
-  return /^(正在)?(思考|处理)(中)?[.。…]*$/.test(value.trim())
-}
-
-function isActiveHistoryRun(item: ArkmeArkoHistoryItem): boolean {
-  const placeholder = isActivityPlaceholderText(item.text)
-  return item.role === 'assistant' && (isActiveRunStatus(item.runStatus)
-    || (item.runStatus === undefined && item.status === 2 && (item.text.trim() === '' || placeholder)))
-}
-
-export function arkoHistoryHasTerminalRun(
-  items: ArkmeArkoHistoryItem[],
-  sessionId: number,
-  assistantMsgId: number,
-  runUid: string,
-): boolean {
-  const matchingItem = items.find(item => item.role === 'assistant'
-    && item.sessionId === sessionId
-    && item.messageId === assistantMsgId
-    && (item.runUid === undefined || item.runUid === runUid))
-  return matchingItem !== undefined && !isActiveHistoryRun(matchingItem)
-}
-
-function waitForNextPoll(signal: AbortSignal, delayMillis = 1_200): Promise<void> {
-  return new Promise(resolve => {
-    const timeout = setTimeout(resolve, delayMillis)
-    signal.addEventListener('abort', () => {
-      clearTimeout(timeout)
-      resolve()
-    }, { once: true })
-  })
-}
-
 function ArkoThinkingPanel({ reasoning, activity }: { reasoning?: string; activity?: string }) {
   useArkmeLocale()
   const [expanded, setExpanded] = useState(true)
@@ -619,113 +246,6 @@ function ArkoThinkingPanel({ reasoning, activity }: { reasoning?: string; activi
     </button>
     {expanded && <p style={styles.thinkingDetail}>{detail}</p>}
   </div>
-}
-
-function historyMessage(item: ArkmeArkoHistoryItem): ArkoMessage {
-  const placeholder = isActivityPlaceholderText(item.text)
-  const reasoningPlaceholder = isActivityPlaceholderText(item.reasoning)
-  const active = isActiveHistoryRun(item)
-  return {
-    id: `history:${String(item.messageId)}`,
-    ...(item.messageRef ? { messageRef: item.messageRef } : {}),
-    lifecycleVersion: item.lifecycleVersion ?? 0,
-    messageId: item.messageId,
-    sessionId: item.sessionId,
-    ...(item.localMarkRef === undefined ? {} : { localMarkRef: item.localMarkRef }),
-    role: item.role,
-    text: active && placeholder ? '' : item.text,
-    ...(item.contentBlocks === undefined ? {} : { contentBlocks: item.contentBlocks }),
-    status: active ? 'sending' : item.runStatus === 'failed' || item.status === 3 || item.status === 5 ? 'error' : 'done',
-    createdAtMillis: item.createdAtMillis,
-    createdRecordUids: item.createdRecordUids,
-    ...(item.sourceType === undefined ? {} : { sourceType: item.sourceType }),
-    ...(item.orderAtMillis === undefined ? {} : { orderAtMillis: item.orderAtMillis }),
-    ...(item.reasoning.trim() === '' || (!active && reasoningPlaceholder) ? {} : { reasoning: item.reasoning }),
-    ...(item.role !== 'assistant' ? {} : { assistantMsgId: item.messageId }),
-    ...(item.runUid === undefined ? {} : { runUid: item.runUid }),
-    ...(item.runStatus === undefined ? {} : { runStatus: item.runStatus }),
-    ...(item.workroomReport === undefined ? {} : { workroomReport: item.workroomReport }),
-    ...(item.delegatedFromMain === undefined ? {} : { delegatedFromMain: item.delegatedFromMain }),
-    ...(item.messageActionRef === undefined ? {} : {
-      messageActionRef: item.messageActionRef,
-      ...(item.messageActionConversationRef === undefined ? {} : { messageActionConversationRef: item.messageActionConversationRef }),
-      copyLinkAvailable: item.messageActionCapabilities?.copyLink === true,
-      forwardAvailable: item.messageActionCapabilities?.forward === true,
-    }),
-  }
-}
-
-export function latestActiveRun(
-  items: ArkmeArkoHistoryItem[],
-  sessionId: number,
-): ActiveArkoRun | undefined {
-  const item = items
-    .filter(candidate => candidate.sessionId === sessionId
-      && candidate.role === 'assistant'
-      && candidate.runUid !== undefined
-      && isActiveRunStatus(candidate.runStatus))
-    .sort((left, right) => right.createdAtMillis - left.createdAtMillis || right.messageId - left.messageId)[0]
-  if (item?.runUid === undefined) return undefined
-  return { sessionId: item.sessionId, assistantMsgId: item.messageId, runUid: item.runUid }
-}
-
-function sortArkoMessages(messages: ArkoMessage[]): ArkoMessage[] {
-  return messages.sort((left, right) => {
-    const leftAt = left.orderAtMillis ?? left.createdAtMillis ?? Number.MAX_SAFE_INTEGER
-    const rightAt = right.orderAtMillis ?? right.createdAtMillis ?? Number.MAX_SAFE_INTEGER
-    if (leftAt !== rightAt) return leftAt - rightAt
-    const leftId = left.messageId ?? Number.MAX_SAFE_INTEGER
-    const rightId = right.messageId ?? Number.MAX_SAFE_INTEGER
-    return leftId - rightId
-  })
-}
-
-export function mergeHistory(current: ArkoMessage[], items: ArkmeArkoHistoryItem[]): ArkoMessage[] {
-  const byId = new Map(current.map(item => [item.id, item]))
-  for (const item of items) byId.set(`history:${String(item.messageId)}`, historyMessage(item))
-  return sortArkoMessages([...byId.values()])
-}
-
-export function mergeCachedMessages(current: ArkoMessage[], cached: ArkoMessage[]): ArkoMessage[] {
-  const byId = new Map(cached.map(item => [item.id, item]))
-  for (const item of current) byId.set(item.id, item)
-  return sortArkoMessages([...byId.values()])
-}
-
-function resultText(result: ArkmeArkoAskResult): string {
-  if (result.text.trim() !== '') return result.text.trim()
-  if (result.errorMessage?.trim()) return result.errorMessage.trim()
-  if (isActiveRunStatus(result.run?.status ?? result.status)) return ''
-  return '任务已处理。'
-}
-
-function latestContinuation(messages: ArkoMessage[], sessionId: number | undefined): ArkoContinuationTarget | undefined {
-  if (sessionId === undefined) return undefined
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]
-    if (message === undefined) continue
-    if (message.role === 'divider') return undefined
-    if (message.sessionId !== sessionId) continue
-    if (message.role === 'user') return undefined
-    if (message.runStatus !== 'waiting_user' || message.runUid === undefined || message.assistantMsgId === undefined) {
-      return undefined
-    }
-    return { runUid: message.runUid, assistantMsgId: message.assistantMsgId }
-  }
-  return undefined
-}
-
-function selectedModelName(catalog: ArkmeArkoModelCatalog | undefined): string {
-  if (catalog?.selectionSource === 'unavailable') return '原模型已下线，请重新选择'
-  return catalog?.options.find(option => option.routeKey === catalog.effectiveRouteKey)?.displayName ?? '模型目录暂不可用'
-}
-
-function isImageTurnDraft(draft: ArkmeComposerDraftSnapshot, turn: ArkmeArkoPendingTurn): boolean {
-  const images = turn.images
-  return images !== undefined && images.length > 0
-    && serializeArkmeComposerDraft(draft).text.trim() === turn.text
-    && draft.attachments.length === images.length
-    && draft.attachments.every((attachment, index) => attachment.localFile?.fileRef === images[index]!.fileRef)
 }
 
 export interface ArkmeArkoSurfaceProps {
@@ -791,7 +311,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const accountKey = authSnapshot.auth?.status === 'authenticated' && profileUserId !== undefined
     ? `${authSnapshot.auth.environment}:${String(profileUserId)}` : undefined
   const accountKeyRef = useRef(accountKey)
-  accountKeyRef.current = accountKey
+  useLayoutEffect(() => {
+    accountKeyRef.current = accountKey
+  }, [accountKey])
   const harnessActivity = useHarnessActivity(accountKey)
   const unifiedWorkrooms = useUnifiedArkoWorkrooms(accountKey, harnessActivity)
   const desktopEngine = useDesktopDshEngine()
@@ -837,7 +359,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const [userProfile, setUserProfile] = useState<ArkmeUserProfile | null>(null)
   const sessionIdRef = useRef<number | undefined>(initialTimeline.current?.session?.sessionId)
   const [session, setSession] = useState<ArkmeArkoSession | undefined>(initialTimeline.current?.session)
-  sessionIdRef.current = session?.sessionId
+  useLayoutEffect(() => {
+    sessionIdRef.current = session?.sessionId
+  }, [session?.sessionId])
   useSyncExternalStore(arkoModelCache.subscribe, arkoModelCache.getRevision, arkoModelCache.getRevision)
   const catalog = arkoModelCache.get(accountKey)
   const hasModelCatalog = catalog !== undefined
@@ -892,12 +416,31 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     setWindowError(undefined)
   }, [])
   useEffect(() => () => { windowController.current?.abort(); historyController.current?.abort() }, [accountKey])
-  historyViewRef.current = historyWindow !== undefined
+  useLayoutEffect(() => {
+    historyViewRef.current = historyWindow !== undefined
+  }, [historyWindow])
   const lifecycleGeneration = useSyncExternalStore(arkoLifecycleSync.subscribe, arkoLifecycleSync.snapshot, arkoLifecycleSync.snapshot)
   const [lifecycle, setLifecycle] = useState<Map<string, ArkmeArkoLifecycleItem>>(new Map())
   const allMessages = useMemo(() => historyWindow === undefined ? messages : mergeHistory([], historyWindow.items), [messages, historyWindow])
-  const lifecycleRefs = useMemo(() => [...new Set([...messages, ...allMessages].flatMap(item => item.messageRef ? [item.messageRef] : []))], [messages, allMessages])
-  const lifecycleRefKey = JSON.stringify(lifecycleRefs)
+  const { lifecycleRefs, lifecycleRefKey } = useMemo(() => {
+    const seen = new Set<string>()
+    const refs: string[] = []
+    for (const item of messages) {
+      if (item.messageRef && !seen.has(item.messageRef)) {
+        seen.add(item.messageRef)
+        refs.push(item.messageRef)
+      }
+    }
+    if (allMessages !== messages) {
+      for (const item of allMessages) {
+        if (item.messageRef && !seen.has(item.messageRef)) {
+          seen.add(item.messageRef)
+          refs.push(item.messageRef)
+        }
+      }
+    }
+    return { lifecycleRefs: refs, lifecycleRefKey: refs.join('\0') }
+  }, [messages, allMessages])
   useEffect(() => { setLifecycle(new Map()) }, [accountKey])
   useEffect(() => {
     if (!accountKey || !lifecycleRefs.length) return
@@ -990,7 +533,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [accountKey, messages, historyCursor, historyBeforeMillis, session])
   const bottomVisibility = useScrollBottomVisibility(bodyRef, recordsRef, !loading, visibleMessages)
   const measureBottom = useRef(bottomVisibility.measure)
-  measureBottom.current = bottomVisibility.measure
+  useLayoutEffect(() => {
+    measureBottom.current = bottomVisibility.measure
+  }, [bottomVisibility.measure])
   // Capture at response time, then restore before paint. Request-time positions
   // must never overwrite scrolling performed while the older page was loading.
   useLayoutEffect(() => {
@@ -1013,19 +558,61 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     })
     bottomVisibility.measure()
   }, [messages, historyWindow, bottomVisibility.measure])
-  // Images and Markdown may grow after the initial commit. Follow only when the
-  // reader was already at the latest edge; reading older messages stays put.
+  // Images and Markdown may grow after the initial commit, and both the home modal
+  // viewport and the message list node can mount/swap after loading becomes false.
+  // Share one ResizeObserver via stable callback refs so node swaps always rebind
+  // while message appends never tear down or recreate the observer.
+  const loadingRef = useRef(loading)
   useLayoutEffect(() => {
-    if (loading || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(() => {
-      const body = bodyRef.current
-      if (body && followTailRef.current && !historyViewRef.current) body.scrollTop = body.scrollHeight
-      bottomVisibility.measure()
-    })
-    if (bodyRef.current) observer.observe(bodyRef.current)
-    if (recordsRef.current) observer.observe(recordsRef.current)
-    return () => observer.disconnect()
-  }, [loading, visibleMessages, bottomVisibility.measure])
+    loadingRef.current = loading
+  }, [loading])
+  const sizeObserverRef = useRef<ResizeObserver | null>(null)
+  const ensureSizeObserver = useCallback(() => {
+    if (typeof ResizeObserver === 'undefined') return null
+    if (sizeObserverRef.current === null) {
+      sizeObserverRef.current = new ResizeObserver(() => {
+        if (loadingRef.current) return
+        const body = bodyRef.current
+        if (body && followTailRef.current && !historyViewRef.current) {
+          body.scrollTop = body.scrollHeight
+        }
+        measureBottom.current()
+      })
+    }
+    return sizeObserverRef.current
+  }, [])
+  useEffect(() => () => {
+    sizeObserverRef.current?.disconnect()
+    sizeObserverRef.current = null
+  }, [])
+  const attachObservedNode = useCallback(<T extends HTMLElement>(
+    ref: MutableRefObject<T | null>,
+    node: T | null,
+  ) => {
+    const prev = ref.current
+    if (prev === node) return
+    const observer = ensureSizeObserver()
+    ref.current = node
+    if (observer !== null) {
+      if (prev !== null) {
+        if (typeof observer.unobserve === 'function') {
+          observer.unobserve(prev)
+        } else {
+          observer.disconnect()
+          if (bodyRef.current !== null) observer.observe(bodyRef.current)
+          if (recordsRef.current !== null) observer.observe(recordsRef.current)
+          return
+        }
+      }
+      if (node !== null) observer.observe(node)
+    }
+  }, [ensureSizeObserver])
+  const setBodyNode = useCallback((node: HTMLDivElement | null) => {
+    attachObservedNode(bodyRef, node)
+  }, [attachObservedNode])
+  const setRecordsNode = useCallback((node: HTMLUListElement | null) => {
+    attachObservedNode(recordsRef, node)
+  }, [attachObservedNode])
   const [sending, setSending] = useState(false)
   const [clearing, setClearing] = useState(false)
   const selectingModel = arkoModelCache.isSelecting(accountKey)
@@ -1379,7 +966,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [accountKey, refreshLatestMessagesIncremental])
 
   const lifecycleHistoryRef = useRef({ accountKey, generation: lifecycleGeneration, allMessages, historyWindow })
-  lifecycleHistoryRef.current = { ...lifecycleHistoryRef.current, allMessages, historyWindow }
+  useLayoutEffect(() => {
+    lifecycleHistoryRef.current = { ...lifecycleHistoryRef.current, allMessages, historyWindow }
+  }, [allMessages, historyWindow])
   useEffect(() => {
     const previous = lifecycleHistoryRef.current
     lifecycleHistoryRef.current = { ...previous, accountKey, generation: lifecycleGeneration }
@@ -1449,7 +1038,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       }
     }
     const poll = async (): Promise<void> => {
-      await waitForNextPoll(controller.signal)
+      if (!await abortableSleep(1_200, controller.signal)) return
       while (!controller.signal.aborted) {
         try {
           const status = await callArkme<ArkmeArkoRunStatus>('arko.run.status', {
@@ -1528,7 +1117,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         const retryDelay = consecutiveFailures === 0
           ? 1_200
           : Math.min(10_000, 1_200 * (2 ** Math.min(consecutiveFailures - 1, 3)))
-        await waitForNextPoll(controller.signal, retryDelay)
+        if (!await abortableSleep(retryDelay, controller.signal)) return
       }
     }
     void poll()
@@ -2165,17 +1754,27 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
             if (getDesktopDshEngineState().status === 'ready') done()
           })
           if (getDesktopDshEngineState().status === 'ready') {
-            await Promise.race([
-              arkoWorkroomsStore.refresh(sendAccountKey, { silent: true }).catch(() => undefined),
-              new Promise<void>(resolve => { setTimeout(resolve, 1_500) }),
-            ])
+            let raceTimer: ReturnType<typeof setTimeout> | undefined
+            try {
+              await Promise.race([
+                arkoWorkroomsStore.refresh(sendAccountKey, { silent: true }).catch(() => undefined),
+                new Promise<void>(resolve => { raceTimer = setTimeout(resolve, 1_500) }),
+              ])
+            } finally {
+              if (raceTimer !== undefined) clearTimeout(raceTimer)
+            }
           }
         } else if (arkoWorkroomsStore.getSnapshot().localRuntimeRef === undefined) {
           // Force an actual refresh rather than ensureDesktopIdentity (which skips when desktopLoaded was set while idle).
-          await Promise.race([
-            arkoWorkroomsStore.refresh(sendAccountKey, { silent: true }).catch(() => undefined),
-            new Promise<void>(resolve => { setTimeout(resolve, 1_200) }),
-          ])
+          let raceTimer: ReturnType<typeof setTimeout> | undefined
+          try {
+            await Promise.race([
+              arkoWorkroomsStore.refresh(sendAccountKey, { silent: true }).catch(() => undefined),
+              new Promise<void>(resolve => { raceTimer = setTimeout(resolve, 1_200) }),
+            ])
+          } finally {
+            if (raceTimer !== undefined) clearTimeout(raceTimer)
+          }
         }
       }
 
@@ -3037,7 +2636,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       {windowError && <span role="alert">{windowError.message}<button type="button" style={styles.retryButton} disabled={windowLoading} onClick={() => { void pageWindow(windowError.direction) }}>{tr('重试历史读取')}</button></span>}
       {historyWindow.items.some(item => item.orderAtMillis && arkoHistoryDate(item.orderAtMillis) !== arkoHistoryDate(item.createdAtMillis)) && <span>{tr('日历按历史排序日期定位，消息保留原显示时间')}</span>}
     </div>}
-    <div ref={bodyRef} data-arkme-width-viewport data-arko-message-viewport style={styles.body}
+    <div ref={setBodyNode} data-arkme-width-viewport data-arko-message-viewport style={styles.body}
       onScroll={event => { const node = event.currentTarget; followTailRef.current = !historyViewRef.current && node.scrollHeight - node.clientHeight - node.scrollTop < 80; bottomVisibility.measure() }}>
       {notice !== '' && <div style={styles.notice}>{notice}</div>}
       {error !== '' && <div style={styles.error}>{error}</div>}
@@ -3104,7 +2703,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       {!loading && historyError === '' && !showHomeLocalEnginePanel && homeLocalFallbackSession === undefined && displayedTimelineRows.length === 0 && (
         <div style={styles.empty}>{homeMode ? tr('在下方输入即可继续与 {v0} 对话', { v0: displayName }) : tr("暂无对话记录")}</div>
       )}
-      {displayedTimelineRows.length > 0 && <ul ref={recordsRef} style={styles.records} data-arkme-message-selection-scope data-arkme-message-selecting={messageActions.selecting}>
+      {displayedTimelineRows.length > 0 && <ul ref={setRecordsNode} style={styles.records} data-arkme-message-selection-scope data-arkme-message-selecting={messageActions.selecting}>
         <WindowedTimelineRows scrollport={bodyRef} rowIds={displayedTimelineRows.map(row=>({id:row.key}))} anchorId={locationTarget!==undefined ? `history:${locationTarget}` : viewportAnchor}>
         {displayedTimelineRows.map((row, index) => {
           const startsDay = row.message.role!=='divider' && (index===0 || dayKey(displayedTimelineRows[index-1]!.at)!==dayKey(row.at))
