@@ -1193,6 +1193,7 @@ export class ArkmeService {
 withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,userId,persist),
       upload: (refs, signal) => this.filesOwner().uploadRefs(refs, signal),
       project: (raw, userId) => this.media.richContentBlocks(raw, userId),
+      seedAvatarUrl: (userId, uid, signedUrl) => this.media.seedFileAssetAvatarUrl(userId, uid, signedUrl),
     }, (userId, chatSessionUid) => this.source.chatDirectorySourceKey(userId, chatSessionUid))
     this.memory = new MemoryService(this.runtime)
     this.activityLedger = new ActivityLedgerClient(this.runtime, {

@@ -57,11 +57,17 @@ import {
   type ArkmeProductGuideQuery,
 } from '../arko-product-guide-contract.js'
 
+import {
+  extractArkoAvatarAssetUid,
+  normalizeArkoAvatarRef,
+} from '../contracts/ai-arko-billing.js'
+
 export interface ArkoImagePorts {
   withReferences?<T>(refs: readonly string[], userId: number, persist: () => Promise<T>): Promise<T>
   read(fileRef: string): Promise<{ file: ArkmeLocalFile }>
   upload(fileRefs: readonly string[], signal?: AbortSignal): Promise<ArkmeUploadedAsset[]>
   project(raw: unknown, userId: number): ArkmeContentBlock[]
+  seedAvatarUrl?(userId: number, fileAssetUid: string, signedUrl: string): void
 }
 
 interface CacheEntry<T> { value: T; expiresAtMillis: number }
@@ -137,6 +143,8 @@ function normalizeArkoThinkingModeFromWire(raw: unknown): ArkmeArkoThinkingMode 
   return 'auto'
 }
 
+let warnedInvalidArkoAvatarValue = false
+
 export function arkoProfileFromData(data: Record<string, unknown>): ArkmeArkoProfile {
   const displayName = stringValue(data.display_name).trim()
   const version = numberValue(data.version)
@@ -144,9 +152,32 @@ export function arkoProfileFromData(data: Record<string, unknown>): ArkmeArkoPro
     throw new ArkmePluginError('arko-profile-contract-invalid', 'Arko 资料响应不完整', true, 502)
   }
   const hasThinkingMode = typeof data.thinking_mode === 'string' && data.thinking_mode.trim() !== ''
-  return hasThinkingMode
-    ? { displayName, version, thinkingMode: normalizeArkoThinkingModeFromWire(data.thinking_mode) }
-    : { displayName, version }
+  const hasAvatarKey = Object.prototype.hasOwnProperty.call(data, 'avatar')
+  const normalizedAvatar = hasAvatarKey ? normalizeArkoAvatarRef(data.avatar) : undefined
+  if (hasAvatarKey && normalizedAvatar === undefined && !warnedInvalidArkoAvatarValue) {
+    warnedInvalidArkoAvatarValue = true
+    console.warn('[ArkmeArko] Ignoring unsupported avatar value in agent profile payload')
+  }
+  return {
+    displayName,
+    version,
+    ...(hasThinkingMode ? { thinkingMode: normalizeArkoThinkingModeFromWire(data.thinking_mode) } : {}),
+    ...(normalizedAvatar !== undefined ? { avatarRef: normalizedAvatar, avatarSpecified: true } : {}),
+  }
+}
+
+function seedArkoProfileAvatarHint(
+  images: ArkoImagePorts | undefined,
+  userId: number,
+  data: Record<string, unknown>,
+  profile: ArkmeArkoProfile,
+): void {
+  if (!images?.seedAvatarUrl) return
+  const uid = extractArkoAvatarAssetUid(profile.avatarRef)
+  if (uid === undefined) return
+  const signedUrl = stringValue(data.avatar_url).trim()
+  if (signedUrl === '') return
+  images.seedAvatarUrl(userId, uid, signedUrl)
 }
 
 function arkoModelRouteKey(value: unknown): string {
@@ -555,6 +586,7 @@ export class ArkoService {
       signal,
     )
     const profile = arkoProfileFromData(data)
+    seedArkoProfileAvatarHint(this.images, session.userId, data, profile)
     this.cacheArkoProfileDisplayName(session.userId, profile)
     return profile
   }
@@ -602,6 +634,7 @@ export class ArkoService {
       const profile = arkoProfileFromData(
         targetRaw.thinking_mode !== undefined ? targetRaw : { ...targetRaw, thinking_mode: thinkingMode },
       )
+      seedArkoProfileAvatarHint(this.images, session.userId, targetRaw, profile)
       this.cacheArkoProfileDisplayName(session.userId, profile)
       return profile
     }
@@ -617,6 +650,7 @@ export class ArkoService {
       signal,
     )
     const profile = arkoProfileFromData(data)
+    seedArkoProfileAvatarHint(this.images, session.userId, data, profile)
     this.cacheArkoProfileDisplayName(session.userId, profile)
     return { profile, prompt: stringValue(data.persona_prompt), promptVersion: stringValue(data.persona_version) }
   }
@@ -1329,6 +1363,7 @@ export class ArkoService {
       events = { events: [], timedOut: true }
     }
     const projected = this.projectArkoStreamEvents({
+      userId: session.userId,
       sessionId: acceptedSessionId,
       userMsgId,
       assistantMsgId,
@@ -1758,6 +1793,7 @@ export class ArkoService {
           events = { events: [], timedOut: true }
         }
         const projected = this.projectArkoStreamEvents({
+          userId: session.userId,
           sessionId,
           userMsgId,
           assistantMsgId,
@@ -1827,6 +1863,7 @@ export class ArkoService {
         session,
       )
       const profile = arkoProfileFromData(data)
+      seedArkoProfileAvatarHint(this.images, session.userId, data, profile)
       return this.cacheArkoProfileDisplayName(session.userId, profile)
     } catch {
       return 'Arko'
@@ -1966,6 +2003,7 @@ export class ArkoService {
   }
 
   private projectArkoStreamEvents(input: {
+    userId?: number
     sessionId: number
     userMsgId: number
     assistantMsgId: number
@@ -2007,7 +2045,10 @@ export class ArkoService {
         }
         createdRecordUids = arkoCreatedRecordUids(tail.created_record_uids)
         const nextProfile = optionalRecord(tail.agent_profile)
-        if (nextProfile !== undefined) profile = arkoProfileFromData(nextProfile)
+        if (nextProfile !== undefined) {
+          profile = arkoProfileFromData(nextProfile)
+          if (input.userId !== undefined) seedArkoProfileAvatarHint(this.images, input.userId, nextProfile, profile)
+        }
         if (booleanValue(tail.error) || stringValue(tail.status).trim() === 'error') {
           errorMessage = stringValue(tail.error_message).trim() || 'Arko 执行失败'
         }
@@ -2029,7 +2070,10 @@ export class ArkoService {
         } else status = ARKO_COMPLETED_STATUS
         createdRecordUids = arkoCreatedRecordUids(payload.created_record_uids)
         const nextProfile = optionalRecord(payload.agent_profile)
-        if (nextProfile !== undefined) profile = arkoProfileFromData(nextProfile)
+        if (nextProfile !== undefined) {
+          profile = arkoProfileFromData(nextProfile)
+          if (input.userId !== undefined) seedArkoProfileAvatarHint(this.images, input.userId, nextProfile, profile)
+        }
       } else if (type === 'error') {
         terminal = true
         status = 'failed'

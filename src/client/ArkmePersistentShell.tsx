@@ -52,6 +52,7 @@ import { pendingScreenshotAskDshStore } from './screenshot-ask-dsh.js'
 import { openAccountHarnessSessionFromArko, openLocalHarnessSessionFromArko, startNewLocalHarnessSessionFromArko } from './harness-home-handoff.js'
 import { startupAuthGateEnabled } from './ArkmeStartupAuthGate.js'
 import { arkmeAuthStore, startArkmeAuthRevalidation } from './auth-store.js'
+import { arkmeArkoProfileStore, startArkoProfileForegroundSync } from './arko-profile-store.js'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
 import { arkmePresentationMaintenance } from './presentation-maintenance-runtime.js'
@@ -187,6 +188,14 @@ export function ArkmePersistentClientRuntime() {
   )
 
   useLayoutEffect(() => { arkmeAvatarImages.activateScope(avatarScopeKey); teamAvatarImages.activateScope(avatarScopeKey) }, [avatarScopeKey])
+  useEffect(() => {
+    const userId = auth?.status === 'authenticated' ? auth.userId : undefined
+    const environment = auth?.status === 'authenticated' ? auth.environment : undefined
+    arkmeArkoProfileStore.activateUser(userId, environment)
+    if (userId === undefined) return
+    const sync = startArkoProfileForegroundSync({ userId, environment })
+    return () => { sync.stop() }
+  }, [auth?.status, auth?.status === 'authenticated' ? auth.environment : undefined, auth?.status === 'authenticated' ? auth.userId : undefined])
   useEffect(() => {
     if (avatarScopeKey === undefined) return
     const controller = new AbortController()

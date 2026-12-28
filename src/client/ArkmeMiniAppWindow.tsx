@@ -1,7 +1,8 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-window.md
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { arkmeAvatarImages } from './avatar-image-runtime.js'
 import { arkmeTheme as theme } from './arkme-theme.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { installModalInteractions } from './modal-interactions.js'
@@ -476,6 +477,19 @@ export function ArkmeMiniAppWindow() {
       void bridge?.close().catch(() => undefined)
     }
   }, [bridge])
+
+  const activeTargetAccountKey = target?.accountKey
+  useLayoutEffect(() => {
+    const liveKey = miniAppAccountKey()
+    arkmeAvatarImages.activateScope(
+      activeTargetAccountKey && liveKey === activeTargetAccountKey
+        ? activeTargetAccountKey
+        : undefined,
+    )
+    return () => {
+      arkmeAvatarImages.activateScope(undefined)
+    }
+  }, [activeTargetAccountKey])
 
   if (!target) {
     return (
