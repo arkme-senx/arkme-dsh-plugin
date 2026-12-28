@@ -109,30 +109,12 @@ export {
   type FloatingTurnErrorDisplay,
 } from './arko/floating-companion-helpers.js'
 
-// Persistent reactive counter tracking mounted MiniApp player modals so the main-window floating orb
-// stays suppressed for the entire duration any MiniApp modal is open (never double-rendering two orbs).
-let mountedMiniAppOverlayCount = 0
-const miniAppOverlayListeners = new Set<() => void>()
-
-export function trackDesktopMiniAppOverlayMount(): () => void {
-  mountedMiniAppOverlayCount += 1
-  miniAppOverlayListeners.forEach(fn => fn())
-  return () => {
-    mountedMiniAppOverlayCount = Math.max(0, mountedMiniAppOverlayCount - 1)
-    miniAppOverlayListeners.forEach(fn => fn())
-  }
-}
-
-export function useDesktopMiniAppOverlayOpen(): boolean {
-  return useSyncExternalStore(
-    listener => {
-      miniAppOverlayListeners.add(listener)
-      return () => { miniAppOverlayListeners.delete(listener) }
-    },
-    () => mountedMiniAppOverlayCount > 0,
-    () => false,
-  )
-}
+// Re-export the shared overlay mount counter from the lightweight helper module so
+// ArkmeMiniAppPlayerModal does not pull in the full floating companion bundle on boot.
+export {
+  trackDesktopMiniAppOverlayMount,
+  useDesktopMiniAppOverlayOpen,
+} from './floating-arko-companion-helpers.js'
 
 
 
