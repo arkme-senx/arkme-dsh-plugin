@@ -109,10 +109,10 @@ export class LocalFileRepository {
   }
 
   private async nativeOpenPath(userId: number, ref: string, file: ArkmeLocalFile): Promise<string> {
-    return await this.nativeOpenPathFrom(this.path(userId, ref), this.openDirectory(userId, ref), file)
+    return await this.nativeOpenPathFrom(this.path(userId, ref), this.openDirectory(userId, ref), file, false)
   }
 
-  private async nativeOpenPathFrom(source: string, directory: string, file: ArkmeLocalFile): Promise<string> {
+  private async nativeOpenPathFrom(source: string, directory: string, file: ArkmeLocalFile, readOnly = false): Promise<string> {
     const target = join(directory, nativeOpenFileName(file.fileName))
     await mkdir(directory, { recursive: true, mode: 0o700 })
     const sourceInfo = await stat(source)
@@ -122,11 +122,12 @@ export class LocalFileRepository {
     })
     if (targetInfo !== undefined && !targetInfo.isFile()) throw fail('file-open-target-invalid', '本地打开副本不是普通文件')
     // Editable copies must never share the attachment's bytes; independent user edits are retained.
-    if (targetInfo !== undefined && (targetInfo.dev !== sourceInfo.dev || targetInfo.ino !== sourceInfo.ino)) return target
+    if (!readOnly && targetInfo !== undefined && (targetInfo.dev !== sourceInfo.dev || targetInfo.ino !== sourceInfo.ino)) return target
+    if (readOnly && targetInfo !== undefined) return target
     const temporary = join(directory, `${randomUUID()}.tmp`)
     try {
       await copyFile(source, temporary, constants.COPYFILE_FICLONE)
-      await chmod(temporary, 0o600)
+      await chmod(temporary, readOnly ? 0o400 : 0o600)
       await rename(temporary, target)
     } finally {
       await tryUnlink(temporary, 'native-open-temp')
@@ -452,46 +453,50 @@ export class LocalFileRepository {
     if (expectedUserId !== userId) throw fail('file-account-changed', '账号已切换，本次文件接收已取消')
     const normalizedMetadata = { ...metadata, mimeType: arkmeNormalizedFileMimeType(metadata.mimeType, metadata.fileName) }
     this.validateMetadata(normalizedMetadata, false)
-    await this.state(userId)
-    const info = await stat(temporaryPath)
-    if (!info.isFile() || info.size !== metadata.size) throw fail('file-size-mismatch', '本地文件不完整')
-    await this.host.assertUser(userId, options?.signal)
-    await this.evictControlledForBytes(normalizedMetadata.size)
-    const ref = `arkme-file-v1.${randomUUID()}`
-    const fileKind = arkmePickedFileKind(normalizedMetadata.mimeType, normalizedMetadata.fileName)
-    const file: ArkmeLocalFile = {
-      ...normalizedMetadata,
-      origin: 'received',
-      fileRef: ref,
-      fileKind,
-    }
-    const dir = this.controlledRoot(userId)
-    await mkdir(dir, { recursive: true, mode: 0o700 })
-    const targetPath = join(dir, ref)
-    if (options?.moveSource === true) {
-      try { await rename(temporaryPath, targetPath) }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
+    // Serialize controlled quota check, LRU eviction, move, and registration on the same repository queue
+    // as native-open copy creation so concurrent downloads never exceed maxControlledBytes.
+    return await this.exclusive(async () => {
+      await this.state(userId)
+      const info = await stat(temporaryPath)
+      if (!info.isFile() || info.size !== metadata.size) throw fail('file-size-mismatch', '本地文件不完整')
+      await this.host.assertUser(userId, options?.signal)
+      await this.evictControlledForBytes(normalizedMetadata.size)
+      const ref = `arkme-file-v1.${randomUUID()}`
+      const fileKind = arkmePickedFileKind(normalizedMetadata.mimeType, normalizedMetadata.fileName)
+      const file: ArkmeLocalFile = {
+        ...normalizedMetadata,
+        origin: 'received',
+        fileRef: ref,
+        fileKind,
+      }
+      const dir = this.controlledRoot(userId)
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+      const targetPath = join(dir, ref)
+      if (options?.moveSource === true) {
+        try { await rename(temporaryPath, targetPath) }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
+          await copyFile(temporaryPath, targetPath)
+        }
+      } else {
         await copyFile(temporaryPath, targetPath)
       }
-    } else {
-      await copyFile(temporaryPath, targetPath)
-    }
-    try {
-      await chmod(targetPath, 0o600)
-      await this.host.assertUser(userId, options?.signal)
-    } catch (error) {
-      await tryUnlink(targetPath, 'stage-controlled-rollback')
-      throw error
-    }
-    this.controlledUsers.add(userId)
-    this.controlledFiles.set(ref, { userId, mediaRef, file, path: targetPath, openCopyBytes: 0 })
-    while (this.controlledFiles.size > 128) {
-      const oldestRef = this.controlledFiles.keys().next().value as string | undefined
-      if (oldestRef === undefined || oldestRef === ref) break
-      await this.purgeControlledFile(oldestRef)
-    }
-    return publicFile(file)
+      try {
+        await chmod(targetPath, 0o600)
+        await this.host.assertUser(userId, options?.signal)
+      } catch (error) {
+        await tryUnlink(targetPath, 'stage-controlled-rollback')
+        throw error
+      }
+      this.controlledUsers.add(userId)
+      this.controlledFiles.set(ref, { userId, mediaRef, file, path: targetPath, openCopyBytes: 0 })
+      while (this.controlledFiles.size > 128) {
+        const oldestRef = this.controlledFiles.keys().next().value as string | undefined
+        if (oldestRef === undefined || oldestRef === ref) break
+        await this.purgeControlledFile(oldestRef)
+      }
+      return publicFile(file)
+    })
   }
 
   async purgeControlledFile(ref: string): Promise<void> {
@@ -656,7 +661,9 @@ export class LocalFileRepository {
           if (controlled.openCopyBytes === 0) {
             await this.evictControlledForBytes(controlled.file.size, ref)
           }
-          const openPath = await this.nativeOpenPathFrom(controlled.path, this.controlledOpenDirectory(userId, ref), controlled.file)
+          // Controlled native-open preview copies are strictly read-only (0o400) so user edits
+          // must go through explicit Save As and cannot be silently lost on LRU cache eviction.
+          const openPath = await this.nativeOpenPathFrom(controlled.path, this.controlledOpenDirectory(userId, ref), controlled.file, true)
           controlled.openCopyBytes = controlled.file.size
           return {
             file: publicFile(controlled.file),

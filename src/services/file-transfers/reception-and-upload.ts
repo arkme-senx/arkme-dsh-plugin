@@ -1183,8 +1183,13 @@ export class ReceptionAndUploadCoordinator {
         throw fail('media-ref-invalid', '原文件引用已失效，请重新打开链接')
       }
     }
-    if (existing?.state === 'ready' && existing.file && this.host.repo.isControlledFile(existing.file.fileRef)) {
-      return clone(existing)
+    if (existing?.state === 'ready' && existing.file) {
+      if (this.host.repo.isControlledFile(existing.file.fileRef)) {
+        return clone(existing)
+      }
+      if (!localRef && !state.files[existing.file.fileRef]) {
+        this.receptions.delete(key)
+      }
     }
     if (localRef) {
       try {

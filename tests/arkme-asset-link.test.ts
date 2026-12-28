@@ -1,7 +1,7 @@
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
-import { mkdtemp as mkdtempAsync, rm as rmAsync } from 'node:fs/promises'
+import { mkdtemp as mkdtempAsync, readdir as readdirAsync, rm as rmAsync, stat as statAsync } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -836,12 +836,41 @@ describe('Host route + SDK + external consumer + DSH Tool parity', () => {
       await expect(filesOwner.readLocal(refA, { allowControlled: true, signal: abortCtrl.signal })).rejects.toThrow('client-cancelled')
       expect((await filesOwner.readLocal(refA, { allowControlled: true })).file.fileRef).toBe(refA)
 
-      // Opening refA natively creates a 60B open copy (total 120B == budget); staging refB (60B) must evict refA!
+      // Opening refA natively creates a read-only (0o400) 60B preview copy (total 120B == budget);
+      // staging refB (60B) must evict refA, and concurrent receptions + native-open must stay strictly within disk budget!
       await filesOwner.openLocal(refA)
       expect(openedPaths.length).toBe(1)
+      const openStat = await statAsync(openedPaths[0]!)
+      expect(openStat.mode & 0o222).toBe(0)
+
       const refB = await waitReady('arkme-media-v1.b')
       await expect(filesOwner.readLocal(refA, { allowControlled: true })).rejects.toMatchObject({ code: 'file-ref-invalid' })
       expect((await filesOwner.readLocal(refB, { allowControlled: true })).file.fileRef).toBe(refB)
+
+      // Concurrent 4x60B controlled receptions under 120B budget must serialize commit & eviction so on-disk bytes stay <= 120B.
+      await Promise.all([
+        filesOwner.reception('arkme-media-v1.c', true),
+        filesOwner.reception('arkme-media-v1.d', true),
+        filesOwner.reception('arkme-media-v1.e', true),
+        filesOwner.reception('arkme-media-v1.f', true),
+      ])
+      await filesOwner.settled()
+      const dirBytes = async (root: string): Promise<number> => {
+        let sum = 0
+        for (const entry of await readdirAsync(root, { withFileTypes: true }).catch(() => [])) {
+          const full = join(root, entry.name)
+          sum += entry.isDirectory() ? await dirBytes(full) : (await statAsync(full)).size
+        }
+        return sum
+      }
+      expect(await dirBytes(join(dir, '20002', '.controlled'))).toBeLessThanOrEqual(120)
+      const statuses = await Promise.all(['c', 'd', 'e', 'f'].map(tag => filesOwner.reception(`arkme-media-v1.${tag}`, false)))
+      const readyRefs = statuses.filter(s => s.state === 'ready' && s.file).map(s => s.file!.fileRef)
+      expect(readyRefs.length).toBe(2)
+      // Interleaved openLocal on one surviving ref (60B + 60B open copy = 120B) must evict the other ref and stay <= 120B on disk.
+      await filesOwner.openLocal(readyRefs[1]!)
+      expect(await dirBytes(join(dir, '20002', '.controlled'))).toBeLessThanOrEqual(120)
+      await expect(filesOwner.readLocal(readyRefs[0]!, { allowControlled: true })).rejects.toMatchObject({ code: 'file-ref-invalid' })
     } finally {
       filesOwner.dispose()
       await rmAsync(dir, { recursive: true, force: true })
