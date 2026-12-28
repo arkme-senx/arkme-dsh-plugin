@@ -322,6 +322,31 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
         ON media_ref_recovery (environment, user_id, touched_at);
       CREATE INDEX IF NOT EXISTS media_ref_recovery_global_touched
         ON media_ref_recovery (touched_at);
+      CREATE TABLE IF NOT EXISTS calendar_stats_cache (
+        environment TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        scope_key TEXT NOT NULL,
+        timezone TEXT NOT NULL,
+        offset_millis INTEGER NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at_millis INTEGER NOT NULL,
+        PRIMARY KEY (environment, user_id, scope_key, timezone, offset_millis)
+      );
+      CREATE INDEX IF NOT EXISTS calendar_stats_cache_updated
+        ON calendar_stats_cache (environment, user_id, updated_at_millis);
+      CREATE TABLE IF NOT EXISTS calendar_day_anchor_cache (
+        environment TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        scope_key TEXT NOT NULL,
+        timezone TEXT NOT NULL,
+        bucket_date TEXT NOT NULL,
+        record_uid TEXT NOT NULL,
+        send_at_millis INTEGER NOT NULL,
+        updated_at_millis INTEGER NOT NULL,
+        PRIMARY KEY (environment, user_id, scope_key, timezone, bucket_date)
+      );
+      CREATE INDEX IF NOT EXISTS calendar_day_anchor_cache_updated
+        ON calendar_day_anchor_cache (environment, user_id, updated_at_millis);
     `)
     this.transaction(() => {
       const columns = this.database.prepare('PRAGMA table_info(conversation_member_cache)').all() as unknown as Array<{ name: string }>
@@ -1733,6 +1758,283 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
         `).run(MAX_MEDIA_REF_RECOVERY_TOTAL)
       }
     })
+  }
+
+  async readCalendarStatsCache(
+    environment: string,
+    userId: number,
+    scopeKey: string,
+    timezone: string,
+    offsetMillis: number,
+  ): Promise<import('./types.js').ArkmeCalendarBucketPage | undefined> {
+    if (!environment || !Number.isSafeInteger(userId) || userId <= 0 || !scopeKey || !timezone) return undefined
+    const row = this.database.prepare(`
+      SELECT payload_json
+      FROM calendar_stats_cache
+      WHERE environment = ? AND user_id = ? AND scope_key = ? AND timezone = ? AND offset_millis = ?
+      LIMIT 1
+    `).get(environment, userId, scopeKey, timezone, Math.trunc(offsetMillis)) as { payload_json: string } | undefined
+    if (!row) return undefined
+    try {
+      const parsed = JSON.parse(row.payload_json) as import('./types.js').ArkmeCalendarBucketPage
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.days)) return undefined
+      return parsed
+    } catch {
+      return undefined
+    }
+  }
+
+  async writeCalendarStatsCache(
+    environment: string,
+    userId: number,
+    scopeKey: string,
+    timezone: string,
+    offsetMillis: number,
+    page: import('./types.js').ArkmeCalendarBucketPage,
+  ): Promise<void> {
+    if (!environment || !Number.isSafeInteger(userId) || userId <= 0 || !scopeKey || !timezone) return
+    const now = Date.now()
+    const payload = JSON.stringify(page)
+    if (Buffer.byteLength(payload, 'utf8') > 512 * 1024) return
+    this.transaction(() => {
+      this.database.prepare(`
+        INSERT INTO calendar_stats_cache (environment, user_id, scope_key, timezone, offset_millis, payload_json, updated_at_millis)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(environment, user_id, scope_key, timezone, offset_millis) DO UPDATE SET
+          payload_json = excluded.payload_json,
+          updated_at_millis = excluded.updated_at_millis
+      `).run(environment, userId, scopeKey, timezone, Math.trunc(offsetMillis), payload, now)
+      const count = (this.database.prepare(
+        'SELECT count(*) AS count FROM calendar_stats_cache WHERE environment = ? AND user_id = ?',
+      ).get(environment, userId) as { count: number }).count
+      if (count > 128) {
+        this.database.prepare(`
+          DELETE FROM calendar_stats_cache
+          WHERE environment = ? AND user_id = ? AND rowid NOT IN (
+            SELECT rowid FROM calendar_stats_cache
+            WHERE environment = ? AND user_id = ?
+            ORDER BY updated_at_millis DESC, rowid DESC
+            LIMIT 128
+          )
+        `).run(environment, userId, environment, userId)
+      }
+    })
+  }
+
+  async deleteCalendarStatsCache(environment: string, userId: number, scopeKey?: string): Promise<void> {
+    if (!environment || !Number.isSafeInteger(userId) || userId <= 0) return
+    this.transaction(() => {
+      if (scopeKey) {
+        this.database.prepare(
+          'DELETE FROM calendar_stats_cache WHERE environment = ? AND user_id = ? AND scope_key = ?',
+        ).run(environment, userId, scopeKey)
+      } else {
+        this.database.prepare(
+          'DELETE FROM calendar_stats_cache WHERE environment = ? AND user_id = ?',
+        ).run(environment, userId)
+      }
+    })
+  }
+
+  async readCalendarDayAnchor(
+    environment: string,
+    userId: number,
+    scopeKey: string,
+    timezone: string,
+    bucketDate: string,
+  ): Promise<{ recordUid: string; sendAtMillis: number } | undefined> {
+    if (!environment || !Number.isSafeInteger(userId) || userId <= 0 || !scopeKey || !timezone || !bucketDate) {
+      return undefined
+    }
+    const row = this.database.prepare(`
+      SELECT
+        a.record_uid,
+        a.send_at_millis,
+        (
+          EXISTS (
+            SELECT 1 FROM self_feed_locks l
+            WHERE l.environment = a.environment AND l.user_id = a.user_id AND l.uid = a.record_uid
+          )
+          OR EXISTS (
+            SELECT 1 FROM self_feed_deletions d
+            WHERE d.environment = a.environment AND d.user_id = a.user_id AND d.uid = a.record_uid
+          )
+        ) AS is_invalidated
+      FROM calendar_day_anchor_cache a
+      WHERE a.environment = ? AND a.user_id = ? AND a.scope_key = ? AND a.timezone = ? AND a.bucket_date = ?
+      LIMIT 1
+    `).get(environment, userId, scopeKey, timezone, bucketDate) as { record_uid: string; send_at_millis: number; is_invalidated: number } | undefined
+    if (!row || !row.record_uid || !Number.isSafeInteger(row.send_at_millis) || row.send_at_millis <= 0) {
+      return undefined
+    }
+    if (row.is_invalidated) {
+      this.transaction(() => {
+        this.database.prepare(
+          'DELETE FROM calendar_day_anchor_cache WHERE environment = ? AND user_id = ? AND scope_key = ? AND timezone = ? AND bucket_date = ?',
+        ).run(environment, userId, scopeKey, timezone, bucketDate)
+      })
+      return undefined
+    }
+    return { recordUid: row.record_uid, sendAtMillis: row.send_at_millis }
+  }
+
+  async writeCalendarDayAnchor(
+    environment: string,
+    userId: number,
+    scopeKey: string,
+    timezone: string,
+    bucketDate: string,
+    anchor: { recordUid: string; sendAtMillis: number },
+  ): Promise<void> {
+    if (
+      !environment || !Number.isSafeInteger(userId) || userId <= 0 ||
+      !scopeKey || !timezone || !bucketDate ||
+      !anchor.recordUid.trim() || !Number.isSafeInteger(anchor.sendAtMillis) || anchor.sendAtMillis <= 0
+    ) {
+      return
+    }
+    const now = Date.now()
+    this.transaction(() => {
+      this.database.prepare(`
+        INSERT INTO calendar_day_anchor_cache (environment, user_id, scope_key, timezone, bucket_date, record_uid, send_at_millis, updated_at_millis)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(environment, user_id, scope_key, timezone, bucket_date) DO UPDATE SET
+          record_uid = excluded.record_uid,
+          send_at_millis = excluded.send_at_millis,
+          updated_at_millis = excluded.updated_at_millis
+      `).run(environment, userId, scopeKey, timezone, bucketDate, anchor.recordUid.trim(), anchor.sendAtMillis, now)
+      const count = (this.database.prepare(
+        'SELECT count(*) AS count FROM calendar_day_anchor_cache WHERE environment = ? AND user_id = ?',
+      ).get(environment, userId) as { count: number }).count
+      if (count > 512) {
+        this.database.prepare(`
+          DELETE FROM calendar_day_anchor_cache
+          WHERE environment = ? AND user_id = ? AND rowid NOT IN (
+            SELECT rowid FROM calendar_day_anchor_cache
+            WHERE environment = ? AND user_id = ?
+            ORDER BY updated_at_millis DESC, rowid DESC
+            LIMIT 512
+          )
+        `).run(environment, userId, environment, userId)
+      }
+    })
+  }
+
+  async deleteCalendarDayAnchors(environment: string, userId: number, scopeKey?: string): Promise<void> {
+    if (!environment || !Number.isSafeInteger(userId) || userId <= 0) return
+    this.transaction(() => {
+      if (scopeKey) {
+        this.database.prepare(
+          'DELETE FROM calendar_day_anchor_cache WHERE environment = ? AND user_id = ? AND scope_key = ?',
+        ).run(environment, userId, scopeKey)
+      } else {
+        this.database.prepare(
+          'DELETE FROM calendar_day_anchor_cache WHERE environment = ? AND user_id = ?',
+        ).run(environment, userId)
+      }
+    })
+  }
+
+  async readEarliestCachedSelfRecordInRange(
+    userId: number,
+    environment: string,
+    startAtMillis: number,
+    endAtMillis: number,
+  ): Promise<{ recordUid: string; sendAtMillis: number } | undefined> {
+    if (
+      !Number.isSafeInteger(userId) || userId <= 0 ||
+      !Number.isSafeInteger(startAtMillis) || !Number.isSafeInteger(endAtMillis) ||
+      endAtMillis <= startAtMillis
+    ) {
+      return undefined
+    }
+    let best: { recordUid: string; sendAtMillis: number } | undefined
+    const feedRows = this.database.prepare(`
+      SELECT uid, at, body
+      FROM self_feed_rows
+      WHERE environment = ?
+        AND user_id = ?
+        AND at >= ?
+        AND at < ?
+        AND NOT EXISTS (
+          SELECT 1 FROM self_feed_locks
+          WHERE environment = self_feed_rows.environment AND user_id = self_feed_rows.user_id AND uid = self_feed_rows.uid
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM self_feed_deletions
+          WHERE environment = self_feed_rows.environment AND user_id = self_feed_rows.user_id AND uid = self_feed_rows.uid
+        )
+      ORDER BY at ASC, uid ASC
+      LIMIT 16
+    `).all(environment, userId, startAtMillis, endAtMillis) as Array<{ uid: string; at: number; body: string }>
+    for (const feedRow of feedRows) {
+      if (!feedRow.uid || !Number.isSafeInteger(feedRow.at)) continue
+      try {
+        const parsed = JSON.parse(feedRow.body) as { protected?: unknown; accessState?: unknown }
+        if (parsed.protected === true) continue
+        if (typeof parsed.accessState === 'string' && parsed.accessState !== 'available') continue
+      } catch {
+        continue
+      }
+      best = { recordUid: feedRow.uid, sendAtMillis: feedRow.at }
+      break
+    }
+
+    const row = this.database.prepare(`
+      SELECT record_uid, send_at_millis
+      FROM record_cache
+      WHERE user_id = ?
+        AND send_at_millis >= ?
+        AND send_at_millis < ?
+        AND NOT EXISTS (
+          SELECT 1 FROM self_feed_locks
+          WHERE environment = ? AND user_id = record_cache.user_id AND uid = record_cache.record_uid
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM self_feed_deletions
+          WHERE environment = ? AND user_id = record_cache.user_id AND uid = record_cache.record_uid
+        )
+      ORDER BY send_at_millis ASC, record_uid ASC
+      LIMIT 1
+    `).get(userId, startAtMillis, endAtMillis, environment, environment) as { record_uid: string; send_at_millis: number } | undefined
+    if (row && row.record_uid && Number.isSafeInteger(row.send_at_millis)) {
+      if (
+        !best ||
+        row.send_at_millis < best.sendAtMillis ||
+        (row.send_at_millis === best.sendAtMillis && row.record_uid < best.recordUid)
+      ) {
+        best = { recordUid: row.record_uid, sendAtMillis: row.send_at_millis }
+      }
+    }
+    return best
+  }
+
+  async readCachedDirectoryPrivacy(
+    userId: number,
+    options: { expectedKind: 'topic' | 'private_chat' | 'group_chat'; sourceKey?: string; sourceRef?: string },
+  ): Promise<'unlocked' | 'locked' | 'unknown'> {
+    if (!Number.isSafeInteger(userId) || userId <= 0) return 'unknown'
+    try {
+      let row: { payload: string } | undefined
+      if (options.sourceKey) {
+        row = this.database.prepare(
+          'SELECT payload FROM conversation_directory WHERE user_id = ? AND identity = ? LIMIT 1',
+        ).get(userId, options.sourceKey) as { payload: string } | undefined
+      }
+      if (!row && options.sourceRef) {
+        row = this.database.prepare(
+          "SELECT payload FROM conversation_directory WHERE user_id = ? AND json_extract(payload, '$.sourceRef') = ? LIMIT 1",
+        ).get(userId, options.sourceRef) as { payload: string } | undefined
+      }
+      if (!row) return 'unknown'
+      const parsed = JSON.parse(row.payload) as Partial<ArkmeSourceItem>
+      if (parsed.kind !== options.expectedKind) return 'unknown'
+      if (parsed.privacyLocked === true || Boolean((parsed as Record<string, unknown>).groupDelegation)) return 'locked'
+      if (parsed.privacyLocked === false) return 'unlocked'
+      return 'unknown'
+    } catch {
+      return 'unknown'
+    }
   }
 
   private transaction(work: () => void): void {

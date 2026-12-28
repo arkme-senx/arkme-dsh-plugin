@@ -145,6 +145,121 @@ export function isTransientSocketResetError(error: unknown): boolean {
   return false
 }
 
+const OFFLINE_TRANSPORT_ERROR_CODES = new Set<string>([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ETIMEDOUT',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'ERR_INTERNET_DISCONNECTED',
+  'ERR_NETWORK_CHANGED',
+])
+
+const OFFLINE_INTERNAL_ERROR_CODES = new Set<string>([
+  'arkme-network-error',
+  'arkme-timeout',
+  'network-unavailable',
+  'network-error',
+  'upstream-timeout',
+  'upstream-unreachable',
+])
+
+const ALLOWED_LOCAL_WRAPPER_HTTP_STATUSES = new Set<number>([502, 503, 504])
+
+const TLS_OR_PROXY_ERROR_RE = /\b(?:cert|certificate|ssl|tls|x509|hsts|proxy|407|self[- ]signed|unable to verify|unable_to_verify_leaf_signature|depth_zero_self_signed_cert|err_tls_)\b/i
+
+/**
+ * Strict transport/offline classifier shared by MiniApp Local-First fallback and CalendarService.
+ * Never classifies AbortError, explicit HTTP 4xx/5xx responses (including upstream 502/503/504 or
+ * bare local 503 without a socket/DNS/arkme-network-error transport signal), or TLS/certificate/proxy
+ * failures as offline.
+ */
+export function isOfflineTransportError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const err = error as {
+    name?: unknown
+    code?: unknown
+    status?: unknown
+    httpStatus?: unknown
+    upstreamStatus?: unknown
+    message?: unknown
+    cause?: unknown
+  }
+  if (err.name === 'AbortError') return false
+
+  const textParts: string[] = []
+  let hasKnownTransportCode = false
+  let hasOfflineInternalCode = false
+  let hasPureFetchFailure = false
+  const visited = new Set<unknown>()
+  let current: unknown = error
+  for (let depth = 0; depth < 6 && current !== undefined && current !== null; depth += 1) {
+    if (typeof current !== 'object' || visited.has(current)) break
+    visited.add(current)
+    const node = current as {
+      name?: unknown
+      code?: unknown
+      upstreamStatus?: unknown
+      message?: unknown
+      cause?: unknown
+    }
+    // Explicit upstream HTTP server responses (4xx/5xx including 401/403/404/410/502/503/504) MUST fail closed.
+    if (typeof node.upstreamStatus === 'number' && node.upstreamStatus >= 400 && node.upstreamStatus < 600) {
+      return false
+    }
+    if (typeof node.code === 'string' && node.code.trim() !== '') {
+      const trimmed = node.code.trim()
+      textParts.push(trimmed)
+      if (OFFLINE_TRANSPORT_ERROR_CODES.has(trimmed.toUpperCase())) {
+        hasKnownTransportCode = true
+      }
+      if (OFFLINE_INTERNAL_ERROR_CODES.has(trimmed.toLowerCase())) {
+        hasOfflineInternalCode = true
+      }
+    }
+    if (typeof node.message === 'string' && node.message.trim() !== '') {
+      const trimmed = node.message.trim()
+      textParts.push(trimmed)
+      if (node.name === 'TypeError') {
+        const lower = trimmed.toLowerCase()
+        if (lower === 'fetch failed' || lower === 'failed to fetch' || lower.includes('err_internet_disconnected')) {
+          hasPureFetchFailure = true
+        }
+      }
+    }
+    current = node.cause
+  }
+
+  if (TLS_OR_PROXY_ERROR_RE.test(textParts.join(' | '))) {
+    return false
+  }
+
+  const effectiveStatus =
+    typeof err.httpStatus === 'number'
+      ? err.httpStatus
+      : typeof err.status === 'number'
+        ? err.status
+        : undefined
+  if (effectiveStatus !== undefined && effectiveStatus >= 400 && effectiveStatus < 600) {
+    // Only allow locally synthesized 502/503/504 wrappers (e.g. ArkmePluginError('arkme-network-error', 502)
+    // or ArkmePluginError('arkme-timeout', 504)) when backed by an explicit transport/offline signal
+    // and no upstream HTTP status.
+    if (!ALLOWED_LOCAL_WRAPPER_HTTP_STATUSES.has(effectiveStatus) || !(hasKnownTransportCode || hasOfflineInternalCode || hasPureFetchFailure)) {
+      return false
+    }
+  }
+
+  return hasKnownTransportCode || hasOfflineInternalCode || hasPureFetchFailure
+}
+
 export function isArkmePooledFetch(value: unknown): value is ArkmePooledFetch {
   return typeof value === 'function' && (value as { isArkmePooledFetch?: unknown }).isArkmePooledFetch === true
 }
