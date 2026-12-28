@@ -20,6 +20,7 @@ import { useResizableNoteDetail } from './use-resizable-note-detail.js'
 export type DesktopMiniAppSidebarConversationBinding =
   | { kind: 'direct'; sourceRef: string; titleHint?: string }
   | { kind: 'group'; sourceRef: string; titleHint?: string }
+  | { kind: 'quick_note'; sourceRef: string; titleHint?: string }
   | { kind: 'team_channel'; conversationRef: string; teamSide: 'team' | 'external'; titleHint?: string }
 
 export interface ArkmeMiniAppSidebarPanelProps {
@@ -164,7 +165,7 @@ export function ArkmeMiniAppSidebarPanel({
     return () => window.removeEventListener(COMMON_GROUPS_MINIAPP_CHANGED_EVENT, onChanged)
   }, [extensionId])
 
-  const bindingKey = conversationContext.kind === 'direct' || conversationContext.kind === 'group'
+  const bindingKey = conversationContext.kind === 'direct' || conversationContext.kind === 'group' || conversationContext.kind === 'quick_note'
     ? `${conversationContext.kind}:${conversationContext.sourceRef}`
     : `team_channel:${conversationContext.teamSide}:${conversationContext.conversationRef}`
 
@@ -189,8 +190,11 @@ export function ArkmeMiniAppSidebarPanel({
           {
             extensionId,
             launchSource,
-            conversationContext,
-            ...(readingDateRef.current && (conversationContext.kind === 'direct' || conversationContext.kind === 'group')
+            conversationContext:
+              conversationContext.kind === 'quick_note'
+                ? { ...conversationContext, timezone: timezoneRef.current }
+                : conversationContext,
+            ...(readingDateRef.current && (conversationContext.kind === 'direct' || conversationContext.kind === 'group' || conversationContext.kind === 'quick_note')
               ? { readingDate: readingDateRef.current }
               : {}),
           },
@@ -292,7 +296,7 @@ export function ArkmeMiniAppSidebarPanel({
 
   const supportsLocateMessage =
     conversationSource !== undefined &&
-    (conversationContext.kind === 'direct' || conversationContext.kind === 'group')
+    (conversationContext.kind === 'direct' || conversationContext.kind === 'group' || conversationContext.kind === 'quick_note')
 
   const handleLocateConversationMessage = useCallback(
     async (

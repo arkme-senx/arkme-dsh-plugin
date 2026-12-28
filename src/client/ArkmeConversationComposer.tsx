@@ -54,6 +54,7 @@ import { ArkmeComposerTargetPreview } from './ArkmeComposerTargetPreview.js'
 import { ArkmeConfirmDialog } from './ArkmeConfirmDialog.js'
 import { ArkmeConversationArrangements } from './ArkmeConversationArrangements.js'
 import { ArkmeConversationMiniAppStrip } from './ArkmeConversationMiniAppStrip.js'
+import { ArkmeSelfCalendarChip } from './ArkmeSelfCalendarChip.js'
 import { ArkmeDictationButton } from './ArkmeDictationButton.js'
 import { ArkmeEmojiPicker } from './ArkmeEmojiPicker.js'
 import { ArkmeMentionSuggestions } from './ArkmeMentionSuggestions.js'
@@ -196,6 +197,7 @@ export interface ArkmeConversationComposerProps {
   conversationMemberReady: boolean
   conversationArrangementRevision: number
   conversationMiniAppEligible: boolean
+  selfCalendarMiniAppEligible?: boolean
   activeSidebarMiniAppExtensionId: string | undefined
   onOpenConversationSheetApp: (item: { extensionId: string; name: string; iconRef?: string }) => void
   quoteNavigation: {
@@ -388,6 +390,7 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
       conversationMemberReady,
       conversationArrangementRevision,
       conversationMiniAppEligible,
+      selfCalendarMiniAppEligible = false,
       activeSidebarMiniAppExtensionId,
       onOpenConversationSheetApp,
       quoteNavigation,
@@ -1172,6 +1175,14 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
           {...(activeSidebarMiniAppExtensionId ? { activeExtensionId: activeSidebarMiniAppExtensionId } : {})}
           onOpenSidebar={onOpenConversationSheetApp}
         />}
+      </div> : !sourceIsChat && selfCalendarMiniAppEligible && source && authenticatedAccountKey ? <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 auto', minWidth: 0 }}>
+        <ArkmeSelfCalendarChip
+          accountKey={authenticatedAccountKey}
+          active={active && activeConversation}
+          source={source}
+          {...(activeSidebarMiniAppExtensionId ? { activeExtensionId: activeSidebarMiniAppExtensionId } : {})}
+          onOpenSidebar={onOpenConversationSheetApp}
+        />
       </div> : undefined}>
       <ArkmeComposerInputStats
         active={activeConversation}

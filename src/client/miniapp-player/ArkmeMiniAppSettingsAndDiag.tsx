@@ -15,6 +15,8 @@ import {
   SCOPE_LABELS,
   formatNextFireLabel,
   formatRuleScheduleSummary,
+  isConversationRangeGrantScope,
+  isRoomRangeGrantScope,
   isTeamRangeGrantScope,
   miniAppPlayerStyles,
   type MiniAppDiagEntry,
@@ -112,7 +114,13 @@ export function ArkmeMiniAppSettingsPanel({
         const granted = existingGrant !== undefined
         const state: SelectedGrantEntry = selectedGrants[perm.scope] ?? {
           enabled: granted,
-          range: isTeamScope ? (existingGrant?.range === 'all' ? 'all' : 'selected_teams') : 'all',
+          range: isConversationRangeGrantScope(perm.scope)
+            ? 'conversation'
+            : isRoomRangeGrantScope(perm.scope)
+              ? 'room'
+              : isTeamScope
+                ? (existingGrant?.range === 'all' ? 'all' : 'selected_teams')
+                : 'all',
         }
         const checked = isTeamScope ? (perm.required || state.enabled) : granted
         return (

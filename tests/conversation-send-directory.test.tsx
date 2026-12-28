@@ -21,6 +21,7 @@ import { ArkmeSelfRolePicker } from '../src/client/ArkmeSelfRolePicker.js'
 import { longArticleWindowBridge } from '../src/client/long-article-window.js'
 import { composerArticleKey, composerArticleStore } from '../src/client/composer-article-store.js'
 import { ArkmeSelfCalendarPopover } from '../src/client/ArkmeCalendarSurface.js'
+import { ArkmeSelfCalendarChip, resetSelfCalendarChipCache } from '../src/client/ArkmeSelfCalendarChip.js'
 import { ArkmeCalendarNavigationStatus } from '../src/client/ArkmeCalendarNavigationStatus.js'
 import { ArkmeChatCalendar } from '../src/client/ArkmeChatCalendar.js'
 import { ArkmeConversationMiniAppStrip } from '../src/client/ArkmeConversationMiniAppStrip.js'
@@ -894,10 +895,10 @@ describe('conversation send directory projection', () => {
     expect(timeline[1]?.avatarRef).toBe('arkme-self-role-image-v1.other-device')
   })
 
-  it.each(['private_chat', 'group_chat', 'send_to_self', 'topic'] as const)('supplies the real visible message date to the %s calendar', async kind => {
-    // Native ArkmeChatCalendar is mounted in top-right strictly for restricted chats (privacyLocked/team_delegation).
+  it.each(['private_chat', 'group_chat', 'topic'] as const)('supplies the real visible message date to the restricted %s native calendar', async kind => {
+    // Native ArkmeChatCalendar / ArkmeSelfCalendarPopover is mounted in top-right strictly for restricted chats/topics (privacyLocked/team_delegation).
     const selected: ArkmeSourceItem = kind === 'private_chat' ? { ...target, privacyLocked: true } : kind === 'group_chat' ? { ...group, accessKind: 'team_delegation' }
-      : kind === 'send_to_self' ? sendToSelf : { ...sendToSelf, kind: 'topic', sourceRef: 'reading-topic', sourceKey: 'topic:reading' }
+      : { ...sendToSelf, kind: 'topic', sourceRef: 'reading-topic', sourceKey: 'topic:reading', privacyLocked: true }
     activeSource = selected
     arkmeUi.selectSource(selected)
     timeline = [
@@ -919,6 +920,118 @@ describe('conversation send directory projection', () => {
     expect(calendar().props.getReadingDate()).toBe('2026-07-15')
     body.scrollTop = 400
     expect(calendar().props.getReadingDate()).toBe('2026-09-18')
+  })
+
+  it.each(['send_to_self', 'default_category', 'topic'] as const)('replaces top-right native calendar icon with composer top-left N个日期 chip in %s and opens shared conversation-calendar sidebar', async kind => {
+    resetSelfCalendarChipCache()
+    vi.stubGlobal('HTMLElement', class {})
+    vi.stubGlobal('document', {
+      activeElement: null,
+      body: { hasAttribute: () => false },
+      documentElement: { getAttribute: () => null, classList: { contains: () => false } },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      querySelectorAll: () => [],
+    })
+    const selected: ArkmeSourceItem = kind === 'send_to_self'
+      ? sendToSelf
+      : kind === 'default_category'
+        ? { ...sendToSelf, kind: 'default_category', sourceRef: 'self-cal-default', sourceKey: 'default:self-cal', displayName: '默认分类' }
+        : { ...sendToSelf, kind: 'topic', sourceRef: 'self-cal-topic', sourceKey: 'topic:self-cal', displayName: '研发周报' }
+    activeSource = selected
+    arkmeUi.selectSource(selected)
+    timeline = [
+      { itemUid: 'reading-old', senderName: '我', isMe: true, sendAtMillis: new Date(2026, 6, 15, 12).getTime(), textContent: 'old', status: 1, sequence: 1 },
+      { itemUid: 'reading-latest', senderName: '我', isMe: true, sendAtMillis: new Date(2026, 8, 18, 12).getTime(), textContent: 'latest', status: 1, sequence: 2 },
+    ]
+    const baseCall = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation, params, signal) => {
+      if (operation === 'calendar.self-statistics') {
+        return {
+          scope: kind === 'send_to_self' ? 'send_to_self' : kind === 'default_category' ? 'uncategorized' : 'topic',
+          startDate: '2021-12-28',
+          endDate: '2026-12-28',
+          timezone: 'Asia/Shanghai',
+          refreshedAtMillis: Date.now(),
+          days: [
+            { bucketDate: '2026-07-15', count: 3, hasRecords: true, protectedCount: 0 },
+            { bucketDate: '2026-09-18', count: 5, hasRecords: true, protectedCount: 0 },
+          ],
+          totalDayCount: 2,
+        }
+      }
+      if (operation === 'miniapps.desktop.open') {
+        return {
+          sessionId: 'sess-self-cal-1',
+          extensionId: params?.extensionId ?? 'mp-80db86f1f9af4a31b0e0b5effd508996',
+          version: '2.0.2',
+          name: '对话日历',
+          previewUrl: 'http://127.0.0.1:0/index.html',
+          grantsConfirmed: true,
+          permissions: [
+            { scope: 'conversation:mount', required: true, default_range: 'conversation', reason: '挂载入口' },
+            { scope: 'chat:read', required: true, default_range: 'all', reason: '读取每日统计' },
+          ],
+          grantedPermissions: [
+            { scope: 'conversation:mount', range: 'conversation' },
+            { scope: 'chat:read', range: 'all' },
+          ],
+          conversationKind: 'quick_note',
+          conversationChatReadAuthorized: true,
+        }
+      }
+      if (operation === 'miniapps.desktop.destroy-session') return { ok: true }
+      return baseCall(operation, params, signal)
+    })
+    const body = { scrollTop: 0, scrollHeight: 1000, clientHeight: 600,
+      scrollTo: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }),
+      querySelectorAll: () => ['reading-old', 'reading-latest'].map((id, index) => ({
+        dataset: { arkmeConversationRow: `message:${id}`, arkmeMessageItemUid: id },
+        getBoundingClientRect: () => ({ top: index * 500 - body.scrollTop, bottom: index * 500 + 400 - body.scrollTop, height: 400 }),
+      })),
+    }
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const header = renderer!.root.findByProps({ className: 'arkme-conversation-header' })
+    expect(header.findAllByType(ArkmeSelfCalendarPopover)).toHaveLength(0)
+    expect(header.findAllByProps({ 'aria-label': '按日期查看发给自己' })).toHaveLength(0)
+
+    const chipComponent = renderer!.root.findByType(ArkmeSelfCalendarChip)
+    const chipButton = chipComponent.findByProps({ 'data-arkme-self-calendar-entry': 'true' })
+    expect(chipButton.props['data-arkme-self-calendar-day-count']).toBe('2')
+    expect(chipButton.findAllByType('span')[0]?.children.join('')).toBe('2个日期')
+
+    body.scrollTop = 0
+    await act(async () => { chipButton.props.onClick({ stopPropagation: () => undefined }) })
+    const sidebar = renderer!.root.findByType(ArkmeMiniAppSidebarPanel)
+    expect(sidebar.props.launchSource).toBe('desktop_quick_note_calendar')
+    expect(sidebar.props.readingDate).toBe('2026-07-15')
+    expect(sidebar.props.conversationContext).toEqual({
+      kind: 'quick_note',
+      sourceRef: selected.sourceRef,
+      titleHint: selected.displayName,
+    })
+    expect(mocks.callArkme).toHaveBeenCalledWith('miniapps.desktop.open', expect.objectContaining({
+      launchSource: 'desktop_quick_note_calendar',
+      conversationContext: expect.objectContaining({
+        kind: 'quick_note',
+        sourceRef: selected.sourceRef,
+      }),
+      readingDate: '2026-07-15',
+    }), expect.any(AbortSignal))
+
+    // Uninstalling 对话日历 automatically closes the open self-workspace sidebar and hides the date chip.
+    await act(async () => { arkmeConversationCalendarMiniAppPref.setUninstalled('test:42', true) })
+    expect(renderer!.root.findAllByType(ArkmeMiniAppSidebarPanel)).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-self-calendar-entry': 'true' })).toHaveLength(0)
+    await act(async () => { arkmeConversationCalendarMiniAppPref.setUninstalled('test:42', false) })
   })
 
   it.each(['private_chat', 'group_chat'] as const)('removes duplicate top-right calendar/stats icons even with legacy disabled pref, renders unified %s composer miniapp strip, and opens sidebar with visible readingDate', async kind => {
@@ -1120,8 +1233,16 @@ describe('conversation send directory projection', () => {
   }
 
   it.each(['complete', 'cancel', 'failure', 'switch'] as const)('keeps calendar navigation visible through real Sidebar history paging: %s', async outcome => {
-    activeSource = sendToSelf
-    arkmeUi.selectSource(sendToSelf)
+    // Native ArkmeSelfCalendarPopover is mounted in top-right strictly for restricted/privacyLocked self topics.
+    const restrictedTopic: ArkmeSourceItem = {
+      ...sendToSelf,
+      kind: 'topic',
+      sourceRef: 'nav-restricted-topic',
+      sourceKey: 'topic:nav-restricted',
+      privacyLocked: true,
+    }
+    activeSource = restrictedTopic
+    arkmeUi.selectSource(restrictedTopic)
     const oldPage = deferred<unknown>()
     const latest: ArkmeTimelineItem = { itemUid: 'calendar-latest', senderName: '我', isMe: true,
       sendAtMillis: 100, textContent: '当前记录', status: 1 }
@@ -1129,7 +1250,7 @@ describe('conversation send directory projection', () => {
     mocks.callArkme.mockImplementation(async (operation, params, signal) => {
       if (operation === 'calendar.records') return { items: [{ recordUid: 'calendar-old', sendAtMillis: 1 }] }
       if (operation === 'source.timeline') return params?.cursor ? oldPage.promise
-        : { source: sendToSelf, items: [latest], hasMore: true, nextCursor: { sendAtMillis: 100, itemUid: latest.itemUid } }
+        : { source: restrictedTopic, items: [latest], hasMore: true, nextCursor: { sendAtMillis: 100, itemUid: latest.itemUid } }
       return baseCall(operation, params, signal)
     })
     const body = { scrollTop: 0, scrollHeight: 1500, clientHeight: 600,
@@ -1156,7 +1277,7 @@ describe('conversation send directory projection', () => {
     if (outcome === 'cancel' || outcome === 'switch') expect(request[2].aborted).toBe(true)
     await act(async () => {
       if (outcome === 'failure') oldPage.reject(new Error('历史查询失败'))
-      else oldPage.resolve({ source: sendToSelf, items: [{ ...latest, itemUid: 'calendar-old', sendAtMillis: 1 }], hasMore: false })
+      else oldPage.resolve({ source: restrictedTopic, items: [{ ...latest, itemUid: 'calendar-old', sendAtMillis: 1 }], hasMore: false })
     })
     if (outcome === 'failure') {
       expect(renderer!.root.findByType(ArkmeCalendarNavigationStatus).props.status).toMatchObject({ phase: 'error', error: '历史查询失败' })
@@ -11161,7 +11282,8 @@ describe('conversation send directory projection', () => {
     expect(infoComponent.parent).toBe(card.parent)
     expect(infoComponent.parent!.children.indexOf(infoComponent)).toBeLessThan(infoComponent.parent!.children.indexOf(card))
     expect(info().findAllByProps({ 'data-arkme-composer-stats': 'true' })).toHaveLength(0)
-    const reservedHeight = selected.kind === 'private_chat' || selected.kind === 'group_chat' ? 32 : 20
+    const isChat = selected.kind === 'private_chat' || selected.kind === 'group_chat'
+    const reservedHeight = 32
     expect(info().props.style.minHeight).toBe(reservedHeight)
     const shortcuts = () => info().findAllByProps({ 'data-arkme-composer-shortcuts': 'true' })[0]
     if (shortcuts()) expect(shortcuts()!.props.hidden).toBe(false)
@@ -11172,13 +11294,14 @@ describe('conversation send directory projection', () => {
     expect(sendArea.children.at(-1)).toBe(send)
     // A team identity provider may mount but render nothing for a user without a team.
     // Count visible controls rather than composite React instances that occupy no space.
-    expect(sendArea.findAll(node => node.type === 'button')).toHaveLength(selected.kind === 'private_chat' || selected.kind === 'group_chat' ? 1 : 2)
+    expect(sendArea.findAll(node => node.type === 'button')).toHaveLength(isChat ? 1 : 2)
     expect(sendArea.findByProps({ role: 'tooltip' }).children.join('')).toBe('Enter发送 / Shift+Enter换行')
     expect(sendArea.findAllByProps({ 'aria-label': '发送消息' }).length).toBeGreaterThan(0)
 
     act(() => composer.props.onFocus())
     expect(info().props.style.minHeight).toBe(reservedHeight)
-    if (shortcuts()) expect(shortcuts()!.props.hidden).toBe(true)
+    // Chats swap shortcuts for the destination hint on focus; self workspace has no destination hint so the date chip stays visible.
+    if (shortcuts()) expect(shortcuts()!.props.hidden).toBe(isChat)
     expect(tools.findAllByProps({ 'data-arkme-composer-footer': 'hint' })).toHaveLength(0)
     expect(info().findAllByProps({ 'data-arkme-composer-stats': 'true' })).toHaveLength(1)
     expect(card.findAllByProps({ 'data-arkme-composer-stats': 'true' })).toHaveLength(0)

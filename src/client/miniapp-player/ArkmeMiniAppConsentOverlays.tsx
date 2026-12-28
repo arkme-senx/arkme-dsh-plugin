@@ -10,6 +10,8 @@ import {
   isActivityWriteDefaultEnabled,
   isAllOnlyGrantScope,
   isChatRangeGrantScope,
+  isConversationRangeGrantScope,
+  isRoomRangeGrantScope,
   isTeamRangeGrantScope,
   miniAppPlayerStyles,
   teamRoleLabel,
@@ -273,7 +275,11 @@ function resolveFallbackSelectedEntry(
     enabled: perm.required || existingGrant !== undefined || (perm.scope === 'activity:write' && isActivityWriteDefaultEnabled(session)),
     range: isAllOnlyGrantScope(perm.scope)
       ? 'all'
-      : isChatScope
+      : isConversationRangeGrantScope(perm.scope)
+        ? 'conversation'
+        : isRoomRangeGrantScope(perm.scope)
+          ? 'room'
+          : isChatScope
         ? ((existingGrant?.range && VALID_CHAT_GRANT_RANGES.has(existingGrant.range as SelectedGrantRange))
             ? (existingGrant.range as SelectedGrantRange)
             : ((perm.default_range && VALID_CHAT_GRANT_RANGES.has(perm.default_range as SelectedGrantRange))
@@ -416,15 +422,25 @@ export function ArkmeMiniAppConsentPane({
             const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
             const isTeamScope = isTeamRangeGrantScope(perm.scope)
             const isChatScope = isChatRangeGrantScope(perm.scope)
+            const isFixedScope =
+              isAllOnlyGrantScope(perm.scope) ||
+              isConversationRangeGrantScope(perm.scope) ||
+              isRoomRangeGrantScope(perm.scope)
             const existingChatCount = existingGrant?.range === 'selected_chats' && Array.isArray(existingGrant.allowed_chat_session_uids) ? existingGrant.allowed_chat_session_uids.length : 0
             const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
             const state: SelectedGrantEntry = selectedGrants[perm.scope] ?? {
               enabled: true,
-              range: isTeamScope
-                ? (perm.default_range === 'all' ? 'all' : 'selected_teams')
-                : isChatScope
-                  ? 'direct_only'
-                  : 'created_by_app',
+              range: isConversationRangeGrantScope(perm.scope)
+                ? 'conversation'
+                : isRoomRangeGrantScope(perm.scope)
+                  ? 'room'
+                  : isAllOnlyGrantScope(perm.scope)
+                    ? 'all'
+                    : isTeamScope
+                      ? (perm.default_range === 'all' ? 'all' : 'selected_teams')
+                      : isChatScope
+                        ? 'direct_only'
+                        : 'created_by_app',
               ...(isTeamScope && perm.default_range !== 'all' ? { allowedTeamRefs: [] } : {}),
             }
             return (
@@ -440,7 +456,7 @@ export function ArkmeMiniAppConsentPane({
                     onChangeRange={(nextRange) => setSelectedGrants((prev) => ({ ...prev, [perm.scope]: { ...state, range: nextRange } }))}
                   />
                 )}
-                {!isTeamScope && !isChatScope && (
+                {!isTeamScope && !isChatScope && !isFixedScope && (
                   <DataRangeSelect
                     scope={perm.scope}
                     state={state}
