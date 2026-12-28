@@ -22,7 +22,11 @@ import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from '../../src/cl
 import { arkmeUi } from '../../src/client/ui-controller.js'
 import { ArkmeMiniAppPlayerHost } from '../../src/client/ArkmeMiniAppPlayerHost.js'
 import { ArkmeMiniAppWindow } from '../../src/client/ArkmeMiniAppWindow.js'
-import { writePersistedMiniAppSizeMode } from '../../src/client/miniapp-player-layout.js'
+import {
+  readPersistedMiniAppWideBounds,
+  writePersistedMiniAppSizeMode,
+  writePersistedMiniAppWideBounds,
+} from '../../src/client/miniapp-player-layout.js'
 import {
   bindMiniAppWindowMainHost,
   buildMiniAppWindowKey,
@@ -192,8 +196,20 @@ describe('Desktop MiniApp independent window contract', () => {
 
     const wideBounds = computeInitialMiniAppWindowBounds(makeSession({ display: { layout: 'responsive' } }), 'prod:11')
     expect(wideBounds.maximized).toBe(false)
-    expect(wideBounds.width).toBeGreaterThanOrEqual(1380)
-    expect(wideBounds.height).toBeGreaterThanOrEqual(900)
+    expect(wideBounds.width).toBe(1096)
+    expect(wideBounds.height).toBe(796)
+
+    // Saved custom desktop wide bounds are restored on subsequent opens
+    const customExtSession = makeSession({
+      extensionId: 'mp-custom-wide-open',
+      display: { layout: 'responsive' },
+    })
+    writePersistedMiniAppWideBounds(customExtSession, { width: 880, height: 640 }, 'prod:11')
+    expect(computeInitialMiniAppWindowBounds(customExtSession, 'prod:11')).toEqual({
+      width: 880,
+      height: 640,
+      maximized: false,
+    })
 
     const compactBounds = computeInitialMiniAppWindowBounds(makeSession({ display: { layout: 'compact' } }), 'prod:11')
     expect(compactBounds.maximized).toBe(false)
@@ -830,6 +846,283 @@ describe('Desktop MiniApp independent window contract', () => {
       await act(async () => { root.unmount() })
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth })
+    }
+  })
+
+  it('remembers user-resized desktop size across Desktop -> Phone -> Desktop switches without phone-mode echo pollution', async () => {
+    mockAuthenticatedUser(11, 'prod')
+    vi.spyOn(arkmeAuthStore, 'refresh').mockResolvedValue(arkmeAuthStore.getSnapshot())
+    const originalInnerWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 900 })
+    try {
+      const session = makeSession({
+        sessionId: 'sess-resize-memory-1',
+        extensionId: 'mp-resize-memory-0000000000000001',
+        display: { layout: 'responsive' },
+      })
+      const fake = createFakeBridge()
+      let liveBounds = { width: 1096, height: 796, maximized: false, fullScreen: false }
+      fake.bridge.getBounds = vi.fn(async () => ({ ...liveBounds }))
+      ;(fake.bridge.setBounds as ReturnType<typeof vi.fn>).mockImplementation(async (req: { width?: number; height?: number; maximized?: boolean }) => {
+        if (req.maximized === true) {
+          liveBounds = { ...liveBounds, maximized: true }
+        } else {
+          liveBounds = {
+            ...liveBounds,
+            maximized: false,
+            ...(req.width !== undefined ? { width: req.width } : {}),
+            ...(req.height !== undefined ? { height: req.height } : {}),
+          }
+        }
+        return true
+      })
+      fake.setContext({
+        accountKey: 'prod:11',
+        windowKey: `cloud:prod:11:${session.extensionId}:`,
+        sessionId: session.sessionId,
+        extensionId: session.extensionId,
+        title: session.name,
+        session,
+        initialBounds: { width: 1096, height: 796, maximized: false },
+        resolvedChrome: { mode: 'unified-mac', heightPx: 36, trafficLightInsetPx: 76, isFullScreen: false },
+      })
+      ;(globalThis as { arkmeMiniApp?: MiniAppWindowBridge }).arkmeMiniApp = fake.bridge
+      apiMocks.callArkme.mockResolvedValue({ opened: true })
+
+      const container = document.createElement('div')
+      document.body.appendChild(container)
+      const root = createRoot(container)
+      await act(async () => {
+        root.render(<ArkmeMiniAppWindow />)
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+
+      // 1. User manually resizes the desktop window to 880x640, then immediately clicks Phone ("手机")
+      liveBounds = { width: 880, height: 640, maximized: false, fullScreen: false }
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-miniapp-size-btn="compact"]')!.click()
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+      expect(readPersistedMiniAppWideBounds(session, 'prod:11')).toEqual({ width: 880, height: 640 })
+      expect(fake.bridge.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
+        width: 436,
+        maximized: false,
+      }))
+
+      // 2. Programmatic/phone resize events must NEVER pollute the saved desktop size!
+      liveBounds = { width: 436, height: 700, maximized: false, fullScreen: false }
+      await act(async () => {
+        window.dispatchEvent(new Event('resize'))
+        await new Promise(resolve => setTimeout(resolve, 260))
+      })
+      expect(readPersistedMiniAppWideBounds(session, 'prod:11')).toEqual({ width: 880, height: 640 })
+
+      // 3. Switching back to Desktop ("桌面") restores exact user-resized 880x640 (not 1096x796)!
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-miniapp-size-btn="wide"]')!.click()
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+      expect(fake.bridge.setBounds).toHaveBeenLastCalledWith({
+        width: 880,
+        height: 640,
+        maximized: false,
+      })
+
+      // 4. Maximized state while in wide mode must NOT overwrite custom desktop bounds
+      liveBounds = { width: 1728, height: 1080, maximized: true, fullScreen: false }
+      await act(async () => {
+        await new Promise(resolve => setTimeout(resolve, 520))
+        window.dispatchEvent(new Event('resize'))
+        await new Promise(resolve => setTimeout(resolve, 260))
+      })
+      expect(readPersistedMiniAppWideBounds(session, 'prod:11')).toEqual({ width: 880, height: 640 })
+
+      await act(async () => { root.unmount() })
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth })
+    }
+  })
+
+  it('falls back to window outerWidth/outerHeight on legacy Electron shells without bridge.getBounds()', async () => {
+    mockAuthenticatedUser(11, 'prod')
+    vi.spyOn(arkmeAuthStore, 'refresh').mockResolvedValue(arkmeAuthStore.getSnapshot())
+    const origInnerW = window.innerWidth
+    const origOuterW = window.outerWidth
+    const origOuterH = window.outerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 940 })
+    Object.defineProperty(window, 'outerWidth', { configurable: true, value: 940 })
+    Object.defineProperty(window, 'outerHeight', { configurable: true, value: 680 })
+    try {
+      const session = makeSession({
+        sessionId: 'sess-legacy-resize-1',
+        extensionId: 'mp-resize-memory-0000000000000002',
+        display: { layout: 'responsive' },
+      })
+      const fake = createFakeBridge()
+      delete fake.bridge.getBounds
+      fake.setContext({
+        accountKey: 'prod:11',
+        windowKey: `cloud:prod:11:${session.extensionId}:`,
+        sessionId: session.sessionId,
+        extensionId: session.extensionId,
+        title: session.name,
+        session,
+        initialBounds: { width: 1096, height: 796, maximized: false },
+        resolvedChrome: { mode: 'native', heightPx: 34 },
+      })
+      ;(globalThis as { arkmeMiniApp?: MiniAppWindowBridge }).arkmeMiniApp = fake.bridge
+      apiMocks.callArkme.mockResolvedValue({ opened: true })
+
+      const container = document.createElement('div')
+      document.body.appendChild(container)
+      const root = createRoot(container)
+      await act(async () => {
+        root.render(<ArkmeMiniAppWindow />)
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-miniapp-size-btn="compact"]')!.click()
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+      expect(readPersistedMiniAppWideBounds(session, 'prod:11')).toEqual({ width: 940, height: 680 })
+
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-miniapp-size-btn="wide"]')!.click()
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+      expect(fake.bridge.setBounds).toHaveBeenLastCalledWith({
+        width: 940,
+        height: 680,
+        maximized: false,
+      })
+
+      await act(async () => { root.unmount() })
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerW })
+      Object.defineProperty(window, 'outerWidth', { configurable: true, value: origOuterW })
+      Object.defineProperty(window, 'outerHeight', { configurable: true, value: origOuterH })
+    }
+  })
+
+  it('handles debounced wide resize, resizing back to initial default, small-screen clamped boot, getBounds rejection fallback, and beforeunload flush', async () => {
+    mockAuthenticatedUser(11, 'prod')
+    vi.spyOn(arkmeAuthStore, 'refresh').mockResolvedValue(arkmeAuthStore.getSnapshot())
+    const origInnerW = window.innerWidth
+    const origOuterW = window.outerWidth
+    const origOuterH = window.outerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 980 })
+    Object.defineProperty(window, 'outerWidth', { configurable: true, value: 980 })
+    Object.defineProperty(window, 'outerHeight', { configurable: true, value: 710 })
+    try {
+      // 1. Small-screen clamped initial boot (requested 1096x796, OS clamped to 1096x720):
+      //    toggling to Phone without dragging must NOT persist clamped default as custom bounds.
+      const clampedSession = makeSession({
+        sessionId: 'sess-clamped-boot',
+        extensionId: 'mp-resize-memory-0000000000000003',
+        display: { layout: 'responsive' },
+      })
+      const fakeClamped = createFakeBridge()
+      fakeClamped.bridge.getBounds = vi.fn(async () => ({ width: 1096, height: 720, maximized: false, fullScreen: false }))
+      fakeClamped.setContext({
+        accountKey: 'prod:11',
+        windowKey: `cloud:prod:11:${clampedSession.extensionId}:`,
+        sessionId: clampedSession.sessionId,
+        extensionId: clampedSession.extensionId,
+        title: clampedSession.name,
+        session: clampedSession,
+        initialBounds: { width: 1096, height: 796, maximized: false },
+        resolvedChrome: { mode: 'unified-mac', heightPx: 36, trafficLightInsetPx: 76, isFullScreen: false },
+      })
+      ;(globalThis as { arkmeMiniApp?: MiniAppWindowBridge }).arkmeMiniApp = fakeClamped.bridge
+      apiMocks.callArkme.mockResolvedValue({ opened: true })
+
+      const c1 = document.createElement('div')
+      document.body.appendChild(c1)
+      const r1 = createRoot(c1)
+      await act(async () => {
+        r1.render(<ArkmeMiniAppWindow />)
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+      await act(async () => {
+        c1.querySelector<HTMLButtonElement>('[data-miniapp-size-btn="compact"]')!.click()
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+      expect(readPersistedMiniAppWideBounds(clampedSession, 'prod:11')).toBeUndefined()
+      await act(async () => { r1.unmount() })
+
+      // 2. Debounced wide resize -> resize back to original default 1096x796 -> toggle Phone/Desktop restores 1096x796 (not stale 1200x800)
+      //    + getBounds rejection falls back to renderer outerWidth/outerHeight + beforeunload flushes final bounds.
+      const session2 = makeSession({
+        sessionId: 'sess-debounce-and-revert',
+        extensionId: 'mp-resize-memory-0000000000000004',
+        display: { layout: 'responsive' },
+      })
+      const fake2 = createFakeBridge()
+      let live2 = { width: 1096, height: 796, maximized: false, fullScreen: false }
+      let rejectGetBounds = false
+      fake2.bridge.getBounds = vi.fn(async () => {
+        if (rejectGetBounds) throw new Error('ipc-disconnected')
+        return { ...live2 }
+      })
+      fake2.setContext({
+        accountKey: 'prod:11',
+        windowKey: `cloud:prod:11:${session2.extensionId}:`,
+        sessionId: session2.sessionId,
+        extensionId: session2.extensionId,
+        title: session2.name,
+        session: session2,
+        initialBounds: { width: 1096, height: 796, maximized: false },
+        resolvedChrome: { mode: 'unified-mac', heightPx: 36, trafficLightInsetPx: 76, isFullScreen: false },
+      })
+      ;(globalThis as { arkmeMiniApp?: MiniAppWindowBridge }).arkmeMiniApp = fake2.bridge
+
+      const c2 = document.createElement('div')
+      document.body.appendChild(c2)
+      const r2 = createRoot(c2)
+      await act(async () => {
+        r2.render(<ArkmeMiniAppWindow />)
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+
+      // Resize via debounced window resize to 1200x800
+      live2 = { width: 1200, height: 800, maximized: false, fullScreen: false }
+      await act(async () => {
+        window.dispatchEvent(new Event('resize'))
+        await new Promise(resolve => setTimeout(resolve, 260))
+      })
+      expect(readPersistedMiniAppWideBounds(session2, 'prod:11')).toEqual({ width: 1200, height: 800 })
+
+      // User drags BACK to original default 1096x796: must overwrite 1200x800 (F1 regression!)
+      live2 = { width: 1096, height: 796, maximized: false, fullScreen: false }
+      await act(async () => {
+        window.dispatchEvent(new Event('resize'))
+        await new Promise(resolve => setTimeout(resolve, 260))
+      })
+      expect(readPersistedMiniAppWideBounds(session2, 'prod:11')).toEqual({ width: 1096, height: 796 })
+
+      // If getBounds rejects on resize, fallback outerWidth/outerHeight (980x710) is recorded
+      rejectGetBounds = true
+      await act(async () => {
+        window.dispatchEvent(new Event('resize'))
+        await new Promise(resolve => setTimeout(resolve, 260))
+      })
+      expect(readPersistedMiniAppWideBounds(session2, 'prod:11')).toEqual({ width: 980, height: 710 })
+
+      // Immediate resize + beforeunload flushes final outer size without waiting for 220ms debounce
+      Object.defineProperty(window, 'outerWidth', { configurable: true, value: 910 })
+      Object.defineProperty(window, 'outerHeight', { configurable: true, value: 650 })
+      await act(async () => {
+        window.dispatchEvent(new Event('resize'))
+        window.dispatchEvent(new Event('beforeunload'))
+      })
+      expect(readPersistedMiniAppWideBounds(session2, 'prod:11')).toEqual({ width: 910, height: 650 })
+
+      await act(async () => { r2.unmount() })
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerW })
+      Object.defineProperty(window, 'outerWidth', { configurable: true, value: origOuterW })
+      Object.defineProperty(window, 'outerHeight', { configurable: true, value: origOuterH })
     }
   })
 })

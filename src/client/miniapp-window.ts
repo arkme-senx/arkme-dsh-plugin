@@ -10,9 +10,12 @@ import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-d
 import { conversationWindowRequested } from './conversation-window.js'
 import { longArticleWindowRequested } from './long-article-window.js'
 import {
+  normalizePersistedMiniAppWideBounds,
   readPersistedMiniAppSizeMode,
+  readPersistedMiniAppWideBounds,
   resolveInitialDevPreviewOpen,
   resolveMiniAppPlayerGeometry,
+  type MiniAppPersistedWindowBounds,
   type MiniAppPlayerShellGeometry,
 } from './miniapp-player-layout.js'
 import { isOfficialStatisticsMiniAppId } from './statistics-miniapp-config.js'
@@ -344,6 +347,13 @@ export interface MiniAppWindowBoundsRequest {
   maximized?: boolean
 }
 
+export interface MiniAppWindowLiveBounds {
+  width: number
+  height: number
+  maximized: boolean
+  fullScreen: boolean
+}
+
 export interface MiniAppWindowTarget {
   accountKey: string
   windowKey: string
@@ -383,6 +393,7 @@ export interface MiniAppWindowBridge {
   visitStarted(info: { sessionId: string; visitId: string; openedAtMs: number }): Promise<boolean>
   setTitle(title: string): Promise<boolean>
   setBounds(bounds: MiniAppWindowBoundsRequest): Promise<boolean>
+  getBounds?(): Promise<MiniAppWindowLiveBounds | null>
   prefillArko(prompt: string): Promise<boolean>
   close(): Promise<void>
   onContextChanged(listener: (target: MiniAppWindowTarget) => void): () => void
@@ -543,9 +554,20 @@ export function computeMiniAppWindowBoundsFromGeometry(
   geometry: Pick<MiniAppPlayerShellGeometry, 'resolvedMode' | 'fallbackViewportWidth' | 'fallbackViewportHeight'>,
   devPreviewOpen: boolean,
   headerChromeHeightPx = WINDOW_UNIFIED_HEADER_HEIGHT_PX,
+  customWideBounds?: MiniAppPersistedWindowBounds,
 ): MiniAppWindowBoundsRequest {
   if (geometry.resolvedMode === 'maximized') {
     return { maximized: true }
+  }
+  if (geometry.resolvedMode === 'wide') {
+    const normalizedCustom = normalizePersistedMiniAppWideBounds(customWideBounds)
+    if (normalizedCustom) {
+      return {
+        width: normalizedCustom.width,
+        height: normalizedCustom.height,
+        maximized: false,
+      }
+    }
   }
   const safeHeaderPx = clampMiniAppHeaderHeightPx(headerChromeHeightPx, WINDOW_UNIFIED_HEADER_HEIGHT_PX)
   const extraHeight = safeHeaderPx
@@ -569,7 +591,10 @@ export function computeInitialMiniAppWindowBounds(
     devPreviewOpen,
     viewportPreset: '390',
   })
-  return computeMiniAppWindowBoundsFromGeometry(geometry, devPreviewOpen)
+  const customWideBounds = geometry.resolvedMode === 'wide'
+    ? readPersistedMiniAppWideBounds(session, accountKey)
+    : undefined
+  return computeMiniAppWindowBoundsFromGeometry(geometry, devPreviewOpen, WINDOW_UNIFIED_HEADER_HEIGHT_PX, customWideBounds)
 }
 
 function isDetachedChildWindow(): boolean {

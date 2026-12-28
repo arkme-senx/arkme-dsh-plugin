@@ -26,11 +26,16 @@ import { ARKME_UI_CSS, ARKME_UI_SCRIPT } from '../../src/miniapps/native-ui.gene
 import {
   buildResponsiveUpgradePrompt,
   classifyViewportSizeClass,
+  DESKTOP_PLAYER_WIDE_HEIGHT_PX,
+  DESKTOP_PLAYER_WIDE_WIDTH_PX,
   miniAppPlayerSizeModeStorageKey,
+  miniAppPlayerWideBoundsStorageKey,
   readPersistedMiniAppSizeMode,
+  readPersistedMiniAppWideBounds,
   resolveInitialDevPreviewOpen,
   resolveMiniAppPlayerGeometry,
   writePersistedMiniAppSizeMode,
+  writePersistedMiniAppWideBounds,
 } from '../../src/client/miniapp-player-layout.js'
 import {
   ArkmeMiniAppPlayerModal,
@@ -87,12 +92,32 @@ describe('Desktop MiniApp adaptive layout policy', () => {
     })
     expect(responsiveAuto.resolvedMode).toBe('wide')
     expect(responsiveAuto.hostSizeMode).toBe('wide')
-    expect(responsiveAuto.widthCss).toBe('min(1380px, calc(100vw - 48px))')
-    expect(responsiveAuto.heightCss).toBe('min(900px, calc(100vh - 48px))')
-    expect(responsiveAuto.fallbackViewportWidth).toBe(1380)
-    expect(responsiveAuto.fallbackViewportHeight).toBe(900)
+    expect(responsiveAuto.widthCss).toBe(`min(${DESKTOP_PLAYER_WIDE_WIDTH_PX}px, calc(100vw - 48px))`)
+    expect(responsiveAuto.heightCss).toBe(`min(${DESKTOP_PLAYER_WIDE_HEIGHT_PX}px, calc(100vh - 48px))`)
+    expect(responsiveAuto.fallbackViewportWidth).toBe(1080)
+    expect(responsiveAuto.fallbackViewportHeight).toBe(760)
+    expect(classifyViewportSizeClass(responsiveAuto.fallbackViewportWidth)).toBe('expanded')
     expect(responsiveAuto.isDeclaredResponsive).toBe(true)
     expect(responsiveAuto.isTryingWideOnCompact).toBe(false)
+
+    // Persisted custom wide bounds: valid write/read, per-account/ext isolation, and corrupt JSON cleanup
+    const storageMap = new Map<string, string>()
+    const fakeStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, v) },
+      removeItem: (k: string) => { storageMap.delete(k) },
+    }
+    const extA = { extensionId: 'mp-wide-bounds-a' }
+    const extB = { extensionId: 'mp-wide-bounds-b' }
+    expect(writePersistedMiniAppWideBounds(extA, { width: 920.4, height: 660.6 }, 'prod:11', fakeStorage)).toBe(true)
+    expect(readPersistedMiniAppWideBounds(extA, 'prod:11', fakeStorage)).toEqual({ width: 920, height: 661 })
+    expect(readPersistedMiniAppWideBounds(extA, 'prod:22', fakeStorage)).toBeUndefined()
+    expect(readPersistedMiniAppWideBounds(extB, 'prod:11', fakeStorage)).toBeUndefined()
+    expect(writePersistedMiniAppWideBounds(extA, { width: 120, height: 300 }, 'prod:11', fakeStorage)).toBe(false)
+    const corruptKey = miniAppPlayerWideBoundsStorageKey('mp-wide-bounds-a', 'prod:11')
+    storageMap.set(corruptKey, '{corrupt')
+    expect(readPersistedMiniAppWideBounds(extA, 'prod:11', fakeStorage)).toBeUndefined()
+    expect(storageMap.has(corruptKey)).toBe(false)
 
     const compactAuto = resolveMiniAppPlayerGeometry({
       display: undefined,

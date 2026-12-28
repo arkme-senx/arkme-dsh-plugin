@@ -127,6 +127,12 @@ import {
   type DesktopResolvedCloudMeta,
 } from './desktop-runtime/local-store.js'
 
+export const LOCAL_FIRST_CACHEABLE_OPEN_POLICY_MODES = new Set<string>(['direct_auto'])
+
+export function isLocalFirstCacheableOpenPolicyMode(mode: string | undefined): boolean {
+  return mode === undefined || LOCAL_FIRST_CACHEABLE_OPEN_POLICY_MODES.has(mode)
+}
+
 export {
   buildDesktopAppShellBaselineCSS,
   mergeFreshCapabilityCompat,
@@ -1547,20 +1553,22 @@ export class ArkmeDesktopMiniAppRuntime {
     // Safe Local-First Open Fast-Path: when an already-installed, non-strict-isolated,
     // non-team-restricted MiniApp has verified bundle & confirmed grants on disk, open in 0ms
     // and revalidate/update silently in the background (matching iOS instant-open UX).
+    // Conversation-bound apps remain fail-closed because conversationContext is live-verified
+    // by host route and validated against the SHA-256-verified local manifest below.
     if (
       !input.bypassLocalCache &&
       this.persistGrantsToDisk &&
       requestedExtensionId !== '' &&
       requestedSystemSlug === '' &&
       !input.version?.trim() &&
-      !input.shareRef?.trim() &&
-      !input.conversationContext
+      !input.shareRef?.trim()
     ) {
       const fast = await this.tryOpenCloudFromLocalCache({
         extensionId: requestedExtensionId,
         expectedAccountEpoch,
         ...(input.launchSource ? { launchSource: input.launchSource } : {}),
         ...(input.launchParams ? { launchParams: input.launchParams } : {}),
+        ...(input.conversationContext ? { conversationContext: input.conversationContext } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       })
       if (fast) return fast
@@ -2088,6 +2096,7 @@ export class ArkmeDesktopMiniAppRuntime {
     expectedAccountEpoch: number
     launchSource?: string
     launchParams?: Record<string, unknown>
+    conversationContext?: DesktopMiniAppConversationContext
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary | undefined> {
     const env = this.options.environment ?? 'prod'
@@ -2098,7 +2107,7 @@ export class ArkmeDesktopMiniAppRuntime {
     if (!Number.isFinite(cached.savedAt) || cached.savedAt <= 0 || Date.now() - cached.savedAt > LOCAL_FIRST_META_MAX_AGE_MS) return undefined
     // Strict security exemptions: strict_isolated, team-scoped, or non-direct open policies ALWAYS run live resolve-install first.
     if (cached.privacyTier === 'strict_isolated' || cached.hasTeamScopes) return undefined
-    if (cached.openPolicyMode && cached.openPolicyMode !== 'direct_open' && cached.openPolicyMode !== 'auto_grant') {
+    if (!isLocalFirstCacheableOpenPolicyMode(cached.openPolicyMode)) {
       return undefined
     }
     if (cached.visibility === 'public' && !cached.firstPartyOfficial && !this.hasAcknowledgedPublicSocial(userId)) {
@@ -2110,6 +2119,8 @@ export class ArkmeDesktopMiniAppRuntime {
     } catch {
       return undefined
     }
+    const releaseExtractDir = this.retainActiveExtractDir(extractDir)
+    try {
     const manifestPath = path.join(extractDir, 'manifest.json')
     let manifestRawBytes: Buffer
     try {
@@ -2174,6 +2185,7 @@ export class ArkmeDesktopMiniAppRuntime {
     )
     if (!restored.grantsConfirmed) return undefined
 
+    const validatedConversationContext = this.validateManifestConversationContext(manifest, input.conversationContext)
     const entry = sanitizeRelativeEntryPath(typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry : 'index.html')
     const port = await this.ensureIsolatedServer()
     const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
@@ -2225,12 +2237,16 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(manifestActionMetricAgg === undefined ? {} : { manifestActionMetricAgg }),
       userId,
       ...(launchParams ? { launchParams } : {}),
+      ...(validatedConversationContext ? { conversationContext: { ...validatedConversationContext } } : {}),
       permissions: normalizedPermissions,
-    })
+    }, validatedConversationContext ? { excludeFromLatest: true } : undefined)
     this.scheduleCachePruneAfterOpen(true)
 
     this.refreshCloudInstallInBackground(env, userId, cached, input.expectedAccountEpoch)
     return summary
+    } finally {
+      releaseExtractDir()
+    }
   }
 
   private refreshCloudInstallInBackground(
@@ -2316,7 +2332,7 @@ export class ArkmeDesktopMiniAppRuntime {
         const nextPolicyMode = typeof resolved.open_policy?.mode === 'string' && resolved.open_policy.mode.trim() !== '' ? resolved.open_policy.mode.trim() : undefined
         const visibilityChanged = nextVisibility !== undefined && nextVisibility !== cached.visibility
         const policyChanged = nextPolicyMode !== undefined && nextPolicyMode !== cached.openPolicyMode
-        const isRestrictivePolicy = nextPolicyMode !== undefined && nextPolicyMode !== 'direct_open' && nextPolicyMode !== 'auto_grant'
+        const isRestrictivePolicy = !isLocalFirstCacheableOpenPolicyMode(nextPolicyMode)
         if (visibilityChanged || policyChanged || isRestrictivePolicy) {
           this.localStorageManager.deleteResolvedCloudMeta(env, userId, cached.extensionId)
           return
