@@ -27,6 +27,7 @@ export const dynamicEnglish: Record<string, string> = Object.fromEntries(`
 {v0}和{v1}的快记|Notes between {v0} and {v1}
 {v0}和{v1}的{v2}条快记|{v2} notes between {v0} and {v1}
 {v0}条快记|{v0} notes
+{v0}个日期|{v0} dates
 {v0} 条相关快记|{v0} related notes
 {v0} 条原始记录|{v0} original records
 {v0} 条评论|{v0} comments

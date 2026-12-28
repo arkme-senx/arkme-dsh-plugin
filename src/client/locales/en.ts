@@ -2003,6 +2003,8 @@ Arkme 对话目录|Arkme conversations
 返回通知列表|Back to notifications
 通知列表|Notifications
 按日期查看发给自己|Browse saved notes by date
+按日期查看默认分类|Browse default category by date
+按日期查看当前主题|Browse current topic by date
 更多发给自己操作|More saved-note actions
 正在加载会话内容|Loading conversation
 重新编辑保存状态|Edit save status
