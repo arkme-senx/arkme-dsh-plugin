@@ -2,9 +2,9 @@ import {ArkmeTeamAvatar} from './ArkmeTeamAvatar.js'
 import { tr } from './locale.js'
 import type { CSSProperties } from 'react'
 import { RobotIcon } from '@phosphor-icons/react/dist/csr/Robot'
-import mentionAiThoughtBase64 from '../../assets/mention/icon_ai_thought.svg'
 import mentionAllAvatarDarkBase64 from '../../assets/mention/image_at_all_member_dark.png'
 import mentionAllAvatarLightBase64 from '../../assets/mention/image_at_all_member_light.png'
+import { ArkmeArkoAvatar } from './ArkmeArkoAvatar.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { teamAvatarImages } from './team-avatar-image-runtime.js'
 import { arkmeMentionCandidateIsReservedAsen, arkmeMentionCandidatePrimaryText, type ArkmeMentionCandidate } from './mention-candidates.js'
@@ -26,18 +26,11 @@ function assetUrl(value: string, mediaType: string): string {
 
 const allMemberLightUrl = assetUrl(mentionAllAvatarLightBase64, 'image/png')
 const allMemberDarkUrl = assetUrl(mentionAllAvatarDarkBase64, 'image/png')
-const aiThoughtUrl = assetUrl(mentionAiThoughtBase64, 'image/svg+xml')
 
 const themeImageStyle: CSSProperties = {
   width: '100%',
   height: '100%',
   objectFit: 'cover',
-}
-
-const reservedAgentIconStyle: CSSProperties = {
-  width: 16,
-  height: 16,
-  display: 'block',
 }
 
 const reservedAgentBadgeStyle: CSSProperties = {
@@ -72,7 +65,7 @@ function ArkmeMentionSuggestionAvatar({ candidate, styles }: {
     </span>
   }
   if (arkmeMentionCandidateIsReservedAsen(candidate)) {
-    return <img src={aiThoughtUrl} alt="" style={reservedAgentIconStyle} />
+    return <ArkmeArkoAvatar size={28} />
   }
   if (candidate.kind === 'bot') {
     return candidate.avatarRef === undefined

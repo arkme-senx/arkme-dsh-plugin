@@ -920,6 +920,10 @@ export class MediaService {
     }, `recording:${recordingPlaybackPath(clip)}`)
   }
 
+  seedFileAssetAvatarUrl(userId: number, fileAssetUid: string, rawUrl: string): void {
+    this.avatarMedia.seedFileAssetAvatarUrl(userId, fileAssetUid, rawUrl)
+  }
+
   async readImage(
     imageRef: string,
     options: { maxBytes?: number; signal?: AbortSignal; refresh?: boolean; cacheOnly?: boolean; thumbnail?: boolean } = {},

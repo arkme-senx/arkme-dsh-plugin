@@ -366,6 +366,7 @@ async function postArkoTurn(
     initialStatus: 'queued',
     events: events.events,
     timedOut: events.timedOut,
+    userId: session.userId,
   })
   if (projected.run?.clientAction) {
     const mappedAction = await host.projectClientAction(projected.run.clientAction, session.userId)

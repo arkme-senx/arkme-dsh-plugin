@@ -4,6 +4,7 @@ import type { GeneratedArtifacts } from '../../generated-artifacts.js'
 import type { EncryptedReferenceCodec } from '../../encrypted-reference.js'
 import type { ArkmeSessionCredentials } from '../../keychain-store.js'
 import { arkoImageInputFromWire } from '../../arko-image-contract.js'
+import { extractArkoAvatarAssetUid, normalizeArkoAvatarRef } from '../../contracts/ai-arko-billing.js'
 import type {
   ArkmeArkoAskResult,
   ArkmeArkoConversation,
@@ -34,6 +35,7 @@ export interface ArkoImagePorts {
   read(fileRef: string): Promise<{ file: ArkmeLocalFile }>
   upload(fileRefs: readonly string[], signal?: AbortSignal): Promise<ArkmeUploadedAsset[]>
   project(raw: unknown, userId: number): ArkmeContentBlock[]
+  seedAvatarUrl?(userId: number, fileAssetUid: string, signedUrl: string): void
 }
 
 export interface ArkoServiceHost {
@@ -71,6 +73,7 @@ export interface ArkoServiceHost {
     initialStatus: string
     events: string[]
     timedOut: boolean
+    userId?: number
   }): ArkmeArkoAskResult
 }
 
@@ -150,6 +153,8 @@ export function normalizeArkoThinkingModeFromWire(raw: unknown): ArkmeArkoThinki
   return 'auto'
 }
 
+let warnedInvalidArkoAvatarValue = false
+
 export function arkoProfileFromData(data: Record<string, unknown>): ArkmeArkoProfile {
   const displayName = stringValue(data.display_name).trim()
   const version = numberValue(data.version)
@@ -157,9 +162,32 @@ export function arkoProfileFromData(data: Record<string, unknown>): ArkmeArkoPro
     throw new ArkmePluginError('arko-profile-contract-invalid', 'Arko 资料响应不完整', true, 502)
   }
   const hasThinkingMode = typeof data.thinking_mode === 'string' && data.thinking_mode.trim() !== ''
-  return hasThinkingMode
-    ? { displayName, version, thinkingMode: normalizeArkoThinkingModeFromWire(data.thinking_mode) }
-    : { displayName, version }
+  const hasAvatarKey = Object.prototype.hasOwnProperty.call(data, 'avatar')
+  const normalizedAvatar = hasAvatarKey ? normalizeArkoAvatarRef(data.avatar) : undefined
+  if (hasAvatarKey && normalizedAvatar === undefined && !warnedInvalidArkoAvatarValue) {
+    warnedInvalidArkoAvatarValue = true
+    console.warn('[ArkmeArko] Ignoring unsupported avatar value in agent profile payload')
+  }
+  return {
+    displayName,
+    version,
+    ...(hasThinkingMode ? { thinkingMode: normalizeArkoThinkingModeFromWire(data.thinking_mode) } : {}),
+    ...(normalizedAvatar !== undefined ? { avatarRef: normalizedAvatar, avatarSpecified: true } : {}),
+  }
+}
+
+export function seedArkoProfileAvatarHint(
+  images: ArkoImagePorts | undefined,
+  userId: number,
+  data: Record<string, unknown>,
+  profile: ArkmeArkoProfile,
+): void {
+  if (!images?.seedAvatarUrl) return
+  const uid = extractArkoAvatarAssetUid(profile.avatarRef)
+  if (uid === undefined) return
+  const signedUrl = stringValue(data.avatar_url).trim()
+  if (signedUrl === '') return
+  images.seedAvatarUrl(userId, uid, signedUrl)
 }
 
 function arkoModelRouteKey(value: unknown): string {

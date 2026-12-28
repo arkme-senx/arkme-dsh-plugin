@@ -6,6 +6,8 @@ import {
   ARKO_STREAM_TIMEOUT_STATUS,
   arkoCreatedRecordUids,
   arkoProfileFromData,
+  seedArkoProfileAvatarHint,
+  type ArkoImagePorts,
   arkoRunProjectionFromData,
   arkoStreamFrame,
   booleanValue,
@@ -210,6 +212,8 @@ export function projectArkoStreamEvents(input: {
   initialStatus: string
   events: string[]
   timedOut: boolean
+  userId?: number
+  images?: ArkoImagePorts | undefined
 }): ArkmeArkoAskResult {
   let text = ''
   let reasoning = ''
@@ -244,7 +248,12 @@ export function projectArkoStreamEvents(input: {
       }
       createdRecordUids = arkoCreatedRecordUids(tail.created_record_uids)
       const nextProfile = optionalRecord(tail.agent_profile)
-      if (nextProfile !== undefined) profile = arkoProfileFromData(nextProfile)
+      if (nextProfile !== undefined) {
+        profile = arkoProfileFromData(nextProfile)
+        if (input.userId !== undefined) {
+          seedArkoProfileAvatarHint(input.images, input.userId, nextProfile, profile)
+        }
+      }
       if (booleanValue(tail.error) || stringValue(tail.status).trim() === 'error') {
         errorMessage = stringValue(tail.error_message).trim() || 'Arko 执行失败'
       }
@@ -266,7 +275,12 @@ export function projectArkoStreamEvents(input: {
       } else status = ARKO_COMPLETED_STATUS
       createdRecordUids = arkoCreatedRecordUids(payload.created_record_uids)
       const nextProfile = optionalRecord(payload.agent_profile)
-      if (nextProfile !== undefined) profile = arkoProfileFromData(nextProfile)
+      if (nextProfile !== undefined) {
+        profile = arkoProfileFromData(nextProfile)
+        if (input.userId !== undefined) {
+          seedArkoProfileAvatarHint(input.images, input.userId, nextProfile, profile)
+        }
+      }
     } else if (type === 'error') {
       terminal = true
       status = 'failed'

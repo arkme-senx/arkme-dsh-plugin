@@ -94,7 +94,7 @@ export class ArkoService {
       cacheArkoProfileDisplayName: (userId, profile) => conversationsAndHistory.cacheArkoProfileDisplayName(adapter, userId, profile),
       authenticatedIntelligentSseEvents: (path, query, waitMillis, initialSession, signal) =>
         self.authenticatedIntelligentSseEvents(path, query, waitMillis, initialSession, signal),
-      projectArkoStreamEvents: input => sseStream.projectArkoStreamEvents(input),
+      projectArkoStreamEvents: input => sseStream.projectArkoStreamEvents({ ...input, images: self.images }),
     }
     ARKO_SERVICE_HOSTS.set(self, adapter)
     return adapter

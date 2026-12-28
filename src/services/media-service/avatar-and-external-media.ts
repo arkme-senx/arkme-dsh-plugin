@@ -80,6 +80,7 @@ export class AvatarAndExternalMedia {
   private readonly avatarAssets = new Map<string, PendingAvatarAsset>()
   private avatarAssetTimer: ReturnType<typeof setTimeout> | undefined
   private readonly localAvatarReads = new Map<string, Promise<ArkmeImageBytes | undefined>>()
+  private readonly fileAssetAvatarUrlHints = new Map<string, { url: string; expiresAtMillis: number }>()
   private readonly dingtalkImageCache = new Map<string, { bytes: Uint8Array; mimeType: string }>()
   private dingtalkImageCacheBytes = 0
   private readonly dingtalkImageInFlight = new Map<string, { promise: Promise<{ bytes: Uint8Array; mimeType: string }>; controller: AbortController; waiters: number }>()
@@ -96,6 +97,7 @@ export class AvatarAndExternalMedia {
     this.imageCache.clear()
     this.imageInFlight.clear()
     this.localAvatarReads.clear()
+    this.fileAssetAvatarUrlHints.clear()
     this.dingtalkImageCache.clear()
     this.dingtalkImageCacheBytes = 0
     for (const pending of this.dingtalkImageInFlight.values()) pending.controller.abort()
@@ -318,6 +320,51 @@ export class AvatarAndExternalMedia {
     }
   }
 
+  /**
+   * Cache a short-lived signed avatar URL hint in memory only (never persisted to disk)
+   * so the subsequent `readImage("file_asset://<uid>")` avoids an extra `/api/v1/files/assets/query` RPC.
+   */
+  seedFileAssetAvatarUrl(userId: number, fileAssetUid: string, rawUrl: string): void {
+    if (!Number.isSafeInteger(userId) || userId <= 0) return
+    const uid = fileAssetUid.trim()
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(uid)) return
+    let parsed: URL
+    try {
+      parsed = new URL(rawUrl.trim())
+    } catch {
+      return
+    }
+    if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.port !== '') return
+    if (!allowedSignedImageHost(this.deps.runtime.config.environment, parsed.hostname)) return
+    const now = Date.now()
+    for (const [k, entry] of this.fileAssetAvatarUrlHints) {
+      if (entry.expiresAtMillis <= now) this.fileAssetAvatarUrlHints.delete(k)
+    }
+    const key = `${String(userId)}:${uid}`
+    this.fileAssetAvatarUrlHints.delete(key)
+    while (this.fileAssetAvatarUrlHints.size >= 32) {
+      const oldest = this.fileAssetAvatarUrlHints.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      this.fileAssetAvatarUrlHints.delete(oldest)
+    }
+    this.fileAssetAvatarUrlHints.set(key, { url: parsed.toString(), expiresAtMillis: now + 55_000 })
+  }
+
+  /**
+   * Peek a cached signed avatar URL hint. Entries remain cached for reuse until
+   * their 55s TTL expires or a download attempt fails (in which case the caller evicts them).
+   */
+  private peekFileAssetAvatarUrlHint(userId: number, uid: string): string | undefined {
+    const key = `${String(userId)}:${uid}`
+    const entry = this.fileAssetAvatarUrlHints.get(key)
+    if (entry === undefined) return undefined
+    if (entry.expiresAtMillis <= Date.now()) {
+      this.fileAssetAvatarUrlHints.delete(key)
+      return undefined
+    }
+    return entry.url
+  }
+
   async readImage(
     imageRef: string,
     options: { maxBytes?: number; signal?: AbortSignal; refresh?: boolean; cacheOnly?: boolean; thumbnail?: boolean } = {},
@@ -327,7 +374,7 @@ export class AvatarAndExternalMedia {
     const generation = this.deps.getGeneration()
     const session = await runtime.requireSession()
     const trimmedRef = imageRef.trim()
-    const assetMatch = /^file_asset:\/\/([A-Za-z0-9_-]{8,128})$/.exec(trimmedRef)
+    const assetMatch = /^file_asset:\/\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})$/.exec(trimmedRef)
     if (assetMatch !== null) return await this.readFileAssetImage(session, assetMatch[1]!, options, generation)
     const isProfileImage = trimmedRef.startsWith('arkme-profile-image-v1.')
     const isBotImage = trimmedRef.startsWith('arkme-bot-image-v1.')
@@ -656,6 +703,28 @@ export class AvatarAndExternalMedia {
   ): Promise<ArkmeImageBytes> {
     const { runtime } = this.deps
     let value = await this.readLocalFileAssetImage(session, uid, diskKey, byteLimit, generation)
+    if (value === undefined) {
+      await this.assertImageAccount(session, generation)
+      const hintUrl = this.peekFileAssetAvatarUrlHint(session.userId, uid)
+      if (hintUrl !== undefined) {
+        try {
+          const hinted = await this.withImageDownloadPermit(async () => {
+            await this.assertImageAccount(session, generation)
+            return await this.deps.downloadSignedImage(
+              trustedSignedImageUrl(runtime.config.environment, hintUrl), byteLimit, undefined, runtime.requestScope(session.userId),
+            )
+          })
+          if (await this.validAvatar(hinted, byteLimit)) {
+            value = hinted
+          } else {
+            this.fileAssetAvatarUrlHints.delete(`${String(session.userId)}:${uid}`)
+          }
+        } catch (error) {
+          this.fileAssetAvatarUrlHints.delete(`${String(session.userId)}:${uid}`)
+          if (error instanceof ArkmePluginError && error.code === 'image-account-changed') throw error
+        }
+      }
+    }
     if (value === undefined) {
       await this.assertImageAccount(session, generation)
       const asset = await this.queueAvatarAsset(session, uid, generation)
