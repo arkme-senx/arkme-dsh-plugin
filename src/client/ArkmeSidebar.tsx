@@ -133,7 +133,7 @@ import { createNativeCopyLinkEntry, NATIVE_COPY_LINK_ENTRY, type NativeCopyLinkW
 import { NATIVE_FORWARD_ENTRY, isNativeForwardCaller, nativeForwardPreview, type NativeForwardDelivery, type NativeForwardWindow, type NativeForwardEntry, type NativeForwardResult } from './native-forward-entry.js'
 import { longArticleWindowBridge, openLongArticleWindow } from './long-article-window.js'
 import { attachmentPreviewBridge } from './attachment-preview-window.js'
-import { openSessionAttachmentPreview } from './ArkmeRichContent.js'
+import { openSessionAttachmentPreview, resolveArkmeItemPreviewMeta } from './ArkmeRichContent.js'
 import {ArkmeAttachmentNavigationProvider,isAttachmentNavigationBlock,type ArkmeAttachmentNavigationEntry} from './attachment-preview-navigation.js'
 import {retainPartialTimelineMedia} from './timeline-media.js'
 import { tr, useArkmeLocale, arkmeIntlLocale } from './locale.js'
@@ -8587,25 +8587,52 @@ export function ArkmeSurface({
   const attachmentEntries=useMemo(()=>{
     const previous=attachmentMessages.current.scope===attachmentScope?attachmentMessages.current.items:new Map<string,ArkmeTimelineItem>()
     const current=new Map<string,ArkmeTimelineItem>(),entries:ArkmeAttachmentNavigationEntry[]=[]
-    if(sourceIsChat)for(const row of displayRows){
+    if(source)for(const row of displayRows){
       if(row.kind!=='message'||row.item.status!==1)continue
       const key=conversationMessageRenderKey(row.item)
       const item=reeditItems.has(row.item)?row.item:retainPartialTimelineMedia(previous.get(key),row.item)
       current.set(key,item)
       const blocks=[...(item.contentBlocks??[])].filter(isAttachmentNavigationBlock).sort((left,right)=>left.sortOrder-right.sortOrder)
-      if(blocks.length)entries.push({key,source:`${conversationKey}:${key}`,version:String(item.recordVersion??item.version??''),blocks,
-        ...(source&&item.messageActionRef?{load:async(signal:AbortSignal)=>{
-          const detail=await callArkme<ArkmeMessageSnapshotDetail>('source.message-snapshot.detail',{sourceRef:source.sourceRef,actionRef:item.messageActionRef,includeAttachments:true},signal)
-          signal.throwIfAborted()
-          const auth=arkmeAuthStore.getSnapshot().auth
-          if(auth?.status!=='authenticated'||`${auth.environment}:${auth.userId}`!==authenticatedAccountKey)throw new Error('账号已切换')
-          if(detail.itemUid!==item.itemUid)throw new Error('原消息附件身份不匹配，请重试')
-          return detail.contentBlocks??[]
-        }}:{})})
+      if(blocks.length){
+        const role = arkmeSelfRoleForPresentation(item, source.kind)
+        const baseSender = role?.name?.trim()
+          || arkmeTimelineDetailSenderText(item, conversationMembers).trim()
+          || arkmeTimelineSenderName(item, selfProfile).trim()
+          || (item.isMe ? tr('我') : '')
+        const senderName = item.representation?.name && baseSender
+          ? `${baseSender} · ${tr('代表{v0}', { v0: item.representation.name })}`
+          : baseSender
+        const meta = resolveArkmeItemPreviewMeta(item, {
+          senderName,
+          locate: () => {
+            const live = displayRowsRef.current.some(candidate => (
+              candidate.kind === 'message' && candidate.item.itemUid === item.itemUid && candidate.item.status === 1
+            ))
+            if (!live) return false
+            arkmeUi.showConversationTarget(source, item.itemUid, item.sendAtMillis, conversationTargetIdentity(item), undefined, true)
+            return true
+          },
+        })
+        entries.push({
+          key,
+          source:`${conversationKey}:${key}`,
+          version:String(item.recordVersion??item.version??''),
+          blocks,
+          meta,
+          ...(sourceIsChat&&item.messageActionRef?{load:async(signal:AbortSignal)=>{
+            const detail=await callArkme<ArkmeMessageSnapshotDetail>('source.message-snapshot.detail',{sourceRef:source.sourceRef,actionRef:item.messageActionRef,includeAttachments:true},signal)
+            signal.throwIfAborted()
+            const auth=arkmeAuthStore.getSnapshot().auth
+            if(auth?.status!=='authenticated'||`${auth.environment}:${auth.userId}`!==authenticatedAccountKey)throw new Error('账号已切换')
+            if(detail.itemUid!==item.itemUid)throw new Error('原消息附件身份不匹配，请重试')
+            return detail.contentBlocks??[]
+          }}:{}),
+        })
+      }
     }
     attachmentMessages.current={scope:attachmentScope,items:current}
     return entries
-  },[attachmentScope,conversationKey,displayRows,reeditItems,sourceIsChat,source,authenticatedAccountKey])
+  },[attachmentScope,conversationKey,displayRows,reeditItems,sourceIsChat,source,authenticatedAccountKey,conversationMembers,selfProfile])
   useLayoutEffect(() => {
     const pending = pendingConversationTargetLocateRef.current
     const body = bodyRef.current

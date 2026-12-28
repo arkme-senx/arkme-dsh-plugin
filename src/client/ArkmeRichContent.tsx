@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-image-preview-window.md
 import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
 import { arkmeWallClockIso } from './display-time-zone.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
@@ -14,8 +15,22 @@ import { isAdmittedBrowserMediaUrl, renderAdmittedMediaImage } from './admitted-
 import { runArkmeBrowserMediaSlot } from '../sdk/browser-request-admission.js'
 import {TeamGalleryImage} from './team-gallery-image.js'
 import { openLongArticleWindow } from './long-article-window.js'
-import { AttachmentPreviewSurface, AttachmentPreviewImageContext, type AttachmentPreviewImages, attachmentPreviewBridge, showAttachmentPreview, closeAttachmentPreview, closeAttachmentPreviewSource } from './attachment-preview-window.js'
-import {ArkmeAttachmentNavigationContext,attachmentNavigationBlockKey,attachmentNavigationBlocksEqual,isAttachmentNavigationBlock,type ArkmeAttachmentNavigation,type ArkmeAttachmentNavigationEntry} from './attachment-preview-navigation.js'
+import { AttachmentPreviewSurface, AttachmentPreviewImageContext, type AttachmentPreviewImages, attachmentPreviewBridge, attachmentPreviewFit, attachmentPreviewRevealOpener, nextAttachmentPreviewFitGeneration, showAttachmentPreview, closeAttachmentPreview, closeAttachmentPreviewSource, type AttachmentPreviewShowOptions } from './attachment-preview-window.js'
+import {ArkmeAttachmentNavigationContext,attachmentNavigationBlockKey,attachmentNavigationBlocksEqual,isAttachmentNavigationBlock,type ArkmeAttachmentNavigation,type ArkmeAttachmentNavigationEntry,type ArkmeAttachmentPreviewMeta} from './attachment-preview-navigation.js'
+import {
+  clampImagePan,
+  clampImageZoomScale,
+  computeAdaptiveImageContentSize,
+  computeImageFitScale,
+  computeImageZoomBounds,
+  normalizeWheelZoomFactor,
+  PREVIEW_NATIVE_TITLEBAR_HEIGHT,
+  rotateImagePreview,
+  rotatedImageDimensions,
+  zoomAroundViewportPoint,
+  type ImagePreviewRotation,
+} from './image-preview-transform.js'
+import { ArkmeMediaPreviewCaption, ArkmeMediaPreviewHeader, ArkmeMediaPreviewZoomAndRotateControls } from './ArkmeMediaPreviewChrome.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { useArkmeLivePhotoPlayback } from './live-photo-playback.js'
 import { ArkmeLivePhotoBadge } from './ArkmeLivePhotoBadge.js'
@@ -1058,13 +1073,88 @@ function ReusablePreviewImage({reuse,url,name,style,imageRef,onLoad,onError}:{re
   return <span ref={container} style={{display:'contents'}} />
 }
 
-export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, previewUrl, openLocalFile = true, forceDownload = false, navigation, active = true, onImageError, onImageLoad, imageVisible = true, imageReuse }: {
+export function resolveArkmeItemPreviewMeta(
+  item: Pick<ArkmeTimelineItem, 'senderName' | 'isMe' | 'sendAtMillis' | 'title' | 'textContent' | 'textFormat' | 'templateKind' | 'displayKind' | 'selfRole' | 'agentSource'>,
+  overrides?: { senderName?: string | undefined; sourceLabel?: string | undefined; locate?: ArkmeAttachmentPreviewMeta['locate'] },
+): ArkmeAttachmentPreviewMeta {
+  const isArticle = item.templateKind === 8 || item.displayKind === 1
+  const rawText = (item.textContent ?? '') || (!isArticle ? (item.title ?? '') : '')
+  const caption = (item.textFormat === 'markdown' ? arkmeMarkdownPlainText(rawText) : rawText).trim()
+  const baseSender = overrides?.senderName?.trim()
+    || item.selfRole?.name?.trim()
+    || (item.senderName ?? '').trim()
+    || (item.isMe ? tr('我') : '')
+  const senderName = overrides?.senderName?.trim()
+    ? overrides.senderName.trim()
+    : (baseSender && item.agentSource?.label ? `${baseSender} · ${item.agentSource.label}` : baseSender)
+  return {
+    ...(senderName !== '' ? { senderName } : {}),
+    ...(overrides?.sourceLabel?.trim() ? { sourceLabel: overrides.sourceLabel.trim() } : {}),
+    ...(item.sendAtMillis > 0 ? { sendAtMillis: item.sendAtMillis } : {}),
+    ...(caption !== '' ? { caption } : {}),
+    ...(overrides?.locate === undefined ? {} : { locate: overrides.locate }),
+  }
+}
+
+export function buildAttachmentPreviewShowOptions(options: {
+  selected: ArkmeContentBlock
+  forceDownload?: boolean
+  image?: HTMLImageElement | undefined
+  meta?: ArkmeAttachmentPreviewMeta | undefined
+  generation: number
+}): AttachmentPreviewShowOptions {
+  const { selected, forceDownload = false, image, meta, generation } = options
+  if (forceDownload || selected.kind === 'file') {
+    return {
+      windowFeatures: 'width=800,height=600,arkmeKind=document',
+      fit: { contentWidth: 800, contentHeight: 600, kind: 'document', generation },
+    }
+  }
+  if (selected.kind === 'video') {
+    return {
+      windowFeatures: 'width=800,height=600,arkmeKind=video',
+      fit: { contentWidth: 800, contentHeight: 600, kind: 'video', generation },
+    }
+  }
+  const naturalWidth = image && image.complete && image.naturalWidth > 0
+    ? image.naturalWidth
+    : selected.imageDimensions?.width ?? 0
+  const naturalHeight = image && image.complete && image.naturalHeight > 0
+    ? image.naturalHeight
+    : selected.imageDimensions?.height ?? 0
+  const screenWidth = typeof window !== 'undefined' ? (window.screen?.availWidth || window.innerWidth || 1440) : 1440
+  const screenHeight = typeof window !== 'undefined' ? (window.screen?.availHeight || window.innerHeight || 900) : 900
+  const hasHeader = Boolean(meta?.senderName?.trim() || meta?.sourceLabel?.trim() || (meta?.sendAtMillis ?? 0) > 0 || meta?.locate)
+  const hasCaption = Boolean(meta?.caption?.trim())
+  if (naturalWidth > 0 && naturalHeight > 0) {
+    const sized = computeAdaptiveImageContentSize({
+      naturalWidth,
+      naturalHeight,
+      screenWidth,
+      screenHeight,
+      hasHeader,
+      hasCaption,
+    })
+    return {
+      windowFeatures: `width=${sized.contentWidth},height=${sized.contentHeight + PREVIEW_NATIVE_TITLEBAR_HEIGHT},arkmeKind=image`,
+      fit: { contentWidth: sized.contentWidth, contentHeight: sized.contentHeight, kind: 'image', generation },
+    }
+  }
+  return {
+    windowFeatures: 'width=640,height=520,arkmeKind=image',
+  }
+}
+
+export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, previewUrl, openLocalFile = true, forceDownload = false, navigation, active = true, onImageError, onImageLoad, imageVisible = true, imageReuse, meta, counter, fitGeneration }: {
   active?: boolean
   imageVisible?: boolean
   onImageError?: (() => void) | undefined
   onImageLoad?: ((reused?:boolean) => void) | undefined
   imageReuse?: PreviewImageReuse | undefined
   navigation?: import('./ArkmeFileViewer.js').ArkmePreviewNavigation | undefined
+  meta?: ArkmeAttachmentPreviewMeta | undefined
+  counter?: { current: number; total: number } | undefined
+  fitGeneration?: number | undefined
   blocks: ArkmeContentBlock[]
   selected: ArkmeContentBlock
   onSelect: (block: ArkmeContentBlock) => void
@@ -1093,9 +1183,31 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
     if (blankClickTimer.current !== undefined) clearTimeout(blankClickTimer.current)
     blankClickTimer.current = undefined
   }
-  const dragOriginRef = useRef<(ImagePreviewDragOrigin & { pointerId: number; clientX: number; scrollLeft: number }) | undefined>(undefined)
+  const dragOriginRef = useRef<(ImagePreviewDragOrigin & {
+    pointerId: number
+    clientX: number
+    scrollLeft: number
+    custom?: boolean
+    panX?: number
+    panY?: number
+  }) | undefined>(undefined)
   const [imageMode, setImageMode] = useState<ImagePreviewMode>('contained')
   const [zoomSize, setZoomSize] = useState<{ width: number; height: number }>()
+  const [rotation, setRotation] = useState<ImagePreviewRotation>(0)
+  const [customTransform, setCustomTransform] = useState<{ scale: number; panX: number; panY: number } | undefined>(undefined)
+  const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | undefined>(() => (
+    selected.imageDimensions && selected.imageDimensions.width > 0 && selected.imageDimensions.height > 0
+      ? { width: selected.imageDimensions.width, height: selected.imageDimensions.height }
+      : undefined
+  ))
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 })
+  const [dragging, setDragging] = useState(false)
+  const [captionExpanded, setCaptionExpanded] = useState(false)
+  const [locating, setLocating] = useState(false)
+  const locatingRef = useRef(false)
+  const locateTokenRef = useRef(0)
+  const gestureActiveRef = useRef(false)
+  const gestureBaseScaleRef = useRef<number | undefined>(undefined)
   const livePhoto = useArkmeLivePhotoPlayback(selected)
   const hasLiveControl = livePhoto.control !== null
   const original = useArkmeOriginal(selected, active && selected.kind === 'image')
@@ -1107,6 +1219,48 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
   useEffect(() => { clearActionNotice() }, [mediaUrl(selected), clearActionNotice])
   const previousDisabled = navigation === undefined ? index <= 0 : navigation.previous === undefined
   const nextDisabled = navigation === undefined ? index >= blocks.length - 1 : navigation.next === undefined
+  const selectedKey = selected.attachmentUid ?? selected.fileAssetUid ?? selected.mediaRef
+
+  const effectiveMeta = active ? meta : undefined
+  const effectiveCaption = effectiveMeta?.caption?.trim() ?? ''
+  const resolvedCounter = counter ?? (blocks.length > 1 ? { current: index + 1, total: blocks.length } : undefined)
+  const hasHeader = Boolean(
+    effectiveMeta?.senderName?.trim()
+    || effectiveMeta?.sourceLabel?.trim()
+    || (effectiveMeta?.sendAtMillis ?? 0) > 0
+    || effectiveMeta?.locate
+    || (standalone && resolvedCounter !== undefined && resolvedCounter.total > 1),
+  )
+
+  const readImageDimensions = useCallback((): { width: number; height: number } | undefined => {
+    const img = previewImageRef.current
+    if (img && img.naturalWidth > 0 && img.naturalHeight > 0) return { width: img.naturalWidth, height: img.naturalHeight }
+    if (naturalSize && naturalSize.width > 0 && naturalSize.height > 0) return naturalSize
+    if (selected.imageDimensions && selected.imageDimensions.width > 0 && selected.imageDimensions.height > 0) {
+      return { width: selected.imageDimensions.width, height: selected.imageDimensions.height }
+    }
+    return undefined
+  }, [naturalSize, selected.imageDimensions])
+
+  const readViewportDimensions = useCallback((): { width: number; height: number } => {
+    const viewport = viewportRef.current
+    if (viewport && viewport.clientWidth > 0 && viewport.clientHeight > 0) {
+      return { width: viewport.clientWidth, height: viewport.clientHeight }
+    }
+    return viewportSize
+  }, [viewportSize])
+
+  const handleImageLoaded = useCallback((reused?: boolean) => {
+    const img = previewImageRef.current
+    if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setNaturalSize(current => (
+        current?.width === img.naturalWidth && current?.height === img.naturalHeight
+          ? current
+          : { width: img.naturalWidth, height: img.naturalHeight }
+      ))
+    }
+    onImageLoad?.(reused)
+  }, [onImageLoad])
 
   const admittedPreviewImage = !imageReuse && selected.kind === 'image' && isAdmittedBrowserMediaUrl(originalUrl)
   const latestDirectPreviewUrlRef = useRef<string | undefined>(undefined)
@@ -1121,23 +1275,282 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
   }, [imageReuse, admittedPreviewImage])
 
   useLayoutEffect(() => {
+    const viewport = viewportRef.current
+    if (!viewport) return
+    const syncViewport = () => {
+      const w = viewport.clientWidth ?? 0
+      const h = viewport.clientHeight ?? 0
+      if (w > 0 && h > 0) {
+        setViewportSize(current => (current.width === w && current.height === h ? current : { width: w, height: h }))
+      }
+    }
+    const view = previewDocument?.defaultView ?? globalThis.window
+    let rafId: number | undefined
+    const scheduleSyncViewport = () => {
+      if (typeof view?.requestAnimationFrame === 'function') {
+        if (rafId !== undefined) view.cancelAnimationFrame(rafId)
+        rafId = view.requestAnimationFrame(() => {
+          rafId = undefined
+          syncViewport()
+        })
+      } else {
+        syncViewport()
+      }
+    }
+    syncViewport()
+    const observer = typeof ResizeObserver !== 'undefined' && typeof Element !== 'undefined' && viewport instanceof Element
+      ? new ResizeObserver(scheduleSyncViewport)
+      : undefined
+    observer?.observe(viewport)
+    view?.addEventListener?.('resize', syncViewport)
+    return () => {
+      observer?.disconnect()
+      if (rafId !== undefined) view?.cancelAnimationFrame?.(rafId)
+      view?.removeEventListener?.('resize', syncViewport)
+    }
+  }, [selectedKey, previewDocument, filePreview])
+
+  useLayoutEffect(() => {
+    const img = previewImageRef.current
+    if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setNaturalSize(current => (
+        current?.width === img.naturalWidth && current?.height === img.naturalHeight
+          ? current
+          : { width: img.naturalWidth, height: img.naturalHeight }
+      ))
+    }
+  }, [selectedKey, originalUrl, imageVisible])
+
+  // Synchronize host window bounds to tightly wrap the image (or restore reading size for docs/videos).
+  useEffect(() => {
+    if (!standalone) return
+    if (filePreview) {
+      attachmentPreviewFit({ contentWidth: 800, contentHeight: 600, kind: 'document', ...(fitGeneration === undefined ? {} : { generation: fitGeneration }) })
+      return
+    }
+    if (selected.kind === 'video') {
+      attachmentPreviewFit({ contentWidth: 800, contentHeight: 600, kind: 'video', ...(fitGeneration === undefined ? {} : { generation: fitGeneration }) })
+      return
+    }
+    if (selected.kind !== 'image' || !naturalSize || naturalSize.width <= 0 || naturalSize.height <= 0) return
+    const screenW = window?.screen?.availWidth || window?.innerWidth || 1440
+    const screenH = window?.screen?.availHeight || window?.innerHeight || 900
+    const sized = computeAdaptiveImageContentSize({
+      naturalWidth: naturalSize.width,
+      naturalHeight: naturalSize.height,
+      rotation,
+      screenWidth: screenW,
+      screenHeight: screenH,
+      hasHeader,
+      hasCaption: effectiveCaption !== '',
+    })
+    attachmentPreviewFit({
+      contentWidth: sized.contentWidth,
+      contentHeight: sized.contentHeight,
+      kind: 'image',
+      ...(fitGeneration === undefined ? {} : { generation: fitGeneration }),
+    })
+  }, [standalone, filePreview, selected.kind, naturalSize?.width, naturalSize?.height, rotation, hasHeader, effectiveCaption !== '', fitGeneration, window])
+
+  const fitScale = useMemo(() => {
+    if (!naturalSize || viewportSize.width <= 0 || viewportSize.height <= 0) return 1
+    return computeImageFitScale(viewportSize.width, viewportSize.height, naturalSize.width, naturalSize.height, rotation, { allowUpscale: !standalone })
+  }, [naturalSize, viewportSize.width, viewportSize.height, rotation, standalone])
+
+  const zoomBounds = useMemo(() => computeImageZoomBounds(fitScale), [fitScale])
+  const isTransformed = customTransform !== undefined || rotation !== 0
+  const displayedScale = useMemo(() => {
+    if (customTransform !== undefined) return customTransform.scale
+    if (rotation !== 0) return fitScale
+    if (imageMode === 'contained') return fitScale
+    if (naturalSize && viewportSize.width > 0 && viewportSize.height > 0) {
+      return arkmeImagePreviewScale(imageMode, viewportSize.width, viewportSize.height, naturalSize.width, naturalSize.height)
+    }
+    return 1
+  }, [customTransform, rotation, fitScale, imageMode, naturalSize, viewportSize.width, viewportSize.height])
+
+  const canPanCustom = useMemo(() => {
+    if (!isTransformed || !naturalSize || viewportSize.width <= 0 || viewportSize.height <= 0) return false
+    const rot = rotatedImageDimensions(naturalSize.width, naturalSize.height, rotation)
+    return rot.width * displayedScale > viewportSize.width + 1 || rot.height * displayedScale > viewportSize.height + 1
+  }, [isTransformed, naturalSize, viewportSize.width, viewportSize.height, rotation, displayedScale])
+
+  useLayoutEffect(() => {
+    if (!customTransform || !naturalSize || viewportSize.width <= 0 || viewportSize.height <= 0) return
+    const clamped = clampImagePan(customTransform.panX, customTransform.panY, customTransform.scale, viewportSize.width, viewportSize.height, naturalSize.width, naturalSize.height, rotation)
+    if (Math.abs(clamped.panX - customTransform.panX) > 0.5 || Math.abs(clamped.panY - customTransform.panY) > 0.5) {
+      setCustomTransform(current => (current ? { ...current, ...clamped } : current))
+    }
+  }, [viewportSize.width, viewportSize.height, rotation, naturalSize, customTransform])
+
+  const applyContinuousZoom = useCallback((nextRawScale: number, anchor?: { clientX: number; clientY: number }) => {
+    const dims = readImageDimensions()
+    const vp = readViewportDimensions()
+    if (!dims || vp.width <= 0 || vp.height <= 0) return
+    zoomAnimationRef.current?.cancel()
+    zoomAnimationRef.current = undefined
+    zoomFromRef.current = undefined
+    const curFit = computeImageFitScale(vp.width, vp.height, dims.width, dims.height, rotation, { allowUpscale: !standalone })
+    const bounds = computeImageZoomBounds(curFit)
+    const clampedNext = clampImageZoomScale(nextRawScale, bounds.minScale, bounds.maxScale)
+    const viewport = viewportRef.current
+    const rect = viewport && typeof viewport.getBoundingClientRect === 'function' ? viewport.getBoundingClientRect() : undefined
+    const anchorX = anchor && rect ? anchor.clientX - rect.left : vp.width / 2
+    const anchorY = anchor && rect ? anchor.clientY - rect.top : vp.height / 2
+    setCustomTransform(current => {
+      const baseScale = current?.scale ?? (
+        rotation !== 0 || imageMode === 'contained'
+          ? curFit
+          : arkmeImagePreviewScale(imageMode, vp.width, vp.height, dims.width, dims.height)
+      )
+      const basePanX = current?.panX ?? 0
+      const basePanY = current?.panY ?? 0
+      return zoomAroundViewportPoint({
+        scale: baseScale,
+        nextScale: clampedNext,
+        panX: basePanX,
+        panY: basePanY,
+        anchorX,
+        anchorY,
+        viewportWidth: vp.width,
+        viewportHeight: vp.height,
+        naturalWidth: dims.width,
+        naturalHeight: dims.height,
+        rotation,
+      })
+    })
+    setImageMode('contained')
+  }, [readImageDimensions, readViewportDimensions, rotation, standalone, imageMode])
+
+  const resetZoomToFit = useCallback(() => {
+    zoomAnimationRef.current?.cancel()
+    zoomAnimationRef.current = undefined
+    zoomFromRef.current = undefined
+    dragOriginRef.current = undefined
+    setDragging(false)
+    setImageMode('contained')
+    setCustomTransform(undefined)
+    const viewport = viewportRef.current
+    if (viewport !== null) {
+      viewport.scrollLeft = 0
+      viewport.scrollTop = 0
+    }
+  }, [])
+
+  const rotateBy = useCallback((delta: 90 | -90) => {
+    zoomAnimationRef.current?.cancel()
+    zoomAnimationRef.current = undefined
+    zoomFromRef.current = undefined
+    dragOriginRef.current = undefined
+    setDragging(false)
+    setImageMode('contained')
+    setCustomTransform(undefined)
+    setRotation(current => rotateImagePreview(current, delta))
+  }, [])
+
+  const handleZoomStep = useCallback((direction: 'in' | 'out') => {
+    const factor = direction === 'in' ? 1.25 : 1 / 1.25
+    applyContinuousZoom(displayedScale * factor)
+  }, [applyContinuousZoom, displayedScale])
+
+  const zoomHandlerRef = useRef({
+    applyContinuousZoom,
+    displayedScale,
+    zoomBounds,
+    canZoom: selected.kind === 'image' && !filePreview,
+  })
+  zoomHandlerRef.current = {
+    applyContinuousZoom,
+    displayedScale,
+    zoomBounds,
+    canZoom: selected.kind === 'image' && !filePreview,
+  }
+
+  // Native non-passive wheel + Safari/macOS gesture listeners on the preview document's viewport.
+  useEffect(() => {
+    const viewport = viewportRef.current
+    if (!viewport || typeof viewport.addEventListener !== 'function' || filePreview || selected.kind !== 'image') return
+    const onWheel = (event: WheelEvent) => {
+      if (!zoomHandlerRef.current.canZoom) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.ctrlKey && gestureActiveRef.current) return
+      const factor = normalizeWheelZoomFactor(event.deltaY, event.deltaMode, event.ctrlKey)
+      if (factor === 1) return
+      const next = zoomHandlerRef.current.displayedScale * factor
+      zoomHandlerRef.current.applyContinuousZoom(next, { clientX: event.clientX, clientY: event.clientY })
+    }
+    type GestureLikeEvent = Event & { scale?: number; clientX?: number; clientY?: number }
+    const onGestureStart = (event: GestureLikeEvent) => {
+      event.preventDefault()
+      gestureActiveRef.current = true
+      gestureBaseScaleRef.current = zoomHandlerRef.current.displayedScale
+    }
+    const onGestureChange = (event: GestureLikeEvent) => {
+      event.preventDefault()
+      if (!gestureActiveRef.current || typeof event.scale !== 'number' || !Number.isFinite(event.scale) || event.scale <= 0) return
+      const base = gestureBaseScaleRef.current ?? zoomHandlerRef.current.displayedScale
+      const anchor = typeof event.clientX === 'number' && typeof event.clientY === 'number'
+        ? { clientX: event.clientX, clientY: event.clientY }
+        : undefined
+      zoomHandlerRef.current.applyContinuousZoom(base * event.scale, anchor)
+    }
+    const onGestureEnd = () => {
+      gestureActiveRef.current = false
+      gestureBaseScaleRef.current = undefined
+    }
+    viewport.addEventListener('wheel', onWheel, { passive: false })
+    viewport.addEventListener('gesturestart', onGestureStart as EventListener, { passive: false })
+    viewport.addEventListener('gesturechange', onGestureChange as EventListener, { passive: false })
+    viewport.addEventListener('gestureend', onGestureEnd as EventListener)
+    return () => {
+      viewport.removeEventListener('wheel', onWheel)
+      viewport.removeEventListener('gesturestart', onGestureStart as EventListener)
+      viewport.removeEventListener('gesturechange', onGestureChange as EventListener)
+      viewport.removeEventListener('gestureend', onGestureEnd as EventListener)
+      gestureActiveRef.current = false
+      gestureBaseScaleRef.current = undefined
+    }
+  }, [selectedKey, filePreview, selected.kind])
+
+  useLayoutEffect(() => {
     const image = previewImageRef.current
     const control = liveControlRef.current
     if (image === null || control === null) return
     const placeControl = () => {
+      if (image.naturalWidth === 0) return
+      if (isTransformed) {
+        const stage = viewportRef.current
+        if (!stage || typeof stage.getBoundingClientRect !== 'function' || typeof image.getBoundingClientRect !== 'function') return
+        const stageRect = stage.getBoundingClientRect()
+        const imgRect = image.getBoundingClientRect()
+        const left = Math.max(14, Math.min(stageRect.width - 64, imgRect.left - stageRect.left + 14))
+        const top = Math.max(40, Math.min(stageRect.height - 14, imgRect.bottom - stageRect.top - 14))
+        control.style.left = `${left}px`
+        control.style.top = `${top}px`
+        control.style.visibility = 'visible'
+        return
+      }
       const canvas = image.parentElement?.getBoundingClientRect()
-      if (canvas === undefined || image.naturalWidth === 0) return
+      if (canvas === undefined) return
       const bounds = imagePreviewContentBounds(image, imageMode)
       control.style.left = `${bounds.left - canvas.left + 14}px`
       control.style.top = `${bounds.top - canvas.top + bounds.height - 14}px`
       control.style.visibility = 'visible'
     }
     placeControl()
-    image.addEventListener('load', placeControl)
-    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(placeControl)
-    observer?.observe(image)
-    return () => { image.removeEventListener('load', placeControl); observer?.disconnect() }
-  }, [selected.mediaRef, originalUrl, imageMode, hasLiveControl])
+    image.addEventListener?.('load', placeControl)
+    let observer: ResizeObserver | undefined
+    if (typeof ResizeObserver !== 'undefined') {
+      try {
+        observer = new ResizeObserver(placeControl)
+        observer.observe(image)
+      } catch {
+        observer = undefined
+      }
+    }
+    return () => { image.removeEventListener?.('load', placeControl); observer?.disconnect() }
+  }, [selected.mediaRef, originalUrl, imageMode, hasLiveControl, isTransformed, customTransform?.scale, customTransform?.panX, customTransform?.panY, rotation])
 
   useEffect(() => cancelBlankClick, [selected.mediaRef, onClose])
   useEffect(() => () => {
@@ -1148,6 +1561,18 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
 
   useEffect(() => {
     setImageMode('contained')
+    setRotation(0)
+    setCustomTransform(undefined)
+    setCaptionExpanded(false)
+    locatingRef.current = false
+    setLocating(false)
+    locateTokenRef.current += 1
+    setDragging(false)
+    setNaturalSize(
+      selected.imageDimensions && selected.imageDimensions.width > 0 && selected.imageDimensions.height > 0
+        ? { width: selected.imageDimensions.width, height: selected.imageDimensions.height }
+        : undefined,
+    )
     clearActionNotice()
     dragOriginRef.current = undefined
     const viewport = viewportRef.current
@@ -1155,9 +1580,10 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
       viewport.scrollLeft = 0
       viewport.scrollTop = 0
     }
-  }, [selected.mediaRef, clearActionNotice])
+  }, [selectedKey, clearActionNotice])
 
   useLayoutEffect(() => {
+    if (isTransformed) return
     const viewport = viewportRef.current
     if (viewport === null) return
     if (imageMode === 'contained') {
@@ -1182,7 +1608,7 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
       transform: `translate(${dx * (1 - progress)}px, ${dy * (1 - progress)}px) scale(${1 + (scale - 1) * (1 - progress)})`,
       transformOrigin: 'center center',
     })), { duration: spring.duration, easing: 'linear' })
-  }, [imageMode])
+  }, [imageMode, isTransformed])
 
   useEffect(() => {
     if (!active) return
@@ -1207,8 +1633,45 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
     }
   }, [filePreview, active])
 
-  const toggleImageScale = () => {
+  const handleLocateOriginal = useCallback(async () => {
+    const locateFn = effectiveMeta?.locate
+    if (!locateFn || !active || locatingRef.current) return
+    const token = ++locateTokenRef.current
+    locatingRef.current = true
+    setLocating(true)
+    try {
+      const outcome = await locateFn()
+      if (token !== locateTokenRef.current) return
+      if (outcome === false) {
+        showActionNotice({ message: tr('原消息已删除或暂不可用'), kind: 'error' })
+        return
+      }
+      attachmentPreviewRevealOpener(previewDocument)
+      showActionNotice({ message: tr('已定位到原消息'), kind: 'success' })
+    } catch (error) {
+      if (token !== locateTokenRef.current) return
+      showActionNotice({ message: error instanceof Error && error.message ? error.message : tr('定位原消息失败'), kind: 'error' })
+    } finally {
+      if (token === locateTokenRef.current) {
+        locatingRef.current = false
+        setLocating(false)
+      }
+    }
+  }, [effectiveMeta?.locate, active, previewDocument, showActionNotice])
+
+  const toggleImageScale = (event?: ReactMouseEvent<HTMLDivElement>) => {
     cancelBlankClick()
+    if (isTransformed) {
+      const nearFit = Math.abs(displayedScale - fitScale) <= Math.max(0.02, fitScale * 0.05)
+      if (!nearFit) {
+        if (rotation === 0) resetZoomToFit()
+        else setCustomTransform(undefined)
+        return
+      }
+      const targetScale = Math.min(zoomBounds.maxScale, Math.max(fitScale * 2.2, 1))
+      applyContinuousZoom(targetScale, event ? { clientX: event.clientX, clientY: event.clientY } : undefined)
+      return
+    }
     const viewport = viewportRef.current
     if (viewport === null) return
     const image = previewImageRef.current
@@ -1231,9 +1694,27 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
 
   const beginImageDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
     draggedRef.current = false
-    if (imageMode === 'contained' || event.button !== 0 || !event.isPrimary) return
+    if (event.button !== 0 || !event.isPrimary) return
     const viewport = viewportRef.current
-    if (viewport === null || (viewport.scrollHeight <= viewport.clientHeight && viewport.scrollWidth <= viewport.clientWidth)) return
+    if (viewport === null) return
+    if (isTransformed) {
+      if (!canPanCustom) return
+      dragOriginRef.current = {
+        pointerId: event.pointerId,
+        clientY: event.clientY,
+        clientX: event.clientX,
+        scrollLeft: 0,
+        scrollTop: 0,
+        custom: true,
+        panX: customTransform?.panX ?? 0,
+        panY: customTransform?.panY ?? 0,
+      }
+      setDragging(true)
+      viewport.setPointerCapture?.(event.pointerId)
+      return
+    }
+    if (imageMode === 'contained') return
+    if (viewport.scrollHeight <= viewport.clientHeight && viewport.scrollWidth <= viewport.clientWidth) return
     dragOriginRef.current = {
       pointerId: event.pointerId,
       clientY: event.clientY,
@@ -1241,14 +1722,36 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
       scrollLeft: viewport.scrollLeft,
       scrollTop: viewport.scrollTop,
     }
-    viewport.setPointerCapture(event.pointerId)
+    setDragging(true)
+    viewport.setPointerCapture?.(event.pointerId)
   }
 
   const moveImageDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
     const origin = dragOriginRef.current
     const viewport = viewportRef.current
     if (origin === undefined || origin.pointerId !== event.pointerId || viewport === null) return
-    if (Math.abs(event.clientY - origin.clientY) > 3 || Math.abs(event.clientX - origin.clientX) > 3) draggedRef.current = true
+    const dx = event.clientX - origin.clientX
+    const dy = event.clientY - origin.clientY
+    if (Math.abs(dy) > 3 || Math.abs(dx) > 3) draggedRef.current = true
+    if (origin.custom) {
+      const dims = readImageDimensions()
+      const vp = readViewportDimensions()
+      if (dims && vp.width > 0 && vp.height > 0) {
+        const clamped = clampImagePan(
+          (origin.panX ?? 0) + dx,
+          (origin.panY ?? 0) + dy,
+          displayedScale,
+          vp.width,
+          vp.height,
+          dims.width,
+          dims.height,
+          rotation,
+        )
+        setCustomTransform({ scale: displayedScale, ...clamped })
+      }
+      event.preventDefault()
+      return
+    }
     viewport.scrollLeft = origin.scrollLeft + origin.clientX - event.clientX
     viewport.scrollTop = arkmeImagePreviewDragTop(origin, event.clientY)
     event.preventDefault()
@@ -1258,12 +1761,17 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
     const origin = dragOriginRef.current
     if (origin === undefined || origin.pointerId !== event.pointerId) return
     dragOriginRef.current = undefined
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
+    setDragging(false)
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) event.currentTarget.releasePointerCapture?.(event.pointerId)
   }
 
   const selectMedia = (block: ArkmeContentBlock) => {
     setImageMode('contained')
+    setRotation(0)
+    setCustomTransform(undefined)
+    setCaptionExpanded(false)
     dragOriginRef.current = undefined
+    setDragging(false)
     onSelect(block)
   }
 
@@ -1275,12 +1783,12 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
       draggedRef.current = false
       return
     }
-    if ((event.target as Element).closest('button, video')) return
+    if ((event.target as Element).closest('button, video, input, [data-arkme-preview-header], [data-arkme-preview-caption], [data-arkme-media-preview-actions]')) return
     const image = previewImageRef.current
     if (image !== null) {
       const bounds = image.getBoundingClientRect()
       // object-fit leaves blank space inside the img element, just like the desktop photo stage.
-      const content = imageMode === 'contained'
+      const content = !isTransformed && imageMode === 'contained'
         ? arkmeContainedImageRect(bounds.width, bounds.height, image.naturalWidth, image.naturalHeight)
         : { left: 0, top: 0, width: bounds.width, height: bounds.height }
       const x = event.clientX - bounds.left
@@ -1296,10 +1804,61 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
 
   if (filePreview) return <ArkmeFileViewer block={selected} blocks={blocks} onSelect={onSelect} onClose={onClose} openLocalFile={openLocalFile} forceDownload={forceDownload} navigation={navigation} />
 
-  return <div ref={dialogRef} tabIndex={-1} style={{ ...styles.previewOverlay, ...(standalone ? { outline: 'none' } : {}) }} role="dialog" aria-modal={standalone ? undefined : true} aria-label={selected.fileName} onClick={standalone ? undefined : onClose}
+  const transformCss = isTransformed
+    ? `translate3d(${customTransform?.panX ?? 0}px, ${customTransform?.panY ?? 0}px, 0) translate(-50%, -50%) scale(${displayedScale}) rotate(${rotation}deg)`
+    : undefined
+  const imgStyle: CSSProperties = isTransformed && naturalSize
+    ? {
+        position: 'absolute',
+        left: '50%',
+        top: '50%',
+        display: 'block',
+        width: naturalSize.width,
+        height: naturalSize.height,
+        maxWidth: 'none',
+        maxHeight: 'none',
+        userSelect: 'none',
+        transform: transformCss,
+        transformOrigin: 'center center',
+        willChange: 'transform',
+        cursor: 'inherit',
+      }
+    : {
+        ...(imageMode === 'contained'
+          ? styles.previewImageContained
+          : { display: 'block', width: zoomSize?.width, height: zoomSize?.height, maxWidth: 'none', userSelect: 'none' as const }),
+        cursor: 'inherit',
+      }
+
+  const viewportCursor = dragging
+    ? 'grabbing'
+    : (canPanCustom || (!isTransformed && imageMode !== 'contained'))
+      ? 'grab'
+      : 'default'
+
+  const useLegacyModalLayout = !standalone && !hasHeader && effectiveCaption === ''
+  return <div ref={dialogRef} tabIndex={-1} style={standalone
+    ? { position: 'fixed', inset: 0, zIndex: 1000, display: 'flex', flexDirection: 'column', padding: 0, boxSizing: 'border-box', background: '#141518', color: '#fff', outline: 'none', overflow: 'hidden' }
+    : styles.previewOverlay} role="dialog" aria-modal={standalone ? undefined : true} aria-label={selected.fileName} onClick={standalone ? undefined : onClose}
     onKeyDown={event => {
       event.stopPropagation()
-      if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); onClose() }
+      if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); onClose(); return }
+      const target = event.target as HTMLElement | null
+      const inEditable = Boolean(target?.closest?.('input,textarea,select,[contenteditable="true"]'))
+      if (selected.kind === 'image' && !event.nativeEvent.isComposing && !inEditable) {
+        if ((event.key === '+' || event.key === '=') && !event.altKey) {
+          event.preventDefault(); handleZoomStep('in'); return
+        }
+        if ((event.key === '-' || event.key === '_') && !event.altKey) {
+          event.preventDefault(); handleZoomStep('out'); return
+        }
+        if (event.key === '0' && !event.altKey) {
+          event.preventDefault(); setRotation(0); resetZoomToFit(); return
+        }
+        if ((event.key === 'r' || event.key === 'R') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault(); rotateBy(event.shiftKey ? -90 : 90); return
+        }
+      }
       if (event.key === 'Tab') {
         const controls = dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled),a[href],video[controls],audio[controls]')
         const first = controls?.[0], last = controls?.[controls.length - 1]
@@ -1307,15 +1866,36 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
         else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialogRef.current)) { event.preventDefault(); first?.focus() }
       }
     }}>
-    <div style={styles.previewBody} onClick={standalone ? undefined : closeOnBlankClick}>
+    <div style={standalone
+      ? { position: 'relative', width: '100%', height: '100%', minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }
+      : useLegacyModalLayout
+        ? styles.previewBody
+        : { ...styles.previewBody, display: 'flex', flexDirection: 'column' }} onClick={standalone ? undefined : closeOnBlankClick}>
       <style>{`
         [data-arkme-preview-close]:hover { background: rgba(20,22,24,.4) !important; }
         [data-arkme-preview-close]:active { background: rgba(20,22,24,.5) !important; }
-        [data-arkme-media-preview-actions] button:not(:disabled):hover { box-shadow: inset 0 0 0 30px rgba(255,255,255,.14); }
-        [data-arkme-media-preview-actions] button:not(:disabled):active { box-shadow: inset 0 0 0 30px rgba(255,255,255,.20); }
+        [data-arkme-media-preview-actions] button:not(:disabled):hover,
+        [data-arkme-preview-header] button:not(:disabled):hover,
+        [data-arkme-preview-caption] button:not(:disabled):hover { box-shadow: inset 0 0 0 30px rgba(255,255,255,.14); }
+        [data-arkme-media-preview-actions] button:not(:disabled):active,
+        [data-arkme-preview-header] button:not(:disabled):active,
+        [data-arkme-preview-caption] button:not(:disabled):active { box-shadow: inset 0 0 0 30px rgba(255,255,255,.20); }
       `}</style>
-      {!standalone && <ArkmeCloseButton type="button" style={styles.previewClose} data-arkme-preview-close aria-label={tr("关闭预览")} title={tr("关闭预览")} onClick={onClose} />}
-      <div style={styles.previewStage}>
+      {!standalone && <ArkmeCloseButton type="button" style={{ ...styles.previewClose, zIndex: 3 }} data-arkme-preview-close aria-label={tr("关闭预览")} title={tr("关闭预览")} onClick={onClose} />}
+      <ArkmeMediaPreviewHeader
+        meta={effectiveMeta}
+        mediaKind={selected.kind === 'video' ? 'video' : 'image'}
+        standalone={standalone}
+        active={active}
+        locating={locating}
+        counter={standalone ? resolvedCounter : undefined}
+        onLocate={effectiveMeta?.locate ? () => { void handleLocateOriginal() } : undefined}
+      />
+      <div style={standalone
+        ? { position: 'relative', flex: '1 1 0%', minWidth: 0, minHeight: 0, overflow: 'hidden' }
+        : useLegacyModalLayout
+          ? styles.previewStage
+          : { position: 'relative', flex: '1 1 0%', minWidth: 0, minHeight: 0, overflow: 'hidden', borderRadius: 12, marginTop: hasHeader ? 6 : 30, marginBottom: 8 }}>
         {selected.kind === 'image'
           ? <div
             ref={viewportRef}
@@ -1324,26 +1904,23 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
               ...styles.previewViewport,
               overflow: 'hidden',
               visibility: livePhoto.playing ? 'hidden' : 'visible',
-              cursor: 'default',
+              cursor: viewportCursor,
             }}
             data-arkme-image-preview-viewport="true"
-            data-arkme-image-preview-mode={imageMode}
+            data-arkme-image-preview-mode={isTransformed ? 'custom' : imageMode}
+            data-arkme-image-preview-scale={String(Math.round(displayedScale * 100))}
+            data-arkme-image-preview-rotation={String(rotation)}
             onDoubleClick={toggleImageScale}
-            onWheel={event => {
-              event.stopPropagation()
-              if (imageMode !== 'contained') {
-                event.currentTarget.scrollTop += event.deltaY
-                event.currentTarget.scrollLeft += event.deltaX
-              }
-            }}
             onPointerDown={beginImageDrag}
             onPointerMove={moveImageDrag}
             onPointerUp={endImageDrag}
             onPointerCancel={endImageDrag}
           >
-            <div style={{ ...(imageMode === 'contained' ? styles.previewCanvasContained : { width: zoomSize?.width, height: zoomSize?.height, minWidth: '100%', minHeight: '100%', display: 'grid', placeItems: 'center' }), position: 'relative' }}>
-              {imageReuse?<ReusablePreviewImage reuse={imageReuse} url={originalUrl} name={selected.fileName} imageRef={previewImageRef} onLoad={onImageLoad} onError={onImageError}
-                style={{ ...(imageMode === 'contained' ? styles.previewImageContained : { display:'block',width:zoomSize?.width,height:zoomSize?.height,maxWidth:'none',userSelect:'none' }),cursor:'inherit' }} />:renderAdmittedMediaImage({
+            <div style={isTransformed
+              ? { width: '100%', height: '100%', overflow: 'hidden', position: 'relative' }
+              : { ...(imageMode === 'contained' ? styles.previewCanvasContained : { width: zoomSize?.width, height: zoomSize?.height, minWidth: '100%', minHeight: '100%', display: 'grid', placeItems: 'center' }), position: 'relative' }}>
+              {imageReuse?<ReusablePreviewImage reuse={imageReuse} url={originalUrl} name={selected.fileName} imageRef={previewImageRef} onLoad={handleImageLoaded} onError={onImageError}
+                style={imgStyle} />:renderAdmittedMediaImage({
                 eagerVisibility: true,
                 admissionLane: 'preview',
                 ref: previewImageRef,
@@ -1351,9 +1928,9 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
                 src: originalUrl,
                 alt: selected.fileName,
                 onError: onImageError,
-                onLoad: () => onImageLoad?.(false),
+                onLoad: () => handleImageLoaded(false),
                 draggable: false,
-                style: { ...(imageMode === 'contained' ? styles.previewImageContained : { display: 'block', width: zoomSize?.width, height: zoomSize?.height, maxWidth: 'none', userSelect: 'none' as const }), cursor: 'inherit' },
+                style: imgStyle,
               })}
               {hasLiveControl && <div ref={liveControlRef} data-arkme-live-photo-overlay style={{ position: 'absolute', display: 'flex', visibility: 'hidden', transform: 'translateY(-100%)', zIndex: 1 }} onPointerDown={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()}>
                 {livePhoto.control}
@@ -1361,16 +1938,75 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
             </div>
           </div>
           : <PreviewVideoPlayer key={originalUrl} originalUrl={originalUrl} block={selected} />}
+        {livePhoto.video !== null && <div style={{ position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none' }}>
+          <div style={isTransformed && naturalSize
+            ? { position: 'absolute', left: '50%', top: '50%', width: naturalSize.width, height: naturalSize.height, transform: transformCss, transformOrigin: 'center center' }
+            : { width: '100%', height: '100%' }}>
+            {livePhoto.video}
+          </div>
+        </div>}
       </div>
-      {livePhoto.video !== null && <div style={styles.previewStage}>{livePhoto.video}</div>}
-      <div style={styles.previewActions} data-arkme-media-preview-actions="bottom">
-        {(!standalone || blocks.length > 1 || navigation?.previous || navigation?.next) && <><ArkmeFileActionNavButton label={tr("上一个媒体")} direction="left" disabled={previousDisabled} onClick={() => { if (!previousDisabled) { if (navigation) navigation.previous?.(); else selectMedia(blocks[index - 1]!) } }} />
-        {standalone && navigation === undefined ? <span style={{ color: "white", padding: "0 16px" }}>{index + 1} / {blocks.length}</span> : <span aria-hidden style={styles.previewActionWideGap} />}
-        <ArkmeFileActionNavButton label={tr("下一个媒体")} direction="right" disabled={nextDisabled} onClick={() => { if (!nextDisabled) { if (navigation) navigation.next?.(); else selectMedia(blocks[index + 1]!) } }} /></>}
-        <span aria-hidden style={styles.previewActionWideGap} />
-        <fieldset disabled={!active} style={{border:0,margin:0,padding:0,minWidth:0}}>
-          <ArkmeFileActions block={selected} original={original} copySourceUrl={previewUrl ?? mediaUrl(selected) ?? (selected.mediaRef === selected.localFileRef ? undefined : `${mediaRoute}?ref=${encodeURIComponent(selected.mediaRef)}`)} copyImage={() => previewImageRef.current} onImageCopyNotice={showActionNotice} onDownloadNotice={standalone ? showActionNotice : undefined} showDownloadStatus={false} hideDownloadAfterSave={false} style={styles.previewActionPair} />
-        </fieldset>
+      {effectiveCaption !== '' && (
+        <ArkmeMediaPreviewCaption
+          caption={effectiveCaption}
+          expanded={captionExpanded}
+          onToggleExpanded={() => setCaptionExpanded(value => !value)}
+          standalone={standalone}
+          targetDocument={document}
+          onNotice={showActionNotice}
+        />
+      )}
+      <div
+        style={standalone
+          ? { flexShrink: 0, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: '6px 10px', padding: '7px 10px', background: 'rgba(20, 21, 24, 0.96)', borderTop: '1px solid rgba(255,255,255,.08)', color: '#fff', zIndex: 2 }
+          : useLegacyModalLayout
+            ? { ...styles.previewActions, gap: '6px 10px', flexWrap: 'wrap' }
+            : { flexShrink: 0, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: '6px 10px', padding: '6px 10px', color: '#fff', zIndex: 2 }}
+        data-arkme-media-preview-actions="bottom"
+        onClick={event => event.stopPropagation()}
+        onDoubleClick={event => event.stopPropagation()}
+        onWheel={event => event.stopPropagation()}
+      >
+        {selected.kind === 'image' && (
+          <ArkmeMediaPreviewZoomAndRotateControls
+            scale={displayedScale}
+            minScale={zoomBounds.minScale}
+            maxScale={zoomBounds.maxScale}
+            rotation={rotation}
+            disabled={!naturalSize}
+            onScaleChange={nextScale => applyContinuousZoom(nextScale)}
+            onZoomStep={handleZoomStep}
+            onResetZoom={resetZoomToFit}
+            onRotate={rotateBy}
+            zoomOnly
+          />
+        )}
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'nowrap' }}>
+          {(!standalone || blocks.length > 1 || navigation?.previous || navigation?.next) && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <ArkmeFileActionNavButton label={tr("上一个媒体")} direction="left" disabled={previousDisabled} onClick={() => { if (!previousDisabled) { if (navigation) navigation.previous?.(); else selectMedia(blocks[index - 1]!) } }} />
+              {!standalone && blocks.length > 1 && <span style={{ color: 'rgba(255,255,255,.78)', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>{index + 1} / {blocks.length}</span>}
+              <ArkmeFileActionNavButton label={tr("下一个媒体")} direction="right" disabled={nextDisabled} onClick={() => { if (!nextDisabled) { if (navigation) navigation.next?.(); else selectMedia(blocks[index + 1]!) } }} />
+            </div>
+          )}
+          {selected.kind === 'image' && (
+            <ArkmeMediaPreviewZoomAndRotateControls
+              scale={displayedScale}
+              minScale={zoomBounds.minScale}
+              maxScale={zoomBounds.maxScale}
+              rotation={rotation}
+              disabled={!naturalSize}
+              onScaleChange={nextScale => applyContinuousZoom(nextScale)}
+              onZoomStep={handleZoomStep}
+              onResetZoom={resetZoomToFit}
+              onRotate={rotateBy}
+              rotateOnly
+            />
+          )}
+          <fieldset disabled={!active} style={{border:0,margin:0,padding:0,minWidth:0}}>
+            <ArkmeFileActions block={selected} original={original} copySourceUrl={previewUrl ?? mediaUrl(selected) ?? (selected.mediaRef === selected.localFileRef ? undefined : `${mediaRoute}?ref=${encodeURIComponent(selected.mediaRef)}`)} copyImage={() => previewImageRef.current} onImageCopyNotice={showActionNotice} onDownloadNotice={standalone ? showActionNotice : undefined} showDownloadStatus={false} hideDownloadAfterSave={false} style={{ gap: 8 }} />
+          </fieldset>
+        </div>
       </div>
       <ArkmeFileActionToast notice={actionNotice} style={styles.previewActionToast} />
     </div>
@@ -1683,7 +2319,7 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
       try {
         const entry=!forceDownload&&(block.kind==='image'||block.kind==='video')?attachmentNavigation?.getSnapshot().find(value=>value.key===attachmentNavigationKey):undefined
         const navigation=entry&&attachmentNavigation?{owner:attachmentNavigation,entryKey:entry.key,version:entry.version}:undefined
-        openSessionAttachmentPreview(visualBlocks, block, entry?.source??`${mediaSourceKey ?? ''}:${item.itemUid}`, forceDownload, mediaAccess, image,navigation)
+        openSessionAttachmentPreview(visualBlocks, block, entry?.source??`${mediaSourceKey ?? ''}:${item.itemUid}`, forceDownload, mediaAccess, image, navigation, entry?.meta ?? resolveArkmeItemPreviewMeta(display))
         setPreviewError('')
       } catch { setPreviewError('无法创建预览窗口，请再次点击附件重试') }
       return
@@ -1817,7 +2453,14 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
     </div>
     {previewError && <p role="alert">{previewError}</p>}
     {preview !== undefined && previewBlock !== undefined && typeof document !== 'undefined' && createPortal(
-      <ArkmeMediaPreview blocks={visualBlocks} selected={previewBlock} onSelect={openPreview} onClose={() => { setPreview(undefined) }} {...(preview.forceDownload === undefined ? {} : { forceDownload: preview.forceDownload })} />,
+      <ArkmeMediaPreview
+        blocks={visualBlocks}
+        selected={previewBlock}
+        meta={attachmentNavigation?.getSnapshot().find(value => value.key === attachmentNavigationKey)?.meta ?? resolveArkmeItemPreviewMeta(display)}
+        onSelect={openPreview}
+        onClose={() => { setPreview(undefined) }}
+        {...(preview.forceDownload === undefined ? {} : { forceDownload: preview.forceDownload })}
+      />,
       document.body,
     )}
     {stickerDetailTarget !== undefined && <ArkmeStickerDetailModal
@@ -1950,11 +2593,15 @@ function attachmentPreviewNeighbors(navigation:SessionAttachmentNavigation,selec
     return {...value,block:presentation?.selected??value.block,access:presentation?.mediaAccess??value.entry.mediaAccess}
   })
 }
-export function openSessionAttachmentPreview(blocks: ArkmeContentBlock[], selected: ArkmeContentBlock, source: string, forceDownload = false, mediaAccess?: ArkmeMediaAccess, image?:HTMLImageElement,navigation?:SessionAttachmentNavigation): void {
-  if(navigation){const {owner,entryKey}=navigation;navigation={...navigation,readGeneration:owner.getSnapshot().find(entry=>entry.key===entryKey)?.readGeneration??0}}
+export function openSessionAttachmentPreview(blocks: ArkmeContentBlock[], selected: ArkmeContentBlock, source: string, forceDownload = false, mediaAccess?: ArkmeMediaAccess, image?:HTMLImageElement,navigation?:SessionAttachmentNavigation, meta?: ArkmeAttachmentPreviewMeta): void {
+  const navEntry = navigation ? navigation.owner.getSnapshot().find(entry => entry.key === navigation!.entryKey) : undefined
+  if(navigation){navigation={...navigation,readGeneration:navEntry?.readGeneration??0}}
+  const activeMeta = meta ?? navEntry?.meta
   const scope = attachmentPreviewScope(source,forceDownload,mediaAccess,navigation)
   const closeScope = `${source}:${scope}`
   const identity = `${closeScope}:${selected.attachmentUid ?? selected.fileAssetUid ?? selected.mediaRef}`
+  const fitGeneration = nextAttachmentPreviewFitGeneration()
+  const showOptions = buildAttachmentPreviewShowOptions({ selected, forceDownload, image, meta: activeMeta, generation: fitGeneration })
   showAttachmentPreview(identity, (doc,images) => {
     const imageReuseKey=attachmentPreviewImageKey(selected,source,forceDownload,mediaAccess,navigation)
     const neighborKeys=navigation?attachmentPreviewNeighbors(navigation,selected).flatMap(({entry,block,access})=>{
@@ -1968,10 +2615,10 @@ export function openSessionAttachmentPreview(blocks: ArkmeContentBlock[], select
       try {const expected=new URL(mediaAccess.url(selected),image.ownerDocument.baseURI).href;if(image.src===expected&&image.currentSrc===expected){presented=image;presentedUrl=expected}}catch{/* No presentation handoff for an invalid URL. */}
     }
     doc.title = selected.fileName || '文件预览'
-    return <ArkmeMediaAccessContext.Provider value={mediaAccess}><SessionAttachmentPreview key={scope} blocks={blocks} initial={selected} source={source} closeScope={closeScope} forceDownload={forceDownload} presented={{image:presented,url:presentedUrl}} navigation={navigation} imageReuseKey={imageReuseKey} /></ArkmeMediaAccessContext.Provider>
-  })
+    return <ArkmeMediaAccessContext.Provider value={mediaAccess}><SessionAttachmentPreview key={scope} blocks={blocks} initial={selected} source={source} closeScope={closeScope} forceDownload={forceDownload} presented={{image:presented,url:presentedUrl}} navigation={navigation} imageReuseKey={imageReuseKey} meta={activeMeta} fitGeneration={fitGeneration} /></ArkmeMediaAccessContext.Provider>
+  }, showOptions)
 }
-function SessionAttachmentPreview({blocks, initial: initialSelected, source, closeScope, forceDownload,presented,navigation,imageReuseKey}: {blocks: ArkmeContentBlock[]; initial: ArkmeContentBlock; source: string; closeScope:string; forceDownload: boolean;presented:{image:HTMLImageElement|undefined;url:string|undefined};navigation:SessionAttachmentNavigation|undefined;imageReuseKey:string|undefined}) {
+function SessionAttachmentPreview({blocks, initial: initialSelected, source, closeScope, forceDownload,presented,navigation,imageReuseKey,meta,fitGeneration}: {blocks: ArkmeContentBlock[]; initial: ArkmeContentBlock; source: string; closeScope:string; forceDownload: boolean;presented:{image:HTMLImageElement|undefined;url:string|undefined};navigation:SessionAttachmentNavigation|undefined;imageReuseKey:string|undefined;meta:ArkmeAttachmentPreviewMeta|undefined;fitGeneration:number}) {
   const mediaAccess = useContext(ArkmeMediaAccessContext)
   const imageStore=useContext(AttachmentPreviewImageContext)
   const transition=useSyncExternalStore(imageStore?.subscribeTransition??noNavigationSubscribe,imageStore?.getTransition??(()=>undefined))
@@ -2000,7 +2647,7 @@ function SessionAttachmentPreview({blocks, initial: initialSelected, source, clo
   const navigationInvalid=!!navigation&&(!entry||entry.version!==navigation.version&&!slotContinuation||!liveSelected)
   useEffect(()=>{if(navigationInvalid)closeAttachmentPreviewSource(closeScope)},[navigationInvalid,closeScope])
   useEffect(()=>{
-    if((slotContinuation||navigationRenewed)&&entry&&liveSelected&&navigation)openSessionAttachmentPreview(entry.blocks,liveSelected,entry.source,false,entry.mediaAccess,undefined,{owner:navigation.owner,entryKey:entry.key,version:entry.version,requireValidatedRead:navigationRenewed})
+    if((slotContinuation||navigationRenewed)&&entry&&liveSelected&&navigation)openSessionAttachmentPreview(entry.blocks,liveSelected,entry.source,false,entry.mediaAccess,undefined,{owner:navigation.owner,entryKey:entry.key,version:entry.version,requireValidatedRead:navigationRenewed},entry.meta)
   },[slotContinuation,navigationRenewed,entry,liveSelected,navigation?.owner])
   useEffect(()=>{
     if(!initialPending||liveReady||navigationInvalid||slotContinuation||!navigation)return
@@ -2118,7 +2765,7 @@ function SessionAttachmentPreview({blocks, initial: initialSelected, source, clo
     const image=previewSurface.current?.querySelector<HTMLImageElement>('img')
     if(image)imageStore?.hold(image,imageReuse.current,imageReuse.subscribeInvalidation)
   }
-  const select = (block: ArkmeContentBlock) => {holdCurrentImage();openSessionAttachmentPreview(sessionBlocks, block, source, forceDownload, mediaAccess,undefined,navigation)}
+  const select = (block: ArkmeContentBlock) => {holdCurrentImage();openSessionAttachmentPreview(sessionBlocks, block, source, forceDownload, mediaAccess,undefined,navigation,entry?.meta??meta)}
   const index = sessionBlocks.findIndex(block => (block.attachmentUid ?? block.fileAssetUid ?? block.mediaRef) === (selected.attachmentUid ?? selected.fileAssetUid ?? selected.mediaRef))
   const ordered=entries.flatMap(value=>value.blocks.filter(isAttachmentNavigationBlock).map(block=>({entry:value,block})))
   const position=entry?ordered.findIndex(value=>value.entry.key===entry.key&&attachmentNavigationBlocksEqual(entry,value.block,selected)):-1
@@ -2133,11 +2780,11 @@ function SessionAttachmentPreview({blocks, initial: initialSelected, source, clo
     holdCurrentImage()
     const presentation=navigation.owner.presentation(target.entry.key,target.entry.version,target.block)
     if(presentation){
-      openSessionAttachmentPreview(presentation.blocks,presentation.selected,target.entry.source,false,presentation.mediaAccess,presentation.image,{owner:navigation.owner,entryKey:target.entry.key,version:target.entry.version})
+      openSessionAttachmentPreview(presentation.blocks,presentation.selected,target.entry.source,false,presentation.mediaAccess,presentation.image,{owner:navigation.owner,entryKey:target.entry.key,version:target.entry.version},target.entry.meta)
       return
     }
     const ownBlock=target.entry.key===origin.key?sessionBlocks.find(block=>attachmentNavigationBlocksEqual(origin,block,target.block)):undefined
-    openSessionAttachmentPreview(ownBlock?sessionBlocks:target.entry.blocks,ownBlock??target.block,target.entry.source,false,ownBlock?mediaAccess:target.entry.mediaAccess,undefined,{owner:navigation.owner,entryKey:target.entry.key,version:target.entry.version})
+    openSessionAttachmentPreview(ownBlock?sessionBlocks:target.entry.blocks,ownBlock??target.block,target.entry.source,false,ownBlock?mediaAccess:target.entry.mediaAccess,undefined,{owner:navigation.owner,entryKey:target.entry.key,version:target.entry.version},target.entry.meta)
   }
   const previewNavigation=navigation?{...(position>0?{previous:()=>move(-1)}:{}),...(position>=0&&position<ordered.length-1?{next:()=>move(1)}:{})}:undefined
   const retainedImageCurrent=()=>{
@@ -2185,14 +2832,17 @@ function SessionAttachmentPreview({blocks, initial: initialSelected, source, clo
     if (next >= 0 && next < blocks.length) { event.preventDefault(); event.stopPropagation(); select(blocks[next]!) }
   }}>
     {renderMedia&&<ArkmeMediaPreview key={JSON.stringify([imageKey,readGeneration])} blocks={sessionBlocks} selected={selected} onSelect={select} onClose={closeAttachmentPreview} forceDownload={forceDownload} openLocalFile={false} active={available} navigation={previewNavigation}
+        meta={available ? (entry?.meta ?? meta) : undefined}
+        counter={ordered.length > 1 && position >= 0 ? { current: position + 1, total: ordered.length } : undefined}
+        fitGeneration={fitGeneration}
         imageVisible={showFullPreview} imageReuse={imageReuse}
         onImageError={selected.kind==='image'&&!forceDownload?()=>{clearFirstImage();setLoadedPresentation(undefined);setFailedImage(imageKey)}:undefined} onImageLoad={reused=>setLoadedPresentation({presentation:presented,generation:readGeneration,reused:reused===true})} />
     }
-    {showTransition&&<div aria-busy="true" style={{...styles.previewOverlay,background:renderMedia?'transparent':styles.previewOverlay?.background,pointerEvents:'none'}}><div style={styles.previewBody}><div ref={transitionSurface} style={styles.previewStage}/></div></div>}
-    {!showTransition&&(firstImage?.key===imageKey||renderMedia&&!showFullPreview)&&<div style={{...styles.previewOverlay,background:renderMedia?'transparent':styles.previewOverlay?.background,pointerEvents:'none'}}><div style={styles.previewBody}><div style={{...styles.previewStage,display:'grid',placeItems:'center'}}>
+    {showTransition&&<div aria-busy="true" style={{position:'fixed',inset:0,zIndex:1000,display:'flex',flexDirection:'column',padding:0,background:renderMedia?'transparent':'#141518',pointerEvents:'none'}}><div style={{position:'relative',width:'100%',height:'100%',minWidth:0,minHeight:0,display:'flex',flexDirection:'column'}}><div ref={transitionSurface} style={{position:'relative',flex:'1 1 0%',minWidth:0,minHeight:0,overflow:'hidden'}}/></div></div>}
+    {!showTransition&&(firstImage?.key===imageKey||renderMedia&&!showFullPreview)&&<div style={{position:'fixed',inset:0,zIndex:1000,display:'flex',flexDirection:'column',padding:0,background:renderMedia?'transparent':'#141518',pointerEvents:'none'}}><div style={{position:'relative',width:'100%',height:'100%',minWidth:0,minHeight:0,display:'flex',flexDirection:'column'}}><div style={{position:'relative',flex:'1 1 0%',minWidth:0,minHeight:0,overflow:'hidden',display:'grid',placeItems:'center'}}>
       {firstImage?.key===imageKey
         ? <canvas ref={firstCanvas} data-arkme-presented-image role="img" aria-label={selected.fileName} style={{...styles.previewImageContained,position:'absolute',inset:0}} />
-        : <p role="status">{tr('图片加载中…')}</p>}
+        : <p role="status" style={{color:'rgba(255,255,255,.78)'}}>{tr('图片加载中…')}</p>}
     </div></div></div>}
     {pendingAttachment&&<div style={{...styles.previewOverlay,...(showTransition?{background:'transparent'}:{})}}><div ref={errorSurface} role="dialog" aria-label={selected.fileName} tabIndex={-1} style={{display:'grid',gap:16,justifyItems:'center',color:arkmeTheme.text}}>
       {!showTransition&&<p role={resolved?.error||selected.attachmentState==='failed'?'alert':'status'}>{resolved?.loading||!resolved?tr('图片加载中…'):resolved.error??tr(selected.attachmentState==='failed'?'附件上传失败':'附件上传中')}</p>}

@@ -182,7 +182,14 @@ function TeamPreviewMessages({ accountKey, conversation, onConversation }: { acc
     {page?.hasMore && !error && <button style={button} disabled={loading} onClick={() => setRequest(value => ({ before: page.beforeSeq, attempt: value.attempt + 1 }))}>{loading ? '正在加载…' : '加载更早消息'}</button>}
     {loading && !page && <p role="status">正在加载消息…</p>}
     {!loading && !error && !page?.messages.length && <p>暂无消息</p>}
-    <ArkmeAttachmentNavigationProvider scopeKey={JSON.stringify([accountKey,conversation.side,conversation.key])} entries={teamAttachmentNavigationEntries(page?.messages??[],conversation,accountKey)}>
+    <ArkmeAttachmentNavigationProvider scopeKey={JSON.stringify([accountKey,conversation.side,conversation.key])} entries={teamAttachmentNavigationEntries(page?.messages??[],conversation,accountKey,{
+      onLocate: message => {
+        const row = Array.from(body.current?.querySelectorAll<HTMLElement>('[data-arkme-conversation-row]') ?? []).find(node => node.dataset.arkmeConversationRow === message.key)
+        if (!row) throw new Error(tr('原消息不在当前加载范围内'))
+        row.scrollIntoView({ block: 'center' })
+        return true
+      },
+    })}>
     {page?.messages.map(message => <article key={message.key} data-arkme-conversation-row={message.key} style={{ display: 'flex', flexDirection: message.own ? 'row-reverse' : 'row', gap: 8, marginTop: 14 }}>
       <ArkmeUserAvatar size={30} label={message.sender.nickname} avatarRef={message.sender.imageRef} imageKey={message.sender.imageKey} {...(message.sender.avatarFallback ? { fallback: message.sender.avatarFallback } : {})} imagePort={teamAvatarImages} />
       <div style={{ maxWidth: 'calc(100% - 38px)', minWidth: 0 }}>

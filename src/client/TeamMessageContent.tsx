@@ -6,7 +6,8 @@ import type { ArkmeContentBlock, ArkmeTimelineItem, ArkmeTimelineMentionTarget }
 import type { TeamConversation, TeamMessage, TeamIdentity } from '../team-app-contract.js'
 import { ArkmeMessageContent } from './ArkmeRichContent.js'
 import { ArkmeMediaAccessContext,type ArkmeMediaAccess } from './media-access.js'
-import type {ArkmeAttachmentNavigationEntry} from './attachment-preview-navigation.js'
+import type {ArkmeAttachmentNavigationEntry, ArkmeAttachmentPreviewMeta} from './attachment-preview-navigation.js'
+import { tr } from './locale.js'
 
 // Presentation identity only: rotating grants and partial-media completion must
 // not change the selected asset. Weak keys retain no message or media cache.
@@ -35,13 +36,29 @@ export function teamMessagePresentation(message: TeamMessage): ArkmeTimelineItem
 }
 
 /** Existing loaded timeline material; each destination retains its own read owner. */
-export function teamAttachmentNavigationEntries(messages:readonly TeamMessage[],conversation:Pick<TeamConversation,'ref'|'key'>,accountKey:string):ArkmeAttachmentNavigationEntry[] {
+export function teamAttachmentNavigationEntries(
+  messages:readonly TeamMessage[],
+  conversation:Pick<TeamConversation,'ref'|'key'> & { channel?: { name?: string | undefined } | undefined },
+  accountKey:string,
+  options?: { onLocate?: ((message: TeamMessage) => void | boolean | Promise<void | boolean>) | undefined },
+):ArkmeAttachmentNavigationEntry[] {
+ const sourceLabel = conversation.channel?.name?.trim() || tr('团队对话')
  return messages.flatMap<ArkmeAttachmentNavigationEntry>(message=>{
   if(message.state==='published'&&message.contentStatus==='revalidating'&&!message.historyPreview)return [{key:message.key,source:`${message.key}:${message.key}`,version:String(message.version),blocks:[],revalidating:true}]
   if(message.state!=='published'||message.contentStatus!=='available'||message.version<=0||message.historyPreview)return []
   const blocks=(teamMessagePresentation(message).contentBlocks??[]).filter(block=>block.kind==='image'||block.kind==='video')
-  return blocks.length?[{key:message.key,source:`${message.key}:${message.key}`,version:String(message.version),blocks,
-   blockKey:teamAttachmentKey,mediaAccess:teamMessageMediaAccess(message,conversation.ref,conversation.key,accountKey)}]:[]
+  if(!blocks.length)return []
+  const senderName = message.sender.nickname?.trim() || (message.own ? tr('我') : '')
+  const caption = (message.content?.text_content ?? '').trim()
+  const meta: ArkmeAttachmentPreviewMeta = {
+    ...(senderName !== '' ? { senderName } : {}),
+    ...(sourceLabel !== '' ? { sourceLabel } : {}),
+    ...(message.createdAt > 0 ? { sendAtMillis: message.createdAt } : {}),
+    ...(caption !== '' ? { caption } : {}),
+    ...(options?.onLocate ? { locate: () => options.onLocate!(message) } : {}),
+  }
+  return [{key:message.key,source:`${message.key}:${message.key}`,version:String(message.version),blocks,meta,
+   blockKey:teamAttachmentKey,mediaAccess:teamMessageMediaAccess(message,conversation.ref,conversation.key,accountKey)}]
  })
 }
 

@@ -1795,7 +1795,13 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
           </div>
         : null)}
       {timeline && !loadError && timelineEntries.length === 0 && <div className="team-empty">{tr('暂无消息')}</div>}
-      <ArkmeAttachmentNavigationProvider scopeKey={JSON.stringify([accountKey,conversation.side,conversation.key])} entries={teamAttachmentNavigationEntries(displayedMessages,conversation,accountKey)}>
+      <ArkmeAttachmentNavigationProvider scopeKey={JSON.stringify([accountKey,conversation.side,conversation.key])} entries={teamAttachmentNavigationEntries(displayedMessages,current,accountKey,{
+        onLocate: async message => {
+          if (ctrl.current.signal.aborted) throw new Error(tr('所属会话已关闭，无法定位原消息'))
+          await readLocatedMessage(message.ref, message.key, ctrl.current.signal)
+          return true
+        },
+      })}>
       <ul style={{ margin: 0, padding: 0, listStyle: 'none' }}>
       <WindowedTimelineRows rowIds={timelineRowIds} scrollport={scroller}
         onMountedRangeChange={setTimelineMountedRanges}
