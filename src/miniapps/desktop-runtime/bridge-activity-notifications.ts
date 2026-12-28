@@ -586,9 +586,31 @@ export function hasCommonGroupsBridgeGrant(
   return hasMount && hasRead
 }
 
+const OFFICIAL_CONVERSATION_CALENDAR_QUICK_NOTE_IDS: ReadonlySet<string> = new Set([
+  'mp-ed1a7c71e6d94147aa2b65e903ce38ae', // 对话日历 (PROD)
+  'mp-80db86f1f9af4a31b0e0b5effd508996', // 对话日历 (TEST)
+])
+
+function manifestSupportsQuickNoteCalendarFallback(
+  manifest: Record<string, unknown>,
+  extensionId?: string,
+): boolean {
+  const normalizedExtId = typeof extensionId === 'string' ? extensionId.trim().toLowerCase() : ''
+  if (!OFFICIAL_CONVERSATION_CALENDAR_QUICK_NOTE_IDS.has(normalizedExtId)) return false
+  if (!isPlainObject(manifest.conversation)) return false
+  const perms = Array.isArray(manifest.permissions) ? manifest.permissions : []
+  const scopes = new Set(
+    perms
+      .map((p) => (isPlainObject(p) && typeof p.scope === 'string' ? p.scope.trim() : ''))
+      .filter((s) => s !== ''),
+  )
+  return scopes.has('conversation:mount') && scopes.has('chat:read') && !scopes.has('conversation:state')
+}
+
 export function validateManifestConversationContext(
   manifest: Record<string, unknown>,
   requested?: DesktopMiniAppConversationContext,
+  extensionId?: string,
 ): DesktopMiniAppConversationContext | undefined {
   if (!requested) return undefined
   const conv = manifest.conversation
@@ -601,7 +623,10 @@ export function validateManifestConversationContext(
     : isPlainObject(conv)
       ? ['direct', 'group', 'quick_note']
       : []
-  if (!supportedKinds.includes(requested.kind)) {
+  if (
+    !supportedKinds.includes(requested.kind) &&
+    !(requested.kind === 'quick_note' && manifestSupportsQuickNoteCalendarFallback(manifest, extensionId))
+  ) {
     const err = new Error(`该小程序未声明支持 ${requested.kind} 对话挂载上下文`) as Error & { code?: string; httpStatus?: number }
     err.code = 'miniapp-conversation-kind-unsupported'
     err.httpStatus = 400

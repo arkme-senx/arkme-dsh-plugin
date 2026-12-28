@@ -454,7 +454,9 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
           method === 'mp.host.getSupportedActions' &&
           onLocateConversationMessageRef.current &&
           liveChatReadAuthorized &&
-          (activeSessionRef.current.conversationKind === 'direct' || activeSessionRef.current.conversationKind === 'group')
+          (activeSessionRef.current.conversationKind === 'direct' ||
+            activeSessionRef.current.conversationKind === 'group' ||
+            activeSessionRef.current.conversationKind === 'quick_note')
         ) {
           const rawData = result?.data && typeof result.data === 'object' ? (result.data as Record<string, unknown>) : {}
           const existingActions = Array.isArray(rawData.actions) ? rawData.actions.filter((a): a is string => typeof a === 'string') : []

@@ -172,6 +172,25 @@ export function createArkmeDesktopMiniAppRuntime(
       if (!sourceRef) {
         throw new ArkmePluginError('miniapp-conversation-ref-invalid', '缺少有效的对话引用', false, 400)
       }
+      if (conversationContext.kind === 'quick_note') {
+        const page = await service.calendarBuckets({
+          selfStatistics: true,
+          sourceRef,
+          timezone,
+          ...(signal ? { signal } : {}),
+        })
+        const filteredDays = page.days
+          .filter((day) => day.count > 0 && (!startDate || day.bucketDate >= startDate) && (!endDate || day.bucketDate <= endDate))
+          .map((day) => ({ date: day.bucketDate, count: day.count }))
+        const messageCount = filteredDays.reduce((acc, day) => acc + day.count, 0)
+        return {
+          session_kind: 'quick_note' as const,
+          message_count: messageCount,
+          active_days: filteredDays.length,
+          mutual_active_days: 0,
+          daily_data: filteredDays,
+        }
+      }
       const page = await service.calendarChatStatistics({
         sourceRef,
         timezone,

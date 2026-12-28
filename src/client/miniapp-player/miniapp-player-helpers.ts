@@ -41,6 +41,8 @@ export type SelectedGrantRange =
   | 'created_by_app'
   | 'topics'
   | 'all'
+  | 'room'
+  | 'conversation'
   | 'selected_teams'
   | 'direct_only'
   | 'group_only'
@@ -527,6 +529,14 @@ export function isChatRangeGrantScope(scope: string): boolean {
   return scope === 'chat:read'
 }
 
+export function isConversationRangeGrantScope(scope: string): boolean {
+  return scope === 'conversation:mount' || scope === 'conversation:state'
+}
+
+export function isRoomRangeGrantScope(scope: string): boolean {
+  return scope === 'room:session' || scope === 'room:state'
+}
+
 export function isTeamRangeGrantScope(scope: string): boolean {
   return (
     scope === 'storage:team' ||
@@ -590,6 +600,10 @@ export function buildInitialSelectedGrants(
     let allowedChatSessionUids: string[] | undefined
     if (isAllOnlyGrantScope(p.scope)) {
       range = 'all'
+    } else if (isConversationRangeGrantScope(p.scope)) {
+      range = 'conversation'
+    } else if (isRoomRangeGrantScope(p.scope)) {
+      range = 'room'
     } else if (isChatScope) {
       const existingRange = existing?.range as SelectedGrantRange | undefined
       if (existingRange && VALID_CHAT_GRANT_RANGES.has(existingRange)) {

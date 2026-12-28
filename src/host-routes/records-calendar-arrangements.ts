@@ -81,6 +81,16 @@ return await service.calendarChatStatistics({
       ...(requestSignal === undefined ? {} : { signal: requestSignal }),
     })
   },
+  'calendar.self-statistics': async (ctx) => {
+const { service, params, requestSignal } = ctx
+return await service.calendarBuckets({
+      selfStatistics: true,
+      ...(params?.background === true ? { background: true } : {}),
+      sourceRef: stringParam(params, 'sourceRef'),
+      ...(stringParam(params, 'timezone') === '' ? {} : { timezone: stringParam(params, 'timezone') }),
+      ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+    })
+  },
   'calendar.buckets': async (ctx) => {
 const { service, params, requestSignal } = ctx
 return await service.calendarBuckets({

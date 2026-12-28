@@ -1358,33 +1358,49 @@ export async function executeHandleBridgeCallWithSession(
     if (method.startsWith('mp.data.chat.') && session.conversationContext) {
       const convCtx = session.conversationContext
       boundConversationFenceActive = true
-      if (matchedGrant) {
-        if (
-          (matchedGrant.range === 'direct_only' && convCtx.kind !== 'direct') ||
-          (matchedGrant.range === 'group_only' && convCtx.kind !== 'group') ||
-          (matchedGrant.range === 'selected_chats' && (!convCtx.chatSessionUid || !(matchedGrant.allowed_chat_session_uids ?? []).includes(convCtx.chatSessionUid)))
-        ) {
-          return errReply('permission_denied', '当前对话不在已授权的 chat:read 范围内')
+      if (convCtx.kind === 'quick_note') {
+        if (method !== 'mp.data.chat.stats') {
+          return errReply('permission_denied', '快记日历上下文仅支持读取当前日历统计')
         }
-      }
-      if (
-        method === 'mp.data.chat.listConversations' ||
-        method === 'mp.data.chat.queryConversations' ||
-        method === 'mp.data.chat.resolveConversations' ||
-        method === 'mp.data.chat.listMessageSources'
-      ) {
-        return errReply('permission_denied', '当前对话侧边栏禁止枚举其他对话')
-      }
-      const rawRequestedChatUid = typeof params.chat_session_uid === 'string' ? params.chat_session_uid.trim() : ''
-      if (rawRequestedChatUid !== '' && rawRequestedChatUid !== convCtx.chatSessionUid) {
-        return errReply('permission_denied', '当前对话侧边栏仅允许读取已绑定会话的数据')
-      }
-      if (Array.isArray(params.chat_session_uids)) {
-        const invalidOther = params.chat_session_uids.some(
-          (u) => typeof u === 'string' && u.trim() !== '' && u.trim() !== convCtx.chatSessionUid,
-        )
-        if (invalidOther) {
+        const rawRequestedChatUid = typeof params.chat_session_uid === 'string' ? params.chat_session_uid.trim() : ''
+        if (rawRequestedChatUid !== '') {
+          return errReply('permission_denied', '快记日历上下文禁止指定其他会话 ID')
+        }
+        if (Array.isArray(params.chat_session_uids) && params.chat_session_uids.length > 0) {
+          return errReply('permission_denied', '快记日历上下文禁止指定其他会话 ID')
+        }
+        if (!host.options.loadBoundConversationStats) {
+          return errReply('bridge_unsupported', '当前桌面宿主暂不支持快记日历统计桥接')
+        }
+      } else {
+        if (matchedGrant) {
+          if (
+            (matchedGrant.range === 'direct_only' && convCtx.kind !== 'direct') ||
+            (matchedGrant.range === 'group_only' && convCtx.kind !== 'group') ||
+            (matchedGrant.range === 'selected_chats' && (!convCtx.chatSessionUid || !(matchedGrant.allowed_chat_session_uids ?? []).includes(convCtx.chatSessionUid)))
+          ) {
+            return errReply('permission_denied', '当前对话不在已授权的 chat:read 范围内')
+          }
+        }
+        if (
+          method === 'mp.data.chat.listConversations' ||
+          method === 'mp.data.chat.queryConversations' ||
+          method === 'mp.data.chat.resolveConversations' ||
+          method === 'mp.data.chat.listMessageSources'
+        ) {
+          return errReply('permission_denied', '当前对话侧边栏禁止枚举其他对话')
+        }
+        const rawRequestedChatUid = typeof params.chat_session_uid === 'string' ? params.chat_session_uid.trim() : ''
+        if (rawRequestedChatUid !== '' && rawRequestedChatUid !== convCtx.chatSessionUid) {
           return errReply('permission_denied', '当前对话侧边栏仅允许读取已绑定会话的数据')
+        }
+        if (Array.isArray(params.chat_session_uids)) {
+          const invalidOther = params.chat_session_uids.some(
+            (u) => typeof u === 'string' && u.trim() !== '' && u.trim() !== convCtx.chatSessionUid,
+          )
+          if (invalidOther) {
+            return errReply('permission_denied', '当前对话侧边栏仅允许读取已绑定会话的数据')
+          }
         }
       }
     }
@@ -1435,7 +1451,9 @@ export async function executeHandleBridgeCallWithSession(
     ) {
       const rawTz = typeof params.timezone === 'string' && params.timezone.trim() !== ''
         ? params.timezone.trim()
-        : (typeof params.time_zone === 'string' && params.time_zone.trim() !== '' ? params.time_zone.trim() : Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai')
+        : (typeof params.time_zone === 'string' && params.time_zone.trim() !== ''
+          ? params.time_zone.trim()
+          : (session.conversationContext.timezone?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'))
       const rawTzOffset = typeof params.tz_offset_millis === 'number' && Number.isFinite(params.tz_offset_millis)
         ? Math.trunc(params.tz_offset_millis)
         : -(new Date().getTimezoneOffset() * 60_000)

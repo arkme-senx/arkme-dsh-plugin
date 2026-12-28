@@ -520,6 +520,7 @@ export type ArkmePluginOperation =
   | 'records.retry'
   | 'calendar.buckets'
   | 'calendar.chat-statistics'
+  | 'calendar.self-statistics'
   | 'calendar.records'
   | 'calendar.activity'
   | 'calendar.day-recap'

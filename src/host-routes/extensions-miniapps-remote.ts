@@ -659,8 +659,10 @@ if (!miniAppDesktopRuntime) {
         const rawConv = params.conversationContext as Record<string, unknown>
         const convKind = typeof rawConv.kind === 'string' ? rawConv.kind.trim() : ''
         const titleHint = typeof rawConv.titleHint === 'string' ? rawConv.titleHint.trim() : undefined
-        if (convKind === 'direct' || convKind === 'group') {
+        if (convKind === 'direct' || convKind === 'group' || convKind === 'quick_note') {
           const sourceRef = typeof rawConv.sourceRef === 'string' ? rawConv.sourceRef.trim() : ''
+          const rawTimezone = typeof rawConv.timezone === 'string' ? rawConv.timezone.trim() : ''
+          const convTimezone = rawTimezone !== '' && rawTimezone.length <= 80 ? rawTimezone : undefined
           const resolved = await service.resolveConversationMiniAppContext(
             { kind: convKind, sourceRef, ...(titleHint ? { titleHint } : {}) },
             requestSignal,
@@ -668,6 +670,7 @@ if (!miniAppDesktopRuntime) {
           resolvedConversationContext = {
             ...resolved,
             ...(readingDate ? { readingDate } : {}),
+            ...(convTimezone ? { timezone: convTimezone } : {}),
           }
         } else if (convKind === 'team_channel') {
           const conversationRef = typeof rawConv.conversationRef === 'string' ? rawConv.conversationRef.trim() : ''
@@ -876,6 +879,26 @@ if (!miniAppDesktopRuntime) {
           throw new ArkmePluginError('miniapp-conversation-ref-invalid', '缺少有效的对话引用', false, 400)
         }
         const timezone = stringParam(params, 'timezone').trim() || 'Asia/Shanghai'
+        if (bound.kind === 'quick_note') {
+          const page = await service.calendarRecords({
+            sourceRef: boundSourceRef,
+            bucketDate: date,
+            timezone,
+            limit: 1,
+            oldestFirst: true,
+            ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+          })
+          const first = page.items[0]
+          if (!first) {
+            throw new ArkmePluginError('miniapp-locate-date-empty', '该日期暂无可定位的消息记录', false, 404)
+          }
+          return {
+            mode: 'date' as const,
+            date,
+            messageUid: first.recordUid,
+            sendAtMillis: first.sendAtMillis,
+          }
+        }
         const timezoneOffsetMillis = numberParam(params, 'timezoneOffsetMillis', 28_800_000)
         const stats = await service.calendarChatStatistics({
           sourceRef: boundSourceRef,
@@ -896,6 +919,9 @@ if (!miniAppDesktopRuntime) {
         }
       }
       if (mode === 'analysis_source') {
+        if (bound.kind === 'quick_note') {
+          throw new ArkmePluginError('miniapp-locate-mode-unsupported', '快记日历上下文仅支持按日期定位', false, 400)
+        }
         const scope = stringParam(params, 'scope').trim()
         const resultId = stringParam(params, 'resultId').trim()
         const messageSourceRef = stringParam(params, 'messageSourceRef').trim()
