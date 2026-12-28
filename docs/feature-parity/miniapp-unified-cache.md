@@ -1,6 +1,6 @@
-# 即我小程序统一缓存体系、首帧 SWR 秒开与双入口缓存管理契约 v2
+# 即我小程序统一缓存体系、首帧 SWR 秒开与双入口缓存管理契约 v3
 
-> 最新编辑时间：2026-12-28 00:28 (UTC-08:00)
+> 最新编辑时间：2026-12-28 07:45 (UTC-08:00)
 
 ## 1. 目标与核心边界（DO NOTs）
 - **物理三层隔离（严禁混放）**：
@@ -29,8 +29,9 @@
   - 选项 `{ boot?: boolean, ttlMs?: number, onCached?: (data, { savedAt, fromBoot, source }) => void, onFresh?: (data, { savedAt, hadCached }) => void, onError?: (err, { hadCached }) => void }` 实现首帧 0ms 渲染 + 后台静默拉新回写（校验前后 `epoch` 防复活）。
 - **Local-First `0ms` 打开与后台静默更新**：
   - iOS `MiniAppInstalledOpenUpdater.isEligibleForLocalFirstFastOpen` + `NativeMiniAppCoordinator.prepareOpenInstalledWithUpdateCheck`。
-  - Desktop `DesktopMiniAppRuntime.openCloud` 本地已验签 `resolved-meta` 快路径 + 后台 `resolve-install`（同时覆盖带 `conversationContext` 的对话内小程序：宿主先 live fail-closed 核验会话上下文，再基于 SHA-256 验签本地清单校验 `validateManifestConversationContext` 后 0ms 秒开；`openPolicyMode` 统一走 `isLocalFirstCacheableOpenPolicyMode` fail-closed 白名单，仅 `undefined` / `'direct_auto'` 准入并同步用于后台刷新，防止枚举错配导致误拒或误删元数据）。
-  - 仅对已安装、非 `strict_isolated`、非团队/硬件受限作用域、本地包完整、授权已同步、未吊销的小程序生效；后台发现 `app_revoked` 立即通过 `revocationChanges` / 关闭会话踢出；发现需重新确认授权（`needsConsent`）时记入待确认集合并于下次打开走同步确认流。
+  - Desktop `DesktopMiniAppRuntime.openCloud` 本地已验签 `resolved-meta` 快路径 + 后台 `resolve-install`（同时覆盖带 `conversationContext` 的对话内小程序：宿主先核验会话上下文，再基于 SHA-256 验签本地清单校验 `validateManifestConversationContext(..., cached.extensionId)` 后 0ms 秒开；`openPolicyMode` 统一走 `isLocalFirstCacheableOpenPolicyMode` fail-closed 白名单，放行 `undefined` / `'direct_auto'` / **已确认授权（`restored.grantsConfirmed === true`）的 `'single_card'`**，未确认授权的 `'single_card'` 仍走实时在线单卡确认流；当在线 `resolve-install` 遇纯网络传输离线错误且本地已完整验签与确认授权时，允许在 30 天有界离线宽限窗口内以本地缓存兜底打开，HTTP 4xx/吊销错误严禁回退）。
+  - 仅对已安装、非 `strict_isolated`、非团队/硬件受限作用域、本地包完整、授权已同步、未吊销的小程序生效；后台发现 `app_revoked`、可见性变更或策略收紧为不可缓存模式时立即删除 `resolved-meta` 并销毁该账号活跃会话。
+  - **绑定对话 Frame-0 `window.__ARKME_BOOTSTRAP__.chat_stats` 与宿主可重建日历快照**：桌面 `http-server.ts` 在 `hasBoundConversationChatRead(session)` 且非 `strict_isolated` 时同步从宿主 `CalendarService` 内存/SQLite（`calendar_stats_cache`）读取白名单脱敏统计（零 `chat_session_uid`/`record_uid`/`record_owner_user_id`）注入首帧 `bootstrap.chat_stats`，对齐 iOS `MiniAppChatSheetBootstrap` 零瀑布首绘；「清理缓存」（`miniapps.desktop.clear-cache`）同步清宿主日历快照与锚点表，保护 `mp.local` 存档与活跃包授权。
 - **桌面端 `mp.local.*` 持久化修复**：`DesktopMiniAppLocalStorageManager` 将桌面已安装云端小程序 `mp.local.*` 持久化到 `local-kv-<owner>/<env>_u<uid>/<extId>.json`（`strict_isolated` 与本地预览维持纯内存），并与 `app-cache-<owner>` 物理隔离。
 
 ## 3. 双入口缓存管理 UI 规范

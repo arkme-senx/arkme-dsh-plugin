@@ -13,6 +13,7 @@ import type { MediaService } from './media-service.js'
 import type { RecordService } from './record-service.js'
 import { arkmeEmojiClippedText } from '../arkme-emoji-text.js'
 import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './service.js'
+import { isOfflineTransportError } from './http-transport.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord } from './privacy-visibility.js'
 import { readTopicMetadata } from './topic-metadata.js'
 import { isDshAgentInputRawRecord } from '../dsh-agent-input-source.js'
@@ -141,6 +142,66 @@ function subtractCalendarYears(ymd: string, years: number): string {
   const maxDay = new Date(Date.UTC(year, month, 0)).getUTCDate()
   const day = Math.min(Number(match[3]), maxDay)
   return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+function resolveZonedMidnightUtcMillis(year: number, month1: number, day: number, timezone: string): number {
+  if (timezone === 'local') {
+    return new Date(year, month1 - 1, day, 0, 0, 0, 0).getTime()
+  }
+  try {
+    const targetUtc = Date.UTC(year, month1 - 1, day, 0, 0, 0)
+    let guess = targetUtc
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+    for (let i = 0; i < 4; i++) {
+      const parts = fmt.formatToParts(new Date(guess))
+      const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? NaN)
+      const py = get('year')
+      const pm = get('month')
+      const pd = get('day')
+      const ph = get('hour')
+      const pmin = get('minute')
+      const ps = get('second')
+      if (!Number.isFinite(py) || !Number.isFinite(pm) || !Number.isFinite(pd)) break
+      const asUtc = Date.UTC(py, pm - 1, pd, ph === 24 ? 0 : ph, pmin, ps)
+      const diff = targetUtc - asUtc
+      if (diff === 0) break
+      guess += diff
+    }
+    return guess
+  } catch {
+    return new Date(year, month1 - 1, day, 0, 0, 0, 0).getTime()
+  }
+}
+
+function localDayUtcRangeMillis(bucketDate: string, timezone: string): { startAtMillis: number; endAtMillis: number } {
+  const [year, month1, day] = bucketDate.split('-').map(Number) as [number, number, number]
+  const nextDay = new Date(Date.UTC(year, month1 - 1, day + 1))
+  const startAtMillis = resolveZonedMidnightUtcMillis(year, month1, day, timezone)
+  const endAtMillis = resolveZonedMidnightUtcMillis(
+    nextDay.getUTCFullYear(),
+    nextDay.getUTCMonth() + 1,
+    nextDay.getUTCDate(),
+    timezone,
+  )
+  return {
+    startAtMillis,
+    endAtMillis: endAtMillis > startAtMillis ? endAtMillis : startAtMillis + 86_400_000,
+  }
+}
+
+function quickNoteCacheScopeKey(kind: 'send_to_self' | 'default_category' | 'topic', ownerRef: string): string {
+  if (kind === 'send_to_self') return 'self:send_to_self'
+  if (kind === 'default_category') return 'self:default_category'
+  return `topic:${ownerRef}`
 }
 
 function boundedLimit(value: number | undefined): number {
@@ -335,9 +396,45 @@ export class CalendarService {
     return { recordUid: ref.recordUid, access: 'available', ...(location ? { location } : {}) }
   }
 
+  /** Clear in-memory and disk-persisted rebuildable calendar stats & day anchor caches for current account. */
+  async clearPersistedStatsCache(): Promise<void> {
+    this.months.clear()
+    this.days.clear()
+    try {
+      const session = await this.runtime.requireSession()
+      const env = this.runtime.config?.environment ?? 'prod'
+      await this.runtime.stateStore?.deleteCalendarStatsCache?.(env, session.userId)
+      await this.runtime.stateStore?.deleteCalendarDayAnchors?.(env, session.userId)
+    } catch {
+      // Best-effort clear when logged out or mock state store has no disk methods.
+    }
+  }
+
+  private async evictScopeDiskCache(userId: number, scopeKey: string): Promise<void> {
+    const env = this.runtime.config?.environment ?? 'prod'
+    const ownerId = scopeKey.replace(/^(chat|topic|self):/, '')
+    // Legacy `this.days` entries are runtime-filtered by `privacy.lockedRecordUids` and never persisted to disk.
+    for (const mapKey of [...this.months.keys()]) {
+      try {
+        const parsed = JSON.parse(mapKey) as unknown
+        if (Array.isArray(parsed) && parsed[1] === userId && parsed.includes(ownerId)) {
+          this.months.delete(mapKey)
+        }
+      } catch {
+        // Ignore non-JSON keys.
+      }
+    }
+    try {
+      await this.runtime.stateStore?.deleteCalendarStatsCache?.(env, userId, scopeKey)
+      await this.runtime.stateStore?.deleteCalendarDayAnchors?.(env, userId, scopeKey)
+    } catch {
+      // Best-effort eviction.
+    }
+  }
+
   /** Same service-owned daily index used by Flutter private/group chat calendars. */
   async chatStatistics(options: {
-    sourceRef: string; timezone: string; timezoneOffsetMillis: number; signal?: AbortSignal; background?: boolean
+    sourceRef: string; timezone: string; timezoneOffsetMillis: number; signal?: AbortSignal; background?: boolean; cacheOnly?: boolean
   }): Promise<ArkmeCalendarBucketPage> {
     options.signal?.throwIfAborted()
     const session = await this.runtime.requireSession()
@@ -350,53 +447,107 @@ export class CalendarService {
     if (!Number.isSafeInteger(offset) || Math.abs(offset) > 14 * 60 * 60 * 1000) {
       throw new ArkmePluginError('calendar-timezone-invalid', '时区偏移无效', false, 400)
     }
-    // Preserve Flutter's fixed timezone-offset contract, including historical buckets.
-    if(source.groupDelegation)await this.source.authorizeGroupDelegation(source,session,options.signal)
-    const key = JSON.stringify(['chat-calendar', session.userId, source.groupDelegation?await this.source.sourceScopeKey(source):source.ownerRef, timezone, offset])
+    const env = this.runtime.config?.environment ?? 'prod'
+    const diskScopeKey = `chat:${source.ownerRef}`
+    const sourceScopeKey = !source.groupDelegation && typeof this.source.sourceScopeKey === 'function'
+      ? await this.source.sourceScopeKey(source).catch(() => undefined)
+      : undefined
+    // Dual-point privacy drift guard (aligned with topic path): when directory privacy lookup is available,
+    // require explicit 'unlocked' before writing/serving disk snapshots; evict immediately on 'locked'.
+    const hasDirPrivacyReader = typeof this.runtime.stateStore?.readCachedDirectoryPrivacy === 'function'
+    const readCurrentChatPrivacy = async (): Promise<'unlocked' | 'locked' | 'unknown' | undefined> => {
+      if (source.groupDelegation) return 'locked'
+      if (!hasDirPrivacyReader) return undefined
+      return await this.runtime.stateStore!.readCachedDirectoryPrivacy!(session.userId, {
+        expectedKind: source.kind as 'private_chat' | 'group_chat',
+        ...(sourceScopeKey ? { sourceKey: sourceScopeKey } : {}),
+        sourceRef: options.sourceRef,
+      })
+    }
+    const dirPrivacy = await readCurrentChatPrivacy()
+    if (dirPrivacy === 'locked' && !source.groupDelegation) {
+      await this.evictScopeDiskCache(session.userId, diskScopeKey)
+    }
+    const chatDiskCacheAllowed = !source.groupDelegation && (!hasDirPrivacyReader || dirPrivacy === 'unlocked')
+    const key = JSON.stringify(['chat-calendar', session.userId, source.groupDelegation ? await this.source.sourceScopeKey(source) : source.ownerRef, timezone, offset])
     const revision = () => String(this.runtime.readRevision?.(`user:${session.userId}`) ?? 0)
     const version = revision()
     const cached = this.months.get(key)
+    if (options.cacheOnly) {
+      if (!chatDiskCacheAllowed) {
+        throw new ArkmePluginError('calendar-cache-miss', '未确认非私密状态的会话不使用本地日历缓存', false, 404)
+      }
+      if (cached) return structuredClone(cached.value)
+      const persisted = await this.runtime.stateStore?.readCalendarStatsCache?.(env, session.userId, diskScopeKey, timezone, offset)
+      if (persisted) return structuredClone(persisted)
+      throw new ArkmePluginError('calendar-cache-miss', '本地暂无会话日历缓存', false, 404)
+    }
+    // Preserve Flutter's fixed timezone-offset contract, including historical buckets.
+    if (source.groupDelegation) await this.source.authorizeGroupDelegation(source, session, options.signal)
     if (cached?.revision === version && cached.expires > Date.now()) return structuredClone(cached.value)
-    return structuredClone(await this.monthReads.run(`${key}:${version}`, async (signal, isCurrent) => {
-      const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
-        '/api/v1/chats/session/statistics',
-        { chat_session_uid: source.ownerRef, tz_offset_millis: offset }, session, signal,
-        { lane: options.background === true ? 'background-read' : 'interactive-read', key: `calendar:chat:${source.ownerRef}:${offset}`, cancelWhenUnobserved: true,
-          ...(source.groupDelegation?{chatAccessRef:source.groupDelegation.accessRef,bypassCache:true,cacheMs:0}:{}) },
-      )
-      if (!Array.isArray(data.daily_data)) {
-        throw new ArkmePluginError('calendar-statistics-invalid', '会话日历数据不完整，请重试', true, 502)
-      }
-      const seen = new Set<string>()
-      const days: ArkmeCalendarBucketDay[] = data.daily_data.map(raw => {
-        const item = objectValue(raw)
-        const date = readChatStatisticsDate(item, offset)
-        const count = numberValue(item.count)
-        if (!Number.isSafeInteger(count) || count < 0 || seen.has(date)) {
-          throw new ArkmePluginError('calendar-statistics-invalid', '会话日期统计无效，请重试', true, 502)
+    try {
+      return structuredClone(await this.monthReads.run(`${key}:${version}`, async (signal, isCurrent) => {
+        const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+          '/api/v1/chats/session/statistics',
+          { chat_session_uid: source.ownerRef, tz_offset_millis: offset }, session, signal,
+          { lane: options.background === true ? 'background-read' : 'interactive-read', key: `calendar:chat:${source.ownerRef}:${offset}`, cancelWhenUnobserved: true,
+            ...(source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef, bypassCache: true, cacheMs: 0 } : {}) },
+        )
+        if (!Array.isArray(data.daily_data)) {
+          throw new ArkmePluginError('calendar-statistics-invalid', '会话日历数据不完整，请重试', true, 502)
         }
-        seen.add(date)
-        const owner = recordOwnerId(item.first_record_owner_user_id)
-        const recordUid = stringValue(item.first_record_uid).trim()
-        const sendAtMillis = numberValue(item.first_attach_at)
-        return { bucketDate: date, count, protectedCount: 0, hasRecords: count > 0,
-          ...(recordUid && owner !== 0 ? { anchor: { recordUid, recordOwnerUserId: owner, sendAtMillis } } : {}) }
-      }).filter(day => day.hasRecords).sort((a, b) => a.bucketDate.localeCompare(b.bucketDate))
-      const rawMutualActiveDays = typeof data.mutual_active_days === 'number' && Number.isSafeInteger(data.mutual_active_days) && data.mutual_active_days >= 0
-        ? data.mutual_active_days
-        : undefined
-      const value: ArkmeCalendarBucketPage = { scope: source.kind as 'private_chat' | 'group_chat',
-        startDate: '0001-01-01', endDate: '9999-12-31', timezone, refreshedAtMillis: Date.now(),
-        days, totalDayCount: days.length, ...(rawMutualActiveDays === undefined ? {} : { mutualActiveDays: rawMutualActiveDays }) }
-      if(source.groupDelegation)await this.source.authorizeGroupDelegation(source,session,signal)
-      signal.throwIfAborted()
-      if (isCurrent() && revision() === version) {
-        this.months.delete(key)
-        this.months.set(key, { value, revision: version, expires: Date.now() + CALENDAR_CACHE_TTL_MS })
-        while (this.months.size > 48) this.months.delete(this.months.keys().next().value!)
+        const seen = new Set<string>()
+        const days: ArkmeCalendarBucketDay[] = data.daily_data.map(raw => {
+          const item = objectValue(raw)
+          const date = readChatStatisticsDate(item, offset)
+          const count = numberValue(item.count)
+          if (!Number.isSafeInteger(count) || count < 0 || seen.has(date)) {
+            throw new ArkmePluginError('calendar-statistics-invalid', '会话日期统计无效，请重试', true, 502)
+          }
+          seen.add(date)
+          const owner = recordOwnerId(item.first_record_owner_user_id)
+          const recordUid = stringValue(item.first_record_uid).trim()
+          const sendAtMillis = numberValue(item.first_attach_at)
+          return { bucketDate: date, count, protectedCount: 0, hasRecords: count > 0,
+            ...(recordUid && owner !== 0 ? { anchor: { recordUid, recordOwnerUserId: owner, sendAtMillis } } : {}) }
+        }).filter(day => day.hasRecords).sort((a, b) => a.bucketDate.localeCompare(b.bucketDate))
+        const rawMutualActiveDays = typeof data.mutual_active_days === 'number' && Number.isSafeInteger(data.mutual_active_days) && data.mutual_active_days >= 0
+          ? data.mutual_active_days
+          : undefined
+        const value: ArkmeCalendarBucketPage = { scope: source.kind as 'private_chat' | 'group_chat',
+          startDate: '0001-01-01', endDate: '9999-12-31', timezone, refreshedAtMillis: Date.now(),
+          days, totalDayCount: days.length, ...(rawMutualActiveDays === undefined ? {} : { mutualActiveDays: rawMutualActiveDays }) }
+        if (source.groupDelegation) await this.source.authorizeGroupDelegation(source, session, signal)
+        signal.throwIfAborted()
+        if (isCurrent() && revision() === version) {
+          this.months.delete(key)
+          this.months.set(key, { value, revision: version, expires: Date.now() + CALENDAR_CACHE_TTL_MS })
+          while (this.months.size > 48) this.months.delete(this.months.keys().next().value!)
+          if (chatDiskCacheAllowed) {
+            // Re-verify privacy right before disk write to prevent TOCTOU resurrection after an in-flight lock.
+            const latestPrivacy = await readCurrentChatPrivacy()
+            if (!hasDirPrivacyReader || latestPrivacy === 'unlocked') {
+              await this.runtime.stateStore?.writeCalendarStatsCache?.(env, session.userId, diskScopeKey, timezone, offset, value).catch(() => undefined)
+            } else if (latestPrivacy === 'locked') {
+              await this.evictScopeDiskCache(session.userId, diskScopeKey)
+            }
+          }
+        }
+        return value
+      }, options.signal))
+    } catch (error) {
+      if (chatDiskCacheAllowed && isOfflineTransportError(error)) {
+        const latestPrivacy = await readCurrentChatPrivacy()
+        if (latestPrivacy === 'locked') {
+          await this.evictScopeDiskCache(session.userId, diskScopeKey)
+        } else if (!hasDirPrivacyReader || latestPrivacy === 'unlocked') {
+          if (cached) return structuredClone(cached.value)
+          const persisted = await this.runtime.stateStore?.readCalendarStatsCache?.(env, session.userId, diskScopeKey, timezone, offset)
+          if (persisted) return structuredClone(persisted)
+        }
       }
-      return value
-    }, options.signal))
+      throw error
+    }
   }
 
   /** Verify a self-workspace source (`send_to_self` / `default_category` / non-private `topic`) for QuickNote calendar MiniApp binding. */
@@ -415,10 +566,34 @@ export class CalendarService {
       throw new ArkmePluginError('miniapp-conversation-unsupported', '仅发给自己、默认分类或普通个人主题支持快记日历上下文', false, 403)
     }
     if (opened.kind === 'topic') {
-      const metadata = await readTopicMetadata(this.runtime, session, opened.ownerRef, signal, { bypassCache: true })
-      signal?.throwIfAborted()
-      if (metadata.privacyState === 2) {
-        throw new ArkmePluginError('topic-privacy-locked', '隐私锁主题不支持在小程序中查看', false, 403)
+      const scopeKey = quickNoteCacheScopeKey('topic', opened.ownerRef)
+      try {
+        const metadata = await readTopicMetadata(this.runtime, session, opened.ownerRef, signal, { bypassCache: true })
+        signal?.throwIfAborted()
+        if (metadata.privacyState === 2) {
+          await this.evictScopeDiskCache(session.userId, scopeKey)
+          throw new ArkmePluginError('topic-privacy-locked', '隐私锁主题不支持在小程序中查看', false, 403)
+        }
+      } catch (error) {
+        if (error instanceof ArkmePluginError && error.code === 'topic-privacy-locked') throw error
+        if (isOfflineTransportError(error)) {
+          const dirPrivacy = await this.runtime.stateStore?.readCachedDirectoryPrivacy?.(session.userId, {
+            expectedKind: 'topic',
+            sourceRef: trimmed,
+          })
+          if (dirPrivacy === 'unlocked') {
+            return {
+              kind: opened.kind,
+              ownerRef: opened.ownerRef,
+              displayName: opened.displayName,
+            }
+          }
+          if (dirPrivacy === 'locked') {
+            await this.evictScopeDiskCache(session.userId, scopeKey)
+            throw new ArkmePluginError('topic-privacy-locked', '隐私锁主题不支持在小程序中查看', false, 403)
+          }
+        }
+        throw error
       }
     }
     return {
@@ -439,6 +614,7 @@ export class CalendarService {
     timezone?: string
     signal?: AbortSignal
     background?: boolean
+    cacheOnly?: boolean
   }): Promise<ArkmeCalendarBucketPage> {
     options.signal?.throwIfAborted()
     const session = await this.runtime.requireSession()
@@ -447,27 +623,71 @@ export class CalendarService {
     if (source.kind !== 'send_to_self' && source.kind !== 'default_category' && source.kind !== 'topic') {
       throw new ArkmePluginError('calendar-source-invalid', '快记日历仅支持发给自己、默认分类和个人主题', false, 400)
     }
+    const env = this.runtime.config?.environment ?? 'prod'
     const timezone = readTimezone(options.timezone)
     const endDate = formatDateInTimezone(new Date(), timezone)
     const startDate = subtractCalendarYears(endDate, SELF_CALENDAR_HISTORY_YEARS)
     const scopeKind: ArkmeCalendarScopeKind =
       source.kind === 'send_to_self' ? 'send_to_self' : source.kind === 'default_category' ? 'uncategorized' : 'topic'
-    if (source.kind === 'topic') {
-      const metadata = await readTopicMetadata(this.runtime, session, source.ownerRef, options.signal, { bypassCache: true })
-      options.signal?.throwIfAborted()
-      if (metadata.privacyState === 2) {
-        throw new ArkmePluginError('topic-privacy-locked', '隐私锁主题不支持在小程序中查看', false, 403)
-      }
-      if (metadata.topicKind === ARKME_DSH_INPUT_TOPIC_KIND) {
-        return {
-          scope: scopeKind,
-          startDate,
-          endDate,
-          timezone,
-          refreshedAtMillis: Date.now(),
-          days: [],
-          totalDayCount: 0,
+    const diskScopeKey = quickNoteCacheScopeKey(source.kind, source.ownerRef)
+    const key = JSON.stringify(['self-calendar-stats', session.userId, source.kind, source.ownerRef, startDate, endDate, timezone])
+    const cached = this.months.get(key)
+    if (options.cacheOnly) {
+      if (source.kind === 'topic') {
+        const dirPrivacy = await this.runtime.stateStore?.readCachedDirectoryPrivacy?.(session.userId, {
+          expectedKind: 'topic',
+          sourceRef: options.sourceRef,
+        })
+        if (dirPrivacy === 'locked') {
+          await this.evictScopeDiskCache(session.userId, diskScopeKey)
+          throw new ArkmePluginError('topic-privacy-locked', '隐私锁主题不支持在小程序中查看', false, 403)
         }
+        if (dirPrivacy !== 'unlocked') {
+          throw new ArkmePluginError('calendar-cache-miss', '本地无法验证主题隐私状态', false, 404)
+        }
+      }
+      if (cached) return structuredClone(cached.value)
+      const persisted = await this.runtime.stateStore?.readCalendarStatsCache?.(env, session.userId, diskScopeKey, timezone, 0)
+      if (persisted) return structuredClone(persisted)
+      throw new ArkmePluginError('calendar-cache-miss', '本地暂无快记日历缓存', false, 404)
+    }
+    if (source.kind === 'topic') {
+      try {
+        const metadata = await readTopicMetadata(this.runtime, session, source.ownerRef, options.signal, { bypassCache: true })
+        options.signal?.throwIfAborted()
+        if (metadata.privacyState === 2) {
+          await this.evictScopeDiskCache(session.userId, diskScopeKey)
+          throw new ArkmePluginError('topic-privacy-locked', '隐私锁主题不支持在小程序中查看', false, 403)
+        }
+        if (metadata.topicKind === ARKME_DSH_INPUT_TOPIC_KIND) {
+          return {
+            scope: scopeKind,
+            startDate,
+            endDate,
+            timezone,
+            refreshedAtMillis: Date.now(),
+            days: [],
+            totalDayCount: 0,
+          }
+        }
+      } catch (error) {
+        if (error instanceof ArkmePluginError && error.code === 'topic-privacy-locked') throw error
+        if (isOfflineTransportError(error)) {
+          const dirPrivacy = await this.runtime.stateStore?.readCachedDirectoryPrivacy?.(session.userId, {
+            expectedKind: 'topic',
+            sourceRef: options.sourceRef,
+          })
+          if (dirPrivacy === 'locked') {
+            await this.evictScopeDiskCache(session.userId, diskScopeKey)
+            throw new ArkmePluginError('topic-privacy-locked', '隐私锁主题不支持在小程序中查看', false, 403)
+          }
+          if (dirPrivacy === 'unlocked') {
+            if (cached) return structuredClone(cached.value)
+            const persisted = await this.runtime.stateStore?.readCalendarStatsCache?.(env, session.userId, diskScopeKey, timezone, 0)
+            if (persisted) return structuredClone(persisted)
+          }
+        }
+        throw error
       }
     }
     const view: Record<string, unknown> =
@@ -476,73 +696,81 @@ export class CalendarService {
         : source.kind === 'default_category'
           ? { bucket_scope_kind: 1, view_scope_kind: 2, include_descendants: false }
           : { bucket_scope_kind: 2, bucket_scope_uid: source.ownerRef, view_scope_kind: 3, include_descendants: true }
-    const key = JSON.stringify(['self-calendar-stats', session.userId, source.kind, source.ownerRef, startDate, endDate, timezone])
     const revision = () => this.runtime.calendarReadRevision?.(`user:${session.userId}`, startDate, endDate, timezone)
       ?? String(this.runtime.readRevision?.(`user:${session.userId}`) ?? 0)
     const version = revision()
-    const cached = this.months.get(key)
     if (cached && cached.revision === version && cached.expires > Date.now()) {
       this.months.delete(key)
       this.months.set(key, cached)
       return structuredClone(cached.value)
     }
-    return structuredClone(await this.monthReads.run(`${key}:${version}`, async (signal, isCurrent) => {
-      const data = await this.runtime.authenticatedCalendarPost<Record<string, unknown>>(
-        '/api/v1/calendar/buckets/query',
-        { ...view, start_date: startDate, end_date: endDate, timezone, belong_date_policy: { kind: 1 } },
-        session,
-        signal,
-        {
-          key: `calendar:self-stats:${JSON.stringify(view)}:${startDate}:${endDate}:${timezone}:natural`,
-          lane: options.background === true ? 'background-read' : 'interactive-read',
-          cacheMs: 0,
-          failureCooldownMs: 0,
-        },
-      )
-      this.validateViewContext(data, timezone)
-      if (!Array.isArray(data.daily_data)) this.invalidViewResponse()
-      const seen = new Set<string>()
-      const days: ArkmeCalendarBucketDay[] = []
-      for (const raw of data.daily_data as unknown[]) {
-        const item = objectValue(raw)
-        let date: string
-        try { date = readCalendarDate(stringValue(item.bucket_date), 'bucket_date') }
-        catch { this.invalidViewResponse() }
-        if (
-          date < startDate ||
-          date > endDate ||
-          seen.has(date) ||
-          !Number.isSafeInteger(item.count) ||
-          (item.count as number) < 0 ||
-          item.has_records !== ((item.count as number) > 0) ||
-          item.protected_count !== 0
-        ) {
-          this.invalidViewResponse()
+    try {
+      return structuredClone(await this.monthReads.run(`${key}:${version}`, async (signal, isCurrent) => {
+        const data = await this.runtime.authenticatedCalendarPost<Record<string, unknown>>(
+          '/api/v1/calendar/buckets/query',
+          { ...view, start_date: startDate, end_date: endDate, timezone, belong_date_policy: { kind: 1 } },
+          session,
+          signal,
+          {
+            key: `calendar:self-stats:${JSON.stringify(view)}:${startDate}:${endDate}:${timezone}:natural`,
+            lane: options.background === true ? 'background-read' : 'interactive-read',
+            cacheMs: 0,
+            failureCooldownMs: 0,
+          },
+        )
+        this.validateViewContext(data, timezone)
+        if (!Array.isArray(data.daily_data)) this.invalidViewResponse()
+        const seen = new Set<string>()
+        const days: ArkmeCalendarBucketDay[] = []
+        for (const raw of data.daily_data as unknown[]) {
+          const item = objectValue(raw)
+          let date: string
+          try { date = readCalendarDate(stringValue(item.bucket_date), 'bucket_date') }
+          catch { this.invalidViewResponse() }
+          if (
+            date < startDate ||
+            date > endDate ||
+            seen.has(date) ||
+            !Number.isSafeInteger(item.count) ||
+            (item.count as number) < 0 ||
+            item.has_records !== ((item.count as number) > 0) ||
+            item.protected_count !== 0
+          ) {
+            this.invalidViewResponse()
+          }
+          seen.add(date)
+          const count = item.count as number
+          if (count > 0) {
+            days.push({ bucketDate: date, count, hasRecords: true, protectedCount: 0 })
+          }
         }
-        seen.add(date)
-        const count = item.count as number
-        if (count > 0) {
-          days.push({ bucketDate: date, count, hasRecords: true, protectedCount: 0 })
+        days.sort((a, b) => a.bucketDate.localeCompare(b.bucketDate))
+        const value: ArkmeCalendarBucketPage = {
+          scope: scopeKind,
+          startDate,
+          endDate,
+          timezone,
+          refreshedAtMillis: Date.now(),
+          days,
+          totalDayCount: days.length,
         }
+        signal.throwIfAborted()
+        if (isCurrent() && revision() === version) {
+          this.months.delete(key)
+          this.months.set(key, { value, revision: version, expires: Date.now() + CALENDAR_CACHE_TTL_MS })
+          while (this.months.size > 48) this.months.delete(this.months.keys().next().value!)
+          await this.runtime.stateStore?.writeCalendarStatsCache?.(env, session.userId, diskScopeKey, timezone, 0, value).catch(() => undefined)
+        }
+        return value
+      }, options.signal))
+    } catch (error) {
+      if (isOfflineTransportError(error)) {
+        if (cached) return structuredClone(cached.value)
+        const persisted = await this.runtime.stateStore?.readCalendarStatsCache?.(env, session.userId, diskScopeKey, timezone, 0)
+        if (persisted) return structuredClone(persisted)
       }
-      days.sort((a, b) => a.bucketDate.localeCompare(b.bucketDate))
-      const value: ArkmeCalendarBucketPage = {
-        scope: scopeKind,
-        startDate,
-        endDate,
-        timezone,
-        refreshedAtMillis: Date.now(),
-        days,
-        totalDayCount: days.length,
-      }
-      signal.throwIfAborted()
-      if (isCurrent() && revision() === version) {
-        this.months.delete(key)
-        this.months.set(key, { value, revision: version, expires: Date.now() + CALENDAR_CACHE_TTL_MS })
-        while (this.months.size > 48) this.months.delete(this.months.keys().next().value!)
-      }
-      return value
-    }, options.signal))
+      throw error
+    }
   }
 
   async bucketPage(options: {
@@ -723,6 +951,7 @@ export class CalendarService {
     timezone?: string
     limit?: number
     oldestFirst?: boolean
+    offlineAnchorFallback?: boolean
     cursor?: { sendAtMillis: number; recordUid: string }
     signal?: AbortSignal
   }): Promise<ArkmeCalendarDayRecordPage> {
@@ -735,7 +964,91 @@ export class CalendarService {
       throw new ArkmePluginError('calendar-cursor-invalid', '日历分页游标必须同时包含时间和记录 ID', false, 400)
     }
     const session = await this.runtime.requireSession()
-    const scope = await this.resolveScope(options.sourceRef, session, options.signal)
+    const env = this.runtime.config?.environment ?? 'prod'
+    let anchorSource: { kind: 'send_to_self' | 'default_category' | 'topic'; ownerRef: string; scopeKey: string } | undefined
+    if (options.oldestFirst === true && options.sourceRef && !options.cursor) {
+      try {
+        const opened = await this.source.openSourceRef(options.sourceRef, session.userId)
+        if (opened.kind === 'send_to_self' || opened.kind === 'default_category' || opened.kind === 'topic') {
+          anchorSource = {
+            kind: opened.kind,
+            ownerRef: opened.ownerRef,
+            scopeKey: quickNoteCacheScopeKey(opened.kind, opened.ownerRef),
+          }
+        }
+      } catch {
+        // Defer sourceRef validation errors to resolveScope below.
+      }
+    }
+    const tryOfflineAnchorPage = async (): Promise<ArkmeCalendarDayRecordPage | undefined> => {
+      if (!options.offlineAnchorFallback || !anchorSource) return undefined
+      if (anchorSource.kind === 'topic') {
+        const dirPrivacy = await this.runtime.stateStore?.readCachedDirectoryPrivacy?.(session.userId, {
+          expectedKind: 'topic',
+          ...(options.sourceRef ? { sourceRef: options.sourceRef } : {}),
+        })
+        if (dirPrivacy === 'locked') {
+          await this.evictScopeDiskCache(session.userId, anchorSource.scopeKey)
+          throw new ArkmePluginError('topic-privacy-locked', '隐私锁主题不支持在小程序中查看', false, 403)
+        }
+        if (dirPrivacy !== 'unlocked') return undefined
+      }
+      let anchor = await this.runtime.stateStore?.readCalendarDayAnchor?.(
+        env,
+        session.userId,
+        anchorSource.scopeKey,
+        timezone,
+        bucketDate,
+      )
+      if (!anchor && anchorSource.kind === 'send_to_self') {
+        const { startAtMillis, endAtMillis } = localDayUtcRangeMillis(bucketDate, timezone)
+        anchor = await this.runtime.stateStore?.readEarliestCachedSelfRecordInRange?.(
+          session.userId,
+          env,
+          startAtMillis,
+          endAtMillis,
+        )
+      }
+      if (!anchor) return undefined
+      const scopeKind: ArkmeCalendarScopeKind =
+        anchorSource.kind === 'send_to_self'
+          ? 'send_to_self'
+          : anchorSource.kind === 'default_category'
+            ? 'uncategorized'
+            : 'topic'
+      return {
+        scope: scopeKind,
+        bucketDate,
+        timezone,
+        refreshedAtMillis: Date.now(),
+        items: [{
+          recordUid: anchor.recordUid,
+          sendAtMillis: anchor.sendAtMillis,
+          title: '',
+          textContent: '',
+          textFormat: 'plain',
+          preview: '',
+          creationSource: 0,
+          templateKind: 0,
+          displayKind: 0,
+          protected: false,
+          sourceKind: anchorSource.kind === 'topic' ? 'topic' : 'self',
+          accessState: 'available',
+        }],
+        hasMore: false,
+      }
+    }
+    let scope: CalendarScope
+    try {
+      scope = await this.resolveScope(options.sourceRef, session, options.signal)
+    } catch (error) {
+      if (options.offlineAnchorFallback && isOfflineTransportError(error)) {
+        const offlinePage = await tryOfflineAnchorPage()
+        if (offlinePage) return offlinePage
+        throw new ArkmePluginError('miniapp-locate-date-offline-unavailable', '离线状态下本机暂无该日期的定位记录，联网后可跳转', true, 404)
+      }
+      throw error
+    }
     if (scope.kind === 'self' && options.oldestFirst) {
       throw new ArkmePluginError('calendar-order-unsupported', '正序定位需要指定发给自己或主题范围', false, 400)
     }
@@ -743,52 +1056,61 @@ export class CalendarService {
     // origin filtering would hide chat-origin records legitimately in home.
     const lockedRecordUids = scope.view ? new Set<string>() : await this.privacy.lockedRecordUids(session, options.signal)
     let data: Record<string, unknown>
-    if (scope.view) {
-      const body = { ...scope.view, bucket_date: bucketDate, timezone, belong_date_policy: { kind: 1 },
-        limit, oldest_first: options.oldestFirst === true,
-        ...(options.cursor ? { cursor_send_at: cursorSendAt, cursor_record_uid: cursorRecordUid } : {}) }
-      data = await this.runtime.authenticatedCalendarPost<Record<string, unknown>>(
-        '/api/v1/calendar/records/query', body, session, options.signal,
-        { key: `calendar:view:records:${JSON.stringify(body)}`, cacheMs: 0, failureCooldownMs: 0 },
+    try {
+      if (scope.view) {
+        const body = { ...scope.view, bucket_date: bucketDate, timezone, belong_date_policy: { kind: 1 },
+          limit, oldest_first: options.oldestFirst === true,
+          ...(options.cursor ? { cursor_send_at: cursorSendAt, cursor_record_uid: cursorRecordUid } : {}) }
+        data = await this.runtime.authenticatedCalendarPost<Record<string, unknown>>(
+          '/api/v1/calendar/records/query', body, session, options.signal,
+          { key: `calendar:view:records:${JSON.stringify(body)}`, cacheMs: 0, failureCooldownMs: 0 },
+        )
+        this.validateViewContext(data, timezone)
+        this.validateViewRecords(data, limit, options.oldestFirst === true, options.cursor)
+      }
+      else if (scope.kind !== 'self') {
+        const streams = await mapBounded(scope.buckets, bucket => this.scopedDayRows(
+          bucket, scope.kind, bucketDate, timezone, options.oldestFirst ? Infinity : limit + 1,
+          options.oldestFirst ? undefined : options.cursor, session, lockedRecordUids, options.signal,
+        ))
+        const unique = new Map(streams.flat().map(row => [row.item.recordUid, row]))
+        const sorted = [...unique.values()].filter(({ item }) => !options.oldestFirst || !options.cursor
+          || item.sendAtMillis > cursorSendAt || item.sendAtMillis === cursorSendAt && item.recordUid > cursorRecordUid)
+          .sort((a, b) => (options.oldestFirst ? -1 : 1) * (b.item.sendAtMillis - a.item.sendAtMillis
+            || (a.item.recordUid === b.item.recordUid ? 0 : a.item.recordUid < b.item.recordUid ? 1 : -1)))
+        const last = sorted[Math.min(limit, sorted.length) - 1]?.item
+        data = { items: sorted.slice(0, limit).map(row => row.raw), has_more: sorted.length > limit,
+          ...(sorted.length > limit && last ? { next_cursor_send_at: last.sendAtMillis, next_cursor_record_uid: last.recordUid } : {}) }
+      }
+      else data = await this.runtime.authenticatedCalendarPost<Record<string, unknown>>(
+        '/api/v1/calendar/records/query',
+        {
+          bucket_scope_kind: 1,
+          bucket_scope_uid: '',
+          bucket_date: bucketDate,
+          include_location_summary: true,
+          timezone,
+          limit,
+          ...(cursorSendAt > 0 && cursorRecordUid !== ''
+            ? { cursor_send_at: cursorSendAt, cursor_record_uid: cursorRecordUid }
+            : {}),
+        },
+        session,
+        options.signal,
+        {
+          key: `calendar:records:self:${bucketDate}:${timezone}:${String(limit)}:${String(cursorSendAt)}:${cursorRecordUid}`,
+          cacheMs: 10_000,
+          failureCooldownMs: 2_000,
+        },
       )
-      this.validateViewContext(data, timezone)
-      this.validateViewRecords(data, limit, options.oldestFirst === true, options.cursor)
+    } catch (error) {
+      if (options.offlineAnchorFallback && isOfflineTransportError(error)) {
+        const offlinePage = await tryOfflineAnchorPage()
+        if (offlinePage) return offlinePage
+        throw new ArkmePluginError('miniapp-locate-date-offline-unavailable', '离线状态下本机暂无该日期的定位记录，联网后可跳转', true, 404)
+      }
+      throw error
     }
-    else if (scope.kind !== 'self') {
-      const streams = await mapBounded(scope.buckets, bucket => this.scopedDayRows(
-        bucket, scope.kind, bucketDate, timezone, options.oldestFirst ? Infinity : limit + 1,
-        options.oldestFirst ? undefined : options.cursor, session, lockedRecordUids, options.signal,
-      ))
-      const unique = new Map(streams.flat().map(row => [row.item.recordUid, row]))
-      const sorted = [...unique.values()].filter(({ item }) => !options.oldestFirst || !options.cursor
-        || item.sendAtMillis > cursorSendAt || item.sendAtMillis === cursorSendAt && item.recordUid > cursorRecordUid)
-        .sort((a, b) => (options.oldestFirst ? -1 : 1) * (b.item.sendAtMillis - a.item.sendAtMillis
-          || (a.item.recordUid === b.item.recordUid ? 0 : a.item.recordUid < b.item.recordUid ? 1 : -1)))
-      const last = sorted[Math.min(limit, sorted.length) - 1]?.item
-      data = { items: sorted.slice(0, limit).map(row => row.raw), has_more: sorted.length > limit,
-        ...(sorted.length > limit && last ? { next_cursor_send_at: last.sendAtMillis, next_cursor_record_uid: last.recordUid } : {}) }
-    }
-    else data = await this.runtime.authenticatedCalendarPost<Record<string, unknown>>(
-      '/api/v1/calendar/records/query',
-      {
-        bucket_scope_kind: 1,
-        bucket_scope_uid: '',
-        bucket_date: bucketDate,
-        include_location_summary: true,
-        timezone,
-        limit,
-        ...(cursorSendAt > 0 && cursorRecordUid !== ''
-          ? { cursor_send_at: cursorSendAt, cursor_record_uid: cursorRecordUid }
-          : {}),
-      },
-      session,
-      options.signal,
-      {
-        key: `calendar:records:self:${bucketDate}:${timezone}:${String(limit)}:${String(cursorSendAt)}:${cursorRecordUid}`,
-        cacheMs: 10_000,
-        failureCooldownMs: 2_000,
-      },
-    )
     const nextSendAt = Math.trunc(numberValue(data.next_cursor_send_at))
     const nextUid = stringValue(data.next_cursor_record_uid).trim()
     const rows = listValue(data.items).slice(0, limit).flatMap(raw => {
@@ -821,12 +1143,7 @@ export class CalendarService {
     const media = await this.media.hydrateRecordMediaPage(
       rows.filter(row => row.item.accessState === 'available').map(row => row.raw), session, options.signal,
     )
-    return {
-      scope: scope.kind,
-      bucketDate,
-      timezone: stringValue(data.timezone).trim() || timezone,
-      refreshedAtMillis: Date.now(),
-      items: await mapBounded(rows, async ({ raw, item }) => {
+    const items = await mapBounded(rows, async ({ raw, item }) => {
         if (item.accessState !== 'available') return item
         const content = this.record.recordTimelineItemFromRaw(raw, session.userId, {
           displayItems: media.displayItemsByRecordUid.get(item.recordUid) ?? [],
@@ -851,7 +1168,30 @@ export class CalendarService {
           ...(source === undefined ? {} : { source }), textFormat: content.textFormat ?? 'plain', content: {
           ...content, ...(sharedRecording ? { sharedRecording } : {}), title: item.title, textContent: arkmeEmojiClippedText(content.textContent, 40_000),
         } }
-      }),
+      })
+    if (
+      anchorSource &&
+      items[0]?.accessState === 'available' &&
+      items[0].protected !== true &&
+      items[0].recordUid &&
+      Number.isSafeInteger(items[0].sendAtMillis) &&
+      items[0].sendAtMillis > 0
+    ) {
+      await this.runtime.stateStore?.writeCalendarDayAnchor?.(
+        env,
+        session.userId,
+        anchorSource.scopeKey,
+        timezone,
+        bucketDate,
+        { recordUid: items[0].recordUid, sendAtMillis: items[0].sendAtMillis },
+      ).catch(() => undefined)
+    }
+    return {
+      scope: scope.kind,
+      bucketDate,
+      timezone: stringValue(data.timezone).trim() || timezone,
+      refreshedAtMillis: Date.now(),
+      items,
       hasMore: data.has_more === true,
       ...(nextSendAt > 0 && nextUid !== '' ? { nextCursor: { sendAtMillis: nextSendAt, recordUid: nextUid } } : {}),
     }

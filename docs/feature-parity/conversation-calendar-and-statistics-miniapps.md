@@ -1,6 +1,6 @@
-# 跨端「对话日历 v2.0」与「对话统计 v1.0」公开小程序契约 v4
+# 跨端「对话日历 v2.0」与「对话统计 v1.0」公开小程序契约 v5
 
-> 最新编辑时间：2026-12-28 00:35 (UTC-08:00)
+> 最新编辑时间：2026-12-28 07:45 (UTC-08:00)
 
 本契约定义官方公开小程序 **「对话日历 v2.0.0」**（PROD `mp-ed1a7c71e6d94147aa2b65e903ce38ae` / TEST `mp-80db86f1f9af4a31b0e0b5effd508996`）与 **「对话统计 v1.0.0」**（PROD `mp-004a442a66c741398f633de45a622e3a` / TEST `mp-789e3f45f7a147d2bde12386dafde325`）在桌面端（`arkme-dsh-plugin`）与移动端（`jotmo-frontend-ios`）统一替代原生会话日历与会话统计的后端委托、安全红线、交互边界与踩坑清单。
 
@@ -61,8 +61,13 @@
 4. **本地统计 Provider 与 `mutual_active_days`**：绑定会话下 `mp.data.chat.stats` 优先走 `/api/v1/chats/session/statistics` 宿主本地统计并剥离裸坐标，确保 TEST 与 PROD 行为一致。
 5. **iOS 桥与 Dock 竞态**：`MiniAppBridge.handleHostDispatchAction` 必须放行 `analysis_source` 并强检 `chat:read`；三处 `locate_message` 在 `await` 后均须重检 `isCurrent/dockIsCurrent`；Dock 日历/统计可见性回调须用同步镜像布尔防 `NativeMainQueueStateRelay` 竞态。
 6. **桌面端授权弹窗 `conversation:mount` / `room:*` 固定范围红线**：`miniapp-player-helpers.ts` / `miniapp-player-grant-actions.ts` / `ArkmeMiniAppConsentOverlays.tsx` / `ArkmeMiniAppSettingsAndDiag.tsx` 必须将 `conversation:mount` / `conversation:state` 固定映射为 `range="conversation"`、将 `room:session` / `room:state` 固定映射为 `range="room"`，严禁落入默认 `range="created_by_app"` 导致启动前权限确认报 `conversation:mount 权限仅支持 range="conversation"`。
-7. **桌面端 `quick_note` 上下文严格隔离与 `supported_kinds` 兼容**：live 公开「对话日历 v2.0.2」manifest 声明 `supported_kinds: ["direct", "group"]`，桌面运行时 `validateManifestConversationContext` 对官方对话日历 ID 放行 `quick_note` 上下文，并在 `bridge-dispatch.ts` 对 `quick_note` 实施强围栏（仅允许 `mp.data.chat.stats` 走本地 `loadBoundConversationStats`，其余 `mp.data.chat.*` 与任何显式 `chat_session_uid` 一律 fail-closed 拒绝）。
-8. **PROD 发版顺序红线**：必须先发布 4 个后端仓 PROD → 发布「对话日历 v2.0.0」与「对话统计 v1.0.0」公开版并回填 `releaseExtensionID` → 再发布桌面端与 iOS TestFlight。
+7. **桌面端 `quick_note` 上下文严格隔离与 `supported_kinds` 兼容**：live 公开「对话日历 v2.0.2」manifest 声明 `supported_kinds: ["direct", "group"]`，桌面运行时 `validateManifestConversationContext`（含在线 `openCloud` 与本地缓存 `tryOpenCloudFromLocalCache` 两条路径均须传入 `extensionId`）对官方对话日历 ID 放行 `quick_note` 上下文，并在 `bridge-dispatch.ts` 对 `quick_note` 实施强围栏（仅允许 `mp.data.chat.stats` 走本地 `loadBoundConversationStats`，其余 `mp.data.chat.*` 与任何显式 `chat_session_uid` 一律 fail-closed 拒绝）。
+8. **桌面端秒开与离线可用（零小程序重发）**：
+   - `desktop-runtime.ts` 对已确认授权（`grantsConfirmed === true`）的 `single_card` 放行 Local-First 0ms 打开并支持 30 天有界离线传输错误兜底；
+   - `CalendarService` 将非私密/非委派会话的 `selfStatistics`、`chatStatistics` 持久化至 SQLite `calendar_stats_cache`（与仅留宿主内部的 `calendar_day_anchor_cache` 分表，且写入/读取双点核验隐私锁，先缓存后上锁即刻驱逐）；
+   - `http-server.ts` 在 `hasBoundConversationChatRead(session)` 时于首帧注入脱敏 `window.__ARKME_BOOTSTRAP__.chat_stats`（对齐 iOS `MiniAppChatSheetBootstrap`），令线上 `v2.0.2` 0ms 首绘且断网不清空日历；`ArkmeMiniAppSidebarPanel` 透传 `timezone`/`timezoneOffsetMillis` 并延迟 180ms 展示「正在加载…」消除快开闪烁；
+   - 离线点选日期定位：`direct`/`group` 命中宿主持久化 `anchor` 0ms 定位；`quick_note` 优先命中 `calendar_day_anchor_cache` 及 `send_to_self` 本地 `self_feed_rows` / `record_cache`（剔除锁定与删除记录，无本地记录诚实提示联网），绝不伪造跳转成功。
+9. **PROD 发版顺序红线**：必须先发布 4 个后端仓 PROD → 发布「对话日历 v2.0.0」与「对话统计 v1.0.0」公开版并回填 `releaseExtensionID` → 再发布桌面端与 iOS TestFlight。
 
 ## 6. 跨端验收检查项
 
