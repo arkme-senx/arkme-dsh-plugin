@@ -11,12 +11,99 @@ export type MiniAppPlayerSizeMode = 'auto' | 'compact' | 'wide' | 'maximized'
 export type PersistedMiniAppPlayerSizeMode = 'compact' | 'wide' | 'maximized'
 export type MiniAppResolvedShellMode = 'compact' | 'landscape-compact' | 'wide' | 'maximized'
 
+export interface MiniAppPersistedWindowBounds {
+  width: number
+  height: number
+}
+
+export const MINIAPP_PERSISTED_BOUNDS_MIN_WIDTH_PX = 360
+export const MINIAPP_PERSISTED_BOUNDS_MIN_HEIGHT_PX = 480
+export const MINIAPP_PERSISTED_BOUNDS_MAX_PX = 8192
+
 export function miniAppPlayerSizeModeStorageKey(
   extensionId: string,
   accountKey?: string,
 ): string {
   const acct = accountKey?.trim() || 'default'
   return `arkme_miniapp_size_mode:v1:${acct}:${extensionId}`
+}
+
+export function miniAppPlayerWideBoundsStorageKey(
+  extensionId: string,
+  accountKey?: string,
+): string {
+  const acct = accountKey?.trim() || 'default'
+  return `arkme_miniapp_wide_bounds:v1:${acct}:${extensionId}`
+}
+
+export function normalizePersistedMiniAppWideBounds(
+  raw: unknown,
+): MiniAppPersistedWindowBounds | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.width !== 'number' || typeof rec.height !== 'number') return undefined
+  if (!Number.isFinite(rec.width) || !Number.isFinite(rec.height)) return undefined
+  const width = Math.round(rec.width)
+  const height = Math.round(rec.height)
+  if (
+    width < MINIAPP_PERSISTED_BOUNDS_MIN_WIDTH_PX ||
+    width > MINIAPP_PERSISTED_BOUNDS_MAX_PX ||
+    height < MINIAPP_PERSISTED_BOUNDS_MIN_HEIGHT_PX ||
+    height > MINIAPP_PERSISTED_BOUNDS_MAX_PX
+  ) {
+    return undefined
+  }
+  return { width, height }
+}
+
+export function readPersistedMiniAppWideBounds(
+  session: { extensionId?: string | undefined },
+  accountKey?: string,
+  storage?: Pick<Storage, 'getItem'> & Partial<Pick<Storage, 'removeItem'>>,
+): MiniAppPersistedWindowBounds | undefined {
+  const extId = session.extensionId?.trim() ?? ''
+  if (!extId) return undefined
+  const key = miniAppPlayerWideBoundsStorageKey(extId, accountKey)
+  try {
+    const store = storage ?? (typeof window === 'undefined' ? undefined : window.localStorage)
+    const raw = store?.getItem(key)
+    if (!raw) return undefined
+    const parsed: unknown = JSON.parse(raw)
+    const normalized = normalizePersistedMiniAppWideBounds(parsed)
+    if (!normalized) {
+      store?.removeItem?.(key)
+      return undefined
+    }
+    return normalized
+  } catch {
+    try {
+      const store = storage ?? (typeof window === 'undefined' ? undefined : window.localStorage)
+      store?.removeItem?.(key)
+    } catch {
+      // Ignore restricted storage environments.
+    }
+    return undefined
+  }
+}
+
+export function writePersistedMiniAppWideBounds(
+  session: { extensionId?: string | undefined },
+  bounds: MiniAppPersistedWindowBounds,
+  accountKey?: string,
+  storage?: Pick<Storage, 'setItem'>,
+): boolean {
+  const extId = session.extensionId?.trim() ?? ''
+  if (!extId) return false
+  const normalized = normalizePersistedMiniAppWideBounds(bounds)
+  if (!normalized) return false
+  try {
+    const store = storage ?? (typeof window === 'undefined' ? undefined : window.localStorage)
+    store?.setItem(miniAppPlayerWideBoundsStorageKey(extId, accountKey), JSON.stringify(normalized))
+    return true
+  } catch {
+    // Restricted environments may deny localStorage access.
+    return false
+  }
 }
 
 export function readPersistedMiniAppSizeMode(
@@ -66,8 +153,8 @@ export const DESKTOP_PLAYER_COMPACT_WIDTH_PX = 420
 export const DESKTOP_PLAYER_COMPACT_HEIGHT_PX = 820
 export const DESKTOP_PLAYER_LANDSCAPE_WIDTH_PX = 844
 export const DESKTOP_PLAYER_LANDSCAPE_HEIGHT_PX = 540
-export const DESKTOP_PLAYER_WIDE_WIDTH_PX = 1380
-export const DESKTOP_PLAYER_WIDE_HEIGHT_PX = 900
+export const DESKTOP_PLAYER_WIDE_WIDTH_PX = 1080
+export const DESKTOP_PLAYER_WIDE_HEIGHT_PX = 760
 
 export interface MiniAppPlayerGeometryInput {
   display?: MiniAppDisplayDeclaration | undefined

@@ -29,6 +29,7 @@ function buildSignedBundle(opts: {
   version: string
   privacyTier?: 'standard' | 'strict_isolated'
   permissions?: Array<{ scope: string; required: boolean; default_range: string; reason: string }>
+  conversation?: Record<string, unknown>
   privateKey: ReturnType<typeof genCryptoKeyPair>['privateKey']
 }) {
   const distDir = makeTempDir('arkme-cache-pkg-')
@@ -43,6 +44,7 @@ function buildSignedBundle(opts: {
     icon: 'icon.png',
     age_rating: '4+',
     ...(opts.privacyTier ? { privacy_tier: opts.privacyTier } : {}),
+    ...(opts.conversation ? { conversation: opts.conversation } : {}),
     permissions: opts.permissions ?? [],
     allowed_external_urls: [],
   }
@@ -595,5 +597,202 @@ describe('Desktop unified MiniApp cache, mp.local disk persistence, and Local-Fi
     expect(legacyStore.get('user_save')).toBe('protected')
     expect(legacyStore.has('__cache__:new_big')).toBe(true)
     expect(legacyStore.has('__cache__:old_0')).toBe(false)
+  })
+
+  it('hits Local-First fast-path for direct_auto (and survives background refresh), fails closed for non-direct_auto policy modes, and accelerates conversationContext opens', async () => {
+    const { publicKey, privateKey } = genCryptoKeyPair('ed25519')
+    const rawPubB64 = Buffer.from(publicKey.export({ format: 'der', type: 'spki' })).subarray(-32).toString('base64')
+
+    // 1. Exhaustive server open_policy.mode contract verification
+    const policyCases: Array<{ mode: string; expectCacheHit: boolean; extId: string }> = [
+      { mode: 'direct_auto', expectCacheHit: true, extId: 'mp-11110000111100001111000011110001' },
+      { mode: 'direct_provisional', expectCacheHit: false, extId: 'mp-11110000111100001111000011110002' },
+      { mode: 'single_card', expectCacheHit: false, extId: 'mp-11110000111100001111000011110003' },
+      { mode: 'legacy', expectCacheHit: false, extId: 'mp-11110000111100001111000011110004' },
+      { mode: 'future_unknown_mode', expectCacheHit: false, extId: 'mp-11110000111100001111000011110005' },
+    ]
+    const cacheDirectory = makeTempDir('arkme-open-policy-lf-')
+    const resolveCounts = new Map<string, number>()
+    const bundles = new Map<string, ReturnType<typeof buildSignedBundle>>()
+    const modeByExt = new Map<string, string>()
+    for (const tc of policyCases) {
+      bundles.set(tc.extId, buildSignedBundle({ extId: tc.extId, name: `P-${tc.mode.slice(0, 12)}`, version: '1.0.0', privateKey }))
+      modeByExt.set(tc.extId, tc.mode)
+    }
+
+    // Conversation-bound MiniApp with conversation:mount + direct/group support
+    const convExtId = 'mp-22220000222200002222000022220001'
+    const convPkg = buildSignedBundle({
+      extId: convExtId,
+      name: '对话工具',
+      version: '1.0.0',
+      permissions: [{ scope: 'conversation:mount', required: true, default_range: 'conversation', reason: '挂在对话内' }],
+      conversation: {
+        supported_kinds: ['direct', 'group'],
+        presentation: 'fullscreen',
+      },
+      privateKey,
+    })
+
+    const rt = new ArkmeDesktopMiniAppRuntime({
+      cacheDirectory,
+      environment: 'test',
+      trustedSigningKeys: { 'test-k1': rawPubB64 },
+      currentUserId: async () => 11,
+      webPort: 36544,
+      runtimeInvoke: async () => ({ ok: true, result: {} }),
+      extensionPost: async (endpoint: string, body?: unknown) => {
+        if (endpoint === '/api/v1/extensions/resolve-install') {
+          const reqId = String((body as { extension_id?: string } | undefined)?.extension_id ?? '')
+          resolveCounts.set(reqId, (resolveCounts.get(reqId) ?? 0) + 1)
+          if (reqId === convExtId) {
+            return {
+              extension_id: convExtId,
+              version: '1.0.0',
+              artifact_kind: 'arkme-miniapp',
+              artifact_url: `https://cdn.example.test/${convExtId}.zip`,
+              artifact_sha256: convPkg.packed.artifactSha256,
+              manifest_sha256: convPkg.manifestSha,
+              published_at: convPkg.publishedAt,
+              signing_key_id: 'test-k1',
+              signature: convPkg.sig,
+              visibility: 'private',
+              first_party_official: true,
+              open_policy: {
+                policy_version: 'v2',
+                mode: 'direct_auto',
+                redline_safe: true,
+                auto_grants: [{ scope: 'conversation:mount', range: 'conversation' }],
+              },
+            } as never
+          }
+          const pkg = bundles.get(reqId)!
+          const mode = modeByExt.get(reqId)!
+          return {
+            extension_id: reqId,
+            version: '1.0.0',
+            artifact_kind: 'arkme-miniapp',
+            artifact_url: `https://cdn.example.test/${reqId}.zip`,
+            artifact_sha256: pkg.packed.artifactSha256,
+            manifest_sha256: pkg.manifestSha,
+            published_at: pkg.publishedAt,
+            signing_key_id: 'test-k1',
+            signature: pkg.sig,
+            visibility: 'private',
+            first_party_official: true,
+            open_policy: {
+              policy_version: 'v2',
+              mode,
+              redline_safe: true,
+              auto_grants: [],
+            },
+          } as never
+        }
+        return { ok: true } as never
+      },
+      fetchImpl: (async (url: string | URL) => {
+        const strUrl = String(url)
+        if (strUrl.includes(convExtId)) {
+          return new Response(new Uint8Array(convPkg.packed.zipBytes), { status: 200 })
+        }
+        for (const [id, pkg] of bundles) {
+          if (strUrl.includes(id)) {
+            return new Response(new Uint8Array(pkg.packed.zipBytes), { status: 200 })
+          }
+        }
+        return new Response(null, { status: 404 })
+      }) as typeof fetch,
+    })
+    activeRuntimes.push(rt)
+
+    let policyResolveGate: Promise<void> | null = null
+    let releasePolicyResolveGate: (() => void) | null = null
+    const origPostForPolicy = (rt as unknown as { options: { extensionPost: (e: string, b?: unknown) => Promise<unknown> } }).options.extensionPost
+    ;(rt as unknown as { options: { extensionPost: (e: string, b?: unknown) => Promise<unknown> } }).options.extensionPost = async (e, b) => {
+      if (policyResolveGate && e === '/api/v1/extensions/resolve-install') {
+        await policyResolveGate
+      }
+      return await origPostForPolicy(e, b)
+    }
+
+    for (const tc of policyCases) {
+      const s1 = await rt.openCloud({ extensionId: tc.extId })
+      rt.destroySession(s1.sessionId)
+      expect(resolveCounts.get(tc.extId)).toBe(1)
+
+      if (tc.expectCacheHit) {
+        // Gate resolve-install: second open MUST resolve immediately via Local-First while network is blocked!
+        policyResolveGate = new Promise<void>((r) => { releasePolicyResolveGate = r })
+        const s2 = await rt.openCloud({ extensionId: tc.extId })
+        expect(s2.grantsConfirmed).toBe(true)
+        expect(resolveCounts.get(tc.extId)).toBe(1)
+        rt.destroySession(s2.sessionId)
+        // Release gate and wait for background refresh to complete & verify meta is NOT deleted for direct_auto
+        const release2 = releasePolicyResolveGate!
+        policyResolveGate = null
+        releasePolicyResolveGate = null
+        release2()
+        await new Promise((r) => setTimeout(r, 120))
+        expect(resolveCounts.get(tc.extId)).toBe(2)
+
+        // Third open after background refresh MUST STILL hit Local-First while network is blocked!
+        policyResolveGate = new Promise<void>((r) => { releasePolicyResolveGate = r })
+        const s3 = await rt.openCloud({ extensionId: tc.extId })
+        expect(s3.grantsConfirmed).toBe(true)
+        expect(resolveCounts.get(tc.extId)).toBe(2)
+        rt.destroySession(s3.sessionId)
+        const release3 = releasePolicyResolveGate!
+        policyResolveGate = null
+        releasePolicyResolveGate = null
+        release3()
+        await new Promise((r) => setTimeout(r, 120))
+        expect(resolveCounts.get(tc.extId)).toBe(3)
+      } else {
+        // Non-direct_auto modes fail-closed and run live resolve-install on every open
+        const s2 = await rt.openCloud({ extensionId: tc.extId })
+        rt.destroySession(s2.sessionId)
+        expect(resolveCounts.get(tc.extId)).toBe(2)
+      }
+    }
+
+    // 2. Conversation-bound MiniApp: first open resolves & auto-grants; second open in another conversation hits Local-First
+    const conv1 = await rt.openCloud({
+      extensionId: convExtId,
+      conversationContext: { kind: 'direct', chatSessionUid: 'chat-a', sourceRef: 'src-a' },
+    })
+    expect(conv1.grantsConfirmed).toBe(true)
+    expect(conv1.conversationKind).toBe('direct')
+    expect(resolveCounts.get(convExtId)).toBe(1)
+    rt.destroySession(conv1.sessionId)
+
+    // Second open in a different group conversation hits Local-First immediately (and excludes from latest)
+    let resolveBlocked = true
+    let releaseConvRefresh!: () => void
+    const convRefreshGate = new Promise<void>((r) => { releaseConvRefresh = r })
+    const origExtPost = (rt as unknown as { options: { extensionPost: (e: string, b?: unknown) => Promise<unknown> } }).options.extensionPost
+    ;(rt as unknown as { options: { extensionPost: (e: string, b?: unknown) => Promise<unknown> } }).options.extensionPost = async (e, b) => {
+      if (resolveBlocked && e === '/api/v1/extensions/resolve-install') {
+        await convRefreshGate
+      }
+      return await origExtPost(e, b)
+    }
+
+    const conv2 = await rt.openCloud({
+      extensionId: convExtId,
+      conversationContext: { kind: 'group', chatSessionUid: 'chat-b', sourceRef: 'src-b' },
+    })
+    expect(conv2.conversationKind).toBe('group')
+    expect(conv2.grantsConfirmed).toBe(true)
+    rt.destroySession(conv2.sessionId)
+
+    // Unsupported conversation kind MUST still fail-closed even on Local-First cache hit!
+    await expect(rt.openCloud({
+      extensionId: convExtId,
+      conversationContext: { kind: 'team_channel', chatSessionUid: 'team_conv:1', teamSide: 'team', sourceRef: 'conv-1' },
+    })).rejects.toMatchObject({ code: 'miniapp-conversation-kind-unsupported' })
+
+    resolveBlocked = false
+    releaseConvRefresh()
+    await new Promise((r) => setTimeout(r, 60))
   })
 })

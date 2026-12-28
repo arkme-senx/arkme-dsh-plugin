@@ -5,9 +5,12 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：未适配 activity:write 只读态与平台能力支持清单)
 // PARITY_SPEC: docs/feature-parity/miniapp-auto-audit.md (跨端对齐必读：桌面端播放器实时体验体检面板、视口/深浅色切换与一键让 Arko 修复)
 // PARITY_SPEC: docs/feature-parity/device-security-system-miniapp.md (跨端对齐必读：system:account.devices 官方专属权限说明、实时事件转发与表面刷新)
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
-import { ArkmeFloatingArkoCompanion, buildDesktopCompanionScreenContext, trackDesktopMiniAppOverlayMount } from './ArkmeFloatingArkoCompanion.js'
+import {
+  buildDesktopCompanionScreenContext,
+  trackDesktopMiniAppOverlayMount,
+} from './floating-arko-companion-helpers.js'
 import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import {
   COMPANION_DOM_PROBE_HOST_TIMEOUT_MS,
@@ -86,6 +89,11 @@ import {
   type PlayerRuntimeAuditEvent,
 } from './miniapp-player/miniapp-player-helpers.js'
 import { useMiniAppGrantsAndRules } from './miniapp-player/use-miniapp-grants-and-rules.js'
+
+const LazyArkmeFloatingArkoCompanion = lazy(async () => {
+  const mod = await import('./ArkmeFloatingArkoCompanion.js')
+  return { default: mod.ArkmeFloatingArkoCompanion }
+})
 
 export type { MiniAppPlayerSizeMode, PlayerViewportPreset } from './miniapp-player-layout.js'
 export {
@@ -1353,8 +1361,9 @@ export function ArkmeMiniAppPlayerModal({
       )}
 
       {!isSidebar && shouldMountMiniAppFloatingArko(activeSession) && (
-        <ArkmeFloatingArkoCompanion
-          surface="miniapp"
+        <Suspense fallback={null}>
+          <LazyArkmeFloatingArkoCompanion
+            surface="miniapp"
           suppressed={Boolean(pendingConfirm)}
           pendingTaskMount={pendingTaskMount}
           onEligibilityChange={(nextEligible) => { floatingArkoEligibleRef.current = nextEligible }}
@@ -1483,7 +1492,8 @@ export function ArkmeMiniAppPlayerModal({
               : `桌面端即我小程序「${title || activeSession.name}」`,
             stateSnapshot: companionStateSnapshot,
           }}
-        />
+          />
+        </Suspense>
       )}
     </section>
   )
