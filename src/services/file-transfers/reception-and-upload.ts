@@ -1161,6 +1161,10 @@ export class ReceptionAndUploadCoordinator {
     const ordinary = mediaRef.startsWith('arkme-media-v1.') && mediaRef.length <= 100
     const team = mediaRef.startsWith('team-app-media.') && mediaRef.length <= 16_384
     if (!ordinary && !team) throw fail('media-ref-invalid', '原文件引用无效')
+    if (this.host.ports.verifyControlledMediaAccess !== undefined
+      && await this.host.ports.verifyControlledMediaAccess(mediaRef)) {
+      throw new ArkmePluginError('controlled-grant-receive-unsupported', '受控分享文件仅支持在线预览与另存为，不支持写入本地文件缓存', false, 403)
+    }
     const state = await this.host.repo.state(userId)
     const key = `${userId}:${mediaRef}`
     const localRef = state.originals[mediaRef]

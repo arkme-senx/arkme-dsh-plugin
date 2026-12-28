@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md (跨端对齐必读：Markdown 对话与 Arko 小程序深链拦截)
+// PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md | docs/feature-parity/arko-asset-link-preview.md (跨端对齐必读：Markdown 对话与 Arko 小程序深链及产物链接拦截)
 import { tr, useArkmeLocale } from './locale.js'
 import { Children, Fragment, isValidElement, useMemo, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import Markdown, { defaultUrlTransform, type Components } from 'react-markdown'
@@ -11,6 +11,8 @@ import {
   parseStickerWorkshopJobUrl,
   stripStickerWorkshopJobMarkers,
 } from '../sticker-pack-contract.js'
+import { ArkmeAssetLinkAnchor } from './ArkmeAssetLinkHost.js'
+import { resolveArkmeAssetLinkForCurrentAccount } from './arkme-asset-link-open.js'
 import {
   ArkmeRichText, ArkmeMentionText, copyArkmeRichText, type ArkmeMentionClickHandler, type ArkmeMentionClickPredicate,
 } from './ArkmeRichText.js'
@@ -168,6 +170,16 @@ export function ArkmeMarkdownBody({ text, highlightMentions = true, renderLink, 
         if (custom !== undefined) return custom
         if (parseStickerPackLaunchUrl(href) !== undefined) return <span>{children}</span>
         const miniAppTarget = resolveMiniAppDeepLinkForCurrentAccount(href)
+        if (!miniAppTarget) {
+          const assetLinkTarget = resolveArkmeAssetLinkForCurrentAccount(href, label)
+          if (assetLinkTarget !== undefined) {
+            return <ArkmeAssetLinkAnchor
+              href={href}
+              label={label}
+              assetId={assetLinkTarget.ref.fileAssetUid ?? 'grant-token'}
+            >{children}</ArkmeAssetLinkAnchor>
+          }
+        }
         return <a
           href={href}
           target="_blank"

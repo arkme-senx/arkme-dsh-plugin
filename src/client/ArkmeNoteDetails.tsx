@@ -1690,7 +1690,7 @@ export function ForwardRecordsDetail({ item, onClose, sourceBadge, onPrivateChat
       ...(value.mediaUnavailable === undefined ? {} : { mediaUnavailable: value.mediaUnavailable }),
     }
     const hasRecordBody = segments.length === 0 || hasDistinctText || (value.contentBlocks?.length ?? 0) > 0
-    return <div key={index} style={styles.rows}>
+    return <div key={index} style={styles.rows} data-arkme-asset-forward-context-ref={value.assetForwardContextRef}>
       {hasRecordBody && <ForwardDetailRow name={value.senderName} avatarRef={value.avatarRef} avatarKey={value.avatarKey} avatarKind={value.avatarKind}
         senderUserId={value.senderUserId} onPrivateChatOpened={onPrivateChatOpened} representation={value.sourceTeam}
         time={`${firstDate !== lastDate ? `${dateLabel(value.sendAtMillis)} ` : ''}${timeLabel(value.sendAtMillis)}`}>

@@ -773,6 +773,7 @@ export type ArkmePluginOperation =
   | 'files.send.tasks'
   | 'files.send.retry'
   | 'files.receive'
+  | 'files.asset.resolve'
   | 'source.long-article.publish'
   | 'source.long-article.own'
   | 'source.long-article.detail'

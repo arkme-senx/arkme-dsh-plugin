@@ -1,7 +1,9 @@
-// PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md (跨端对齐必读：桌面端 Bot 与聊天文本链接直达小程序)
+// PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md | docs/feature-parity/arko-asset-link-preview.md (跨端对齐必读：桌面端 Bot 与聊天文本链接直达小程序与文件产物)
 import { Fragment, useEffect, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import { LinkIcon } from '@phosphor-icons/react/dist/csr/Link'
 import { arkmeIsGenericLinkMetadataTitle } from '../link-metadata.js'
+import { ArkmeAssetLinkAnchor } from './ArkmeAssetLinkHost.js'
+import { resolveArkmeAssetLinkForCurrentAccount } from './arkme-asset-link-open.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
 import {
@@ -60,10 +62,13 @@ export function ArkmeTextLink({ href, text, linkLabelMode = 'resolved', fallback
   useSyncExternalStore(arkmeAuthStore.subscribe, miniAppDeepLinkAuthScopeSnapshot, miniAppDeepLinkAuthScopeSnapshot)
   const [title, setTitle] = useState('')
   const miniAppTarget = resolveMiniAppDeepLinkForCurrentAccount(href)
+  const assetLinkTarget = miniAppTarget ? undefined : resolveArkmeAssetLinkForCurrentAccount(href, text)
   const effectiveFallbackLabel = miniAppTarget && fallbackLabel === ARKME_LINK_FALLBACK_LABEL
     ? miniAppDeepLinkDisplayLabel(miniAppTarget.intent)
-    : fallbackLabel
-  const shouldResolve = linkLabelMode === 'resolved' && !miniAppTarget && arkmeShouldResolveLinkMetadata(href)
+    : assetLinkTarget && fallbackLabel === ARKME_LINK_FALLBACK_LABEL
+      ? assetLinkTarget.ref.title
+      : fallbackLabel
+  const shouldResolve = linkLabelMode === 'resolved' && !miniAppTarget && !assetLinkTarget && arkmeShouldResolveLinkMetadata(href)
 
   useEffect(() => {
     let active = true
@@ -83,6 +88,25 @@ export function ArkmeTextLink({ href, text, linkLabelMode = 'resolved', fallback
   const fallback = linkLabelMode === 'resolved' && !resolved
     && (shouldResolve || effectiveFallbackLabel !== ARKME_LINK_FALLBACK_LABEL)
   const label = resolved ? title : fallback ? effectiveFallbackLabel : text
+  if (assetLinkTarget !== undefined) {
+    return <ArkmeAssetLinkAnchor
+      href={href}
+      label={label}
+      assetId={assetLinkTarget.ref.fileAssetUid ?? 'grant-token'}
+      title={resolved || fallback ? href : undefined}
+      style={linkPresentationStyle}
+      extraProps={{
+        'data-arkme-text-link': 'true',
+        'data-arkme-link-title': resolved ? 'resolved' : fallback ? 'fallback' : 'raw',
+      }}
+    >
+      <LinkIcon aria-hidden style={linkIconStyle} data-arkme-link-icon="true" />
+      <span
+        style={resolved || fallback ? resolvedLinkLabelStyle : rawLinkLabelStyle}
+        data-arkme-link-label="true"
+      >{label}</span>
+    </ArkmeAssetLinkAnchor>
+  }
   return <a
     href={href}
     target="_blank"

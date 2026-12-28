@@ -264,6 +264,10 @@ export interface ArkmeRemoteRequestOptions {
   chatMessageActionsV2?: boolean
   /** Inspect structured owner errors at a feature compatibility boundary. */
   preserveAudioHttpError?: boolean
+  /** Preserve non-2xx JSON error bodies (including `error_code` / `msg`) on record/service POST routes. */
+  preserveHttpError?: boolean
+  /** Treat HTTP 403 business denials (without `X-Jotmo-Auth-Failure: session_ended`) as business errors rather than auth expiry. */
+  preserveForbiddenError?: boolean
   /** Optional extra headers (e.g. `X-Arkme-MiniApp-Bridge: 1`), never overriding Authorization/Content-Type. */
   extraHeaders?: Readonly<Record<string, string>>
   /** Reserved for realtime message projection; only exact read routes are eligible. */
@@ -1082,24 +1086,30 @@ export class ServiceRuntime {
           } catch { /* A non-JSON limit response still honors Retry-After. */ }
         }
         if (preserveHttpError) {
-          let errorEnvelope: ArkmeEnvelope<unknown> | undefined
-          try { errorEnvelope = await response.json() as ArkmeEnvelope<unknown> }
+          let errorEnvelope: (ArkmeEnvelope<unknown> & { msg?: unknown; error_code?: unknown }) | undefined
+          try { errorEnvelope = await response.json() as ArkmeEnvelope<unknown> & { msg?: unknown; error_code?: unknown } }
           catch { await response.body?.cancel().catch(() => undefined) /* Non-JSON upstream failures retain the HTTP fallback below. */ }
           const moderationError = resolveGroupModerationRestrictionError(errorEnvelope, response.status, retryAfter)
           if (moderationError) throw moderationError
+          const rawEnvelope = objectValue(errorEnvelope)
+          const upstreamErrorCode = stringValue(rawEnvelope.error_code).trim()
+            || stringValue(objectValue(rawEnvelope.data).error_code).trim()
           const serviceCode = typeof errorEnvelope?.code === 'number' && Number.isFinite(errorEnvelope.code)
             ? errorEnvelope.code
             : undefined
-          const serviceMessage = clippedText(errorEnvelope?.message, 1_000)
+          const serviceMessage = clippedText(errorEnvelope?.message ?? rawEnvelope.msg, 1_000)
           throw new ArkmeUpstreamResponseError(
-            serviceCode === undefined ? 'arkme-http-error' : `arkme-code-${serviceCode}`,
+            upstreamErrorCode || (serviceCode === undefined ? 'arkme-http-error' : `arkme-code-${serviceCode}`),
             serviceMessage === ''
               ? `Arkme 服务返回 HTTP ${response.status}`
-              : `${serviceMessage}（服务错误码 ${serviceCode ?? response.status}）`,
+              : upstreamErrorCode !== ''
+                ? serviceMessage
+                : `${serviceMessage}（服务错误码 ${serviceCode ?? response.status}）`,
             response.status === 408 || response.status === 429 || response.status >= 500,
             response.status,
-            errorEnvelope?.data,
+            errorEnvelope?.data ?? (upstreamErrorCode !== '' ? { error_code: upstreamErrorCode } : undefined),
             {
+              ...(upstreamErrorCode === '' ? {} : { reason: upstreamErrorCode }),
               upstreamStatus: response.status,
               ...(retryAfter === undefined ? {} : { retryAfterMillis: retryAfter }),
             },
@@ -1351,13 +1361,35 @@ export class ServiceRuntime {
     let session = initialSession ?? await this.requireSession()
     const requestOptions = () => this.authenticatedRequestOptions(session, 'record', 'write', options)
     try {
-      return await this.post<T>(this.config.recordBaseUrl, path, body, session.accessToken, [0], signal, false, requestOptions())
+      return await this.post<T>(
+        this.config.recordBaseUrl,
+        path,
+        body,
+        session.accessToken,
+        [0],
+        signal,
+        false,
+        requestOptions(),
+        options.preserveHttpError,
+        options.preserveForbiddenError,
+      )
     } catch (error) {
       if (!(error instanceof ArkmePluginError) || !['auth-http-401', 'auth-http-403'].includes(error.code)) {
         throw error
       }
       session = await this.refreshAccessToken(session)
-      return await this.post<T>(this.config.recordBaseUrl, path, body, session.accessToken, [0], signal, false, requestOptions())
+      return await this.post<T>(
+        this.config.recordBaseUrl,
+        path,
+        body,
+        session.accessToken,
+        [0],
+        signal,
+        false,
+        requestOptions(),
+        options.preserveHttpError,
+        options.preserveForbiddenError,
+      )
     } finally {
       if (['/api/v1/reactions/team/set', '/api/v1/reactions/set', '/api/v1/reactions/world/set', '/api/v1/reactions/notifications/read', '/api/v1/reactions/history-policy/set', '/api/v1/reactions/library/set'].includes(path)) {
         // Even an unknown write outcome must not join a read started before it.

@@ -1057,6 +1057,23 @@ return await service.fileStageBytes(stringParam(params, 'contentBase64'), { file
 const { service, params } = ctx
 return await service.fileReceive(stringParam(params, 'mediaRef'), booleanParam(params, 'start'))
   },
+  'files.asset.resolve': async (ctx) => {
+const { service, params, requestSignal } = ctx
+const url = stringParam(params, 'url')
+const fileAssetUid = stringParam(params, 'fileAssetUid')
+const grantToken = stringParam(params, 'grantToken')
+const forwardContextRef = stringParam(params, 'forwardContextRef')
+const fileNameHint = stringParam(params, 'fileNameHint')
+const mimeHint = stringParam(params, 'mimeHint')
+return await service.resolveAssetLink({
+      ...(url === '' ? {} : { url }),
+      ...(fileAssetUid === '' ? {} : { fileAssetUid }),
+      ...(grantToken === '' ? {} : { grantToken }),
+      ...(forwardContextRef === '' ? {} : { forwardContextRef }),
+      ...(fileNameHint === '' ? {} : { fileNameHint }),
+      ...(mimeHint === '' ? {} : { mimeHint }),
+    }, requestSignal)
+  },
   'files.send': async (ctx) => {
 const { service, params, requestSignal } = ctx
 const fileRefs = stringListParam(params, 'fileRefs')

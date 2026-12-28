@@ -590,7 +590,7 @@ describe('registerArkmeTools', () => {
       'arkme_call_start',
       'arkme_ai_video',
       'arkme_text_ai_video',
-      'arkme_files_list', 'arkme_files_search', 'arkme_file_prepare', 'arkme_files_send', 'arkme_file_task', 'arkme_file_receive',
+      'arkme_files_list', 'arkme_files_search', 'arkme_file_prepare', 'arkme_files_send', 'arkme_file_task', 'arkme_file_receive', 'arkme_file_resolve_asset',
       'arkme_directory_list',
       'arkme_records_import_manifest',
       'arkme_recording_transcript_versions', 'arkme_recording_delete_prepare',

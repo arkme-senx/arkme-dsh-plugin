@@ -187,6 +187,8 @@ recordingAnalysisV1?: true
     userBanManagement?: true
     imageCacheRead?: true
     imageCacheBatch?: true
+    /** Resolve `#arkme_asset=<uid>` and `/asset/v1.<token>` links into opaque local media/original refs. */
+    assetLinkResolve?: true
     selfRoles?: true
     directMessageAdmission?: true
     publicSocialV1?: true

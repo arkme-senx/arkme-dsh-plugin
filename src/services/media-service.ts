@@ -1,8 +1,15 @@
-// PARITY_SPEC: docs/feature-parity/desktop-restart-instant-restore.md | docs/feature-parity/historical-sender-avatar.md | docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-restart-instant-restore.md | docs/feature-parity/historical-sender-avatar.md | docs/feature-parity/desktop-chat-instant-cache-open.md | docs/feature-parity/arko-asset-link-preview.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import {
+  fallbackArkmeAssetFileName,
+  normalizeArkmeAssetLinkResolveInput,
+  sanitizeArkmeAssetFileName,
+  type ArkmeAssetLinkResolveInput,
+  type ArkmeResolvedAssetLink,
+} from '../arkme-asset-link.js'
+import { arkmeNormalizedFileMimeType, type ArkmeFileProgress } from '../file-transfer-contract.js'
 import { OriginalFileStore, originalFileKey } from './original-file-store.js'
 import { recordingPlaybackPath, recordingPlaybackRef, recordingPlaybackLocator, sameRecordingPlaybackLocation, type RecordingPlaybackLocator, type RecordingPlaybackRef } from '../recording-playback-ref.js'
 import { parseOptionalRecordingOriginKind, type ArkmeRecordingOriginKind } from '../recording-origin-shared.js'
-import type { ArkmeFileProgress } from '../file-transfer-contract.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
   ArkmeContentBlock,
@@ -48,6 +55,7 @@ import {
   type ArkmeBotImageReader,
   type ArkmeChatMediaSource,
   type ArkmeDingTalkArchiveChunkReader,
+  type ArkmeForwardAssetContext,
   type ArkmeIssuedAudioMedia,
   type ArkmeMediaDescriptor,
   type ArkmeMediaRefreshContext,
@@ -59,6 +67,7 @@ import {
   type ArkmeWorldImageEntry,
   type ArkmeWorldImageReader,
   type IssuableMediaDescriptor,
+  type StoredMediaDescriptor,
 } from './media-service/shared.js'
 
 export {
@@ -73,6 +82,7 @@ export {
   type ArkmeBotImageReader,
   type ArkmeChatMediaSource,
   type ArkmeDingTalkArchiveChunkReader,
+  type ArkmeForwardAssetContext,
   type ArkmeIssuedAudioMedia,
   type ArkmeMediaDescriptor,
   type ArkmeMediaRefreshContext,
@@ -134,6 +144,232 @@ export class MediaService {
 
   async queryFileAssets(fileAssetUids: readonly string[], signal?: AbortSignal): Promise<ArkmeFileAssetDisplayItem[]> {
     return await this.queryFileAssetsForSession(await this.runtime.requireSession(), fileAssetUids, signal)
+  }
+
+  issueForwardContextRef(viewerUserId: number, context: ArkmeForwardAssetContext): string {
+    return this.refBroker.issueForwardContextRef(viewerUserId, context)
+  }
+
+  /**
+   * Single fail-closed live Record authorization owner for controlled shared/forwarded media refs.
+   * Never falls through to stale OSS URLs on retryable errors, empty refreshes, or account switches.
+   */
+  private async authorizeControlledDescriptor(
+    mediaRef: string,
+    descriptor: StoredMediaDescriptor,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    if (descriptor.viewerUserId !== session.userId) {
+      this.refBroker.deleteIfSame(mediaRef, descriptor)
+      throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
+    }
+    if (descriptor.refreshTarget === undefined) {
+      this.refBroker.evictMediaRef(mediaRef)
+      throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
+    }
+    let refreshedUrl: string | undefined
+    try {
+      refreshedUrl = descriptor.refreshTarget.kind === 'asset_link'
+        ? await this.refBroker.authorizeControlledAssetLinkUrl(descriptor, session, signal)
+        : await this.refBroker.refreshRemoteMediaUrl(descriptor, session, signal)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (error instanceof ArkmePluginError && !error.retryable) {
+        this.refBroker.evictMediaRef(mediaRef)
+        throw error
+      }
+      throw new ArkmePluginError('media-fetch-failed', '媒体授权校验失败，请重试', true, 502, { cause: error })
+    }
+    signal?.throwIfAborted()
+    if ((await this.runtime.requireSession()).userId !== session.userId) {
+      throw new ArkmePluginError('asset-link-account-changed', '账号已切换，请重新打开文件', false, 409)
+    }
+    if (refreshedUrl === undefined || refreshedUrl.trim() === '') {
+      this.refBroker.evictMediaRef(mediaRef)
+      throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
+    }
+    const validatedUrl = this.refBroker.validateTrustedRemoteMediaUrl(refreshedUrl, descriptor.worldSound).toString()
+    descriptor.remoteUrl = validatedUrl
+    const defaultNextExpiry = Date.now() + (descriptor.stableKey === undefined ? 30 * 60_000 : 24 * 60 * 60_000)
+    descriptor.expiresAtMillis = descriptor.grantExpiresAtMillis !== undefined
+      ? Math.min(defaultNextExpiry, descriptor.grantExpiresAtMillis)
+      : defaultNextExpiry
+    return validatedUrl
+  }
+
+  /**
+   * Re-verifies live Record authorization for controlled shared/forwarded media refs.
+   * Returns `true` only when `mediaRef` is a controlled grant whose live Record verification succeeded
+   * under the active account; returns `false` for ordinary non-controlled refs.
+   */
+  async verifyControlledMediaAccess(mediaRef: string, signal?: AbortSignal): Promise<boolean> {
+    const session = await this.runtime.requireSession()
+    const descriptor = this.refBroker.get(mediaRef)
+    if (descriptor === undefined || !descriptor.controlledGrant) return false
+    await this.authorizeControlledDescriptor(mediaRef, descriptor, session, signal)
+    return true
+  }
+
+  /**
+   * Single Host business owner for resolving `#arkme_asset=<uid>` and `/asset/v1.<token>` links.
+   * Re-signs through `jotmo-record` under the active authenticated account and issues only opaque
+   * local `mediaRef`/`originalRef` handles (never returning raw OSS URLs or grant tokens).
+   */
+  async resolveAssetLink(input: ArkmeAssetLinkResolveInput, signal?: AbortSignal): Promise<ArkmeResolvedAssetLink> {
+    const normalized = normalizeArkmeAssetLinkResolveInput(input)
+    if (!normalized.ok) {
+      throw new ArkmePluginError('asset-link-invalid', normalized.message, false, 400)
+    }
+    const session = await this.runtime.requireSession()
+    const forwardContext = normalized.value.forwardContextRef === undefined
+      ? undefined
+      : this.refBroker.resolveForwardContextRef(session.userId, normalized.value.forwardContextRef)
+    const item = await this.refBroker.resolveAssetLinkPayload({
+      ...(normalized.value.fileAssetUid === undefined ? {} : { fileAssetUid: normalized.value.fileAssetUid }),
+      ...(normalized.value.grantToken === undefined ? {} : { grantToken: normalized.value.grantToken }),
+      ...(forwardContext === undefined ? {} : { forwardContext }),
+    }, session, signal)
+    signal?.throwIfAborted()
+    if ((await this.runtime.requireSession()).userId !== session.userId) {
+      throw new ArkmePluginError('asset-link-account-changed', '账号已切换，请重新打开文件', false, 409)
+    }
+
+    const rawDownloadUrl = safeHttpsUrl(item.download_url) ?? safeHttpsUrl(item.preview_url)
+    if (rawDownloadUrl === undefined) {
+      throw new ArkmePluginError('asset-link-not-found', '文件地址无效或暂不可用', false, 404)
+    }
+    const validatedDownloadUrl = this.refBroker.validateTrustedRemoteMediaUrl(rawDownloadUrl).toString()
+    const rawPreviewUrl = safeHttpsUrl(item.preview_url)
+    let validatedPreviewUrl: string | undefined
+    if (rawPreviewUrl !== undefined) {
+      try {
+        validatedPreviewUrl = this.refBroker.validateTrustedRemoteMediaUrl(rawPreviewUrl).toString()
+      } catch {
+        validatedPreviewUrl = undefined
+      }
+    }
+
+    const resolvedAssetUid = stringValue(item.file_asset_uid).trim() || normalized.value.fileAssetUid || ''
+    if (resolvedAssetUid === '') {
+      throw new ArkmePluginError('asset-link-invalid', '文件资产标识缺失', false, 502)
+    }
+
+    const rawMime = stringValue(item.mime_type).trim() || normalized.value.mimeHint || ''
+    const rawFileName = sanitizeArkmeAssetFileName(stringValue(item.file_name))
+      || sanitizeArkmeAssetFileName(normalized.value.fileNameHint)
+    const provisionalMime = arkmeNormalizedFileMimeType(rawMime, rawFileName)
+    const fileName = rawFileName !== '' ? rawFileName : fallbackArkmeAssetFileName(resolvedAssetUid, provisionalMime)
+    const mimeType = arkmeNormalizedFileMimeType(rawMime, fileName)
+    const fileKind = Math.trunc(numberValue(item.file_kind))
+    const kind = this.refBroker.inferMediaKind(fileKind, mimeType, fileName)
+    const size = Math.max(0, Math.trunc(numberValue(item.size)))
+    const scopeKind = stringValue(item.scope_kind).trim()
+    const downloadExpiresAtMillis = Math.trunc(numberValue(item.download_url_expires_at))
+    const grantExpiresAtMillis = Math.trunc(numberValue(item.grant_expires_at))
+    const isControlledGrant = normalized.value.grantToken !== undefined
+      || forwardContext !== undefined
+      || (scopeKind !== '' && scopeKind !== 'direct')
+    const now = Date.now()
+    if (isControlledGrant && grantExpiresAtMillis > 0 && grantExpiresAtMillis <= now) {
+      throw new ArkmePluginError('asset-link-expired', '访问链接已过期', false, 410)
+    }
+    const expiresAtMillis = downloadExpiresAtMillis > 0 && grantExpiresAtMillis > 0
+      ? Math.min(downloadExpiresAtMillis, grantExpiresAtMillis)
+      : (grantExpiresAtMillis > 0 ? grantExpiresAtMillis : downloadExpiresAtMillis)
+    const controlledLifetimeMillis = isControlledGrant && grantExpiresAtMillis > now
+      ? Math.min(24 * 60 * 60_000, Math.max(1_000, grantExpiresAtMillis - now))
+      : undefined
+    const grantFields = isControlledGrant
+      ? {
+          controlledGrant: true as const,
+          ...(grantExpiresAtMillis > 0 ? { grantExpiresAtMillis } : {}),
+        }
+      : {}
+
+    const refreshBase = {
+      kind: 'asset_link' as const,
+      fileAssetUid: resolvedAssetUid,
+      ...(normalized.value.grantToken === undefined ? {} : { grantToken: normalized.value.grantToken }),
+      ...(forwardContext === undefined ? {} : { forwardContext }),
+    }
+    if (isControlledGrant) {
+      // 受控分享/转发授权不签发可落盘缓存的 originalRef，统一经实时复权且 Cache-Control: private, no-store
+      // 的 /api/media 流式提供在线预览与用户显式另存为，撤权或过期后立即失效且不在插件本地残留副本。
+      const mediaRef = this.refBroker.issue(
+        session.userId,
+        {
+          remoteUrl: validatedDownloadUrl,
+          mimeType,
+          fileName,
+          size,
+          ...grantFields,
+          refreshTarget: { ...refreshBase, preferPreview: false },
+        },
+        undefined,
+        controlledLifetimeMillis,
+      )
+      return {
+        fileAssetUid: resolvedAssetUid,
+        ...(scopeKind === '' ? {} : { scopeKind }),
+        ...(expiresAtMillis > 0 ? { expiresAtMillis } : {}),
+        block: {
+          kind,
+          mediaRef,
+          fileAssetUid: resolvedAssetUid,
+          fileName,
+          mimeType,
+          size,
+          sortOrder: 0,
+        },
+      }
+    }
+
+    const originalRef = this.refBroker.issue(
+      session.userId,
+      {
+        remoteUrl: validatedDownloadUrl,
+        purpose: 'original',
+        mimeType,
+        fileName,
+        size,
+        refreshTarget: { ...refreshBase, preferPreview: false },
+      },
+      `asset-link-original\0${resolvedAssetUid}`,
+    )
+
+    const useDistinctPreview = kind === 'image'
+      && validatedPreviewUrl !== undefined
+      && validatedPreviewUrl !== validatedDownloadUrl
+    const mediaRef = useDistinctPreview
+      ? this.refBroker.issue(
+          session.userId,
+          {
+            remoteUrl: validatedPreviewUrl!,
+            mimeType,
+            fileName,
+            size,
+            refreshTarget: { ...refreshBase, preferPreview: true },
+          },
+          `asset-link-preview\0${resolvedAssetUid}`,
+        )
+      : originalRef
+
+    return {
+      fileAssetUid: resolvedAssetUid,
+      ...(scopeKind === '' ? {} : { scopeKind }),
+      ...(expiresAtMillis > 0 ? { expiresAtMillis } : {}),
+      block: {
+        kind,
+        mediaRef,
+        originalRef,
+        fileAssetUid: resolvedAssetUid,
+        fileName,
+        mimeType,
+        size,
+        sortOrder: 0,
+      },
+    }
   }
 
   private async queryFileAssetsForSession(
@@ -222,7 +458,7 @@ export class MediaService {
       throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
     }
     let refreshedOnExpiry = false
-    if (descriptor.expiresAtMillis <= Date.now()) {
+    if (!descriptor.controlledGrant && descriptor.expiresAtMillis <= Date.now()) {
       let refreshedUrl: string | undefined
       let refreshError: unknown
       if (descriptor.refreshTarget !== undefined) {
@@ -242,6 +478,9 @@ export class MediaService {
         throw new ArkmePluginError('media-fetch-failed', '媒体读取失败，请重试', true, 502, { cause: refreshError })
       } else {
         this.refBroker.deleteIfSame(mediaRef, descriptor)
+        if (descriptor.refreshTarget?.kind === 'asset_link' && refreshError instanceof ArkmePluginError && !refreshError.retryable) {
+          throw refreshError
+        }
         throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
       }
     }
@@ -382,7 +621,7 @@ export class MediaService {
     const presentation = stripPrivateMediaDescriptor(descriptor)
     let activeRemoteUrl = descriptor.remoteUrl
     let url = this.refBroker.validateTrustedRemoteMediaUrl(activeRemoteUrl, descriptor.worldSound)
-    const key = this.runtime.config.fileStateDirectory && descriptor.purpose === 'original'
+    const key = this.runtime.config.fileStateDirectory && descriptor.purpose === 'original' && !descriptor.controlledGrant
       ? originalFileKey(this.runtime.config.environment, session.userId, url)
       : undefined
     if (key && range === undefined && method === 'GET') {
@@ -390,17 +629,27 @@ export class MediaService {
       if (cached) return { response: this.originalFiles.response(cached, descriptor.mimeType), descriptor: presentation }
     }
     let refreshedBeforeFetch = refreshedOnExpiry
-    const signedExpiry = ossSignedUrlExpiresAtMillis(activeRemoteUrl)
-    if (!refreshedBeforeFetch && descriptor.refreshTarget !== undefined && signedExpiry !== undefined && signedExpiry <= Date.now() + 30_000) {
+    if (descriptor.controlledGrant === true) {
       refreshedBeforeFetch = true
-      try {
-        const refreshedUrl = await this.refBroker.refreshRemoteMediaUrl(descriptor, session, signal)
-        if (refreshedUrl !== undefined) {
-          activeRemoteUrl = refreshedUrl
-          url = this.refBroker.validateTrustedRemoteMediaUrl(activeRemoteUrl, descriptor.worldSound)
+      activeRemoteUrl = await this.authorizeControlledDescriptor(mediaRef, descriptor, session, signal)
+      url = this.refBroker.validateTrustedRemoteMediaUrl(activeRemoteUrl, descriptor.worldSound)
+    } else {
+      const signedExpiry = ossSignedUrlExpiresAtMillis(activeRemoteUrl)
+      if (!refreshedBeforeFetch && descriptor.refreshTarget !== undefined && signedExpiry !== undefined && signedExpiry <= Date.now() + 30_000) {
+        refreshedBeforeFetch = true
+        try {
+          const refreshedUrl = await this.refBroker.refreshRemoteMediaUrl(descriptor, session, signal)
+          if (refreshedUrl !== undefined) {
+            activeRemoteUrl = refreshedUrl
+            url = this.refBroker.validateTrustedRemoteMediaUrl(activeRemoteUrl, descriptor.worldSound)
+          }
+        } catch (error) {
+          if (signal?.aborted) throw error
+          if (descriptor.refreshTarget?.kind === 'asset_link' && error instanceof ArkmePluginError && !error.retryable) {
+            this.refBroker.evictMediaRef(mediaRef)
+            throw error
+          }
         }
-      } catch (error) {
-        if (signal?.aborted) throw error
       }
     }
     let response = await this.refBroker.fetchWithSafeCdnRedirect(url, {
@@ -423,6 +672,10 @@ export class MediaService {
         }
       } catch (error) {
         if (signal?.aborted) throw error
+        if (descriptor.refreshTarget?.kind === 'asset_link' && error instanceof ArkmePluginError && !error.retryable) {
+          this.refBroker.evictMediaRef(mediaRef)
+          throw error
+        }
       }
     }
     if (!response.ok && response.status !== 206) {

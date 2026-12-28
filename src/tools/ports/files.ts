@@ -7,7 +7,7 @@ import type {
   ArkmeToolStagePreparedBatch,
   ArkmeToolStageSnapshotCreated,
 } from '../../file-transfer-contract.js'
-import type { ArkmeRecordSearchResult } from '../../types.js'
+import type { ArkmeAssetLinkResolveInput, ArkmeRecordSearchResult, ArkmeResolvedAssetLink } from '../../types.js'
 export interface ArkmeFileToolPort {
   fileCapabilities(): ArkmeFilePolicy
   fileSessionUser(): Promise<number>
@@ -30,4 +30,5 @@ export interface ArkmeFileToolPort {
   fileSendDiscard(taskRef: string): Promise<void>
   fileSendReconcile(taskRef: string): Promise<ArkmeFileSendTask>
   fileReceive(mediaRef: string, start?: boolean): Promise<ArkmeFileReception>
+  resolveAssetLink(input: ArkmeAssetLinkResolveInput, signal?: AbortSignal): Promise<ArkmeResolvedAssetLink>
 }
