@@ -456,6 +456,21 @@ export function ArkmePersistentSidebar({
       }
     })
     const baselineProjected = arkmeChatDirectory.getSnapshot().projection?.sendToSelf
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const onOnline = () => {
+        if (controller.signal.aborted) return
+        setSendToSelfRetry({
+          userId: authenticatedUserId,
+          recordRevision,
+          attempt: activeSendToSelfRetryAttempt + 1,
+        })
+      }
+      window.addEventListener('online', onOnline, { once: true })
+      return () => {
+        controller.abort()
+        window.removeEventListener('online', onOnline)
+      }
+    }
     void callArkme<ArkmeSourceList>('sources.list', {
       directory: 'send_to_self', limit: 100,
     }, controller.signal).then(page => {

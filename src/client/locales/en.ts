@@ -3115,4 +3115,7 @@ USB 供电正常|USB power connected
 关闭提示|Dismiss notice
 该录音片段暂不可播放|This recording clip is not playable
 该录音片段已更新或暂不可播放|This recording clip was updated or is not playable
+查看全部本机缓存|View all local cache
+已存本机，联网后同步|Saved locally · will sync online
+离线时无法加载主题列表|Unable to load topics while offline
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

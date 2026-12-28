@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-send-to-self-instant-offline.md (跨端对齐必读：纯断网传输不可达与上游 5xx/畸形隐私快照 fail-closed 分诊边界)
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import { SharedReadGroup } from '../shared-read-group.js'
 import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './service.js'
@@ -95,7 +96,13 @@ export class ArkmePrivacyVisibilityService {
             const isAbort = innerSignal.aborted
               || (error instanceof DOMException && error.name === 'AbortError')
               || (error instanceof Error && error.name === 'AbortError')
-            if (!isAbort && !this.hasFreshSnapshot(session.userId)) {
+            // Pure transport-unreachable failure (no upstream HTTP status, e.g. offline/DNS)
+            // must not poison local lock-filtered SelfFeedCache into hard withdrawal.
+            // Authoritative failures (HTTP 5xx, timeout, malformed/incomplete snapshot) still fail closed.
+            const isPureTransportUnreachable = error instanceof ArkmePluginError
+              && error.code === 'arkme-network-error'
+              && error.upstreamStatus === undefined
+            if (!isAbort && !isPureTransportUnreachable && !this.hasFreshSnapshot(session.userId)) {
               this.unavailableUsers.add(session.userId)
               this.onPrivacySnapshotUnavailable?.(session.userId)
             }

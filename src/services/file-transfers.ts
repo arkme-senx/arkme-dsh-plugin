@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-send-to-self-instant-offline.md (跨端对齐必读：发给自己离线落盘发送、个人待发任务聚合与联网重连自动唤醒)
 import type { TeamSendTask } from '../team-send-contract.js'
 import {
   arkmeNormalizedFileMimeType,
@@ -183,15 +184,39 @@ export class FileTransfers {
     const user = await this.ports.currentUser()
     const state = await this.repo.state(user)
     const tasks = allTasks(state)
-    const sourceKey = sourceRef && tasks.some(task => task.sourceKey !== undefined && task.sourceRef !== sourceRef)
+    const sourceKey = sourceRef && tasks.some(task => task.sourceRef !== sourceRef)
       ? await this.ports.validateSource(sourceRef, user)
       : undefined
     await this.assertUser(user)
+    const aggregateSelfScope = sourceKey?.startsWith('send_to_self:') === true
+    let resolvedLegacyKeys: Map<string, string | undefined> | undefined
+    if (sourceRef && sourceKey !== undefined) {
+      const legacyRefs = new Set<string>()
+      for (const task of tasks) {
+        if (task.sourceRef !== sourceRef && task.sourceKey === undefined) legacyRefs.add(task.sourceRef)
+      }
+      if (legacyRefs.size > 0) {
+        resolvedLegacyKeys = new Map<string, string | undefined>()
+        for (const legacyRef of legacyRefs) {
+          resolvedLegacyKeys.set(legacyRef, await this.ports.validateSource(legacyRef, user).catch(() => undefined) || undefined)
+        }
+        await this.assertUser(user)
+      }
+    }
     const watched = watchTaskRefs === undefined ? undefined : new Set(watchTaskRefs)
     return tasks
-      .filter(task => (watched === undefined || watched.has(task.taskRef)
-        || task.state === 'queued' || task.state === 'uploading' || task.state === 'sending' || task.nextRetryAtMillis !== undefined)
-        && (!sourceRef || task.sourceRef === sourceRef || sourceKey && task.sourceKey === sourceKey))
+      .filter(task => {
+        if (!(watched === undefined || watched.has(task.taskRef)
+          || task.state === 'queued' || task.state === 'uploading' || task.state === 'sending' || task.nextRetryAtMillis !== undefined)) {
+          return false
+        }
+        if (!sourceRef || task.sourceRef === sourceRef) return true
+        if (sourceKey === undefined) return false
+        const taskKey = task.sourceKey ?? resolvedLegacyKeys?.get(task.sourceRef)
+        if (taskKey === undefined) return false
+        return taskKey === sourceKey
+          || (aggregateSelfScope && (taskKey.startsWith('default_category:') || taskKey.startsWith('topic:')))
+      })
       .map(task => this.coordinator.publicTask(watched?.has(task.taskRef) ? { ...task, content: {} } : task, sourceRef, state))
   }
 

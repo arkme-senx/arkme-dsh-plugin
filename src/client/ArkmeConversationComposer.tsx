@@ -198,6 +198,7 @@ export interface ArkmeConversationComposerProps {
   conversationArrangementRevision: number
   conversationMiniAppEligible: boolean
   selfCalendarMiniAppEligible?: boolean
+  selfCalendarDeferPrefetch?: boolean
   activeSidebarMiniAppExtensionId: string | undefined
   onOpenConversationSheetApp: (item: { extensionId: string; name: string; iconRef?: string }) => void
   quoteNavigation: {
@@ -391,6 +392,7 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
       conversationArrangementRevision,
       conversationMiniAppEligible,
       selfCalendarMiniAppEligible = false,
+      selfCalendarDeferPrefetch = false,
       activeSidebarMiniAppExtensionId,
       onOpenConversationSheetApp,
       quoteNavigation,
@@ -1180,6 +1182,7 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
           accountKey={authenticatedAccountKey}
           active={active && activeConversation}
           source={source}
+          deferPrefetch={selfCalendarDeferPrefetch}
           {...(activeSidebarMiniAppExtensionId ? { activeExtensionId: activeSidebarMiniAppExtensionId } : {})}
           onOpenSidebar={onOpenConversationSheetApp}
         />

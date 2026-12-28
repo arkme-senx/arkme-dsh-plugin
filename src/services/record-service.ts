@@ -444,15 +444,16 @@ export class RecordService {
     const uid = String(body.record_uid ?? '')
     const snapshot = omitSelfRoleSnapshot === true ? undefined : await this.selfRoles?.prepare(account, uid)
     const payload = { ...body, ...(snapshot === undefined ? {} : { self_role_snapshot: snapshot }) }
-    const cache = path === '/api/v1/records/create' ? this.runtime.stateStore?.selfFeed : undefined
+    const isTopicCreate = path === '/api/v1/topics/records/create'
+    const cache = path === '/api/v1/records/create' || isTopicCreate ? this.runtime.stateStore?.selfFeed : undefined
     const environment = this.runtime.config?.environment
     let ticket: number | undefined
     try { if (cache && environment) ticket = cache.reserve(environment, account.userId, uid) } catch { /* Sending remains available if the projection is unavailable. */ }
     try {
       const result = await this.runtime.authenticatedPost<T>(path, payload, account, signal, postOptions)
       const receipt = objectValue(result)
-      const receiptStatus = numberValue(receipt.status)
-      const receiptVersion = parsePositiveRecordInt(receipt.version)
+      const receiptStatus = numberValue(isTopicCreate ? (receipt.record_status ?? receipt.status) : receipt.status)
+      const receiptVersion = parsePositiveRecordInt(isTopicCreate ? (receipt.record_version ?? receipt.version) : receipt.version)
       const receiptSendAt = parsePositiveRecordInt(receipt.send_at)
       if (cache && environment && ticket !== undefined && uid && receipt.record_uid === uid && isAuthoritativeActiveV1Record(receiptStatus, receiptVersion)) {
         try {

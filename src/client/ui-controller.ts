@@ -342,7 +342,8 @@ export class ArkmeUiController {
   }
 
   resumeSendToSelf(): void {
-    if (this.lastSelfSource === undefined) this.focusSendToSelf()
+    const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+    if (this.lastSelfSource === undefined || (offline && this.lastSelfSource.kind !== 'send_to_self')) this.focusSendToSelf()
     else this.selectSource(this.lastSelfSource)
   }
 
