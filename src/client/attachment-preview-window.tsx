@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-image-preview-window.md
 import { createContext, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { createRoot, type Root } from 'react-dom/client'
@@ -148,9 +149,52 @@ export class AttachmentPreviewImages {
   dispose():void {this.disposed=true;this.stopPreparing(true);if(this.active)this.remove(this.active);this.selected=undefined;this.document=undefined;this.neighborKeys=undefined;this.attempted.clear()}
 }
 export const AttachmentPreviewImageContext=createContext<AttachmentPreviewImages|undefined>(undefined)
-type Bridge = { version: number; focus(): void; close(): void }
+export type AttachmentPreviewWindowKind = 'image' | 'video' | 'document'
+export interface AttachmentPreviewFitPayload {
+  contentWidth: number
+  contentHeight: number
+  kind?: AttachmentPreviewWindowKind
+  force?: boolean
+  generation?: number
+}
+type Bridge = {
+  version: number
+  capabilities?: readonly string[]
+  focus(): void
+  close(): void
+  fit?(request: AttachmentPreviewFitPayload): void
+  revealOpener?(): void
+}
 export function attachmentPreviewBridge(): Bridge | undefined {
   return typeof window === 'undefined' ? undefined : (window as Window & { arkmeAttachmentPreview?: Bridge }).arkmeAttachmentPreview
+}
+
+let fitGenerationCounter = 0
+export function nextAttachmentPreviewFitGeneration(): number {
+  return ++fitGenerationCounter
+}
+export function attachmentPreviewFit(request: AttachmentPreviewFitPayload): void {
+  const bridge = attachmentPreviewBridge()
+  if (typeof bridge?.fit === 'function') bridge.fit(request)
+}
+export function attachmentPreviewRevealOpener(previewDocument?: Document): void {
+  const bridge = attachmentPreviewBridge()
+  if (typeof bridge?.revealOpener === 'function') {
+    bridge.revealOpener()
+    return
+  }
+  try {
+    const opener = previewDocument?.defaultView?.opener as Window | null | undefined
+    opener?.focus?.()
+  } catch {
+    // Ignore cross-window focus rejections in plain browser mode.
+  }
+  if (typeof window !== 'undefined') window.focus?.()
+}
+
+export interface AttachmentPreviewShowOptions {
+  windowFeatures?: string
+  fit?: AttachmentPreviewFitPayload
 }
 
 /** The child has no application bootstrap. Existing hooks run in the opener. */
@@ -160,12 +204,13 @@ export class AttachmentPreviewWindow {
   private identity: string | undefined
   private disconnect: (() => void) | undefined
   private images:AttachmentPreviewImages|undefined
-  constructor(private readonly opener: Window, private readonly open = () => opener.open('about:blank', 'arkme-attachment-preview', 'width=800,height=600')) {}
+  constructor(private readonly opener: Window, private readonly open = (features = 'width=800,height=600') => opener.open('about:blank', 'arkme-attachment-preview', features)) {}
 
-  show(identity: string, render: (document: Document,images:AttachmentPreviewImages) => ReactNode): void {
+  show(identity: string, render: (document: Document,images:AttachmentPreviewImages) => ReactNode, options?: AttachmentPreviewShowOptions): void {
     if (this.child?.closed) this.dispose()
+    const created = !this.child
     if (!this.child) {
-      const child = this.open()
+      const child = this.open(options?.windowFeatures ?? 'width=800,height=600')
       if (!child) throw new Error('无法创建预览窗口，请重试')
       try {
         const doc = child.document
@@ -210,6 +255,9 @@ export class AttachmentPreviewWindow {
       const doc = this.child.document
       this.root!.render(createPortal(<AttachmentPreviewSurface.Provider value={doc}><AttachmentPreviewImageContext.Provider value={this.images!}>{render(doc,this.images!)}</AttachmentPreviewImageContext.Provider></AttachmentPreviewSurface.Provider>, doc.body))
     }
+    if (!created && options?.fit !== undefined) {
+      attachmentPreviewFit(options.fit)
+    }
     this.child.focus()
     attachmentPreviewBridge()?.focus()
   }
@@ -235,10 +283,10 @@ export class AttachmentPreviewWindow {
   }
 }
 let host: AttachmentPreviewWindow | undefined
-export function showAttachmentPreview(identity: string, render: (document: Document,images:AttachmentPreviewImages) => ReactNode): void {
+export function showAttachmentPreview(identity: string, render: (document: Document,images:AttachmentPreviewImages) => ReactNode, options?: AttachmentPreviewShowOptions): void {
   host ??= new AttachmentPreviewWindow(window)
-  try { host.show(identity, render) }
-  catch { host.close(); host.show(identity, render) }
+  try { host.show(identity, render, options) }
+  catch { host.close(); host.show(identity, render, options) }
 }
 export function closeAttachmentPreview(): void { host?.close(); host = undefined }
 
