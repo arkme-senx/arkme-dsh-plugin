@@ -1,4 +1,7 @@
-import type { CSSProperties } from 'react'
+// PARITY_SPEC: docs/feature-parity/arko-custom-avatar.md
+import { useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { arkmeArkoProfileStore } from './arko-profile-store.js'
+import { useArkmeAvatarImage } from './use-arkme-avatar-image.js'
 
 const ARKO_PORCELAIN_BG = '#F6F8F7'
 
@@ -28,7 +31,31 @@ export function ArkmeArkoMark({
   )
 }
 
-export function ArkmeArkoAvatar({ size = 44 }: { size?: number }) {
+export function ArkmeArkoAvatar({
+  size = 44,
+  forceDefault = false,
+  avatarRef: explicitAvatarRef,
+}: {
+  size?: number
+  forceDefault?: boolean
+  avatarRef?: string
+}) {
+  const profileSnap = useSyncExternalStore(
+    arkmeArkoProfileStore.subscribe,
+    arkmeArkoProfileStore.getSnapshot,
+    arkmeArkoProfileStore.getSnapshot,
+  )
+  const effectiveAvatarRef = forceDefault
+    ? undefined
+    : (explicitAvatarRef !== undefined
+        ? (explicitAvatarRef.trim() || undefined)
+        : (profileSnap.userId !== undefined && profileSnap.profile?.avatarRef?.trim()
+            ? profileSnap.profile.avatarRef.trim()
+            : undefined))
+  const imageUrl = useArkmeAvatarImage(effectiveAvatarRef)
+  const [failedImageUrl, setFailedImageUrl] = useState<string | undefined>(undefined)
+  const showCustomImage = imageUrl !== undefined && imageUrl !== '' && failedImageUrl !== imageUrl
+
   const surface: CSSProperties = {
     width: size,
     height: size,
@@ -39,7 +66,15 @@ export function ArkmeArkoAvatar({ size = 44 }: { size?: number }) {
     overflow: 'hidden',
     background: ARKO_PORCELAIN_BG,
   }
-  return <span data-arkme-avatar style={surface} aria-hidden>
-    <ArkmeArkoMark size={size} />
+  return <span data-arkme-avatar data-arkme-arko-avatar={showCustomImage ? 'custom' : 'default'} style={surface} aria-hidden>
+    {showCustomImage
+      ? <img
+          src={imageUrl}
+          alt=""
+          draggable={false}
+          onError={() => { setFailedImageUrl(imageUrl) }}
+          style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block', borderRadius: 999 }}
+        />
+      : <ArkmeArkoMark size={size} />}
   </span>
 }

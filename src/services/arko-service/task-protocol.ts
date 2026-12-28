@@ -264,6 +264,7 @@ export async function arkoTaskSession(
         initialStatus: 'queued',
         events: events.events,
         timedOut: events.timedOut,
+        userId: session.userId,
       })
       return {
         text: projected.text,

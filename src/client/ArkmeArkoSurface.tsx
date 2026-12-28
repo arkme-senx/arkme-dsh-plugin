@@ -299,6 +299,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     arkmeArkoProfileStore.getSnapshot,
   )
   const profileUserId = authSnapshot.auth?.status === 'authenticated' ? authSnapshot.auth.userId : undefined
+  const profileEnvironment = authSnapshot.auth?.status === 'authenticated' ? authSnapshot.auth.environment : undefined
   const composerDraftKey = arkmeArkoComposerDraftKey(profileUserId)
   useConversationDraftPresence(composerDraftKey)
   useSyncExternalStore(
@@ -755,9 +756,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [accountKey, selfProfileRevision])
 
   useEffect(() => {
-    arkmeArkoProfileStore.activateUser(profileUserId)
+    arkmeArkoProfileStore.activateUser(profileUserId, profileEnvironment)
     arkmeArkoConversationPreviewStore.activateUser(profileUserId)
-  }, [profileUserId])
+  }, [profileEnvironment, profileUserId])
 
   useEffect(() => {
     if (profileUserId === undefined) return
@@ -867,7 +868,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         }
       })
       const applySession = sessionRead.then(value => { if (!controller.signal.aborted) setSession(value) }).catch(caught => { if (!controller.signal.aborted) setError(errorMessage(caught)) })
-      const profileRead = callArkme<ArkmeArkoProfile>('arko.profile', undefined, controller.signal).then(value => { if (!controller.signal.aborted && profileUserId !== undefined) arkmeArkoProfileStore.setProfile(profileUserId, value) })
+      const profileStartedAt = Date.now()
+      const profileRead = callArkme<ArkmeArkoProfile>('arko.profile', undefined, controller.signal).then(value => { if (!controller.signal.aborted && profileUserId !== undefined) arkmeArkoProfileStore.setProfile(profileUserId, value, { environment: profileEnvironment, observedAt: profileStartedAt }) })
       const userRead = callArkme<ArkmeUserProfileSnapshot>('user.profile', undefined, controller.signal).then(async value => value.profile ? value : callArkme<ArkmeUserProfileSnapshot>('user.profile.refresh', undefined, controller.signal)).then(value => { if (!controller.signal.aborted) setUserProfile(value.profile) })
       await Promise.allSettled([applyHistory, applySession, profileRead, userRead])
     })().finally(() => { if (!controller.signal.aborted) setLoading(false) })
@@ -1005,6 +1007,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     const controller = new AbortController()
     let consecutiveFailures = 0
     const finishRun = async (knownHistory?: ArkmeArkoMessagePage): Promise<void> => {
+      const profileStartedAt = Date.now()
       const [historyResult, profileResult] = await Promise.allSettled([
         knownHistory === undefined
           ? readLatestArkoMessages(controller.signal)
@@ -1022,7 +1025,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         setHistoryError(tr("刷新 Arko 对话记录失败：{v0}", { v0: errorMessage(historyResult.reason) }))
       }
       if (profileResult.status === 'fulfilled' && profileUserId !== undefined) {
-        arkmeArkoProfileStore.setProfile(profileUserId, profileResult.value)
+        arkmeArkoProfileStore.setProfile(profileUserId, profileResult.value, { environment: profileEnvironment, observedAt: profileStartedAt })
       }
       setScreenshotActions(prev => {
         const entries = Object.entries(prev).filter(([, act]) => act.runUid !== activeRun.runUid)
@@ -1287,6 +1290,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       ? { ...item, text: '', status: 'sending', runStatus: 'accepted' }
       : item))
     try {
+      const askStartedAt = Date.now()
       const result = await callArkme<ArkmeArkoAskResult>('arko.ask', {
         text: turn.text,
         sessionId: turn.sessionId,
@@ -1315,7 +1319,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       setPendingTurn(current => current?.clientTurnUid === turn.clientTurnUid ? undefined : current)
       setSession(current => current === undefined ? current : { ...current, sessionId: result.sessionId })
       if (result.profile !== undefined && profileUserId !== undefined) {
-        arkmeArkoProfileStore.setProfile(profileUserId, result.profile)
+        arkmeArkoProfileStore.setProfile(profileUserId, result.profile, { environment: profileEnvironment, observedAt: askStartedAt })
       }
       const runStatus = result.run?.status ?? result.status
       const runActive = isActiveRunStatus(runStatus)

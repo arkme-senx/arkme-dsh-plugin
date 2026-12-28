@@ -3118,4 +3118,6 @@ USB 供电正常|USB power connected
 查看全部本机缓存|View all local cache
 已存本机，联网后同步|Saved locally · will sync online
 离线时无法加载主题列表|Unable to load topics while offline
+Arko 随身快捷窗|Arko Quick Window
+{v0} 随身快捷窗|{v0} Quick Window
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

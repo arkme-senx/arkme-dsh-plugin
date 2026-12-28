@@ -44,6 +44,7 @@ import {
   numberValue,
   optionalRecord,
   optionalString,
+  seedArkoProfileAvatarHint,
   type ArkoServiceHost,
 } from './shared.js'
 
@@ -93,6 +94,7 @@ export async function agentSourceDisplayName(host: ArkoServiceHost, session: Ark
       session,
     )
     const profile = arkoProfileFromData(data)
+    seedArkoProfileAvatarHint(host.images, session.userId, data, profile)
     return cacheArkoProfileDisplayName(host, session.userId, profile)
   } catch {
     return 'Arko'
@@ -108,6 +110,7 @@ export async function arkoProfile(host: ArkoServiceHost, signal?: AbortSignal): 
     signal,
   )
   const profile = arkoProfileFromData(data)
+  seedArkoProfileAvatarHint(host.images, session.userId, data, profile)
   host.cacheArkoProfileDisplayName(session.userId, profile)
   return profile
 }
@@ -159,6 +162,7 @@ export async function arkoUpdateThinkingMode(
     const profile = arkoProfileFromData(
       targetRaw.thinking_mode !== undefined ? targetRaw : { ...targetRaw, thinking_mode: thinkingMode },
     )
+    seedArkoProfileAvatarHint(host.images, session.userId, targetRaw, profile)
     host.cacheArkoProfileDisplayName(session.userId, profile)
     return profile
   }
@@ -173,6 +177,7 @@ export async function arkoPersona(host: ArkoServiceHost, signal?: AbortSignal): 
     signal,
   )
   const profile = arkoProfileFromData(data)
+  seedArkoProfileAvatarHint(host.images, session.userId, data, profile)
   host.cacheArkoProfileDisplayName(session.userId, profile)
   return { profile, prompt: stringValue(data.persona_prompt), promptVersion: stringValue(data.persona_version) }
 }
