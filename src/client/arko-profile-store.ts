@@ -354,9 +354,16 @@ export function startArkoProfileForegroundSync(options: {
       lastAttemptAt = now
       inFlight = true
       const startedAt = now
-      void fetcher(controller.signal)
+      let pending: Promise<ArkmeArkoProfile> | ArkmeArkoProfile | undefined
+      try {
+        pending = fetcher(controller.signal)
+      } catch {
+        inFlight = false
+        return
+      }
+      void Promise.resolve(pending)
         .then(profile => {
-          if (controller.signal.aborted) return
+          if (controller.signal.aborted || !profile || typeof profile !== 'object') return
           store.setProfile(userId, profile, { environment, observedAt: startedAt })
         })
         .catch(() => undefined)

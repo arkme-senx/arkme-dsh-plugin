@@ -59,6 +59,6 @@ describe('group member add UI', () => {
     expect(mentionRowSource).toContain('candidate.avatarRef === undefined')
     expect(mentionRowSource).toContain('<RobotIcon size={14} weight="fill" />')
     expect(mentionRowSource).toContain('image_at_all_member_light.png')
-    expect(mentionRowSource).toContain('icon_ai_thought.svg')
+    expect(mentionRowSource).toContain('<ArkmeArkoAvatar size={28} />')
   })
 })
