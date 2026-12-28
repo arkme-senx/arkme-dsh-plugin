@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.160",
+  "version": "3.0.161",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.160 更新",
-      "summary": "perf(miniapps): 对话/云端小程序秒开提速、默认桌面尺寸优化及手调尺寸记忆",
-      "publishedAt": "2026-12-28T09:15:08.630Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.160"
+      "title": "Arkme 插件 3.0.161 更新",
+      "summary": "feat(self-calendar): unify desktop self-workspace calendar via shared conversation-calendar miniapp & fix conversation:m",
+      "publishedAt": "2026-12-28T09:38:37.174Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.161"
     },
     "localHistory": {
       "version": 1
