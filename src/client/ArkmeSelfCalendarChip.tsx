@@ -23,6 +23,7 @@ export interface ArkmeSelfCalendarChipProps {
   accountKey: string
   active: boolean
   source: ArkmeSourceItem
+  deferPrefetch?: boolean
   activeExtensionId?: string | undefined
   onOpenSidebar: (item: { extensionId: string; name: string; iconRef?: string }) => void
 }
@@ -82,6 +83,7 @@ export function ArkmeSelfCalendarChip({
   accountKey,
   active,
   source,
+  deferPrefetch = false,
   activeExtensionId,
   onOpenSidebar,
 }: ArkmeSelfCalendarChipProps) {
@@ -164,7 +166,15 @@ export function ArkmeSelfCalendarChip({
     if (cacheKeyChanged) {
       setDayCount(selfCalendarCountCache.get(cacheKey))
     }
-    if (!active || !visible || !accountKey || !source.sourceRef) return
+    if (!active || !visible || !accountKey || !source.sourceRef || deferPrefetch) return
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const onOnline = () => setDataRevision((r) => r + 1)
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('online', onOnline, { once: true })
+        return () => { window.removeEventListener('online', onOnline) }
+      }
+      return
+    }
     const controller = new AbortController()
     const runFetch = () => {
       void (async () => {
@@ -198,7 +208,7 @@ export function ArkmeSelfCalendarChip({
       if (timer !== undefined) globalThis.clearTimeout(timer)
       controller.abort()
     }
-  }, [active, visible, accountKey, source.sourceRef, timezone, cacheKey, dataRevision])
+  }, [active, visible, accountKey, source.sourceRef, timezone, cacheKey, dataRevision, deferPrefetch])
 
   if (!visible) return null
 

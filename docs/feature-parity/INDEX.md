@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v128
+# 跨端功能契约与避坑索引 v129
 
-> 最新编辑时间：2026-12-26 08:45 (UTC-08:00)
+> 最新编辑时间：2026-12-28 08:17 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端「发给自己」本地缓存秒开与全离线读写（`sources.self-target` 本地直通、`localFast` 车道、纯断网与上游 5xx 隐私分诊、`SelfFeedCache` 120ms SWR 竞速与受控空闲预热、离线落盘发送 `已存本机，联网后同步` 及 `online` 自动唤醒续传）** | 🟠 17 套专项与核心回归单测 + 双 `tsc`/`build`/`preflight` + R1 交叉评审收敛（5/5 P2/nit 修复）与独立自审通过，已合入 `dev` 待发版（`feat/c20261228-send-to-self-instant-offline`） | v1 | [desktop-send-to-self-instant-offline.md](./desktop-send-to-self-instant-offline.md) | `src/self-feed-cache.ts`, `src/services/{privacy-visibility,record-service,file-transfers}.ts`, `src/{arkme-service,host-routes/chat-messages,sdk/browser-request-admission}.ts`, `src/client/{ArkmeSidebar,self-topic-directory-cache,ArkmeTopicDirectoryPopover,ArkmePersistentShell,ArkmeSelfCalendarChip,ArkmeConversationComposer,ConversationMessageRow,conversation-cache-prewarm,ArkmeVirtualWorkspace,ui-controller,realtime-client-events}.ts(x)` | 2026-12-28 08:32 |
 | **IM 已读/未读本地持久化（单聊单调水印 + 群聊/团队委托聚合快照 + 团队通道元数据/消息计数、`source.timeline`/`team.app.timeline` 首帧 0ms 回填、`t=18` 0-RTT 翻已读、账号级 LRU 池与单调吊销围栏）** | 🧪 15 套 616 项单测 + `tsc`/`build`/`preflight` + R1/R2 跨模型评审收敛与独立自审验证通过（`feat/c20261226-local-read-receipts`） | v1 | [chat-read-receipt-sync-and-local-cache.md](./chat-read-receipt-sync-and-local-cache.md) | `src/local-read-receipts.ts`, `src/services/chat-service/membership-and-reads.ts`, `src/services/{chat-realtime-service,team-app-service}.ts`, `src/client/{message-read-receipt-store,team-read-receipts,visible-message-read,team-group-read-sync,ArkmeSidebar,TeamMessagingPanel}.ts(x)` | 2026-12-26 08:45 |
 | **群聊反垃圾骚扰治理机制（移除连带撤回全部消息、残留消息事后补撤回、`消息已被群主撤回` 无头像连续折叠、入群双视角警戒、管理操作记录与定向治理通知并入官方通知）** | 🧪 专项单测、`preflight` 与跨模型交叉评审验证中（`feat/c20261226-group-anti-spam-governance`） | v1 | [group-anti-spam-governance.md](./group-anti-spam-governance.md) | `src/services/chat-service/membership-and-reads.ts`, `src/services/{unified-chat-timeline-service,official-notification-service,public-social-service,service}.ts`, `src/client/{ArkmeChatMemberActions,ArkmeMessageWithdrawalDialog,ArkmeGroupModerationLogsPanel,ConversationMessageRow,conversation-row-helpers,PublicGroupJoinRequests,ArkmeSidebar}.tsx` | 2026-12-26 06:05 |
 | **Arko 语音/视频拨打电话（`call_start.v1` / `client.call.start.v1`）与通话板块联系人在线/可收通知状态（`calls.presence.batch` 不透明令牌）** | 🧪 开发自测与交叉评审中（`feat/c20261225-arko-call-and-presence`） | v1 | [arko-call-and-call-hub-presence.md](./arko-call-and-call-hub-presence.md) | `src/services/{outgoing-call-service,call-history-service}.ts`, `src/client/{arko-call-start-action,call-presence-store,ArkmeCallSurface}.ts(x)` | 2026-12-25 09:10 |

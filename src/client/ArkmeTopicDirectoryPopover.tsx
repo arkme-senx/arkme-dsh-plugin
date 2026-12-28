@@ -249,8 +249,13 @@ export function ArkmeTopicDirectoryPopover({
     if (typeof window === 'undefined' || typeof document === 'undefined') return
     const refresh = () => { if (document.visibilityState !== 'hidden') void directory.ensure() }
     window.addEventListener('focus', refresh)
+    window.addEventListener('online', refresh)
     document.addEventListener('visibilitychange', refresh)
-    return () => { window.removeEventListener('focus', refresh); document.removeEventListener('visibilitychange', refresh) }
+    return () => {
+      window.removeEventListener('focus', refresh)
+      window.removeEventListener('online', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
   }, [directory])
 
   useEffect(() => {

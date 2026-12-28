@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-send-to-self-instant-offline.md (跨端对齐必读：自空间主题目录离线保护、冷启零未核验预览与联网自动恢复)
 import type { ArkmeEnvironment, ArkmeSourceItem, ArkmeSourceList } from '../types.js'
 import { sanitizeSelfFeedErrorMessage, selfFeedTransientRace } from '../self-feed-cursor.js'
 import { callArkme } from './api.js'
@@ -148,6 +149,14 @@ export class SelfTopicDirectoryCache {
         : this.verifiedPrivacyEpoch === authorityEpoch)
     if (!force && !this.dirty && this.snapshot.complete && verifiedInCurrentInstance
       && this.now() - this.snapshot.refreshedAtMillis < FRESH_MS) return Promise.resolve()
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
+      this.dirty = true
+      if (!this.snapshot.complete) {
+        this.publish({ loading: false, error: '离线时无法加载主题列表' })
+      }
+      return Promise.resolve()
+    }
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
     this.dirty = false
     const controller = new AbortController()

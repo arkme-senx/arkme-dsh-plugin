@@ -1590,6 +1590,55 @@ export function ArkmeSurface({
     ? undefined
     : selfSourcesResolution.resolution
   const aggregateSource = arkmeAggregateSourceForUser(authenticatedUserId, selfSourcesResolution)
+  const [localSelfTargetState, setLocalSelfTargetState] = useState<{
+    accountKey: string
+    source: ArkmeSourceItem
+  }>()
+  const allowLocalSelfTargetFallback = activeSelfSourcesResolution?.status !== 'error'
+    || (typeof navigator !== 'undefined' && navigator.onLine === false
+      && authenticatedAccountKey !== undefined
+      && arkmeSelfPrivacyAuthority.canUseLocalSelfCache(authenticatedAccountKey))
+  const needsLocalSelfTarget = auth?.status === 'authenticated'
+    && authenticatedAccountKey !== undefined
+    && conversationBackdropVisible
+    && selectedSource === undefined
+    && aggregateSource === undefined
+    && allowLocalSelfTargetFallback
+  const projectedSelfRef = useSyncExternalStore(
+    arkmeChatDirectory.subscribe,
+    () => {
+      if (authenticatedAccountKey === undefined) return ''
+      if (arkmeChatDirectory.getConversationSnapshot().accountScope !== authenticatedAccountKey) return ''
+      const projected = arkmeChatDirectory.getSnapshot().projection?.sendToSelf
+      return projected?.kind === 'send_to_self' && projected.sourceRef ? projected.sourceRef : ''
+    },
+    () => '',
+  )
+  const projectedLocalSelfTarget = useMemo<ArkmeSourceItem | undefined>(() => {
+    if (!needsLocalSelfTarget || projectedSelfRef === '') return undefined
+    // Strip latestPreview/activity from local instant routing fallback so unverified previews never leak.
+    return { sourceRef: projectedSelfRef, kind: 'send_to_self', displayName: '发给自己', activeAtMillis: 0, unreadCount: 0 }
+  }, [needsLocalSelfTarget, projectedSelfRef])
+  useEffect(() => {
+    if (!needsLocalSelfTarget || authenticatedAccountKey === undefined) return
+    if (localSelfTargetState?.accountKey === authenticatedAccountKey || projectedLocalSelfTarget !== undefined) return
+    const controller = new AbortController()
+    const targetAccountKey = authenticatedAccountKey
+    void callArkme<ArkmeSourceItem>('sources.self-target', {}, controller.signal).then(target => {
+      if (controller.signal.aborted || target?.kind !== 'send_to_self' || !target.sourceRef) return
+      setLocalSelfTargetState({
+        accountKey: targetAccountKey,
+        source: { sourceRef: target.sourceRef, kind: 'send_to_self', displayName: target.displayName || '发给自己', activeAtMillis: 0, unreadCount: 0 },
+      })
+    }).catch(() => undefined)
+    return () => { controller.abort() }
+  }, [needsLocalSelfTarget, authenticatedAccountKey, localSelfTargetState?.accountKey, projectedLocalSelfTarget])
+  const localSelfTarget = allowLocalSelfTargetFallback
+    ? (authenticatedAccountKey !== undefined && localSelfTargetState?.accountKey === authenticatedAccountKey
+      ? localSelfTargetState.source
+      : projectedLocalSelfTarget)
+    : undefined
+  const effectiveAggregateSource = aggregateSource ?? localSelfTarget
   const selfSources = activeSelfSourcesResolution?.status === 'ready'
     ? activeSelfSourcesResolution.sources
     : EMPTY_SELF_SOURCES
@@ -1600,7 +1649,7 @@ export function ArkmeSurface({
     : activeSelfSourcesResolution?.status === 'ready'
       ? activeSelfSourcesResolution.error
       : undefined
-  const candidateSource = ui.mode === 'source' || ui.mode === 'contact-add' ? selectedSource ?? aggregateSource : undefined
+  const candidateSource = ui.mode === 'source' || ui.mode === 'contact-add' ? selectedSource ?? effectiveAggregateSource : undefined
   const source = useMemo(() => {
     // Directory references carry live hide/restore evidence. Conversation services must not
     // interpret each new sequence as a new binding and restart all their discovery reads.
@@ -3825,15 +3874,13 @@ export function ArkmeSurface({
         && selfPrivacySettledRevisionRef.current >= readSelfPrivacyRevision
         && arkmeSelfPrivacyAuthority.canUseLocalSelfCache(authenticatedAccountKey)
       if (source.kind === 'send_to_self' && cursor === undefined && allowLocalSelfCache && (!hadCachedTimeline || offline)) {
-        const local = await withArkmeReadDeadline(signal => callArkme<ArkmeTimelinePage>('source.timeline', {
+        const readSelfLocal = (signal: AbortSignal) => callArkme<ArkmeTimelinePage>('source.timeline', {
           sourceRef, limit, cursor: { unified: { mode: 'initial', cacheOnly: true } },
-        }, signal), controller.signal).catch(caught => {
-          if (isArkmeRequestAbort(caught, controller.signal)) throw caught
-          return undefined
-        })
-        if (controller.signal.aborted || generation !== timelineGenerationRef.current || windowRevision !== timelineWindowRevisionRef.current) return
-        if (local && (local.items.length || local.cache?.persistence === 'committed')) {
+        }, signal)
+        const applyLocalSelfTimeline = (local: ArkmeTimelinePage | undefined): boolean => {
+          if (!local || (!local.items.length && local.cache?.persistence !== 'committed')) return false
           restoredLocalTimeline = true
+          restoredReadableTimeline = true
           const snapshot: ArkmeConversationTimelineSnapshot = {
             mode: 'latest', items: messageMerge.merge(sourceKey, mergeItems([], local.items)),
             ...(local.cache ? { cache: local.cache } : {}),
@@ -3841,24 +3888,59 @@ export function ArkmeSurface({
             ...(local.nextCursor ? { nextCursor: local.nextCursor } : {}),
           }
           conversationCacheRef.current.storeTimeline(sourceKey, snapshot)
+          setTimelineError('')
           setTimelineView({ ...snapshot, sourceKey, mode: 'latest', newerHasMore: false,
             aroundSequenceRange: undefined, aiPolishSettings: undefined, nextCursor: local.nextCursor, newerCursor: undefined })
-        } else if (offline && hadCachedTimeline) {
+          setTimelineLoadingKey(current => current === sourceKey ? '' : current)
+          setTimelineSkeletonKey(current => current === sourceKey ? '' : current)
+          return true
+        }
+        localRace = raceInitialConversationCache(readSelfLocal, controller.signal, offline)
+        const local = await localRace.fastResult.catch(caught => {
+          if (isArkmeRequestAbort(caught, controller.signal)) throw caught
+          return undefined
+        })
+        if (controller.signal.aborted || generation !== timelineGenerationRef.current || windowRevision !== timelineWindowRevisionRef.current) return
+        if (local === undefined && !offline) {
+          deferredLocalEntry = async () => {
+            const saved = await withArkmeReadDeadline(readSelfLocal, controller.signal)
+            if (!saved.items.length && saved.cache?.persistence !== 'committed') {
+              throw new ArkmeClientError({ code: 'self-feed-cache-miss', message: tr('离线时无法读取云端记录'), retryable: true })
+            }
+            return saved
+          }
+          void localRace.lateResult.then(lateLocal => {
+            if (networkSettled || controller.signal.aborted
+              || generation !== timelineGenerationRef.current || windowRevision !== timelineWindowRevisionRef.current) return
+            applyLocalSelfTimeline(lateLocal)
+          })
+        } else if (!applyLocalSelfTimeline(local) && offline && hadCachedTimeline) {
           // Re-check disk authority on a warm offline entry too. It may have
           // observed a lock/deletion after this view's memory snapshot.
           conversationCacheRef.current.forgetTimeline(sourceKey)
           setTimelineView(current => current.sourceKey === sourceKey ? { ...current, items: [], hasMore: false, nextCursor: undefined } : current)
         }
         if (offline && local && fileTasksRef.current.tasks.length) fileTasksRef.current.refresh()
-        if (offline || conversationCacheRef.current.getTimeline(sourceKey)?.items.length) {
+        if (offline || restoredLocalTimeline) {
           setTimelineLoadingKey(current => current === sourceKey ? '' : current)
           setTimelineSkeletonKey(current => current === sourceKey ? '' : current)
         }
         if (offline) {
           timelineWatermarksRef.current.clearScheduledRefreshReason(watermarkScopeKey(sourceKey))
-          if (!conversationCacheRef.current.getTimeline(sourceKey)) setTimelineError(tr('离线时无法读取云端记录'))
+          if (!conversationCacheRef.current.getTimeline(sourceKey) && fileTasksRef.current.tasks.length === 0) {
+            setTimelineError(tr('离线时无法读取云端记录'))
+          }
           return
         }
+      }
+      if ((source.kind === 'topic' || source.kind === 'default_category') && offline && cursor === undefined) {
+        timelineWatermarksRef.current.clearScheduledRefreshReason(watermarkScopeKey(sourceKey))
+        setTimelineLoadingKey(current => current === sourceKey ? '' : current)
+        setTimelineSkeletonKey(current => current === sourceKey ? '' : current)
+        if (!hadCachedTimeline && fileTasksRef.current.tasks.length === 0) {
+          setTimelineError(tr('离线时无法读取云端记录'))
+        }
+        return
       }
       // Foreground and realtime hints can schedule another checkpoint just after local paint.
       // For member chats the open window is already usable until the online event reconciles it.
@@ -4272,7 +4354,7 @@ export function ArkmeSurface({
       const isDeferredQueueFailure = isArkmeQueueOverflowError(caught)
         || (memberProfileDeferredBeforeTransport && caught instanceof ArkmeReadTimeoutError)
       if ((intent === 'refresh' || intent === 'background' || intent === 'tail' || restoredLocalTimeline) && cached !== undefined
-        && (cached.items.length > 0 || (cached.unified?.events.length ?? 0) > 0)
+        && (cached.items.length > 0 || (cached.unified?.events.length ?? 0) > 0 || (source.kind === 'send_to_self' && cached.cache?.persistence === 'committed'))
         && (isArkmeTransientReadFailure(caught) || isDeferredQueueFailure)) {
         if (cached.cache !== undefined && !cached.cache.stale) {
           const cache = { ...cached.cache, stale: true }
@@ -4303,7 +4385,14 @@ export function ArkmeSurface({
       // The browser may have an active interface while the upstream is unreachable.
       // Reopen the exact durable window, under the current Host authorization.
       fellBackToDeferredLocal = true
-      page = await deferredLocalEntry()
+      try {
+        page = await deferredLocalEntry()
+      } catch (localErr) {
+        if (localErr instanceof ArkmeClientError && localErr.body.code === 'self-feed-cache-miss') {
+          throw caught
+        }
+        throw localErr
+      }
       page = { ...page, cache: page.cache ? { ...page.cache, stale: true } : { origin: 'local', persistence: 'committed', stale: true } }
     } finally {
       networkSettled = true
@@ -4908,6 +4997,8 @@ export function ArkmeSurface({
 
   useEffect(() => {
     if (!activeConversation || !authenticatedAccountKey || !source || !isArkmeSelfWorkspaceSource(source)) return
+    if (timelineLoadingKey === conversationKey || timelineStateKey !== conversationKey) return
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return
     const activeScope = authenticatedAccountKey
     const activeKey = conversationKey
     const activeAuthRevision = arkmeUi.getSnapshot().authRevision
@@ -4915,7 +5006,7 @@ export function ArkmeSurface({
       && arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) === activeScope
       && arkmeUi.getSnapshot().authRevision === activeAuthRevision
     recordArchiveStore.refresh(activeScope, isCurrent)
-  }, [activeConversation, authenticatedAccountKey, conversationKey, source, ui.authRevision])
+  }, [activeConversation, authenticatedAccountKey, conversationKey, source, timelineLoadingKey, timelineStateKey, ui.authRevision])
   const hydrateUnreadLocalPreview = useCallback(async (
     sourceRef: string,
     targetKey: string,
@@ -6192,11 +6283,21 @@ export function ArkmeSurface({
     })
   }, [timelineCache, unifiedWindow, aiPolishNotices, aiPolishSettings, aroundSequenceRange, authenticated, conversationKey, hasMore, items, newerCursor, newerHasMore, nextCursor, source, timelineMode, timelineStateKey])
   useEffect(() => {
-    if (!activeConversation || !authenticated || (!sourceIsChat && source?.kind !== 'send_to_self') || hideSyncWindow) return
-    const refresh = () => timelineRefreshScheduler.request(0)
+    if (!activeConversation || !authenticated || (!sourceIsChat && !isArkmeSelfWorkspaceSource(source)) || hideSyncWindow) return
+    const refresh = () => {
+      timelineRefreshScheduler.request(0)
+      if (source?.sourceRef) {
+        void callArkme('files.send.tasks', { sourceRef: source.sourceRef, wake: true })
+          .then(() => { fileTasksRef.current.refresh() })
+          .catch(() => undefined)
+      }
+      if (isArkmeSelfWorkspaceSource(source) && auth?.status === 'authenticated' && auth.userId !== undefined) {
+        void selfTopicDirectory(auth.userId, auth.environment).ensure()
+      }
+    }
     window.addEventListener('online', refresh)
     return () => window.removeEventListener('online', refresh)
-  }, [activeConversation, authenticated, sourceIsChat, source?.kind, hideSyncWindow, timelineRefreshScheduler])
+  }, [activeConversation, auth?.environment, auth?.status, auth?.userId, authenticated, sourceIsChat, source, hideSyncWindow, timelineRefreshScheduler])
 
   const ignoreTailOnlyAroundChange = unifiedWindow !== undefined && timelineMode === 'around' && snapshotNewerHasMore
   const consumedInterwovenRefreshRevisionRef = useRef(0)
@@ -7843,9 +7944,14 @@ export function ArkmeSurface({
     composerHandleRef.current?.fillThoughtSuggestion(text, mentionAsen)
   }, [])
   const resolveSendToSelfSource = useCallback(async (signal: AbortSignal): Promise<ArkmeSourceItem> => {
-    if (aggregateSource !== undefined) return aggregateSource
+    if (effectiveAggregateSource !== undefined) return effectiveAggregateSource
     if (authenticatedUserId === undefined) {
       throw new Error('发给自己暂不可用，请稍后重试')
+    }
+    const localTarget = await callArkme<ArkmeSourceItem>('sources.self-target', {}, signal).catch(() => undefined)
+    if (signal.aborted) throw new Error('发给自己已取消')
+    if (localTarget?.kind === 'send_to_self' && localTarget.sourceRef) {
+      return localTarget
     }
     const page = await callArkme<ArkmeSourceList>('sources.list', {
       directory: 'send_to_self',
@@ -7870,7 +7976,7 @@ export function ArkmeSurface({
       })
     }
     return sendToSelfSource
-  }, [aggregateSource, authenticatedUserId])
+  }, [effectiveAggregateSource, authenticatedUserId])
   const openWorldForMember = useCallback((member: MemberActionTarget) => {
     if (!source || member.isSelf || !authenticatedAccountKey) return
     memberWorldAbortRef.current?.abort()
@@ -11427,13 +11533,20 @@ export function ArkmeSurface({
               部分时间线内容暂未加载，已确认内容仍可阅读。
               <button type="button" style={styles.retry} onClick={() => { void loadTimeline(undefined, true, 40, 'refresh').catch(caught => setTimelineError(errorMessage(caught))) }}>重试</button>
             </div>}
-            {timelineError !== '' && displayRows.length === 0 && timelineLoadingKey !== conversationKey && <button data-arkme-feedback="neutral"
-              type="button" style={styles.retry} onClick={() => {
-                setTimelineError('')
-                setTimelineLoadingKey(conversationKey)
-                entryRetryRef.current = conversationKey
-                setForegroundReadRevision(value => value + 1)
-              }}>{tr("重新加载")}</button>}
+            {timelineError !== '' && displayRows.length === 0 && timelineLoadingKey !== conversationKey && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <button data-arkme-feedback="neutral"
+                type="button" style={styles.retry} onClick={() => {
+                  setTimelineError('')
+                  setTimelineLoadingKey(conversationKey)
+                  entryRetryRef.current = conversationKey
+                  setForegroundReadRevision(value => value + 1)
+                }}>{tr("重新加载")}</button>
+              {typeof navigator !== 'undefined' && navigator.onLine === false
+                && (source.kind === 'topic' || source.kind === 'default_category')
+                && <button data-arkme-feedback="neutral" type="button" style={styles.retry} onClick={() => {
+                  arkmeUi.focusSendToSelf()
+                }}>{tr("查看全部本机缓存")}</button>}
+            </div>}
             {interwovenWindow.prelude.length > 0 && <ArkmeInterwovenPrelude
               key={conversationKey} moments={interwovenWindow.prelude} onOpen={openMomentDetail} />}
             <div ref={sentinelRef} style={styles.sentinel} />
@@ -11603,6 +11716,7 @@ export function ArkmeSurface({
             conversationArrangementRevision={conversationArrangementRevision}
             conversationMiniAppEligible={conversationMiniAppEligible}
             selfCalendarMiniAppEligible={selfCalendarMiniAppEligible}
+            selfCalendarDeferPrefetch={timelineLoadingKey === conversationKey || timelineStateKey !== conversationKey}
             activeSidebarMiniAppExtensionId={activeSidebarMiniApp?.extensionId}
             onOpenConversationSheetApp={openConversationSheetApp}
             quoteNavigation={quoteNavigation}

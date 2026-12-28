@@ -1653,8 +1653,23 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     if (input.content.textFormat === 'markdown' && this.config.markdownQuickNotesEnabled !== true) throw new ArkmePluginError('markdown-send-disabled', 'Markdown 发送尚未开放，请稍后重试', false, 403)
     return this.visibleFileTask(() => this.filesOwner().enqueue(input, recovery))
   }
-  async fileSendTasks(sourceRef?: string, watchTaskRefs?: readonly string[]) {
+  private lastOnlineFileWakeByUser: Map<number, number> | undefined
+
+  async fileSendTasks(sourceRef?: string, watchTaskRefs?: readonly string[], wake = false) {
     const cache = this.stateStore.selfFeed
+    if (wake) {
+      const wakeSession = await this.runtime?.requireSession?.().catch(() => undefined)
+      if (wakeSession !== undefined) {
+        const now = Date.now()
+        const wakes = (this.lastOnlineFileWakeByUser ??= new Map<number, number>())
+        const previousWake = wakes.get(wakeSession.userId) ?? 0
+        if (now - previousWake >= 1_500) {
+          wakes.set(wakeSession.userId, now)
+          this.realtime?.reconnect?.()
+          await this.fileTransfers?.resumeAfterReconnect().catch(() => undefined)
+        }
+      }
+    }
     if (!cache) return this.filesOwner().tasks(sourceRef, watchTaskRefs)
     const session = await this.runtime.requireSession()
     const tasks = await this.filesOwner().tasks(sourceRef, watchTaskRefs)
@@ -1662,8 +1677,12 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     if (current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
       throw new ArkmePluginError('read-account-changed', '登录账号已变化，请重新读取', false, 409)
     }
-    const hidden = cache.hiddenLocalSubset(this.config.environment, session.userId, tasks.map(task => task.recordUid))
-    return tasks.filter(task => !hidden.has(task.recordUid))
+    const uids = tasks.flatMap(task => task.result?.itemUid && task.result.itemUid !== task.recordUid
+      ? [task.recordUid, task.result.itemUid]
+      : [task.recordUid])
+    const hidden = cache.hiddenLocalSubset(this.config.environment, session.userId, uids)
+    return tasks.filter(task => !hidden.has(task.recordUid)
+      && !(task.result?.itemUid && hidden.has(task.result.itemUid)))
   }
   async fileSendRetry(taskRef: string) { return this.visibleFileTask(() => this.filesOwner().retry(taskRef)) }
   async fileStageBytes(contentBase64: string, metadata: Pick<ArkmeLocalFile, 'fileName' | 'mimeType'>) { return await this.filesOwner().stageBytes(contentBase64, metadata) }
@@ -2327,6 +2346,7 @@ recordingAnalysisV1: true,
     this.selfFeedReadSeqs?.clear()
     this.selfFirstPageCommittedSeqs?.clear()
     this.selfDegradedCommittedRanges?.clear()
+    this.lastOnlineFileWakeByUser?.clear()
     this.selfSidebarGenerations?.clear()
     this.sendToSelfWriteSeqs?.clear()
     this.sendToSelfAuthority?.clear()

@@ -757,8 +757,15 @@ const MessageItemTimelineRow = memo(function MessageItemTimelineRow(props: Conve
                 const compact = (selfWorkspace || sourceIsChat) && task.fileRefs.length === 0
                 if (compact && selfWorkspace && (!needsRecovery || working)) return null
                 const waiting = task.nextRetryAtMillis !== undefined
+                const offlineSavedLocal = selfWorkspace
+                  && typeof navigator !== 'undefined'
+                  && navigator.onLine === false
+                  && task.state === 'failed'
+                  && task.retryable !== false
+                  && (task.errorCode === undefined || task.errorCode === 'arkme-network-error' || task.errorCode === 'arkme-timeout')
                 let statusText: string
                 if (working) statusText = tr(task.state === 'uncertain' ? '正在确认…' : '正在发送…')
+                else if (offlineSavedLocal) statusText = tr('已存本机，联网后同步')
                 else if (waiting) statusText = tr('等待重试')
                 else if (task.state === 'uncertain') statusText = tr('发送结果待确认')
                 else if (task.state === 'failed') statusText = tr(task.result && task.delivery === 'progressive' ? '附件上传失败，消息已发送' : '发送失败')
@@ -767,13 +774,13 @@ const MessageItemTimelineRow = memo(function MessageItemTimelineRow(props: Conve
                 return <ArkmeSendTaskStatus label={tr(task.fileRefs.length ? '附件发送状态' : '消息发送状态')} key={task.taskRef} state={task.state} own={presentationIsMe}>
                   {needsRecovery && !working
                     ? <button type="button" aria-haspopup="menu" data-arkme-send-recovery-trigger
-                        aria-label={tr('{status}，打开消息操作', { status: statusText })} title={task.error ?? statusText}
-                        style={{ ...styles.fileTaskAction, color: task.state === 'failed' && !waiting ? arkmeTheme.danger : undefined }}
+                        aria-label={tr('{status}，打开消息操作', { status: statusText })} title={offlineSavedLocal ? statusText : (task.error ?? statusText)}
+                        style={{ ...styles.fileTaskAction, color: task.state === 'failed' && !waiting && !offlineSavedLocal ? arkmeTheme.danger : undefined }}
                         onClick={event => {
                           event.stopPropagation()
                           timelineActions.current.openFileRecoveryMenu(item, task, event.currentTarget)
                         }}>
-                        <WarningCircleIcon size={15} aria-hidden />{compact && !statusOnlyPlaceholder ? null : statusText}
+                        <WarningCircleIcon size={15} aria-hidden />{compact && !statusOnlyPlaceholder && !offlineSavedLocal ? null : statusText}
                       </button>
                     : <span>{statusText}</span>}
                 </ArkmeSendTaskStatus>

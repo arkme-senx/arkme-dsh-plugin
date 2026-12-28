@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-send-to-self-instant-offline.md (跨端对齐必读：桌面端「发给自己」SQLite 本地秒开、离线读写与隐私锁硬过滤契约)
 import type { DatabaseSync } from 'node:sqlite'
 import type { ArkmeTimelineCursor, ArkmeTimelineItem, ArkmeTimelinePage } from './types.js'
 

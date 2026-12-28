@@ -701,6 +701,7 @@ export function useArkmeRealtimeClientEvents(
       void refreshUnread(true).catch(() => {
         if (joinedPreReconnectRead && !stopped) recoverDirectory()
       })
+      void callArkme('files.send.tasks', { wake: true }).catch(() => undefined)
       arkmeConversationMembers.refreshActive()
       arkmeGroupMemberPresence.refreshActive()
       arkmeTeamMemberPresence.refreshActive()
