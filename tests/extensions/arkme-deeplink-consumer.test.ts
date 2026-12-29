@@ -11,7 +11,9 @@ import {
 	TEAM_AI_MINIAPP_TEST_EXTENSION_ID,
 } from '../../src/client/team-ai-miniapp-config.js'
 import { ArkmeUiController } from '../../src/client/ui-controller.js'
-import type { ExtensionSharePresentation } from '../../src/client/extension-share-presentation.js'
+import type {
+	ExtensionShareDeepLinkTarget,
+} from '../../src/client/extension-share-presentation.js'
 import { openMiniAppInWindowOrFallback } from '../../src/client/miniapp-window.js'
 import { arkmeAuthStore } from '../../src/client/auth-store.js'
 import * as apiModule from '../../src/client/api.js'
@@ -222,7 +224,10 @@ describe('bindArkmeDeepLinks unified consumer', () => {
 		})
 		try {
 			await vi.waitFor(() => {
-				expect(openShareSpy).toHaveBeenCalledWith(SHARE_REF)
+				expect(openShareSpy).toHaveBeenCalledWith(SHARE_REF, undefined, {
+					kind: 'catalog',
+					detail: expect.objectContaining({ extension_id: 'ext-desktop-1' }),
+				})
 			})
 			expect(openMiniAppSpy).not.toHaveBeenCalled()
 
@@ -230,7 +235,10 @@ describe('bindArkmeDeepLinks unified consumer', () => {
 			location.hash = `#/arkme/extensions/share/${OTHER_SHARE_REF}`
 			target.dispatchEvent(new Event('hashchange'))
 			await vi.waitFor(() => {
-				expect(openShareSpy).toHaveBeenCalledWith(OTHER_SHARE_REF)
+				expect(openShareSpy).toHaveBeenCalledWith(OTHER_SHARE_REF, undefined, {
+					kind: 'readonly',
+					detail: expect.objectContaining({ name: '只读分享', share_scope: 'link_readonly' }),
+				})
 			})
 		} finally {
 			dispose()
@@ -288,38 +296,158 @@ describe('bindArkmeDeepLinks unified consumer', () => {
 		}
 	})
 
-	it('invalidates in-flight share resolution when switching accounts or logging out', async () => {
-		const pending = createDeferred<ExtensionSharePresentation>()
-		let signalSeen: AbortSignal | undefined
-		const target = new EventTarget()
-		const { location, history } = createFakeLocationHistory(`#/arkme/extensions/share/${SHARE_REF}`)
-		const authStore = createFakeAuthStore({ status: 'authenticated', environment: 'prod', userId: 7 } as ArkmeAuthStoreSnapshot['auth'])
-		const ui = new ArkmeUiController()
-		ui.authChanged(true, true)
-		const openMiniAppSpy = vi.spyOn(ui, 'openMiniApp')
+	it('invalidates and clears claimed share hash on logout, account switch, unmount-after-logout, and newer hash race', async () => {
+		// Case 1: A logs out while pending, then B logs in -> hash cleared, B does NOT replay A's link.
+		{
+			const pending = createDeferred<ExtensionShareDeepLinkTarget>()
+			let signalSeen: AbortSignal | undefined
+			const target = new EventTarget()
+			const { location, history } = createFakeLocationHistory(`#/arkme/extensions/share/${SHARE_REF}`)
+			const authStore = createFakeAuthStore({ status: 'authenticated', environment: 'prod', userId: 7 } as ArkmeAuthStoreSnapshot['auth'])
+			const ui = new ArkmeUiController()
+			ui.authChanged(true, true)
+			const openMiniAppSpy = vi.spyOn(ui, 'openMiniApp')
 
-		const dispose = bindArkmeDeepLinks({
-			location,
-			history,
-			target,
-			authStore,
-			ui,
-			resolveSharePresentation: (_ref, signal) => {
-				signalSeen = signal
-				return pending.promise
-			},
-		})
-		try {
-			authStore.setAuth({ status: 'signed_out' } as ArkmeAuthStoreSnapshot['auth'])
-			expect(signalSeen?.aborted).toBe(true)
-			pending.resolve({ kind: 'catalog', detail: catalogMiniApp() })
-			await Promise.resolve()
-			await Promise.resolve()
-			expect(openMiniAppSpy).not.toHaveBeenCalled()
-			expect(location.hash).toBe(`#/arkme/extensions/share/${SHARE_REF}`)
-		} finally {
-			dispose()
+			const dispose = bindArkmeDeepLinks({
+				location,
+				history,
+				target,
+				authStore,
+				ui,
+				resolveSharePresentation: (_ref, signal) => {
+					signalSeen = signal
+					return pending.promise
+				},
+			})
+			try {
+				authStore.setAuth({ status: 'signed_out' } as ArkmeAuthStoreSnapshot['auth'])
+				expect(signalSeen?.aborted).toBe(true)
+				expect(location.hash).toBe('')
+				authStore.setAuth({ status: 'authenticated', environment: 'prod', userId: 8 } as ArkmeAuthStoreSnapshot['auth'])
+				pending.resolve({ kind: 'miniapp', extensionId: MINIAPP_ID, artifactKind: 'arkme-miniapp' })
+				await Promise.resolve()
+				await Promise.resolve()
+				expect(openMiniAppSpy).not.toHaveBeenCalled()
+			} finally {
+				dispose()
+			}
 		}
+
+		// Case 2: A switches directly to B while pending -> hash cleared, B does NOT replay A's link.
+		{
+			const pending = createDeferred<ExtensionShareDeepLinkTarget>()
+			const target = new EventTarget()
+			const { location, history } = createFakeLocationHistory(`#/arkme/extensions/share/${SHARE_REF}`)
+			const authStore = createFakeAuthStore({ status: 'authenticated', environment: 'prod', userId: 7 } as ArkmeAuthStoreSnapshot['auth'])
+			const ui = new ArkmeUiController()
+			ui.authChanged(true, true)
+			const openMiniAppSpy = vi.spyOn(ui, 'openMiniApp')
+
+			const dispose = bindArkmeDeepLinks({
+				location,
+				history,
+				target,
+				authStore,
+				ui,
+				resolveSharePresentation: () => pending.promise,
+			})
+			try {
+				authStore.setAuth({ status: 'authenticated', environment: 'prod', userId: 8 } as ArkmeAuthStoreSnapshot['auth'])
+				expect(location.hash).toBe('')
+				pending.resolve({ kind: 'miniapp', extensionId: MINIAPP_ID, artifactKind: 'arkme-miniapp' })
+				await Promise.resolve()
+				await Promise.resolve()
+				expect(openMiniAppSpy).not.toHaveBeenCalled()
+			} finally {
+				dispose()
+			}
+		}
+
+		// Case 3: Browser wrote a new hash before hashchange dispatched -> old async result must be dropped and new hash kept.
+		{
+			const pending = createDeferred<ExtensionShareDeepLinkTarget>()
+			const target = new EventTarget()
+			const { location, history } = createFakeLocationHistory(`#/arkme/extensions/share/${SHARE_REF}`)
+			const authStore = createFakeAuthStore({ status: 'authenticated', environment: 'prod', userId: 7 } as ArkmeAuthStoreSnapshot['auth'])
+			const ui = new ArkmeUiController()
+			ui.authChanged(true, true)
+			const openMiniAppSpy = vi.spyOn(ui, 'openMiniApp')
+
+			const dispose = bindArkmeDeepLinks({
+				location,
+				history,
+				target,
+				authStore,
+				ui,
+				resolveSharePresentation: () => pending.promise,
+			})
+			try {
+				location.hash = `#/arkme/extensions/share/${OTHER_SHARE_REF}`
+				pending.resolve({ kind: 'miniapp', extensionId: MINIAPP_ID, artifactKind: 'arkme-miniapp' })
+				await Promise.resolve()
+				await Promise.resolve()
+				expect(openMiniAppSpy).not.toHaveBeenCalled()
+				expect(location.hash).toBe(`#/arkme/extensions/share/${OTHER_SHARE_REF}`)
+			} finally {
+				dispose()
+			}
+		}
+
+		// Case 4: Private MiniApp share resolved via target (no public catalog detail needed) opens directly with shareRef.
+		{
+			const target = new EventTarget()
+			const { location, history } = createFakeLocationHistory(`#/arkme/extensions/share/${SHARE_REF}`)
+			const authStore = createFakeAuthStore({ status: 'authenticated', environment: 'prod', userId: 7 } as ArkmeAuthStoreSnapshot['auth'])
+			const ui = new ArkmeUiController()
+			ui.authChanged(true, true)
+			const openMiniAppSpy = vi.spyOn(ui, 'openMiniApp')
+
+			const dispose = bindArkmeDeepLinks({
+				location,
+				history,
+				target,
+				authStore,
+				ui,
+				resolveSharePresentation: async () => ({
+					kind: 'miniapp',
+					extensionId: MINIAPP_ID,
+					artifactKind: 'arkme-miniapp',
+				}),
+			})
+			try {
+				await vi.waitFor(() => {
+					expect(openMiniAppSpy).toHaveBeenCalledWith({
+						extensionId: MINIAPP_ID,
+						shareRef: SHARE_REF,
+						launchSource: 'share',
+						accountKey: 'prod:7',
+					})
+				})
+				expect(location.hash).toBe('')
+			} finally {
+				dispose()
+			}
+		}
+	})
+
+	it('preserves team alerts source_kind and normalizes user_id=0 only on alerts', () => {
+		expect(parseMiniAppHashDeepLink(
+			`#/arkme/miniapp?extensionId=${MINIAPP_ID}&page=alerts&user_id=0&source_kind=prompt_input`,
+			'prod:7',
+		)).toEqual({
+			kind: 'miniapp-open',
+			extensionId: MINIAPP_ID,
+			page: 'alerts',
+			launchParams: { page: 'alerts', source_kind: 'prompt_input' },
+		})
+		expect(parseMiniAppHashDeepLink(
+			`#/arkme/miniapp?extensionId=${MINIAPP_ID}&page=member&user_id=0`,
+			'prod:7',
+		)).toBeUndefined()
+		expect(parseMiniAppHashDeepLink(
+			`#/arkme/miniapp?extensionId=${MINIAPP_ID}&page=alerts&source_kind=bad`,
+			'prod:7',
+		)).toBeUndefined()
 	})
 
 	it('deduplicates repeated intents inside window and allows reopening after window', () => {
@@ -419,7 +547,7 @@ describe('shareRef end-to-end forwarding', () => {
 		}))
 
 		// Window path: skips pre-open focusExisting when shareRef is present so server verifies shareRef,
-		// then reuses existing window after openCloud succeeds!
+		// then hands the verified new session into bridge.open for in-place window replacement (never discarding new shareRef).
 		vi.spyOn(arkmeAuthStore, 'getSnapshot').mockReturnValue({
 			auth: { status: 'authenticated', environment: 'prod', userId: 7 },
 			ready: true,
@@ -427,6 +555,7 @@ describe('shareRef end-to-end forwarding', () => {
 		} as ArkmeAuthStoreSnapshot)
 		const focusExisting = vi.fn().mockResolvedValue(true)
 		const openWindow = vi.fn().mockResolvedValue(true)
+		let onClosedCb: ((payload: { accountKey?: string; sessionId?: string }) => void) | undefined
 		;(globalThis as { arkmeMiniApp?: unknown }).arkmeMiniApp = {
 			version: 1,
 			account: vi.fn().mockResolvedValue(true),
@@ -442,7 +571,10 @@ describe('shareRef end-to-end forwarding', () => {
 			onContextChanged: () => () => {},
 			onInvalidated: () => () => {},
 			onPrefillArko: () => () => {},
-			onClosed: () => () => {},
+			onClosed: (cb: (payload: { accountKey?: string; sessionId?: string }) => void) => {
+				onClosedCb = cb
+				return () => {}
+			},
 		}
 		callSpy.mockClear()
 		const windowResult = await openMiniAppInWindowOrFallback({
@@ -455,8 +587,12 @@ describe('shareRef end-to-end forwarding', () => {
 			extensionId: MINIAPP_ID,
 			shareRef: SHARE_REF,
 		}))
-		expect(focusExisting).toHaveBeenCalledTimes(1)
-		expect(windowResult).toEqual({ mode: 'window', reused: true })
-		expect(openWindow).not.toHaveBeenCalled()
+		expect(focusExisting).not.toHaveBeenCalled()
+		expect(openWindow).toHaveBeenCalledWith(expect.objectContaining({
+			sessionId: 'sess-1',
+			extensionId: MINIAPP_ID,
+		}))
+		expect(windowResult).toMatchObject({ mode: 'window', reused: false, session: fakeSession })
+		expect(onClosedCb).toBeUndefined()
 	})
 })

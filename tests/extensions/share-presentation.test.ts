@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
-import { resolveExtensionSharePresentation } from '../../src/client/extension-share-presentation.js'
+import {
+	resolveExtensionShareForDeepLink,
+	resolveExtensionSharePresentation,
+} from '../../src/client/extension-share-presentation.js'
 
 const SHARE_REF = 'extshare_0123456789abcdef0123456789abcdef'
+const MINIAPP_ID = 'mp-0123456789abcdef0123456789abcdef'
 
 describe('extension share presentation routing', () => {
 	it('prefers the existing marketplace detail when the authenticated share resolves', async () => {
@@ -40,5 +44,47 @@ describe('extension share presentation routing', () => {
 
 		await expect(resolveExtensionSharePresentation(SHARE_REF, controller.signal, caller)).rejects.toBe(aborted)
 		expect(caller).toHaveBeenCalledTimes(1)
+	})
+
+	it('routes authorized private miniapp shares directly without querying public catalog detail', async () => {
+		const caller = vi.fn(async (operation: string) => {
+			if (operation === 'extensions.share.resolve-target') {
+				return { extension_id: MINIAPP_ID, artifact_kind: 'arkme-miniapp' }
+			}
+			throw new Error(`unexpected operation: ${operation}`)
+		})
+
+		await expect(resolveExtensionShareForDeepLink(SHARE_REF, undefined, caller)).resolves.toEqual({
+			kind: 'miniapp',
+			extensionId: MINIAPP_ID,
+			artifactKind: 'arkme-miniapp',
+		})
+		expect(caller).toHaveBeenCalledTimes(1)
+		expect(caller).toHaveBeenCalledWith('extensions.share.resolve-target', { shareRef: SHARE_REF }, undefined)
+	})
+
+	it('falls back to readonly detail only when private miniapp target resolution fails or non-miniapp catalog detail fails', async () => {
+		const readonlyDetail = {
+			name: '只读扩展', description: '只读详情', visibility: 'private', share_scope: 'link_readonly',
+			latest_stable_version: '1.0.0', preview_images: [],
+			rating_summary: { average: 0, count: 0, histogram: [0, 0, 0, 0, 0] },
+		}
+		const caller = vi.fn(async (operation: string) => {
+			if (operation === 'extensions.share.resolve-target') {
+				return { extension_id: 'ext-private-1', artifact_kind: 'dsh-bundle-tgz' }
+			}
+			if (operation === 'extensions.catalog.detail') throw new Error('404 not found')
+			return readonlyDetail
+		})
+
+		await expect(resolveExtensionShareForDeepLink(SHARE_REF, undefined, caller)).resolves.toEqual({
+			kind: 'readonly',
+			detail: readonlyDetail,
+		})
+		expect(caller.mock.calls.map(call => call[0])).toEqual([
+			'extensions.share.resolve-target',
+			'extensions.catalog.detail',
+			'extensions.share.detail',
+		])
 	})
 })

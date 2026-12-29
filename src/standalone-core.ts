@@ -305,6 +305,7 @@ const CLOUD_FALLBACK_READ_OPERATIONS = new Set([
   'extensions.mine.list',
   'extensions.share.detail',
   'extensions.share.resolve',
+  'extensions.share.resolve-target',
   'extensions.reviews.list',
 ])
 

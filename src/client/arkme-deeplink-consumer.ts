@@ -8,7 +8,8 @@ import {
 	type ArkmeExtensionShareIntent,
 } from './extension-share-deeplink.js'
 import {
-	resolveExtensionSharePresentation,
+	resolveExtensionShareForDeepLink,
+	type ExtensionShareDeepLinkTarget,
 	type ExtensionSharePresentation,
 } from './extension-share-presentation.js'
 import {
@@ -46,7 +47,10 @@ const ALLOWED_ROUTE_KEYS = new Set([
 	'tab',
 	'subtab',
 	'date',
+	'source_kind',
 ])
+
+const ALLOWED_ALERT_SOURCE_KINDS = new Set(['all', 'prompt_input', 'sop_doc'])
 
 const ALLOWED_QUERY_KEYS = new Set([
 	'extensionid',
@@ -112,6 +116,7 @@ function sanitizeMiniAppPage(rawValue: string): string | undefined {
 function isValidRouteParam(key: string, value: string): boolean {
 	if (value === '' || value.length > 128 || value.includes('..') || value.includes('://')) return false
 	if (key === 'team_ref' || key === 'user_id') return POSITIVE_INT_RE.test(value)
+	if (key === 'source_kind') return ALLOWED_ALERT_SOURCE_KINDS.has(value)
 	if (key === 'team_jotmo_id') return TEAM_JOTMO_ID_RE.test(value)
 	if (key === 'date') return isValidIsoCalendarDate(value)
 	if (key === 'tab' || key === 'subtab') return value.length <= 64 && SAFE_ROUTE_VALUE_RE.test(value)
@@ -156,6 +161,7 @@ export function parseMiniAppHashDeepLink(
 	let page: string | undefined
 	let teamId: number | undefined
 	let teamJotmoId: string | undefined
+	let rawUserId: string | undefined
 	const launchParams: Record<string, string> = {}
 	let launchParamCount = 0
 
@@ -188,6 +194,10 @@ export function parseMiniAppHashDeepLink(
 			page = safePage
 			continue
 		}
+		if (key === 'user_id') {
+			rawUserId = value
+			continue
+		}
 		if (key !== lowerKey || !ALLOWED_ROUTE_KEYS.has(key) || !isValidRouteParam(key, value)) {
 			return undefined
 		}
@@ -203,6 +213,17 @@ export function parseMiniAppHashDeepLink(
 		}
 		launchParams[key] = value
 		launchParamCount += 1
+	}
+
+	if (rawUserId !== undefined) {
+		if (rawUserId === '0' && page?.toLowerCase() === 'alerts') {
+			// Contract: explicit user_id=0 on alerts means all-team alerts; normalize by omitting user_id.
+		} else if (!isValidRouteParam('user_id', rawUserId)) {
+			return undefined
+		} else {
+			launchParams.user_id = rawUserId
+			launchParamCount += 1
+		}
 	}
 
 	if (extensionId === undefined) return undefined
@@ -283,10 +304,14 @@ export interface BindArkmeDeepLinksOptions {
 	ui: {
 		getSnapshot(): ArkmeUiState
 		subscribe(listener: () => void): () => void
-		openExtensionShare(shareRef: string, action?: ArkmeExtensionShareAction): void
+		openExtensionShare(
+			shareRef: string,
+			action?: ArkmeExtensionShareAction,
+			preloadedPresentation?: ExtensionSharePresentation,
+		): void
 		openMiniApp(request: ArkmeMiniAppOpenRequest): void
 	}
-	resolveSharePresentation?(shareRef: string, signal?: AbortSignal): Promise<ExtensionSharePresentation>
+	resolveSharePresentation?(shareRef: string, signal?: AbortSignal): Promise<ExtensionShareDeepLinkTarget>
 	now?(): number
 	dedupeWindowMs?: number
 	onError?(error: unknown, intent: ArkmeHashDeepLinkIntent): void
@@ -300,11 +325,12 @@ export interface BindArkmeDeepLinksOptions {
  * - Waits until the account is authenticated and UI has left `login` mode.
  * - Keeps only the newest pending intent and aborts superseded async resolutions.
  * - Clears only the exact hash it successfully delivered (never wipes a newer hash).
+ * - Invalidates and clears any hash claimed by a previous account on logout or switch.
  * - Deduplicates repeated identical intents within the same account session window.
- * - Discards stale async results after account switch or logout.
+ * - Discards stale async results after account switch, logout, or newer hash writes.
  */
 export function bindArkmeDeepLinks(options: BindArkmeDeepLinksOptions): () => void {
-	const resolveShare = options.resolveSharePresentation ?? resolveExtensionSharePresentation
+	const resolveShare = options.resolveSharePresentation ?? resolveExtensionShareForDeepLink
 	const now = options.now ?? (() => Date.now())
 	const dedupeWindowMs = options.dedupeWindowMs ?? DEFAULT_DEDUPE_WINDOW_MS
 
@@ -313,11 +339,28 @@ export function bindArkmeDeepLinks(options: BindArkmeDeepLinksOptions): () => vo
 	let failedAttempt: { accountScope: string; hash: string } | undefined
 	let lastConsumed: { accountScope: string; canonicalKey: string; atMs: number } | undefined
 
-	const abortInFlight = () => {
+	const abortInFlight = (invalidateHash = false) => {
 		if (inFlight === undefined) return
 		const current = inFlight
 		inFlight = undefined
 		current.controller.abort()
+		if (invalidateHash) {
+			clearHashIfMatching(options.location, options.history, current.hash)
+		}
+	}
+
+	const clearClaimedStateForScopeChange = (latestScope: string | undefined) => {
+		if (inFlight !== undefined && inFlight.accountScope !== latestScope) {
+			abortInFlight(true)
+		}
+		if (failedAttempt !== undefined && failedAttempt.accountScope !== latestScope) {
+			const previousHash = failedAttempt.hash
+			failedAttempt = undefined
+			clearHashIfMatching(options.location, options.history, previousHash)
+		}
+		if (lastConsumed !== undefined && lastConsumed.accountScope !== latestScope) {
+			lastConsumed = undefined
+		}
 	}
 
 	const isDuplicate = (accountScope: string, canonicalKey: string): boolean => {
@@ -339,20 +382,9 @@ export function bindArkmeDeepLinks(options: BindArkmeDeepLinksOptions): () => vo
 		if (disposed) return
 		const auth = options.authStore.getSnapshot().auth
 		const accountScope = authAccountScope(auth)
+		clearClaimedStateForScopeChange(accountScope)
 		if (accountScope === undefined) {
-			abortInFlight()
-			failedAttempt = undefined
-			lastConsumed = undefined
 			return
-		}
-		if (inFlight !== undefined && inFlight.accountScope !== accountScope) {
-			abortInFlight()
-		}
-		if (failedAttempt !== undefined && failedAttempt.accountScope !== accountScope) {
-			failedAttempt = undefined
-		}
-		if (lastConsumed !== undefined && lastConsumed.accountScope !== accountScope) {
-			lastConsumed = undefined
 		}
 		if (options.ui.getSnapshot().mode === 'login') return
 
@@ -413,6 +445,11 @@ export function bindArkmeDeepLinks(options: BindArkmeDeepLinksOptions): () => vo
 				const latestScope = authAccountScope(options.authStore.getSnapshot().auth)
 				if (latestScope !== accountScope) {
 					inFlight = undefined
+					clearHashIfMatching(options.location, options.history, currentHash)
+					return
+				}
+				if (options.location.hash !== currentHash || options.ui.getSnapshot().mode === 'login') {
+					inFlight = undefined
 					return
 				}
 				inFlight = undefined
@@ -420,8 +457,13 @@ export function bindArkmeDeepLinks(options: BindArkmeDeepLinksOptions): () => vo
 					clearHashIfMatching(options.location, options.history, currentHash)
 					return
 				}
-				if (presentation.kind === 'catalog' && isMiniAppArtifact(presentation.detail)) {
-					const extEnv = expectedEnvForExtensionId(presentation.detail.extension_id)
+				const miniAppExtensionId = presentation.kind === 'miniapp'
+					? presentation.extensionId
+					: presentation.kind === 'catalog' && isMiniAppArtifact(presentation.detail)
+						? presentation.detail.extension_id
+						: undefined
+				if (miniAppExtensionId !== undefined) {
+					const extEnv = expectedEnvForExtensionId(miniAppExtensionId)
 					const currentEnv = environmentFromAccountScope(accountScope)
 					if (extEnv !== undefined && currentEnv !== undefined && extEnv !== currentEnv) {
 						failedAttempt = { accountScope, hash: currentHash }
@@ -432,7 +474,7 @@ export function bindArkmeDeepLinks(options: BindArkmeDeepLinksOptions): () => vo
 					clearHashIfMatching(options.location, options.history, currentHash)
 					lastConsumed = { accountScope, canonicalKey, atMs: now() }
 					options.ui.openMiniApp({
-						extensionId: presentation.detail.extension_id,
+						extensionId: miniAppExtensionId,
 						shareRef: intent.shareRef,
 						launchSource: 'share',
 						accountKey: accountScope,
@@ -442,13 +484,23 @@ export function bindArkmeDeepLinks(options: BindArkmeDeepLinksOptions): () => vo
 				failedAttempt = undefined
 				clearHashIfMatching(options.location, options.history, currentHash)
 				lastConsumed = { accountScope, canonicalKey, atMs: now() }
-				options.ui.openExtensionShare(intent.shareRef)
+				options.ui.openExtensionShare(
+					intent.shareRef,
+					undefined,
+					presentation.kind === 'miniapp' ? undefined : presentation,
+				)
 			})
 			.catch(error => {
 				if (disposed || inFlight?.controller !== controller || controller.signal.aborted) return
 				const latestScope = authAccountScope(options.authStore.getSnapshot().auth)
 				inFlight = undefined
-				if (latestScope !== accountScope) return
+				if (latestScope !== accountScope) {
+					clearHashIfMatching(options.location, options.history, currentHash)
+					return
+				}
+				if (options.location.hash !== currentHash || options.ui.getSnapshot().mode === 'login') {
+					return
+				}
 				failedAttempt = { accountScope, hash: currentHash }
 				reportError(error, intent)
 			})
@@ -466,6 +518,7 @@ export function bindArkmeDeepLinks(options: BindArkmeDeepLinksOptions): () => vo
 
 	return () => {
 		disposed = true
+		clearClaimedStateForScopeChange(authAccountScope(options.authStore.getSnapshot().auth))
 		abortInFlight()
 		options.target.removeEventListener('hashchange', onHashChange)
 		stopAuth()

@@ -791,18 +791,26 @@ export async function openMiniAppInWindowOrFallback(input: {
       throw new DOMException('Aborted', 'AbortError')
     }
 
+    const discardUndeliveredSession = (sessionId: string) => {
+      void callArkme('miniapps.desktop.close', { sessionId })
+        .catch(() => undefined)
+        .finally(() => {
+          void callArkme('miniapps.desktop.destroy-session', { sessionId }).catch(() => undefined)
+        })
+    }
+
     const session = await invokeOpen()
 
     if (input.signal?.aborted) {
       if (session.executionModel !== ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB) {
-        void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+        discardUndeliveredSession(session.sessionId)
       }
       throw new DOMException('Aborted', 'AbortError')
     }
 
     if (!isDetachedChildWindow() && miniAppAccountKey() !== acct) {
       if (session.executionModel !== ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB) {
-        void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+        discardUndeliveredSession(session.sessionId)
       }
       throw new MiniAppWindowOpenError('账号已切换或已退出，请重新登录后打开小程序')
     }
@@ -836,7 +844,7 @@ export async function openMiniAppInWindowOrFallback(input: {
       ...(convKey ? { conversationKey: convKey } : {}),
     })
 
-    if ((finalWindowKey !== initialWindowKey || Boolean(cleanShareRef)) && !singleInstanceWithParams) {
+    if (finalWindowKey !== initialWindowKey && !singleInstanceWithParams) {
       const focusedByFinal = await bridge.focusExisting(acct, finalWindowKey).catch(() => false)
       if (focusedByFinal) {
         if ((session.launchParams ?? input.launchParams) !== undefined && isOfficialStatisticsMiniAppId(session.extensionId)) {
@@ -857,13 +865,13 @@ export async function openMiniAppInWindowOrFallback(input: {
             launchParams: cleanLp,
           })
         }
-        void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+        discardUndeliveredSession(session.sessionId)
         return { mode: 'window', reused: true }
       }
     }
 
     if (input.signal?.aborted) {
-      void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+      discardUndeliveredSession(session.sessionId)
       throw new DOMException('Aborted', 'AbortError')
     }
 
@@ -886,7 +894,7 @@ export async function openMiniAppInWindowOrFallback(input: {
         throw new Error('无法打开小程序新窗口，请稍后重试')
       }
     } catch (error) {
-      void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+      discardUndeliveredSession(session.sessionId)
       const msg = error instanceof Error && error.message.trim() !== ''
         ? error.message
         : '无法打开小程序新窗口，请稍后重试'
@@ -898,7 +906,8 @@ export async function openMiniAppInWindowOrFallback(input: {
       throw new DOMException('Aborted', 'AbortError')
     }
 
-    if (session.conversationKind !== undefined || input.conversationContext !== undefined) {
+    if (cleanShareRef !== undefined || session.conversationKind !== undefined || input.conversationContext !== undefined) {
+      // Share-ref sessions replace/re-verify in-place on reopen; destroy superseded ones on notifyClosed.
       registerConversationBoundWindowSession(session.sessionId)
     }
 

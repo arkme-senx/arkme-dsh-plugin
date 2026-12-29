@@ -381,9 +381,21 @@ export class ArkmeCloudMarketClient {
     return assertSharedExtensionDetail(response.extension)
   }
 
-  async resolveSharedCatalogDetail(shareRef: string, signal?: AbortSignal): Promise<ArkmeExtensionCatalogItem> {
+  async resolveSharedCatalogTarget(shareRef: string, signal?: AbortSignal): Promise<{ extension_id: string; artifact_kind?: string }> {
     const target = await this.client.resolveSharedCatalogTarget(requiredShareRef(shareRef), signal)
-    return await this.inspect(requiredId(target.extension_id, 'extension_id'), signal)
+    const extension_id = requiredId(target.extension_id, 'extension_id')
+    const artifact_kind = typeof target.artifact_kind === 'string' && target.artifact_kind.trim() !== ''
+      ? target.artifact_kind.trim()
+      : undefined
+    return {
+      extension_id,
+      ...(artifact_kind === undefined ? {} : { artifact_kind }),
+    }
+  }
+
+  async resolveSharedCatalogDetail(shareRef: string, signal?: AbortSignal): Promise<ArkmeExtensionCatalogItem> {
+    const target = await this.resolveSharedCatalogTarget(shareRef, signal)
+    return await this.inspect(target.extension_id, signal)
   }
 
   async readIcon(extensionIdValue: string, iconRefValue: string, signal?: AbortSignal): Promise<ArkmeExtensionIconBytes> {
