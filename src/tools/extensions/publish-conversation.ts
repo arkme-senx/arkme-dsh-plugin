@@ -431,6 +431,7 @@ function sourceConfirmation(prepared: ArkmePreparedExtensionPublish): string {
 function visibilityLabel(visibility: ArkmeExtensionVisibility): string {
   switch (visibility) {
     case 'private': return '仅自己'
+    case 'team': return '仅团队内部'
     case 'unlisted': return '通过链接访问'
     case 'public': return '公开'
   }

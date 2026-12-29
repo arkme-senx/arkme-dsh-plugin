@@ -1039,11 +1039,15 @@ export function MyMiniAppCard({
   const isGame = isMyExtensionGame(item)
   const roomBadge = formatMiniAppRoomBadge(item.published?.roomSummary, { isGame })
   const isPublic = item.published?.visibility === 'public' && health.canExperience
+  // F6: Team-internal visibility must stay distinguishable & unpublishable even if health/compliance degrades.
+  const isTeamInternal = item.published?.visibility === 'team'
   const rel = formatRelativeMarketTime(effectiveMyExtensionUpdatedAtMs(item))
   const badgeTone = health.statusBadge?.tone
   const badgeLabel = isPublic
     ? '已上架'
-    : (health.statusBadge?.label ?? (item.published ? '私有 · 可上架' : '本地草稿'))
+    : isTeamInternal
+      ? (health.canExperience ? '团队内部' : `团队内部 · ${health.statusBadge?.label ?? '异常'}`)
+      : (health.statusBadge?.label ?? (item.published ? '私有 · 可发布' : '本地草稿'))
   const statusColor = badgeTone === 'danger'
     ? arkmeTheme.danger
     : badgeTone === 'warning'
@@ -1139,7 +1143,7 @@ export function MyMiniAppCard({
             {opening ? tr('打开中…') : tr('打开')}
           </button>
         )}
-        {isPublic
+        {(isPublic || isTeamInternal)
           ? <button
               type="button"
               data-my-miniapp-unpublish={extId}
@@ -1155,7 +1159,7 @@ export function MyMiniAppCard({
               style={cardStyles.primaryBtn}
               onClick={() => onPublish(item)}
             >
-              {tr('上架')}
+              {tr('发布')}
             </button>}
       </div>
     </div>
