@@ -33,6 +33,7 @@ export interface ArkmeGroupBotItem extends Omit<ArkmeBotSummary,
   'directChatAvailable' | 'privateChatOutboundEnabled' | 'refreshOnRecordChanges'
   | 'conversationProjection' | 'chatSourceKey' | 'unreadCount' | 'isMuted'> {
   installed: boolean
+  canManage?: boolean
 }
 
 export interface ArkmeGroupBotList {

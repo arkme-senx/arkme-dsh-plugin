@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { ArkmeGroupBotItem } from '../src/tools/ports/bots.js'
 import { arkmeGroupBotsChanged, arkmeInstalledGroupBots, useGroupBots } from '../src/client/use-group-bots.js'
 import { GroupBotRow, GroupMemberRow, GroupMembersDrawer } from '../src/client/ArkmeGroupChatControls.js'
+import { formatGroupMembersDrawerCount } from '../src/client/ArkmeGroupMembersDrawer.js'
 import { callArkme } from '../src/client/api.js'
 import type { ArkmeConversationMemberItem } from '../src/types.js'
 
@@ -113,4 +114,12 @@ it('appends all installed Bots to the human list and distinguishes people and Bo
   expect(host.querySelectorAll('[data-arkme-group-member-row], [data-arkme-group-bot-row]')).toHaveLength(3)
   expect(host.textContent).not.toContain('未加入')
   expect(host.textContent).not.toContain('0条快记')
+})
+
+it('formats pure team group header counts naturally without showing 0人 · 1团队', () => {
+  expect(formatGroupMembersDrawerCount({ memberCount: 0, botReady: false, botCount: 0, teamReady: true, teamCount: 1 })).toBe('1团队')
+  expect(formatGroupMembersDrawerCount({ memberCount: 0, botReady: true, botCount: 0, teamReady: true, teamCount: 1, singleOwnTeamMemberCount: 12 })).toBe('1团队（12人）')
+  expect(formatGroupMembersDrawerCount({ memberCount: 0, botReady: true, botCount: 2, teamReady: true, teamCount: 1, singleOwnTeamMemberCount: 12 })).toBe('1团队（12人） · 2 Bot')
+  expect(formatGroupMembersDrawerCount({ memberCount: 0, botReady: true, botCount: 1, teamReady: true, teamCount: 2, singleOwnTeamMemberCount: 12 })).toBe('2团队 · 1 Bot')
+  expect(formatGroupMembersDrawerCount({ memberCount: 3, botReady: true, botCount: 1, teamReady: true, teamCount: 1 })).toBe('3人 · 1 Bot · 1团队')
 })

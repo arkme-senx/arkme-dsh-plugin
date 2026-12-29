@@ -102,7 +102,7 @@ export interface TeamGroupCommandResult {
   accessStatus:'available'|'unavailable'|'unknown'
   receiptRef?:string;revision?:number
 }
-export interface TeamGroupParticipant {key:string;mentionRef:string;teamRef:string;name:string;jotmoId:string;revision:number;canLeave?:boolean;role?:'owner'|'member';isOwner?:boolean;visibleFromSeq?:number}
+export interface TeamGroupParticipant {key:string;mentionRef:string;teamRef:string;teamKey?:string;name:string;jotmoId:string;revision:number;canLeave?:boolean;role?:'owner'|'member';isOwner?:boolean;visibleFromSeq?:number}
 export interface TeamGroupApproval {key:string;revision:number;admissionRef:string;teamRef:string;name:string;jotmoId:string;requestedAt:number;inviteNote?:string}
 export interface TeamGroupInvite {key:string;revision:number;admissionRef:string;chatSessionUid:string;groupTitle:string;teamRef:string;teamName:string;teamJotmoId:string;inviteNote?:string;requestedAt:number}
 export interface TeamGroupParticipantsPage extends TeamGroupPage<TeamGroupParticipant> {canManage:boolean;leaveAvailable:boolean}

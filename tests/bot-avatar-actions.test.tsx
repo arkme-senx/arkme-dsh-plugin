@@ -50,6 +50,17 @@ it.each([false, true])('does not allow ordinary users or removed Bots to be remo
   expect(actions().map(row => row.id)).not.toContain('remove')
 })
 
+it('uses per-bot server canManage in delegated team groups when personal self_role is absent', async () => {
+  mockBot({ ...bot, installed: true, canManage: true })
+  await act(async () => { renderer = create(<ArkmeBotAvatarActionMenu {...defaults} canRemove={false} accountKey="delegated-owner" />) })
+  expect(actions().map(row => row.id)).toContain('remove')
+  act(() => renderer!.unmount())
+
+  mockBot({ ...bot, installed: true, canManage: false })
+  await act(async () => { renderer = create(<ArkmeBotAvatarActionMenu {...defaults} canRemove={true} accountKey="delegated-member" />) })
+  expect(actions().map(row => row.id)).not.toContain('remove')
+})
+
 it('loads Bot details on direct avatar click and offers only verified personal chat', async () => {
   mockBot()
   const onChat = vi.fn()
