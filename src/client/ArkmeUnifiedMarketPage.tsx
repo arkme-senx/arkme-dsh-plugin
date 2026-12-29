@@ -64,6 +64,7 @@ import { ArkmeExtensionAvatar } from './ArkmeExtensionAvatar.js'
 import { useDesktopDshEngine } from './desktop-engine-store.js'
 import { ArkmeExtensionPublishDialog, type ArkmeExtensionPublishFormValue } from './ArkmeExtensionPublishDialog.js'
 import { ArkmeExtensionDetailModal } from './ArkmeExtensionDetailModal.js'
+import { ArkmeMiniAppPeopleModal, type ArkmeMiniAppPeopleTarget } from './ArkmeMiniAppPeopleModal.js'
 import {
   actionableExtensionUpdates,
   buildMiniAppCapabilityUpgradePrompt,
@@ -168,6 +169,7 @@ import {
   PublishedMusicCard,
   PublishedStickerCard,
   PublishedThemeCard,
+  resolveMiniAppInstallerCount,
 } from './ArkmeUnifiedMarketCards.js'
 import { ArkmeUnifiedMarketMusicBar } from './ArkmeUnifiedMarketMusicBar.js'
 import type { ArkmeExtensionShareAction } from './extension-share-deeplink.js'
@@ -805,6 +807,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
   const [detailTarget, setDetailTarget] = useState<{ extensionId: string; isOwned?: boolean } | undefined>(
     () => initialExtensionId?.trim() ? { extensionId: initialExtensionId.trim() } : undefined,
   )
+  const [peopleTarget, setPeopleTarget] = useState<ArkmeMiniAppPeopleTarget>()
   const [mineLoadingMore, setMineLoadingMore] = useState(false)
   const [stickerDetailTarget, setStickerDetailTarget] = useState<{ packId: string; packVersion?: string }>()
   const [themeShareTarget, setThemeShareTarget] = useState<{ theme: AppearanceTheme; cardLayout?: MessageCardLayout }>()
@@ -2415,6 +2418,13 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
                     onDirectOpen={item => { void openMiniAppExperience(item.extension_id, item.share?.url) }}
                     onOpenDetail={item => { setDetailTarget({ extensionId: item.extension_id }) }}
                     onCopyShare={item => { void copyMiniAppShare(item) }}
+                    onShowPeople={item => {
+                      setPeopleTarget({
+                        extensionId: item.extension_id,
+                        name: item.name,
+                        initialCount: resolveMiniAppInstallerCount(item) ?? 0,
+                      })
+                    }}
                   />
                 }
                 if (entry.kind === 'theme') {
@@ -2596,6 +2606,13 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
                   onDirectOpen={target => { void openMiniAppExperience(target.extension_id, target.share?.url) }}
                   onOpenDetail={target => { setDetailTarget({ extensionId: target.extension_id }) }}
                   onCopyShare={target => { void copyMiniAppShare(target) }}
+                  onShowPeople={target => {
+                    setPeopleTarget({
+                      extensionId: target.extension_id,
+                      name: target.name,
+                      initialCount: resolveMiniAppInstallerCount(target) ?? 0,
+                    })
+                  }}
                 />
               })}
             </div>
@@ -2722,6 +2739,15 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
                     if (item.published?.extensionId) setDetailTarget({ extensionId: item.published.extensionId, isOwned: true })
                   }}
                   onUpgrade={item => launchArkoUpgrade(item, pending)}
+                  onShowPeople={item => {
+                    if (item.published?.extensionId) {
+                      setPeopleTarget({
+                        extensionId: item.published.extensionId,
+                        name: item.name,
+                        initialCount: resolveMiniAppInstallerCount({ active_installer_count: item.published.activeInstallerCount }) ?? 0,
+                      })
+                    }
+                  }}
                 />
               }
               return <MyMusicCard
@@ -2940,6 +2966,15 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
                     if (target.published?.extensionId) setDetailTarget({ extensionId: target.published.extensionId, isOwned: true })
                   }}
                   onUpgrade={target => launchArkoUpgrade(target, pending)}
+                  onShowPeople={target => {
+                    if (target.published?.extensionId) {
+                      setPeopleTarget({
+                        extensionId: target.published.extensionId,
+                        name: target.name,
+                        initialCount: resolveMiniAppInstallerCount({ active_installer_count: target.published.activeInstallerCount }) ?? 0,
+                      })
+                    }
+                  }}
                 />
               })}
             </div>
@@ -3013,6 +3048,13 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
         session={miniAppPlayer.session}
         {...(miniAppPlayer.shareUrl ? { shareUrl: miniAppPlayer.shareUrl } : {})}
         onClose={() => setMiniAppPlayer(undefined)}
+      />
+    )}
+
+    {peopleTarget !== undefined && (
+      <ArkmeMiniAppPeopleModal
+        target={peopleTarget}
+        onClose={() => setPeopleTarget(undefined)}
       />
     )}
 
