@@ -3683,6 +3683,22 @@ describe('ArkmeService', () => {
           }] : [])],
         } })
       }
+      if (url.endsWith('/api/v1/chats/members/by-user-ids')) {
+        if (memberRequestFails) throw new TypeError('member directory unavailable')
+        const requestedIds = Array.isArray(body.user_ids) ? body.user_ids : []
+        const candidates = body.active_only === true && !memberActive ? [] : [{
+          user_id: 2001, role: 3, status: 1, join_at: 20,
+          display_name: rawMemberDisplayName,
+          display_name_snapshot: rawMemberSnapshot,
+          remark: rawMemberRemark,
+        }, ...(includeSameNameMember ? [{
+          user_id: 2002, role: 3, status: 1, join_at: 21,
+          display_name: 'Tison', display_name_snapshot: 'Tison', remark: '',
+        }] : [])]
+        return json({ code: 200, data: {
+          items: candidates.filter(item => requestedIds.includes(item.user_id)),
+        } })
+      }
       if (url.endsWith('/api/v1/chats/list')) return json({ code: 200, data: {
         items: [{
           session: { session_kind: 1 },

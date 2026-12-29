@@ -3073,7 +3073,7 @@ USB 供电正常|USB power connected
 在仓|Docked
 扫描中…|Scanning…
 槽位未供电|Slot unpowered
-未检测|Not detected
+未检测|Not checked
 充电盒当前未给槽位供电（如电量过低），暂时无法检测在仓吊坠，接通电源后点击「刷新状态」。|The charging case is not powering its slots (for example, low battery), so docked pendants cannot be detected. Connect power and click "Refresh status".
 硬件安全保护下，电脑端仅可读取设备身份；存储卡、网络与在仓吊坠请在即我手机 App 中查看。|With hardware protection on, the desktop can only read device identity. Check storage, network and docked pendants in the Jotmo mobile app.
 上次连接时的数据|From last connection
@@ -3086,7 +3086,7 @@ USB 供电正常|USB power connected
 正在自动完成固件升级与核验，完成前请保持 USB 连接与供电。|Upgrading and verifying firmware automatically. Keep USB and power connected until it finishes.
 设备维护|Maintenance
 设备诊断|Diagnostics
-导出脱敏运行状态与日志，用于问题排查|Export redacted device status and logs for troubleshooting
+导出脱敏运行状态与日志，用于问题排查|Export sanitized status summary for support
 可更新|Update
 吊坠可更新|Pendant update
 有新固件|Update available

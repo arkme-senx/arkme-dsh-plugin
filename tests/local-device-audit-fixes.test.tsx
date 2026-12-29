@@ -275,6 +275,11 @@ describe('Audit P0/P1/P2 fixes (jotmo-reviewer + live test-server E2E)', () => {
     expect(started.state).toBe('running')
     expect(openCount).toBe(opensBeforeClean + 1)
 
+    // While an active monitor is running, polling for a different opId must NEVER return the active op's result or reopen the serial port!
+    const activeMismatch = await owner.sdCleanStatus(caseId, 'nonexistent-op', undefined, { allowReopen: false })
+    expect(activeMismatch.state).toBe('unconfirmed')
+    expect(openCount).toBe(opensBeforeClean + 1)
+
     // Wait for single-session monitor to tolerate poll #1 timeout and complete on poll #2 WITHOUT reopening CP210x!
     let finalRes = started
     for (let i = 0; i < 30 && !finalRes.settled; i++) {

@@ -156,7 +156,7 @@ export function CaseStorageSheet({
           {error && <p role="alert" className="arkme-case-danger-banner"><Warning size={14} aria-hidden="true" /><span>{error}</span></p>}
           {notice && <p role="status" className="arkme-case-banner is-info"><span>{notice}</span></p>}
 
-          {pendingSdCleanOpId && !cleanResult && (
+          {pendingSdCleanOpId && (!cleanResult || (cleanResult.settled && cleanResult.opId !== pendingSdCleanOpId)) && (
             <div className="arkme-case-banner is-warn" role="status">
               <Warning size={14} aria-hidden="true" />
               <span>{tr('上次存储清理尚未确认最终结果，可点击右侧按钮核对。')}</span>

@@ -1600,10 +1600,24 @@ export class LocalCaseOwner {
     const account = await this.account()
     const jobKey = `${account.scope}:${caseId}`
 
+    const normalizedRequestedOpId = requestedOpId?.trim() || ''
+
     // 1. Active single-session monitor running in Host: return live status directly without reopening CP210x!
     const active = this.activeSdCleanJobs.get(jobKey)
     if (active) {
-      return active.latestResult
+      if (!normalizedRequestedOpId || normalizedRequestedOpId === active.opId) {
+        return active.latestResult
+      }
+      return {
+        opId: normalizedRequestedOpId,
+        state: 'unconfirmed',
+        removed: 0,
+        failed: 0,
+        freedBytes: 0,
+        reason: 'op_mismatch',
+        message: '当前已有新的清理任务正在进行，该次清理结果暂未确认，可点击「查看当前空间」刷新。',
+        settled: true,
+      }
     }
 
     // 2. Just-settled result cached from the same-session monitor: return exact terminal result without reopening!
@@ -1612,7 +1626,7 @@ export class LocalCaseOwner {
       recent &&
       recent.scope === account.scope &&
       Date.now() - recent.recordedAtMillis <= 60_000 &&
-      (!requestedOpId || requestedOpId.trim() === recent.result.opId)
+      (!normalizedRequestedOpId || normalizedRequestedOpId === recent.result.opId)
     ) {
       return recent.result
     }
@@ -1620,13 +1634,13 @@ export class LocalCaseOwner {
     // Never allow background UI polling (`allowReopen: false`) to open a fresh CP210x handle (which resets ESP32-S3 on macOS!).
     if (options.allowReopen === false) {
       return {
-        opId: requestedOpId?.trim() || '',
+        opId: normalizedRequestedOpId,
         state: 'unconfirmed',
         removed: 0,
         failed: 0,
         freedBytes: 0,
         reason: 'session_closed',
-        message: '暂未获取到最新清理进度，请点击「核对清理结果」确认。',
+        message: '暂未获取到最新清理进度，可点击「查看当前空间」刷新确认。',
         settled: true,
       }
     }
