@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：CP210x 复位冷启/Mux 双仓与稳态切仓 STATUS 收敛协议)
 import { randomBytes } from 'node:crypto'
+import { StringDecoder } from 'node:string_decoder'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { CaseSerialTransport } from './serial.js'
 import type { CaseUsbEnvironment } from './contract.js'
@@ -9,6 +10,7 @@ const FW_BLE_MAGIC_1 = 0x5a
 const FW_BLE_HDR_LEN = 12
 const FW_BLE_BLOCK_SIZE = 4096
 const FW_BLE_STRIDE_DEFAULT = 200
+const MAX_QUEUED_UART_LINES = 512
 
 /**
  * Thrown strictly when FW_BLE_COMMIT for a recorder was dispatched to the charging case
@@ -20,6 +22,19 @@ export class CaseCommitOutcomeUnknownError extends Error {
   constructor(message = '吊坠提交指令已送达充电盒，但串口连接中断，充电盒可能仍在自主刷写与激活吊坠') {
     super(message)
     this.name = 'CaseCommitOutcomeUnknownError'
+  }
+}
+
+/**
+ * Thrown strictly when FW_BLE_COMMIT for the charging case itself was dispatched
+ * and the UART response was lost/timed out/disconnected before FW_BLE_DONE or FW_BLE_ERR.
+ * The case may be rebooting into a new image pending its 30s health verification window.
+ */
+export class CaseSelfCommitOutcomeUnknownError extends Error {
+  readonly code = 'CASE_COMMIT_OUTCOME_UNKNOWN'
+  constructor(message = '新固件提交指令已送达充电盒，请保持供电且勿拔线，等待充电盒完成启动校验后再核对状态') {
+    super(message)
+    this.name = 'CaseSelfCommitOutcomeUnknownError'
   }
 }
 
@@ -53,6 +68,43 @@ export interface ParsedDeviceIdentity {
   isMassProduction: boolean
 }
 
+export interface ParsedCaseSyncTask {
+  state: string | null
+  phase: string | null
+  serial: string | null
+  bytes: number | null
+  totalBytes: number | null
+  itemBytes: number | null
+  itemTotalBytes: number | null
+  percent: number | null
+  rateBps: number | null
+  retryCount: number | null
+  retryInS: number | null
+  reason: string | null
+  rechecking: boolean
+  lowSpace: boolean
+}
+
+export interface ParsedCaseUploadTask {
+  state: string | null
+  phase: string | null
+  queueTotalKnown: boolean
+  queueBytes: number | null
+  queueTotalBytes: number | null
+  itemBytes: number | null
+  itemTotalBytes: number | null
+  streamBytes: number | null
+  streamMs: number | null
+  rateBps: number | null
+  pendingCount: number | null
+  blockedCount: number | null
+  blockedReason: string | null
+  retryCount: number | null
+  retryInS: number | null
+  reason: string | null
+  continuing: boolean
+}
+
 export interface ParsedCaseStatus {
   rawJson: string
   caseId: string
@@ -64,6 +116,8 @@ export interface ParsedCaseStatus {
   otaState: 'valid' | 'pending_verify' | 'unknown'
   otaStateReported: boolean
   uptimeMs: number | null
+  seq: number | null
+  sampledAtMillis: number
   otaBusy: boolean
   otaPhase: string | null
   otaTransport: string | null
@@ -74,19 +128,29 @@ export interface ParsedCaseStatus {
   batteryMv: number | null
   charging: boolean | null
   rail: string | null
+  railReason: string | null
   wifiConnected: boolean | null
   wifiConfigured: boolean | null
   wifiSsid: string | null
+  wifiInhibited: boolean | null
   sdMounted: boolean | null
   sdState: string | null
+  sdSampleState: string | null
   sdHealth: string | null
+  sdWriteBlocked: boolean | null
+  sdAutoClean: boolean | null
   sdTotalBytes: number | null
   sdFreeBytes: number | null
+  sdUsedBytes: number | null
   syncAuto: boolean | null
+  uploadAuto: boolean | null
+  pendantBadBlocks: number | null
   syncRunning: boolean
   uploadRunning: boolean
   uploadPaused: boolean
   ownershipWiping: boolean
+  syncTask: ParsedCaseSyncTask | null
+  uploadTask: ParsedCaseUploadTask | null
   usbSnapshotValid: boolean | null
   usbScanPending: boolean
   hasUnidentifiedFreshRecorder: boolean
@@ -100,6 +164,8 @@ export interface ParsedCaseStatus {
     recoveryMode: boolean
     readState: string | null
     readReason: string | null
+    authState: string | null
+    badBlocks: number | null
   }>
 }
 
@@ -149,9 +215,129 @@ function asStringOrNull(v: unknown): string | null {
   return typeof v === 'string' && v.trim() !== '' ? v.trim() : null
 }
 
-export function parseCaseStatusJson(rawLine: string, preambleLines: readonly string[] = []): ParsedCaseStatus {
-  const rawJson = rawLine.trim().replace(/^CASE:\s*/, '')
-  const doc = JSON.parse(rawJson) as Record<string, unknown>
+/** Preserve exact non-empty SSID strings including legal trailing spaces. */
+function asPreservedStringOrNull(v: unknown): string | null {
+  return typeof v === 'string' && v.length > 0 ? v : null
+}
+
+function asNonNegativeIntOrNull(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null
+}
+
+function parseSyncTask(raw: unknown): ParsedCaseSyncTask | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  const state = asStringOrNull(obj.state)?.toLowerCase() ?? null
+  const phase = asStringOrNull(obj.phase)?.toLowerCase() ?? null
+  const serialRaw = asStringOrNull(obj.recorder ?? obj.serial)?.toUpperCase() ?? null
+  const serial = serialRaw && /^[0-9A-F]{16}$/.test(serialRaw) ? serialRaw : null
+  const itemBytes = asNonNegativeIntOrNull(obj.item_bytes)
+  const itemTotalBytes = asNonNegativeIntOrNull(obj.item_total_bytes)
+  const bytes = asNonNegativeIntOrNull(obj.bytes ?? obj.sent_bytes ?? obj.done_bytes ?? obj.item_bytes)
+  const totalBytes = asNonNegativeIntOrNull(obj.total_bytes ?? obj.expected_bytes ?? obj.item_total_bytes)
+  const percent = asNumberOrNull(obj.percent ?? obj.progress_pct)
+  const rateBps = asNonNegativeIntOrNull(obj.rate_bps ?? obj.last_rate_bps)
+  const retryCount = asNonNegativeIntOrNull(obj.retry_count)
+  const retryInS = asNonNegativeIntOrNull(obj.retry_in_s)
+  const reason = asStringOrNull(obj.reason)
+  const rechecking = obj.rechecking === true
+  const lowSpace = obj.low_space === true
+  if (
+    !state &&
+    !phase &&
+    !serial &&
+    bytes === null &&
+    totalBytes === null &&
+    itemBytes === null &&
+    itemTotalBytes === null &&
+    reason === null &&
+    !lowSpace
+  ) {
+    return null
+  }
+  return {
+    state,
+    phase,
+    serial,
+    bytes,
+    totalBytes,
+    itemBytes,
+    itemTotalBytes,
+    percent,
+    rateBps,
+    retryCount,
+    retryInS,
+    reason,
+    rechecking,
+    lowSpace,
+  }
+}
+
+function parseUploadTask(raw: unknown): ParsedCaseUploadTask | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  const state = asStringOrNull(obj.state)?.toLowerCase() ?? null
+  const phase = asStringOrNull(obj.phase)?.toLowerCase() ?? null
+  const queueTotalKnown = obj.queue_total_known === true
+  const itemBytes = asNonNegativeIntOrNull(obj.item_bytes ?? obj.file_sent_bytes)
+  const itemTotalBytes = asNonNegativeIntOrNull(obj.item_total_bytes ?? obj.file_total_bytes)
+  const queueBytes = asNonNegativeIntOrNull(
+    obj.queue_bytes ?? obj.queue_sent_bytes ?? (queueTotalKnown ? obj.item_bytes : null) ?? obj.sent_bytes,
+  )
+  const queueTotalBytes = asNonNegativeIntOrNull(
+    obj.queue_total_bytes ?? (queueTotalKnown ? obj.item_total_bytes : null) ?? obj.total_bytes,
+  )
+  const streamBytes = asNonNegativeIntOrNull(obj.stream_bytes)
+  const streamMs = asNonNegativeIntOrNull(obj.stream_ms)
+  const rateBps = asNonNegativeIntOrNull(obj.rate_bps ?? obj.last_rate_bps)
+  const pendingCount = asNonNegativeIntOrNull(obj.pending_count ?? obj.remaining_count)
+  const blockedCount = asNonNegativeIntOrNull(obj.blocked_count)
+  const blockedReason = asStringOrNull(obj.blocked_reason)
+  const retryCount = asNonNegativeIntOrNull(obj.retry_count)
+  const retryInS = asNonNegativeIntOrNull(obj.retry_in_s)
+  const reason = asStringOrNull(obj.reason)
+  const continuing = obj.continuing === true
+  if (
+    !state &&
+    !phase &&
+    !queueTotalKnown &&
+    itemBytes === null &&
+    itemTotalBytes === null &&
+    pendingCount === null &&
+    blockedCount === null &&
+    blockedReason === null &&
+    reason === null
+  ) {
+    return null
+  }
+  return {
+    state,
+    phase,
+    queueTotalKnown,
+    queueBytes,
+    queueTotalBytes,
+    itemBytes,
+    itemTotalBytes,
+    streamBytes,
+    streamMs,
+    rateBps,
+    pendingCount,
+    blockedCount,
+    blockedReason,
+    retryCount,
+    retryInS,
+    reason,
+    continuing,
+  }
+}
+
+export function parseCaseStatusJson(
+  rawInput: string | Record<string, unknown>,
+  preambleLines: readonly string[] = [],
+  sampledAtMillis: number = Date.now(),
+): ParsedCaseStatus {
+  const rawJson = typeof rawInput === 'string' ? rawInput.trim().replace(/^CASE:\s*/, '') : JSON.stringify(rawInput)
+  const doc = (typeof rawInput === 'string' ? JSON.parse(rawJson) : rawInput) as Record<string, unknown>
   const caseId = asStringOrNull(doc.case_id)
   if (!caseId) {
     throw new Error('充电盒 STATUS 缺少 case_id')
@@ -204,6 +390,8 @@ export function parseCaseStatusJson(rawLine: string, preambleLines: readonly str
       recoveryMode: rec.recovery_mode === true,
       readState: asStringOrNull(rec.read_state),
       readReason: asStringOrNull(rec.read_reason),
+      authState: asStringOrNull(rec.auth_state),
+      badBlocks: asNonNegativeIntOrNull(rec.bad_blocks),
     })
   }
 
@@ -286,6 +474,15 @@ export function parseCaseStatusJson(rawLine: string, preambleLines: readonly str
   const docBindingRev = bindingRevRaw !== null && Number.isSafeInteger(bindingRevRaw) && bindingRevRaw > 0 ? bindingRevRaw : null
   const bindingRev = docBindingRev ?? preambleBindingRev
 
+  const sdTotalBytes = asNumberOrNull(doc.sd_total_bytes)
+  const sdFreeBytes = asNumberOrNull(doc.sd_free_bytes)
+  const sdUsedBytes =
+    sdTotalBytes !== null && sdFreeBytes !== null && sdTotalBytes >= 0 && sdFreeBytes >= 0
+      ? Math.max(0, sdTotalBytes - sdFreeBytes)
+      : null
+  const seqRaw = asNumberOrNull(doc.seq)
+  const seq = seqRaw !== null && Number.isSafeInteger(seqRaw) && seqRaw >= 0 ? seqRaw : null
+
   return {
     rawJson,
     caseId,
@@ -297,6 +494,8 @@ export function parseCaseStatusJson(rawLine: string, preambleLines: readonly str
     otaState,
     otaStateReported,
     uptimeMs,
+    seq,
+    sampledAtMillis,
     otaBusy,
     otaPhase,
     otaTransport,
@@ -307,19 +506,29 @@ export function parseCaseStatusJson(rawLine: string, preambleLines: readonly str
     batteryMv: asNumberOrNull(doc.battery_mv),
     charging: asBoolOrNull(doc.charging),
     rail,
+    railReason: asStringOrNull(doc.rail_reason),
     wifiConnected: asBoolOrNull(doc.wifi_connected),
     wifiConfigured: asBoolOrNull(doc.wifi_configured),
-    wifiSsid: asStringOrNull(doc.wifi_ssid),
+    wifiSsid: asPreservedStringOrNull(doc.wifi_ssid),
+    wifiInhibited: asBoolOrNull(doc.wifi_inhibited),
     sdMounted: asBoolOrNull(doc.sd_mounted),
     sdState: asStringOrNull(doc.sd_state),
+    sdSampleState: asStringOrNull(doc.sd_sample_state),
     sdHealth: asStringOrNull(doc.sd_health),
-    sdTotalBytes: asNumberOrNull(doc.sd_total_bytes),
-    sdFreeBytes: asNumberOrNull(doc.sd_free_bytes),
+    sdWriteBlocked: asBoolOrNull(doc.sd_write_blocked),
+    sdAutoClean: asBoolOrNull(doc.sd_auto_clean),
+    sdTotalBytes,
+    sdFreeBytes,
+    sdUsedBytes,
     syncAuto: asBoolOrNull(doc.sync_auto),
+    uploadAuto: asBoolOrNull(doc.upload_auto),
+    pendantBadBlocks: asNonNegativeIntOrNull(doc.pendant_bad_blocks),
     syncRunning: doc.sync_running === true,
     uploadRunning: doc.upload_running === true,
     uploadPaused: doc.upload_paused === true,
     ownershipWiping: doc.ownership_wiping === true,
+    syncTask: parseSyncTask(doc.sync_task),
+    uploadTask: parseUploadTask(doc.upload_task),
     usbSnapshotValid,
     usbScanPending,
     hasUnidentifiedFreshRecorder,
@@ -328,25 +537,32 @@ export function parseCaseStatusJson(rawLine: string, preambleLines: readonly str
 }
 
 export class CaseUartClient {
+  private readonly utf8Decoder = new StringDecoder('utf8')
   private lineRemainder = ''
   private queuedLines: string[] = []
 
   constructor(private readonly transport: CaseSerialTransport) {}
 
   private ingest(chunk: Buffer): void {
-    const text = this.lineRemainder + chunk.toString('utf8')
+    const text = this.lineRemainder + this.utf8Decoder.write(chunk)
     const parts = text.split(/\r?\n/)
     this.lineRemainder = parts.pop() ?? ''
     for (const raw of parts) {
-      const trimmed = raw.trim()
-      if (trimmed) this.queuedLines.push(trimmed)
+      // Preserve raw leading/trailing spaces (needed for WIFI_SCAN double-space rows & trailing-space SSIDs).
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+      if (line.length === 0) continue
+      this.queuedLines.push(line)
+      if (this.queuedLines.length > MAX_QUEUED_UART_LINES) {
+        this.queuedLines.shift()
+      }
     }
     if (this.lineRemainder.length > 8192) {
       this.lineRemainder = this.lineRemainder.slice(-4096)
     }
   }
 
-  private async nextLine(timeoutMs: number, signal?: AbortSignal): Promise<string> {
+  /** Read next raw line preserving whitespace; callers trim only when matching tokens. */
+  async nextRawLine(timeoutMs: number, signal?: AbortSignal): Promise<string> {
     const deadline = Date.now() + timeoutMs
     while (true) {
       if (this.queuedLines.length > 0) {
@@ -361,6 +577,16 @@ export class CaseUartClient {
         this.ingest(chunk)
       }
     }
+  }
+
+  private async nextLine(timeoutMs: number, signal?: AbortSignal): Promise<string> {
+    const raw = await this.nextRawLine(timeoutMs, signal)
+    return raw.trim()
+  }
+
+  /** Drain already-buffered lines before issuing a new stateful command without touching the decoder. */
+  drainQueuedLines(): void {
+    this.queuedLines = []
   }
 
   private async waitMatchingLine(
@@ -381,6 +607,10 @@ export class CaseUartClient {
 
   async sendCommand(cmd: string): Promise<void> {
     await this.transport.write(`${cmd}\r\n`)
+  }
+
+  async writeRaw(text: string): Promise<void> {
+    await this.transport.write(text)
   }
 
   async queryStatus(timeoutMs = 3000, signal?: AbortSignal): Promise<ParsedCaseStatus> {
@@ -569,7 +799,17 @@ export class CaseUartClient {
       signal,
     )
     if (line.startsWith('CASE_PROOF_ERROR:')) {
-      throw new Error(`充电盒拒绝生成归属证明 (${line})`)
+      const reason = line.slice('CASE_PROOF_ERROR:'.length).trim().toLowerCase()
+      if (/env|environment/.test(reason)) {
+        throw new Error('充电盒运行环境与当前即我登录环境不一致，请核对环境后重试')
+      }
+      if (/time|clock|ts|timestamp/.test(reason)) {
+        throw new Error('设备身份核验未通过，请检查电脑系统时间是否准确后重试')
+      }
+      if (/wip|unbind|reset/.test(reason)) {
+        throw new Error('充电盒正在清理绑定数据，请等待完成后再试')
+      }
+      throw new Error('充电盒暂未通过身份核验，请重新连接 USB 后重试')
     }
     const parsed = JSON.parse(line.slice('CASE_PROOF: '.length)) as CaseProofPayload
     if (!parsed.device_id || !parsed.proof_sign || !parsed.proof_nonce) {
@@ -834,7 +1074,7 @@ export class CaseUartClient {
         // generic failure or clear safety banners!
         throw new CaseCommitOutcomeUnknownError()
       }
-      throw new Error('等待充电盒提交新固件响应超时，请稍后点击「刷新状态」核对')
+      throw new CaseSelfCommitOutcomeUnknownError()
     }
     if (doneLine.startsWith('FW_BLE_ERR ')) {
       throw new Error(`固件提交失败 (${doneLine.slice('FW_BLE_ERR '.length).trim()})`)

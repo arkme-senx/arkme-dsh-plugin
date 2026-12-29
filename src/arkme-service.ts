@@ -7,6 +7,7 @@ import { findConversationRecord } from './timeline-record-target.js'
 import { GameService } from './services/game-service.js'
 import { RecordingDeletionConfirmations } from './recording-deletion-confirmation.js'
 import { DeviceRegistrationService } from './services/device-registration-service.js'
+import { CloudDeviceService } from './local-device/cloud-device-service.js'
 import { LoginDevicesService } from './services/login-devices-service.js'
 import type { LoginDeviceRequest } from './login-devices-contract.js'
 import { WorldSoundService } from './services/world-sound-service.js'
@@ -725,6 +726,7 @@ export class ArkmeService {
   private readonly botConversation: BotConversationService
   private readonly game: GameService
   private readonly deviceRegistration: DeviceRegistrationService
+  readonly cloudDevices: CloudDeviceService
   private readonly outgoingCall: OutgoingCallService
   private readonly world: WorldService
   private readonly worldSuggestionsOwner: WorldSuggestionsService
@@ -1467,6 +1469,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
         this.chat.readRecovery!.schedule()
       })
     }
+    this.cloudDevices = CloudDeviceService.fromServiceRuntime(this.runtime)
     this.registerAccountResetHandlers()
     this.stopAccountResetScope = this.runtime.subscribeAccountScope(() => {
       const nextUserId = this.accountScope.readyAccountUserId()
@@ -1545,6 +1548,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.accountResetRegistry.register('native-annotations', () => { this.nativeAnnotationService.clearAccountState() })
     this.accountResetRegistry.register('search', () => { this.search.clearAccountState() })
     this.accountResetRegistry.register('recording', () => { this.recording.clearAccountState() })
+    this.accountResetRegistry.register('cloud-devices', () => { this.cloudDevices.resetAccountState() })
     this.accountResetRegistry.register('arko-call-start', () => { this.outgoingCall.clearArkoCallStartState() })
   }
   private filesOwner(): FileTransfers {

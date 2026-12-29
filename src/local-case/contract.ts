@@ -49,12 +49,16 @@ export interface CaseDockedPendantSnapshot {
   pendantRef: string
   shortId: string
   usbLive: boolean
+  /** Raw observed age in seconds at snapshot sample time (null when live or unavailable). */
+  observedAgeS?: number | null
   bay: number | null
   firmwareVersion: string | null
   displayVersion: string | null
   recoveryMode: boolean
   readState: string | null
   readReason: string | null
+  authState?: string | null
+  badBlocks?: number | null
   healthWarning?: {
     errorCode: string
     detail: string
@@ -64,6 +68,8 @@ export interface CaseDockedPendantSnapshot {
     available: boolean
     targetVersion: string | null
     targetDisplayVersion: string | null
+    sizeBytes?: number | null
+    releaseNotes?: string | null
     reasonCode: string | null
   } | null
 }
@@ -93,6 +99,16 @@ export type CaseUpgradeStage =
   | 'done'
   | 'error'
 
+export interface CaseUpgradeConfirmConstraints {
+  caseAction?: CaseUsbPlanAction | null | undefined
+  caseTargetVersion?: string | null | undefined
+  pendants: Array<{
+    pendantRef: string
+    shortId?: string | undefined
+    targetVersion: string | null
+  }>
+}
+
 export interface CaseUpgradeJobSnapshot {
   state: 'running' | 'completed' | 'failed' | 'blocked'
   stage: CaseUpgradeStage
@@ -118,11 +134,59 @@ export interface CaseFirmwarePlanSummary {
   caseTargetDisplayVersion: string | null
   caseReleaseId: string | null
   caseReleaseNotes: string | null
+  caseSizeBytes?: number | null
   caseReasonCode: string | null
   hasUpgradeablePendant: boolean
   hasRecoveryPendant: boolean
   allPendantsUpToDate: boolean
+  /** True when the last network plan check failed and this summary came from an older check. */
+  stale?: boolean
   errorMessage: string | null
+}
+
+export interface CaseSyncTaskSnapshot {
+  state: string | null
+  phase: string | null
+  /** Opaque per-case UI pendant ref when attributable to a docked pendant. */
+  pendantRef: string | null
+  shortId: string | null
+  bytes: number | null
+  totalBytes: number | null
+  itemBytes?: number | null
+  itemTotalBytes?: number | null
+  percent: number | null
+  rateBps?: number | null
+  retryCount: number | null
+  retryInS: number | null
+  reason: string | null
+  rechecking?: boolean
+  lowSpace?: boolean
+}
+
+export interface CaseUploadTaskSnapshot {
+  state: string | null
+  phase: string | null
+  queueTotalKnown: boolean
+  queueBytes: number | null
+  queueTotalBytes: number | null
+  itemBytes: number | null
+  itemTotalBytes: number | null
+  streamBytes: number | null
+  streamMs: number | null
+  rateBps?: number | null
+  pendingCount: number | null
+  blockedCount: number | null
+  blockedReason?: string | null
+  retryCount: number | null
+  retryInS: number | null
+  reason: string | null
+  continuing?: boolean
+}
+
+export interface CasePendingCaseVerificationSummary {
+  mode: 'uart_commit' | 'rom_otadata'
+  expectedDisplayVersion: string | null
+  recordedAtMillis: number
 }
 
 /**
@@ -142,33 +206,56 @@ export interface LocalCaseDevice {
   otaState: 'valid' | 'pending_verify' | 'unknown'
   fwUartFrame: boolean
   bootId: string | null
+  /** Monotonic status frame sequence number within the same bootId (when reported). */
+  seq?: number | null
+  /** Local hardware BINDREV reported on UART STATUS (distinct from cloud binding_revision). */
+  localBindRev?: number | null
+  /** Wall-clock timestamp when this hardware telemetry sample was actually captured. */
+  sampledAtMillis?: number
   power: {
     externalPower: boolean | null
     batteryPct: number | null
     batteryMv: number | null
     charging: boolean | null
     rail: string | null
+    railReason?: string | null
   }
   wifi: {
     connected: boolean | null
     configured: boolean | null
     ssid: string | null
+    inhibited?: boolean | null
   }
   sd: {
     mounted: boolean | null
     state: string | null
+    sampleState?: string | null
     health: string | null
+    writeBlocked?: boolean | null
+    autoClean?: boolean | null
     totalBytes: number | null
     freeBytes: number | null
+    usedBytes?: number | null
   }
+  syncAuto?: boolean | null
+  uploadAuto?: boolean | null
+  pendantBadBlocks?: number | null
   syncRunning: boolean
   uploadRunning: boolean
   uploadPaused: boolean
   ownershipWiping: boolean
+  syncTask?: CaseSyncTaskSnapshot | null
+  uploadTask?: CaseUploadTaskSnapshot | null
   /** True when telemetry & docked pendants were intentionally withheld due to environment/auth/plan restriction. */
   telemetryRedacted?: boolean
+  /** True when only DEVICE_IDENTITY (production read-only protection) was available over USB. */
+  mpIdentityOnly?: boolean
   /** True when the charging case had not completed its USB docked-pendant scan when this snapshot was sampled. */
   usbScanPending?: boolean
+  /** Non-null when a charging-case self firmware commit/slot-switch has not yet been verified post-reboot. */
+  pendingCaseVerification?: CasePendingCaseVerificationSummary | null
+  /** Non-null when a manual SD_CLEAN op was dispatched and has not yet settled/reconciled. */
+  pendingSdCleanOpId?: string | null
   dockedPendants: CaseDockedPendantSnapshot[]
   firmwarePlan: CaseFirmwarePlanSummary | null
   upgradeJob: CaseUpgradeJobSnapshot | null

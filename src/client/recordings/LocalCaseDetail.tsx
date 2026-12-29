@@ -1,7 +1,35 @@
 // PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：受限脱敏态、扫描中态与 Mux 停泊仓吊坠诚实展示；§5 单栏仪表盘与槽位视图)
-import { useRef } from 'react'
-import type { CaseDockedPendantSnapshot, CaseUpgradeJobSnapshot, LocalCaseDevice } from '../../local-case/contract.js'
+import {
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  ArrowsClockwise,
+  Check,
+  DeviceMobile,
+  DownloadSimple,
+  HardDrives,
+  Lightning,
+  Microphone,
+  Plug,
+  ShieldCheck,
+  Warning,
+  WifiHigh,
+} from './DeviceIcons.js'
+import { useEffect, useRef, useState } from 'react'
+import type {
+  CaseDockedPendantSnapshot,
+  CaseUpgradeConfirmConstraints,
+  CaseUpgradeJobSnapshot,
+  LocalCaseDevice,
+} from '../../local-case/contract.js'
 import { tr } from '../locale.js'
+import { CaseUpgradeJobCard, resolveVisibleCaseUpgradeJob } from './CaseUpgradeJobCard.js'
+import { formatVersionTag, formatVisibleVersion } from './device-format.js'
+import {
+  buildFrozenUpgradeConfirmation,
+  UpgradeConfirmDialog,
+  type FrozenUpgradeConfirmation,
+} from './UpgradeConfirmDialog.js'
 
 /** Physical bay count of the Jotmo charging case. */
 const CASE_BAY_COUNT = 2
@@ -13,43 +41,26 @@ const formatGigabytes = (value: number | null): string => {
   return `${Math.round(value / 1000)} KB`
 }
 
-const formatVolts = (millivolts: number): string => `${(millivolts / 1000).toFixed(2)} V`
-
 type IconName = 'refresh' | 'download' | 'bolt' | 'sd' | 'wifi' | 'check' | 'upgrade' | 'alert' | 'shield' | 'pendant' | 'arrowRight' | 'arrowDown' | 'plug' | 'phone'
 
 function CaseIcon({ name, size = 16, className }: { name: IconName; size?: number | undefined; className?: string | undefined }) {
-  const paths: Record<IconName, string> = {
-    refresh: 'M20 11a8 8 0 1 0 2 5.3M20 4v7h-7',
-    download: 'M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5M4 19h16',
-    bolt: 'M13 2 4.5 13H12l-1 9 8.5-11H12l1-9Z',
-    sd: 'M7 3h8l4 4v14H5V5a2 2 0 0 1 2-2Zm2 4v3m3-3v3m3-2v2',
-    wifi: 'M5 12.6a10 10 0 0 1 14 0M8.5 16.1a5 5 0 0 1 7 0M12 19.5h.01',
-    check: 'M20 6 9 17l-5-5',
-    upgrade: 'M12 19V5m0 0-5 5m5-5 5 5',
-    alert: 'M12 9v4m0 4h.01M10.3 3.9 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z',
-    shield: 'M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z',
-    pendant: 'M9 3h6v3H9V3Zm-1 3h8a3 3 0 0 1 3 3v8a4 4 0 0 1-4 4H9a4 4 0 0 1-4-4V9a3 3 0 0 1 3-3Zm4 5v4',
-    arrowRight: 'M5 12h14m0 0-5-5m5 5-5 5',
-    arrowDown: 'M12 5v14m0 0-5-5m5 5 5-5',
-    plug: 'M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-10 0V8Zm5 8v5',
-    phone: 'M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm3 17h2',
+  const props = { size, className, 'aria-hidden': true as const, weight: 'regular' as const }
+  switch (name) {
+    case 'refresh': return <ArrowsClockwise {...props} />
+    case 'download': return <DownloadSimple {...props} />
+    case 'bolt': return <Lightning {...props} />
+    case 'sd': return <HardDrives {...props} />
+    case 'wifi': return <WifiHigh {...props} />
+    case 'check': return <Check {...props} weight="bold" />
+    case 'upgrade': return <ArrowUp {...props} weight="bold" />
+    case 'alert': return <Warning {...props} />
+    case 'shield': return <ShieldCheck {...props} />
+    case 'pendant': return <Microphone {...props} />
+    case 'arrowRight': return <ArrowRight {...props} />
+    case 'arrowDown': return <ArrowDown {...props} />
+    case 'plug': return <Plug {...props} />
+    case 'phone': return <DeviceMobile {...props} />
   }
-  return (
-    <svg
-      aria-hidden="true"
-      className={className}
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d={paths[name]} />
-    </svg>
-  )
 }
 
 /** Top-down case illustration; bays light up only for pendants actually reported in the case. */
@@ -107,40 +118,45 @@ interface StatusSummary {
   tone: Tone
 }
 
+/**
+ * User-business battery presentation aligned with iOS CasePowerPresentation:
+ * - Never exposes raw millivolts/volts in primary UI.
+ * - On external power, emphasizes charging / plugged-in state cleanly.
+ * - Offline snapshots never replay live charging/supply states.
+ */
 function powerSummary(power: LocalCaseDevice['power'], offline: boolean): StatusSummary {
-  const batteryKnown = power.batteryPct !== null || power.batteryMv !== null
-  const value =
-    power.batteryPct !== null
-      ? `${power.batteryPct}%`
-      : power.batteryMv !== null
-        ? formatVolts(power.batteryMv)
-        : !offline && power.externalPower === true
-          ? tr('外接供电')
-          : null
-  const unit = power.batteryPct !== null && power.batteryMv !== null ? formatVolts(power.batteryMv) : null
-  const parts: string[] = []
-  if (power.externalPower === true && batteryKnown) parts.push(tr('外接 USB 供电'))
-  if (power.charging === true) parts.push(tr('充电中'))
-  else if (power.externalPower === false) parts.push(tr('电池供电'))
-  // Charging / supply are live facts; a cached snapshot only proves the last reading.
-  const sub = offline
-    ? batteryKnown ? tr('电池电量') : tr('当前固件未提供电量信息')
-    : parts.length > 0
-      ? parts.join(' · ')
+  const pctKnown = power.batteryPct !== null
+  if (offline) {
+    return {
+      value: pctKnown ? `${power.batteryPct}%` : null,
+      unit: null,
+      sub: pctKnown ? tr('电池电量') : tr('当前固件未提供电量信息'),
+      ratio: pctKnown ? Math.max(0, Math.min(1, power.batteryPct! / 100)) : null,
+      tone: 'muted',
+    }
+  }
+  if (power.externalPower === true) {
+    const label = power.charging === true ? tr('充电中') : tr('已接入电源')
+    return {
+      value: label,
+      unit: null,
+      sub: tr('已接入电源'),
+      ratio: null,
+      tone: 'ok',
+    }
+  }
+  const value = pctKnown ? `${power.batteryPct}%` : null
+  const lowBattery = pctKnown && power.batteryPct! <= 15
+  const sub = lowBattery
+    ? tr('电量过低，请及时充电')
+    : power.externalPower === false
+      ? tr('电池供电')
       : value === null
         ? tr('当前固件未提供电量信息')
-        : power.externalPower === true
-          ? tr('USB 供电正常')
-          : tr('供电方式未上报')
-  const ratio = power.batteryPct !== null ? Math.max(0, Math.min(1, power.batteryPct / 100)) : null
-  const tone: Tone = offline
-    ? 'muted'
-    : power.batteryPct !== null && power.batteryPct <= 15 && power.externalPower !== true
-      ? 'warn'
-      : value !== null
-        ? 'ok'
-        : 'muted'
-  return { value, unit, sub, ratio, tone }
+        : tr('电池电量')
+  const ratio = pctKnown ? Math.max(0, Math.min(1, power.batteryPct! / 100)) : null
+  const tone: Tone = lowBattery ? 'warn' : value !== null ? 'ok' : 'muted'
+  return { value, unit: null, sub, ratio, tone }
 }
 
 function sdUnmountedHint(state: string | null): { value: string; sub: string; warn: boolean } {
@@ -159,7 +175,7 @@ function sdUnmountedHint(state: string | null): { value: string; sub: string; wa
     case 'unformatted':
       return { value: tr('未格式化'), sub: tr('存储卡尚未格式化，请在手机端检查存储状态'), warn: true }
     default:
-      return { value: tr('未挂载'), sub: tr('请检查存储卡是否插紧'), warn: true }
+      return { value: tr('存储不可用'), sub: tr('请检查存储卡是否插紧'), warn: true }
   }
 }
 
@@ -174,17 +190,16 @@ function sdSummary(sd: LocalCaseDevice['sd']): StatusSummary {
     const sub =
       sd.health === 'replace'
         ? tr('存储卡健康告警，建议更换')
-        : sd.health === 'degraded'
-          ? tr('存储卡性能降级')
-          : usedRatio !== null
-            ? `${tr('可用空间')} · ${tr('已用')} ${Math.round(usedRatio * 100)}%`
-            : tr('已挂载')
+        : usedRatio !== null
+          ? `${tr('可用空间')} · ${tr('已用')} ${Math.round(usedRatio * 100)}%`
+          : tr('已就绪')
     return {
-      value: sd.freeBytes !== null ? formatGigabytes(sd.freeBytes) : tr('已挂载'),
+      value: sd.freeBytes !== null ? formatGigabytes(sd.freeBytes) : tr('已就绪'),
       unit: hasCapacity ? `/ ${formatGigabytes(sd.totalBytes)}` : null,
       sub,
       ratio: usedRatio,
-      tone: sd.health === 'degraded' || sd.health === 'replace' || (usedRatio !== null && usedRatio >= 0.9) ? 'warn' : 'ok',
+      // Follow iOS CaseStorageState: degraded stays quiet (zero orange disturbance); only replace or >=90% warns.
+      tone: sd.health === 'replace' || (usedRatio !== null && usedRatio >= 0.9) ? 'warn' : 'ok',
     }
   }
   return { value: null, unit: null, sub: tr('较早固件未上报存储卡详情'), ratio: null, tone: 'muted' }
@@ -244,11 +259,18 @@ function pendantReadReasonHint(reason: string | null): string | null {
 
 function canTriggerUpgrade(device: LocalCaseDevice): boolean {
   if (!device.connected || device.ownershipWiping || device.telemetryRedacted) return false
-  if (device.upgradeJob?.state === 'running') return false
-  if (device.upgradeJob?.errorCode === 'PENDANT_COMMIT_OUTCOME_UNKNOWN') return false
+  if (device.usbScanPending) return false
+  if (device.pendingCaseVerification) return false
+  if (device.upgradeJob?.state === 'running' || device.upgradeJob?.doNotUnplug) return false
+  if (
+    device.upgradeJob?.errorCode === 'PENDANT_COMMIT_OUTCOME_UNKNOWN' ||
+    device.upgradeJob?.errorCode === 'CASE_COMMIT_OUTCOME_UNKNOWN'
+  ) {
+    return false
+  }
   if (device.dockedPendants.some(p => p.healthWarning?.errorCode === 'PENDANT_COMMIT_OUTCOME_UNKNOWN')) return false
   const plan = device.firmwarePlan
-  if (!plan) return false
+  if (!plan || plan.stale) return false
   if (
     plan.caseAction === 'upgrade_rom_inactive_slot' ||
     plan.caseAction === 'upgrade_uart_runtime' ||
@@ -286,68 +308,6 @@ function pendantStatusBadge(pendant: CaseDockedPendantSnapshot): { label: string
     return { label: tr('暂不可升级'), tone: 'muted' }
   }
   return { label: tr('在仓在线'), tone: 'ok' }
-}
-
-function pendantJobStatusLabel(status: CaseUpgradeJobSnapshot['pendantResults'][number]['status']): string {
-  switch (status) {
-    case 'pending': return tr('等待升级')
-    case 'upgrading': return tr('正在升级')
-    case 'succeeded': return tr('已升级')
-    case 'skipped': return tr('已是最新')
-    case 'blocked': return tr('暂未升级')
-    case 'unconfirmed': return tr('待重新核对')
-    case 'recovery_required': return tr('恢复模式已跳过')
-    case 'failed': return tr('升级失败')
-  }
-}
-
-function pendantJobStatusTone(status: CaseUpgradeJobSnapshot['pendantResults'][number]['status']): 'ok' | 'blue' | 'warn' | 'err' {
-  if (status === 'succeeded' || status === 'skipped') return 'ok'
-  if (status === 'failed') return 'err'
-  if (status === 'recovery_required' || status === 'blocked' || status === 'unconfirmed') return 'warn'
-  return 'blue'
-}
-
-function formatVisibleVersion(displayVersion: string | null, firmwareVersion: string | null, emptyLabel: string): string {
-  if (displayVersion) return displayVersion
-  if (firmwareVersion === 'engineering') return tr('早期工程版本')
-  if (firmwareVersion) return firmwareVersion
-  return tr(emptyLabel)
-}
-
-function upgradeStageIndex(stage: CaseUpgradeJobSnapshot['stage']): number {
-  switch (stage) {
-    case 'idle':
-    case 'preparing':
-    case 'probing_rom':
-    case 'downloading_case':
-      return 0
-    case 'flashing_case':
-      return 1
-    case 'rebooting_case':
-    case 'waiting_case_confirm':
-      return 2
-    case 'planning_pendants':
-    case 'downloading_pendant':
-    case 'flashing_pendant':
-    case 'verifying_pendant':
-    case 'done':
-      return 3
-    case 'error':
-      return 1
-  }
-}
-
-function formatCompletionDetail(job: CaseUpgradeJobSnapshot, pendantCount: number): string {
-  if (
-    job.state === 'completed' &&
-    job.pendantResults.length === 0 &&
-    pendantCount === 0 &&
-    job.detail === '充电盒与在仓吊坠均已升级至最新官方正式版并核验通过。'
-  ) {
-    return tr('充电盒已升级至最新官方正式版并核验通过。')
-  }
-  return job.detail
 }
 
 interface BaySlot {
@@ -413,21 +373,6 @@ function StatusCell({ icon, label, summary }: { icon: IconName; label: string; s
   )
 }
 
-function JobPendantList({ job }: { job: CaseUpgradeJobSnapshot }) {
-  if (job.pendantResults.length === 0) return null
-  return (
-    <ul className="arkme-case-job-pendants">
-      {job.pendantResults.map(item => (
-        <li key={item.pendantRef}>
-          <span className="arkme-case-job-pendant-name">{tr('吊坠')} {item.shortId}</span>
-          <span className={`arkme-case-pill is-${pendantJobStatusTone(item.status)}`}>{pendantJobStatusLabel(item.status)}</span>
-          <small>{item.detail}</small>
-        </li>
-      ))}
-    </ul>
-  )
-}
-
 export function LocalCaseDetail({
   device,
   pending,
@@ -438,10 +383,19 @@ export function LocalCaseDetail({
   device: LocalCaseDevice
   pending: string
   onRefresh(): void
-  onStartUpgrade(): void
+  onStartUpgrade(constraints?: CaseUpgradeConfirmConstraints): void
   onExportDiagnostics(): void
 }) {
   const maintenanceRef = useRef<HTMLElement>(null)
+  const [confirmUpgrade, setConfirmUpgrade] = useState<FrozenUpgradeConfirmation | null>(null)
+
+  useEffect(() => {
+    if (!confirmUpgrade) return
+    const currentPlanTs = device.firmwarePlan?.checkedAtMillis ?? null
+    if (confirmUpgrade.caseId !== device.id || confirmUpgrade.planCheckedAtMillis !== currentPlanTs) {
+      setConfirmUpgrade(null)
+    }
+  }, [confirmUpgrade, device.firmwarePlan?.checkedAtMillis, device.id])
   const redacted = Boolean(device.telemetryRedacted)
   const plan = device.firmwarePlan
   const job = device.upgradeJob
@@ -467,49 +421,14 @@ export function LocalCaseDetail({
           plan.caseAction === 'upgrade_uart_runtime' ||
           (plan.caseAction === 'up_to_date' && plan.hasUpgradeablePendant)),
     )
-  // A completed/failed/blocked job stays persisted in case.json; project it once against the current snapshot
-  // so stale historical failures or receipts cannot contradict an up-to-date case or trap it promoted at the top.
-  const receiptCurrent =
-    !hasUpgradeAvailable &&
-    !scanPending &&
-    !railOff &&
-    !plan?.errorMessage &&
-    plan?.caseAction === 'up_to_date' &&
-    device.dockedPendants.every(
-      p => !p.healthWarning && (p.plan?.action === 'up_to_date' || p.recoveryMode || p.plan?.action === 'recovery_required'),
-    )
-  const unresolvedDockedPendant = (candidate: CaseUpgradeJobSnapshot) =>
-    device.dockedPendants.some(
-      p =>
-        Boolean(p.healthWarning) ||
-        candidate.pendantResults.some(
-          r => r.pendantRef === p.pendantRef && (r.status === 'failed' || r.status === 'blocked' || r.status === 'unconfirmed'),
-        ),
-    )
-  const visibleJob: CaseUpgradeJobSnapshot | null =
-    !job || redacted
-      ? null
-      : job.state === 'running' || job.doNotUnplug
-        ? job
-        : job.state === 'completed'
-          ? receiptCurrent
-            ? job
-            : null
-          : fullyUpToDate ||
-              (!hasUpgradeAvailable &&
-                device.connected &&
-                !scanPending &&
-                !railOff &&
-                plan?.caseAction === 'up_to_date' &&
-                !unresolvedDockedPendant(job))
-            ? null
-            : job
+  const visibleJob = resolveVisibleCaseUpgradeJob(device)
   const currentVersionLabel = redacted
     ? tr('暂未读取')
     : formatVisibleVersion(device.displayVersion, device.firmwareVersion, '未知')
-  const targetVersionLabel = plan?.caseTargetDisplayVersion ?? plan?.caseTargetVersion ?? null
+  const rawTargetVersion = plan?.caseTargetDisplayVersion ?? plan?.caseTargetVersion ?? null
+  const targetVersionLabel = rawTargetVersion ? formatVersionTag(rawTargetVersion) : null
   const caseUpgradeAvailable = (hasUpgradeAvailable || jobRunning) && plan?.caseAction !== 'up_to_date'
-  const runningTargetLabel = job?.targetCaseDisplayVersion ?? targetVersionLabel
+  const runningTargetLabel = job?.targetCaseDisplayVersion ? formatVersionTag(job.targetCaseDisplayVersion) : targetVersionLabel
   const bays = redacted || identityOnly ? [] : layoutBays(device.dockedPendants)
   // Light a bay in the artwork only when the firmware proved which bay holds the pendant.
   const occupied = Array.from({ length: CASE_BAY_COUNT }, (_, index) => Boolean(bays[index]?.pendant && bays[index]?.bayLabel !== null))
@@ -572,6 +491,8 @@ export function LocalCaseDetail({
                     : tr('暂未获取到可升级固件')
   const firmwareDescription = jobRunning
     ? tr('正在自动完成固件升级与核验，完成前请保持 USB 连接与供电。')
+    : plan?.stale
+      ? tr('当前网络暂未核对最新固件版本，请联网后点击“刷新状态”')
     : plan?.errorMessage
     ? plan.errorMessage
     : offline && hasUpgradeAvailable
@@ -622,9 +543,6 @@ export function LocalCaseDetail({
         : tr('扫描未完成')
       : `${pendantCount} / ${CASE_BAY_COUNT}`
 
-  const progressPct = visibleJob ? Math.max(0, Math.min(100, Math.round(visibleJob.progressPct))) : 0
-  const activeStepIdx = visibleJob ? upgradeStageIndex(visibleJob.stage) : 0
-  const milestones = [tr('核验下载'), tr('写入充电盒'), tr('重启确认'), tr('完成核验')]
   // Only offer the primary action when it can run now or is merely waiting on a short-lived lock.
   const showUpgradeAction = hasUpgradeAvailable && !offline
   // Routine firmware maintenance sits at the bottom so everyday status & bays stay on top;
@@ -666,7 +584,7 @@ export function LocalCaseDetail({
           )}
         </div>
         {fullyUpToDate && device.displayVersion && (
-          <span className="arkme-case-pill is-ok arkme-case-maint-status">{`v${device.displayVersion}`}</span>
+          <span className="arkme-case-pill is-ok arkme-case-maint-status">{formatVersionTag(device.displayVersion)}</span>
         )}
         {showUpgradeAction && (
           <button
@@ -675,7 +593,11 @@ export function LocalCaseDetail({
             data-arkme-hover="none"
             className="arkme-rec-button arkme-rec-primary arkme-case-upgrade-cta"
             disabled={!upgradeEnabled}
-            onClick={onStartUpgrade}
+            onClick={() => {
+              const frozen = buildFrozenUpgradeConfirmation(device)
+              if (frozen.targets.length === 0) onStartUpgrade(frozen.constraints)
+              else setConfirmUpgrade(frozen)
+            }}
           >
             <CaseIcon name="upgrade" size={14} />
             <span>{upgradeButtonLabel}</span>
@@ -683,57 +605,7 @@ export function LocalCaseDetail({
         )}
       </div>
 
-      {visibleJob && visibleJob.state === 'completed' && (
-        <div className="arkme-case-verified-receipt" role="status">
-          <div className="arkme-case-verified-receipt-line">
-            <span className="arkme-case-receipt-icon" aria-hidden="true">
-              <CaseIcon name="check" size={12} />
-            </span>
-            <strong>{visibleJob.currentStepLabel}</strong>
-            <span>{formatCompletionDetail(visibleJob, device.dockedPendants.length)}</span>
-          </div>
-          <JobPendantList job={visibleJob} />
-        </div>
-      )}
-
-      {visibleJob && visibleJob.state !== 'completed' && (
-        <div className={`arkme-case-job is-${visibleJob.state}`} role="status">
-          {visibleJob.doNotUnplug && (
-            <p role="alert" className="arkme-case-danger-banner">
-              <CaseIcon name="plug" size={15} />
-              <span>{tr('升级进行中，请勿拔出 USB 数据线或断开电源')}</span>
-            </p>
-          )}
-          {visibleJob.state === 'running' && (
-            <ol className="arkme-case-stepper" aria-hidden="true">
-              {milestones.map((label, idx) => (
-                <li key={label} className={idx < activeStepIdx ? 'is-done' : idx === activeStepIdx ? 'is-active' : 'is-todo'}>
-                  <span className="arkme-case-step-node">
-                    {idx < activeStepIdx ? <CaseIcon name="check" size={10} /> : idx + 1}
-                  </span>
-                  <span>{label}</span>
-                </li>
-              ))}
-            </ol>
-          )}
-          <div className="arkme-case-job-head">
-            <strong>{visibleJob.currentStepLabel}</strong>
-            <span className="arkme-case-job-pct">{progressPct}%</span>
-          </div>
-          <div
-            className={`arkme-case-progress-track is-${visibleJob.state}`}
-            role="progressbar"
-            aria-label={tr('固件升级进度')}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={progressPct}
-          >
-            <div className="arkme-case-progress-fill" style={{ width: `${progressPct}%` }} />
-          </div>
-          <p className="arkme-case-job-detail">{formatCompletionDetail(visibleJob, device.dockedPendants.length)}</p>
-          <JobPendantList job={visibleJob} />
-        </div>
-      )}
+      {visibleJob && <CaseUpgradeJobCard job={visibleJob} dockedPendantCount={device.dockedPendants.length} />}
     </>
   )
 
@@ -949,6 +821,20 @@ export function LocalCaseDetail({
             </div>
           </section>
         </>
+      )}
+      {confirmUpgrade && (
+        <UpgradeConfirmDialog
+          device={device}
+          targets={confirmUpgrade.targets}
+          releaseNotes={confirmUpgrade.releaseNotes}
+          submitting={pending === 'case-upgrade'}
+          onCancel={() => setConfirmUpgrade(null)}
+          onConfirm={() => {
+            const frozenConstraints = confirmUpgrade.constraints
+            setConfirmUpgrade(null)
+            onStartUpgrade(frozenConstraints)
+          }}
+        />
       )}
     </div>
   )

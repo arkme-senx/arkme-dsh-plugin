@@ -1,3 +1,4 @@
+import type { LocalCaseOwner } from '../local-case/owner.js'
 import type { LocalRecorderOwner } from '../local-recorder/owner.js'
 import { readTeamMentionInputs } from '../services/group-team-mention.js'
 import { exportSelection } from '../services/record-export-range-service.js'
@@ -62,6 +63,7 @@ export interface HostRouteContext {
     'status' | 'enable' | 'disable' | 'testDispatch'
   > | undefined
   localRecorder?: LocalRecorderOwner | undefined
+  localCase?: LocalCaseOwner | undefined
 }
 
 export type HostRouteHandler = (ctx: HostRouteContext) => unknown | Promise<unknown>
