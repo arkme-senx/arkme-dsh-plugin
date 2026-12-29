@@ -8,8 +8,9 @@
 - **作用域缓存键隔离 + 规范群键实时失效**：
   - `ArkmeMessageReadReceiptStore` 缓存键继续严格使用团队作用域 `sourceKey`（严禁把 `canonicalChatSourceKey` 合并为缓存键导致不同团队作用域串用）；
   - `invalidate(sourceKey, throughSequence)` 同时匹配 `target.sourceKey` 与 `target.canonicalSourceKey`，确保 `chat-realtime-service` 发出的 `chatDirectorySourceKey` 实时游标失效事件能精准驱动团队通道群已读刷新。
-- **零个人成员终态与非重试错误停表**：
-  - `team_delegation` 群内暂无其他个人成员（`totalMemberCount === 0 && readCount === 0 && unreadCount === 0`）时，`status` 映射为 `'unread'`（严禁标成 `'read'`），Store 记为 `status: 'ready'` 并停止 15s 轮询，UI 渲染 1×1 透明隐藏锚点保持 `IntersectionObserver` 注册并复位 `detailOpen`，待个人成员推进游标（`t=18`）、前台恢复（`reconcile`）或 `sourceRef` 变更后自动刷新；
+- **纯团队群分母与零成员终态**：
+  - 后端 `team_delegation` 视角统计分母为「活跃真人个人 `chat_member` UNION 观者本团队实时活跃成员」，纯团队群 `totalMemberCount > 0` 时正常展示未读点 / 部分已读人数 / 全员已读双勾与点击展开详情列表（`basicOnly` 对缓存缺失的纯团队成员按需批量补齐 `avatarRef` 与昵称）；
+  - 仅当群内真正无其他成员（`totalMemberCount === 0 && readCount === 0 && unreadCount === 0`）时，`status` 映射为 `'unread'`（严禁标成 `'read'`），Store 记为 `status: 'ready'` 并停止 15s 轮询，UI 渲染 1×1 透明隐藏锚点保持 `IntersectionObserver` 注册并复位 `detailOpen`；
   - 非可重试错误（`retryable === false`，如撤权 `code=1004`）停止后台轮询，且在 `reconcile()` / `invalidate()` 下保持停表，仅在显式点击重试、`sourceRef` 变更或切换账号时恢复请求。
 - **在线状态红线不变**：`ArkmeMessageReadReceiptDetailPanel` 对 `team_delegation` 继续保持群在线绿点关闭（`useGroupPresenceDemand` disabled）。
 

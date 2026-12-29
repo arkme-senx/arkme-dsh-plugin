@@ -232,8 +232,8 @@ export function ArkmeMemberActionMenu(props: {
       !props.member.isSelf && props.sourceKind === 'group_chat' && { id: 'mention', label: canMention ? `@${props.member.displayName}` : props.loading ? tr('正在确认 @{name} 的身份…', { name: props.member.displayName }) : tr('@{name} 暂不可用', { name: props.member.displayName }), disabled: !canMention, onSelect: props.onMention },
       !props.member.isSelf && props.sourceKind === 'group_chat' && props.onPrivateChat !== undefined && { id: 'private-chat', label: tr('私聊'), onSelect: props.onPrivateChat },
       !props.member.isSelf && props.onWorld !== undefined && { id: 'world', label: tr('TA的世界'), onSelect: props.onWorld },
-      props.sourceKind === 'group_chat' && { id: 'mentioned-records', label: countLabel(mentionedLabel, props.member.mentionCount), onSelect: () => props.onRecords('mentioned') },
-      { id: 'owner-records', label: countLabel(ownerLabel, props.member.recordCount), onSelect: () => props.onRecords('owner') },
+      props.sourceKind === 'group_chat' && props.member.membershipKind !== 'team_delegation' && { id: 'mentioned-records', label: countLabel(mentionedLabel, props.member.mentionCount), onSelect: () => props.onRecords('mentioned') },
+      props.member.membershipKind !== 'team_delegation' && { id: 'owner-records', label: countLabel(ownerLabel, props.member.recordCount), onSelect: () => props.onRecords('owner') },
       Boolean(props.error) && { id: 'retry-member', label: tr('成员资料读取失败，重试'), onSelect: () => props.onRetry?.() },
       props.canRemove === true && props.onRemove !== undefined && { id: 'remove', label: '移出群聊', danger: true, onSelect: props.onRemove },
     ]} />

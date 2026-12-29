@@ -136,6 +136,22 @@ it('uses receipt presentation only when the shared directory has no matching mem
   expect(renderer!.root.findAllByProps({ 'aria-label': '未读' })).toHaveLength(1)
 })
 
+it('forwards receipt avatarFallback when avatarRef is absent', async () => {
+  read.mockImplementation(async (operation: string) => {
+    if (operation === 'source.members') return { source, total: 0, activeCount: 0, items: [] }
+    if (operation === 'source.read-receipts.detail') return { ...detail, items: [{
+      ...detail.items[0]!, displayName: '手机默认头像成员', avatarFallback: { kind: 'phone_default', label: '66', colorIndex: 3 },
+    }] }
+    throw new Error(`unexpected ${operation}`)
+  })
+  await arkmeMessageReadReceipts.detail(target)
+  await act(async () => { renderer = create(<ArkmeMessageReadReceipt source={source} item={item} />) })
+  await act(async () => { renderer!.root.findAllByType('button')[0]!.props.onClick() })
+  const avatar = renderer!.root.findByType(ArkmeUserAvatar)
+  expect(avatar.props.avatarRef).toBeUndefined()
+  expect(avatar.props.fallback).toEqual({ kind: 'phone_default', label: '66', colorIndex: 3 })
+})
+
 it('renders un-dimmed online presence dot on unread group receipt row and closes panel when opening member', async () => {
   read.mockImplementation(async (operation: string) => {
     if (operation === 'source.members') return { source, total: 1, activeCount: 1, items: [{

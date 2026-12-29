@@ -17,6 +17,7 @@ const backgroundReadOperations = new Set([
   'team.app.conversations', 'team.app.read-states', 'team.app.official.membership',
   'team.app.receipt-summaries', 'team.app.people.remarks', 'user.profile', 'user.profile.refresh',
   'team.messages.mention-candidates', 'arrangements.conversation.recognition.get',
+  'devices.hardware.overview', 'devices.sync-settings.get',
 ])
 export function supportsBackgroundRead(operation: string, params?: Record<string, unknown>): boolean {
   if (operation === 'team.app.entries.list' || operation === 'team.app.entries.query') return params?.background === true

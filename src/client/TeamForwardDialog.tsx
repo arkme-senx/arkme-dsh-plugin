@@ -10,9 +10,9 @@ export function TeamForwardDialog({ accountKey, attempt, previewTitle, previewSu
   const delivery = useMemo<UnifiedForwardAttempt>(() => ({
     get commentText() { return attempt.commentText },
     hasAttempt: key => attempt.hasAttempt(key),
-    send: (target, comment, signal) => attempt.send(forwardTargetKey(target), target.kind === 'team'
+    send: (target, comment, signal, representation, speakAsPersonal) => attempt.send(forwardTargetKey(target), target.kind === 'team'
       ? { kind: 'team', conversationRef: target.conversation.ref }
-      : { kind: 'source', sourceRef: target.source.sourceRef }, comment, signal),
+      : { kind: 'source', sourceRef: target.source.sourceRef }, comment, signal, representation, speakAsPersonal),
   }), [attempt])
   return <UnifiedForwardDialog fixed accountKey={accountKey} attempt={delivery} previewTitle={previewTitle}
     previewSubtitle={previewSubtitle} onClose={onClose} onComplete={onComplete}/>

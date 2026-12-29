@@ -1,5 +1,6 @@
 import { authAccountHostRoutes } from './auth-account.js'
 import { chatMessagesHostRoutes } from './chat-messages.js'
+import { devicesHostRoutes } from './devices.js'
 import { extensionsMiniAppsRemoteHostRoutes } from './extensions-miniapps-remote.js'
 import { recordsCalendarArrangementsHostRoutes } from './records-calendar-arrangements.js'
 import { recordingsCallsHostRoutes } from './recordings-calls.js'
@@ -16,5 +17,6 @@ export const HOST_ROUTE_TABLE: HostRouteTable = mergeHostRouteTables(
   teamHostRoutes,
   recordsCalendarArrangementsHostRoutes,
   recordingsCallsHostRoutes,
+  devicesHostRoutes,
   extensionsMiniAppsRemoteHostRoutes,
 )

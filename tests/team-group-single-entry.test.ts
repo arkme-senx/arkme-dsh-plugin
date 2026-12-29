@@ -471,31 +471,37 @@ describe('Host single-entry contracts: workspace folders, dual-identity speaking
     const delegatedSource = page.items[0]!.source!
     expect(delegatedSource.accessKind).toBe('team_delegation')
 
-    // 1. Dual membership: returns defaultIdentity + canSpeakPersonal: true (NOT fixedIdentity).
+    // 1. Dual membership: returns canSpeakPersonal: true with NO defaultIdentity or fixedIdentity (defaults to personal).
     const dualCtx = await service.executeTeamApp('team.app.group.context', {
       sourceRef: delegatedSource.sourceRef,
     }) as TeamGroupContext
     expect(dualCtx.fixedIdentity).toBeUndefined()
+    expect(dualCtx.defaultIdentity).toBeUndefined()
     expect(dualCtx.canSpeakPersonal).toBe(true)
-    expect(dualCtx.defaultIdentity?.team.jotmoId).toBe('arkme_cn')
+    expect(dualCtx.teams.map(t => t.jotmoId)).toContain('arkme_cn')
 
-    // 2. Default send (no speakAsPersonal) stays fail-closed with X-Chat-Access-Ref + bound representation.
+    // 2. Explicit team representation send carries X-Chat-Access-Ref + bound representation.
+    const ownerTeam = dualCtx.teams.find(t => t.jotmoId === 'arkme_cn')
+    expect(ownerTeam?.representation).toBeDefined()
     await service.sendSourceText(delegatedSource.sourceRef, '团队身份发言', {
       recordUid: '11111111-1111-4111-8111-111111111111',
       relationUid: '22222222-2222-4222-8222-222222222222',
       sendAtMillis: 1797934000000,
+      representation: ownerTeam!.representation!,
     })
     expect(sentCalls[0]?.headers['x-chat-access-ref']).toBe('delegation-ref-xyz')
+    expect(sentCalls[0]?.headers['x-chat-send-identity']).toBeUndefined()
     expect(sentCalls[0]?.body.representation).toMatchObject({ team_id: '2', group_membership_uid: 'team-owner-g-dual-1-2' })
 
-    // 3. Explicit speakAsPersonal: true omits X-Chat-Access-Ref and representation.
+    // 3. Explicit speakAsPersonal: true keeps X-Chat-Access-Ref + X-Chat-Send-Identity: personal and omits representation (fail-closed for pure & dual members).
     await service.sendSourceText(delegatedSource.sourceRef, '个人身份发言', {
       recordUid: '33333333-3333-4333-8333-333333333333',
       relationUid: '44444444-4444-4444-8444-444444444444',
       sendAtMillis: 1797934001000,
       speakAsPersonal: true,
     })
-    expect(sentCalls[1]?.headers['x-chat-access-ref']).toBeUndefined()
+    expect(sentCalls[1]?.headers['x-chat-access-ref']).toBe('delegation-ref-xyz')
+    expect(sentCalls[1]?.headers['x-chat-send-identity']).toBe('personal')
     expect(sentCalls[1]?.body.representation).toBeUndefined()
 
     // 3b. Personal-membership-backed secondary team representation (groupJoinAt > 0, no groupMembershipUid) omits X-Chat-Access-Ref.
@@ -525,12 +531,14 @@ describe('Host single-entry contracts: workspace folders, dual-identity speaking
       },
     })).rejects.toMatchObject({ code: 'team-identity-invalid' })
 
-    // 4. Pure team member (has_personal_membership: false): locked to fixedIdentity.
+    // 4. Pure team member (has_personal_membership: false): also defaults to personal (no fixedIdentity/defaultIdentity), only exposes delegated team.
     hasPersonal = false
     const pureCtx = await service.executeTeamApp('team.app.group.context', {
       sourceRef: delegatedSource.sourceRef,
     }) as TeamGroupContext
-    expect(pureCtx.fixedIdentity?.team.jotmoId).toBe('arkme_cn')
-    expect(pureCtx.canSpeakPersonal).toBeUndefined()
+    expect(pureCtx.fixedIdentity).toBeUndefined()
+    expect(pureCtx.defaultIdentity).toBeUndefined()
+    expect(pureCtx.canSpeakPersonal).toBe(true)
+    expect(pureCtx.teams.map(t => t.jotmoId)).toEqual(['arkme_cn'])
   })
 })

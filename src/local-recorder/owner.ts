@@ -7,10 +7,11 @@ import type { ArkmeService } from '../arkme-service.js'
 import { ArkmePluginError } from '../services/service.js'
 import { recordingCreateRequestUID } from '../recording-import-identity.js'
 import { MAX_RECORDING_IMPORT_BYTES, MAX_RECORDING_IMPORT_DURATION_MILLIS, validRecordingImportTaskId } from '../recording-import-contract.js'
-import type { LocalRecorderAudio, LocalRecorderDevice, LocalRecorderSnapshot } from './contract.js'
+import { LocalUsbPortLease, UsbPortLeaseBusyError, type UsbPortLeaseHandle } from '../local-device/port-lease.js'
+import type { LocalRecorderAudio, LocalRecorderBatchImportItem, LocalRecorderBatchImportResult, LocalRecorderDevice, LocalRecorderSnapshot } from './contract.js'
 import { RecorderCatalog } from './catalog.js'
 import { RecorderProtocol } from './protocol.js'
-import { recorderSerialProvider, normalizeRecorderPort, recorderPortGroups, recorderPortGroupKey, RecorderPortUnavailableError, type RecorderPort, type RecorderSerialProvider } from './serial.js'
+import { recorderSerialProvider, isRecorderRecoveryPort, normalizeRecorderPort, recorderPortGroups, recorderPortGroupKey, RecorderPortUnavailableError, type RecorderPort, type RecorderSerialProvider } from './serial.js'
 import { atomicWrite, decodeRecorderAudio, digest, readRecorderBlock, recorderBlockPages, syncRecorderVolume, type RecorderManifest } from './volume.js'
 
 interface Account { scope: string; userId: number }
@@ -23,19 +24,46 @@ const fail = (message: string, status = 409) => new ArkmePluginError('local-reco
 export class LocalRecorderOwner {
   private readonly ports = new Map<string, RecorderPort>()
   private readonly jobs = new Map<string, Job>()
-  private readonly busyPorts = new Set<string>()
+  private readonly portLease: LocalUsbPortLease
   private readonly preparing = new Map<string, Promise<Media>>()
   private readonly media = new Map<string, Media>()
   private mediaLifetime = new AbortController()
   private currentScope = ''
   private readonly importing = new Map<string, Promise<unknown>>()
+  private readonly receiptLocks = new Map<string, Promise<unknown>>()
+  private readonly batchControllers = new Set<AbortController>()
   private discovering = false
   private closed = false
   constructor(private readonly directory: string,
     private readonly service: Pick<ArkmeService, 'recordingImportUserId' | 'acceptRecordingImport' | 'recordingImportReceipt'>,
     private readonly serial: RecorderSerialProvider = recorderSerialProvider,
     private readonly supported = ['darwin', 'win32'].includes(process.platform),
-    private readonly namespace = 'local') {}
+    private readonly namespace = 'local',
+    portLease: LocalUsbPortLease = new LocalUsbPortLease()) {
+    this.portLease = portLease
+  }
+
+  /** Expose active account identity for cross-owner snapshot consistency checks. */
+  async currentAccountUserId(): Promise<number> {
+    return (await this.account()).userId
+  }
+
+  private acquireRecorderLease(group: readonly RecorderPort[], label: string): UsbPortLeaseHandle {
+    const groupKey = `rec:${recorderPortGroupKey(group[0]!)}`
+    try {
+      for (const port of group) {
+        this.portLease.assertSafeToOpenPort(port.path, { allowReconcileAfterCooldown: false })
+      }
+      return this.portLease.acquire(group.map(p => p.path), {
+        groupKey,
+        label,
+        busyMessage: '此录音器正在使用中',
+      })
+    } catch (error) {
+      if (error instanceof UsbPortLeaseBusyError) throw fail(error.message)
+      throw error
+    }
+  }
 
   private async account(): Promise<Account> {
     if (this.closed) throw fail('设备服务已关闭')
@@ -67,9 +95,14 @@ export class LocalRecorderOwner {
   async snapshot(): Promise<LocalRecorderSnapshot> {
     const account = await this.account(), devices: LocalRecorderDevice[] = []
     let supported = this.supported, reason = supported ? '' : '本地设备目前支持 Windows 和 macOS 桌面端'
+    let recorderPortsPresent = false
+    let recoveryPortsPresent = false
     if (this.supported) {
       try {
-        const ports = (await this.serial.list()).map(port => normalizeRecorderPort(port))
+        const listed = await this.serial.list()
+        const ports = listed.map(port => normalizeRecorderPort(port))
+        recorderPortsPresent = recorderPortGroups(listed).length > 0
+        recoveryPortsPresent = listed.some(isRecorderRecoveryPort)
         for (const [id, port] of this.ports) if (!ports.some(current => current.path === port.path && (!port.serialNumber || current.serialNumber === port.serialNumber))) this.ports.delete(id)
       } catch { supported = false; reason = '串口组件暂不可用，请更新桌面运行环境或检查驱动后重试。已缓存录音仍可播放。' }
     }
@@ -84,7 +117,7 @@ export class LocalRecorderOwner {
       } catch { /* A damaged local index must not expose another account's state. */ }
     }
     await this.guard(account)
-    return { supported, ...(reason ? { reason } : {}), devices }
+    return { supported, ...(reason ? { reason } : {}), devices, recorderPortsPresent, recoveryPortsPresent }
   }
   async discover(signal: AbortSignal): Promise<LocalRecorderSnapshot> {
     if (!this.supported) return this.snapshot()
@@ -99,44 +132,73 @@ export class LocalRecorderOwner {
       let discovered = 0, attempts = 0
       for (const group of groups) {
         signal.throwIfAborted(); await this.guard(account)
-        if (group.some(port => this.busyPorts.has(port.path))) continue
+        if (group.some(port => this.portLease.isPortHeld(port.path))) continue
         try { await this.serial.assertAvailable?.(group) }
         catch (error) { failures.push(error); continue }
         signal.throwIfAborted(); await this.guard(account)
-        if (group.some(port => this.busyPorts.has(port.path))) continue
-        for (const candidate of group) {
-          if (attempts >= 16) break
-          signal.throwIfAborted(); await this.guard(account)
-          if (this.busyPorts.has(candidate.path)) continue
-          attempts++
-          this.busyPorts.add(candidate.path)
-          let connection
-          try {
-            connection = await this.serial.open(candidate)
+        if (group.some(port => this.portLease.isPortHeld(port.path))) continue
+        let lease: UsbPortLeaseHandle
+        try { lease = this.acquireRecorderLease(group, 'local-recorder-discover') }
+        catch { continue }
+        try {
+          for (const candidate of group) {
+            if (attempts >= 16) break
             signal.throwIfAborted(); await this.guard(account)
-            const protocol = new RecorderProtocol(connection)
-            const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(3000)])
-            await protocol.info(probeSignal)
-            const id = digest(`arkme-recorder:${candidate.serialNumber || candidate.path}`)
-            let row: StoredDevice
-            try { row = await this.load(account, id) } catch {
-              row = { version: 1, device: { id, name: 'Arkme Recorder', serialNumber: candidate.serialNumber ?? null,
-                connected: true, storage: null, recordings: [], recordingCount: 0, updatedAtMillis: 0, job: null } }
-            }
-            try { row.device.storage = await protocol.storage(probeSignal) } catch (error) {
+            attempts++
+            let connection
+            try {
+              connection = await this.serial.open(candidate)
+              signal.throwIfAborted(); await this.guard(account)
+              const protocol = new RecorderProtocol(connection)
+              const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(3500)])
+              await protocol.info(probeSignal)
+              // Probe read-only unencrypted metadata & positive read capability evidence (never treats 0x08/BUSY/UNSUPPORTED as disconnect!).
+              let storage: LocalRecorderDevice['storage'] = null
+              try { storage = await protocol.storage(probeSignal) } catch { signal.throwIfAborted(); storage = null }
+              let audioGain: LocalRecorderDevice['audioGain'] = null
+              try { audioGain = await protocol.audioGain(probeSignal) } catch { signal.throwIfAborted(); audioGain = null }
+              let identity: Awaited<ReturnType<RecorderProtocol['queryDeviceIdentity']>> = null
+              if (protocol.capabilities !== 0) {
+                // Only send text DEVICE_IDENTITY when 0x02 INFO capability flags indicate current firmware,
+                // keeping legacy V2 discovery zero-overhead.
+                identity = await protocol.queryDeviceIdentity(probeSignal)
+              }
+              let usbMode: LocalRecorderDevice['usbMode'] = 'legacy_v2_sync'
+              if (protocol.capabilities !== 0) {
+                try {
+                  const cap = await protocol.probePlaintextReadCapability(probeSignal)
+                  if (cap === 'encrypted_only' || cap === 'unsupported') usbMode = 'current_pendant_readonly'
+                  else if (cap === 'busy') usbMode = 'busy'
+                  else usbMode = 'legacy_v2_sync'
+                } catch {
+                  signal.throwIfAborted()
+                  usbMode = 'current_pendant_readonly'
+                }
+              }
+              const stableSerial = candidate.serialNumber || identity?.deviceId || null
+              const id = digest(`arkme-recorder:${stableSerial || candidate.path}`)
+              let row: StoredDevice
+              try { row = await this.load(account, id) } catch {
+                row = { version: 1, device: { id, name: usbMode === 'current_pendant_readonly' && stableSerial ? `吊坠 ${stableSerial.slice(-4).toUpperCase()}` : 'Arkme Recorder', serialNumber: stableSerial,
+                  connected: true, storage: null, recordings: [], recordingCount: 0, updatedAtMillis: 0, job: null } }
+              }
+              row.device.storage = storage
+              row.device.usbMode = usbMode
+              if (identity?.firmwareVersion) row.device.firmwareVersion = identity.firmwareVersion
+              if (audioGain) row.device.audioGain = audioGain
+              if (usbMode === 'current_pendant_readonly' && stableSerial && row.device.name === 'Arkme Recorder') {
+                row.device.name = `吊坠 ${stableSerial.slice(-4).toUpperCase()}`
+              }
+              this.ports.set(id, candidate)
+              row.device.updatedAtMillis = Date.now(); await this.save(account, row)
+              discovered++; break
+            } catch (error) {
               signal.throwIfAborted()
-              // Older firmware can still sync; capacity remains explicitly unavailable.
-              row.device.storage = null
-            }
-            this.ports.set(id, candidate)
-            row.device.updatedAtMillis = Date.now(); await this.save(account, row)
-            discovered++; break
-          } catch (error) {
-            signal.throwIfAborted()
-            failures.push(error)
-            for (const [id, port] of this.ports) if (port.path === candidate.path) this.ports.delete(id)
-          } finally { await connection?.close(); this.busyPorts.delete(candidate.path) }
-        }
+              failures.push(error)
+              for (const [id, port] of this.ports) if (port.path === candidate.path) this.ports.delete(id)
+            } finally { await connection?.close() }
+          }
+        } finally { lease.release() }
       }
       if (!discovered && failures.length) {
         const unavailable = failures.find(error => error instanceof RecorderPortUnavailableError)
@@ -148,21 +210,26 @@ export class LocalRecorderOwner {
   async sync(id: string): Promise<LocalRecorderSnapshot> {
     const account = await this.account(), key = `${account.scope}:${id}`, candidate = this.ports.get(id)
     if (!this.supported || !candidate) throw fail('请先查找并连接录音器')
-    if (this.jobs.has(key) || this.busyPorts.has(candidate.path)) throw fail('此录音器正在使用中')
+    if (this.jobs.has(key) || this.portLease.isPortHeld(candidate.path)) throw fail('此录音器正在使用中')
     const row = await this.load(account, id), controller = new AbortController()
+    if (row.device.usbMode === 'current_pendant_readonly') {
+      throw fail('该录音吊坠采用安全加密同步，请放回充电盒自动上传或使用手机即我 App 同步')
+    }
+    if (row.device.usbMode === 'busy') {
+      throw fail('录音吊坠当前正忙，暂无法判定读取能力，请稍后重新点击「查找设备」检测')
+    }
     const group = recorderPortGroups(await this.serial.list()).find(ports => recorderPortGroupKey(ports[0]!) === recorderPortGroupKey(candidate))
     if (!group?.some(port => port.path === candidate.path)) throw fail('录音器连接已变化，请重新查找设备')
     try { await this.serial.assertAvailable?.(group) } catch (error) {
       throw fail(error instanceof RecorderPortUnavailableError ? error.message : '无法访问录音器，请检查连接后重试')
     }
     await this.guard(account)
-    if (this.busyPorts.has(candidate.path)) throw fail('此录音器正在使用中')
-    this.busyPorts.add(candidate.path)
+    const lease = this.acquireRecorderLease(group, 'local-recorder-sync')
     row.device.job = { state: 'syncing', blocks: 0, detail: '正在读取录音卷', transfer: {
       phase: 'checking', startedAtMillis: Date.now(), elapsedMillis: 0, readMillis: 0, readBytes: 0, scannedBlocks: 0, totalBlocks: null } }
-    try { await this.save(account, row) } catch (error) { this.busyPorts.delete(candidate.path); throw error }
+    try { await this.save(account, row) } catch (error) { lease.release(); throw error }
     const promise = this.runSync(account, candidate, row, controller.signal).finally(() => {
-      this.jobs.delete(key); this.busyPorts.delete(candidate.path)
+      this.jobs.delete(key); lease.release()
     })
     this.jobs.set(key, { scope: account.scope, controller, promise })
     return this.snapshot()
@@ -206,8 +273,20 @@ export class LocalRecorderOwner {
       }, () => this.guard(account), async progress => {
         const firstRead = transfer.totalBlocks === null && progress.totalBlocks !== null
         Object.assign(transfer, progress)
-        if (row.device.job) row.device.job.detail = progress.phase === 'checking' ? '正在验证录音卷' : progress.phase === 'indexing'
-          ? '正在更新录音列表' : `正在读取区块 ${progress.scannedBlocks + 1}/${progress.totalBlocks}`
+        if (row.device.job) {
+          const pct =
+            progress.totalBlocks && progress.totalBlocks > 0
+              ? Math.min(99, Math.max(1, Math.round(((progress.scannedBlocks + 1) / progress.totalBlocks) * 100)))
+              : null
+          row.device.job.detail =
+            progress.phase === 'checking'
+              ? '正在核对设备状态'
+              : progress.phase === 'indexing'
+                ? '正在整理录音列表'
+                : pct !== null
+                  ? `正在读取录音 (${pct}%)`
+                  : '正在读取录音'
+        }
         if (firstRead) { transfer.elapsedMillis = Math.max(0, Date.now() - transfer.startedAtMillis); await this.save(account, row) }
       })
       try { row.device.storage = await protocol.storage(signal) } catch { signal.throwIfAborted() }
@@ -297,8 +376,13 @@ export class LocalRecorderOwner {
       } catch { /* No verified output yet. */ }
       if (existing) await unlink(temporary)
       else await rename(temporary, path)
+      // Sanitize newly prepared filename: readable timestamp + opaque short hash (ZERO device serial or sessionId),
+      // while preserving frozen receipt identity for previously admitted imports.
+      const timeTag = recording.startAtMillis && Number.isFinite(recording.startAtMillis) && recording.startAtMillis > 0
+        ? new Date(recording.startAtMillis).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
+        : 'Unknown'
       const media: Media = { ref, path, scope: account.scope, hash: fileHash,
-        fileName: `Arkme-${row.device.serialNumber?.replace(/[^a-zA-Z0-9_-]/g, '_') || id.slice(0, 8)}-${manifest.volume.slice(0, 8)}-${recording.sessionId}-${fileHash.slice(0, 8)}.wav`,
+        fileName: `Arkme-Recording-${timeTag}-${fileHash.slice(0, 8)}.wav`,
         durationMillis: Math.floor(bytes / 32), size: bytes + 44 }
       this.media.set(ref, media)
       // Bounded handles; audio files remain durable and can be prepared again.
@@ -313,45 +397,169 @@ export class LocalRecorderOwner {
     await this.guard(account)
     return { ...media, signal: this.mediaLifetime.signal }
   }
-  async importAudio(id: string, recordingId: string, startAtMillis: number, ownership: string, timeZone?: string): Promise<unknown> {
-    const account = await this.account(), key = `${account.scope}:${id}:${recordingId}:${startAtMillis}:${ownership}:${timeZone ?? 'UTC'}`
+  async importAudio(
+    id: string,
+    recordingId: string,
+    startAtMillis: number,
+    ownership: string,
+    timeZone?: string,
+    options: { pinnedAccount?: Account; signal?: AbortSignal } = {},
+  ): Promise<unknown> {
+    options.signal?.throwIfAborted()
+    const account = options.pinnedAccount ?? await this.account()
+    await this.guard(account)
+    // Normalize timezone suffix consistently with receiptPath so default vs explicit UTC never race.
+    const tzKey = timeZone === undefined ? 'default' : recordingTimeZone(timeZone)
+    const key = `${account.scope}:${id}:${recordingId}:${startAtMillis}:${ownership}:${tzKey}`
     let promise = this.importing.get(key)
     if (!promise) {
-      promise = this.admitAudio(id, recordingId, startAtMillis, ownership, timeZone).finally(() => this.importing.delete(key))
+      promise = this.admitAudio(account, id, recordingId, startAtMillis, ownership, timeZone, options.signal)
+        .finally(() => this.importing.delete(key))
       this.importing.set(key, promise)
     }
     return await promise
   }
-  private async admitAudio(id: string, recordingId: string, startAtMillis: number, ownership: string, timeZone?: string) {
+  private async admitAudio(
+    account: Account,
+    id: string,
+    recordingId: string,
+    startAtMillis: number,
+    ownership: string,
+    timeZone?: string,
+    signal?: AbortSignal,
+  ) {
+    signal?.throwIfAborted()
+    await this.guard(account)
     const archiveZone = recordingTimeZone(timeZone ?? 'UTC')
-    const account = await this.account(), row = await this.load(account, id)
+    const row = await this.load(account, id)
     if (!row.device.recordings.find(item => item.id === recordingId)?.complete) throw fail('录音尚未结束，请完成同步后再导入')
     if (!Number.isSafeInteger(startAtMillis) || startAtMillis <= 0
       || !['self', 'other'].includes(ownership)) throw fail('请核对真实录音时间及归属', 400)
     const prepared = await this.prepare(id, recordingId)
+    signal?.throwIfAborted(); await this.guard(account)
     const audio = await this.resolveAudio(prepared.ref)
     if (audio.durationMillis > MAX_RECORDING_IMPORT_DURATION_MILLIS) throw fail('导入单条录音最长支持 10 小时，请先分段导出')
-    const receiptPath = join(this.deviceDirectory(account, id), `import-${digest(`${audio.hash}:${startAtMillis}:${ownership}${timeZone === undefined ? '' : ':' + archiveZone}`)}.json`)
-    let taskId = ''
-    try { taskId = JSON.parse(await readFile(receiptPath, 'utf8')).taskId as string } catch { /* New admission. */ }
-    if (taskId && validRecordingImportTaskId(taskId)) {
-      const receipt = await this.service.recordingImportReceipt(taskId, account.userId)
-      if (receipt) { await this.guard(account); return receipt }
-    } else if (taskId) throw fail('此导入已超过续传期限，请在导入记录中核对后处理')
-    else { taskId = recordingCreateRequestUID(); await atomicWrite(receiptPath, JSON.stringify({ taskId })) }
-    const temporary = join(this.deviceDirectory(account, id), `${randomUUID()}.upload`)
-    let accepted = false
+    const receiptHashKey = `${audio.hash}:${startAtMillis}:${ownership}${timeZone === undefined ? '' : ':' + archiveZone}`
+    const receiptLockKey = `${account.scope}:${id}:${receiptHashKey}`
+    // Serialize receipt admission by canonical final receipt key to prevent concurrent duplicate writes.
+    const previous = this.receiptLocks.get(receiptLockKey)
+    let releaseLock!: () => void
+    const currentLock = new Promise<void>(resolve => { releaseLock = resolve })
+    const chained = (previous ?? Promise.resolve()).then(() => currentLock)
+    this.receiptLocks.set(receiptLockKey, chained)
+    if (previous) await previous.catch(() => undefined)
     try {
-      await copyFile(audio.path, temporary); await this.guard(account)
-      if (await this.service.recordingImportUserId() !== account.userId) throw fail('账号已切换，导入已停止')
-      const job = await this.service.acceptRecordingImport(temporary, { clientTaskId: taskId, fileName: audio.fileName,
-        mimeType: 'audio/wav', fileSize: audio.size, sha256: audio.hash, startAtMillis, timeZone: archiveZone,
-        belongUserId: ownership === 'self' ? account.userId : 0, recordingKind: 0 }, account.userId)
-      accepted = true; await this.guard(account); return job
-    } finally { if (!accepted) await unlink(temporary).catch(() => undefined) }
+      signal?.throwIfAborted(); await this.guard(account)
+      const receiptPath = join(this.deviceDirectory(account, id), `import-${digest(receiptHashKey)}.json`)
+      let taskId = ''
+      let frozenFileName: string | undefined
+      try {
+        const storedReceipt = JSON.parse(await readFile(receiptPath, 'utf8')) as { taskId?: string; fileName?: string }
+        taskId = storedReceipt.taskId ?? ''
+        frozenFileName = typeof storedReceipt.fileName === 'string' && storedReceipt.fileName !== '' ? storedReceipt.fileName : undefined
+      } catch { /* New admission. */ }
+      if (taskId && validRecordingImportTaskId(taskId)) {
+        const receipt = await this.service.recordingImportReceipt(taskId, account.userId)
+        if (receipt) { await this.guard(account); return receipt }
+      } else if (taskId) throw fail('此导入已超过续传期限，请在导入记录中核对后处理')
+      else {
+        taskId = recordingCreateRequestUID()
+        frozenFileName = audio.fileName
+        await atomicWrite(receiptPath, JSON.stringify({ taskId, fileName: frozenFileName }))
+      }
+      const temporary = join(this.deviceDirectory(account, id), `${randomUUID()}.upload`)
+      let accepted = false
+      try {
+        await copyFile(audio.path, temporary); signal?.throwIfAborted(); await this.guard(account)
+        if (await this.service.recordingImportUserId() !== account.userId) throw fail('账号已切换，导入已停止')
+        const job = await this.service.acceptRecordingImport(temporary, { clientTaskId: taskId, fileName: frozenFileName ?? audio.fileName,
+          mimeType: 'audio/wav', fileSize: audio.size, sha256: audio.hash, startAtMillis, timeZone: archiveZone,
+          belongUserId: ownership === 'self' ? account.userId : 0, recordingKind: 0 }, account.userId)
+        accepted = true; await this.guard(account); return job
+      } finally { if (!accepted) await unlink(temporary).catch(() => undefined) }
+    } finally {
+      releaseLock()
+      if (this.receiptLocks.get(receiptLockKey) === chained) {
+        this.receiptLocks.delete(receiptLockKey)
+      }
+    }
+  }
+
+  /**
+   * Bounded batch import reusing single-item importAudio (concurrency <= 2),
+   * strictly pinned to the launch account scope and AbortSignal so an account switch
+   * or cancellation immediately stops taking further items.
+   */
+  async importAudioBatch(
+    id: string,
+    items: readonly LocalRecorderBatchImportItem[],
+    options: { signal?: AbortSignal } = {},
+  ): Promise<LocalRecorderBatchImportResult> {
+    if (!Array.isArray(items) || items.length === 0 || items.length > 50) {
+      throw fail('批量导入每次需选择 1 至 50 条录音', 400)
+    }
+    options.signal?.throwIfAborted()
+    const pinnedAccount = await this.account()
+    const controller = new AbortController()
+    this.batchControllers.add(controller)
+    const onExternalAbort = () => controller.abort(options.signal?.reason)
+    if (options.signal) {
+      if (options.signal.aborted) controller.abort(options.signal.reason)
+      else options.signal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+
+    const accepted: LocalRecorderBatchImportResult['accepted'] = []
+    const failed: LocalRecorderBatchImportResult['failed'] = []
+    let stoppedByAccountOrAbort = false
+    const concurrency = 2
+    let cursor = 0
+    const worker = async () => {
+      while (true) {
+        if (controller.signal.aborted || stoppedByAccountOrAbort || cursor >= items.length) break
+        try {
+          await this.guard(pinnedAccount)
+        } catch {
+          stoppedByAccountOrAbort = true
+          controller.abort()
+          break
+        }
+        // Claim index synchronously AFTER await so concurrent workers can never oversubscribe the last item!
+        if (controller.signal.aborted || stoppedByAccountOrAbort || cursor >= items.length) break
+        const item = items[cursor++]
+        if (!item) break
+        try {
+          const job = await this.importAudio(id, item.recordingId, item.startAtMillis, item.ownership, item.timeZone, {
+            pinnedAccount,
+            signal: controller.signal,
+          })
+          accepted.push({ recordingId: item.recordingId, startAtMillis: item.startAtMillis, job })
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : '导入失败'
+          const isStop =
+            controller.signal.aborted ||
+            (error instanceof Error && error.name === 'AbortError') ||
+            msg.includes('账号已切换') ||
+            msg.includes('设备服务已关闭')
+          if (isStop) {
+            stoppedByAccountOrAbort = true
+            controller.abort()
+            failed.push({ recordingId: item.recordingId, message: '账号已切换或任务已取消，已停止剩余导入' })
+            break
+          }
+          failed.push({ recordingId: item.recordingId, message: msg })
+        }
+      }
+    }
+    try {
+      await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()))
+      return { accepted, failed }
+    } finally {
+      this.batchControllers.delete(controller)
+      options.signal?.removeEventListener('abort', onExternalAbort)
+    }
   }
   hasActiveWork(): boolean {
-    return this.discovering || this.jobs.size > 0 || this.busyPorts.size > 0 || this.preparing.size > 0 || this.importing.size > 0
+    return this.discovering || this.jobs.size > 0 || this.portLease.hasAnyLease() || this.preparing.size > 0 || this.importing.size > 0
   }
   async dispose() {
     this.closed = true
@@ -361,6 +569,8 @@ export class LocalRecorderOwner {
   }
   cancelActive() {
     this.mediaLifetime.abort(); this.mediaLifetime = new AbortController()
+    for (const batch of this.batchControllers) batch.abort()
+    this.batchControllers.clear()
     for (const job of this.jobs.values()) job.controller.abort()
     this.media.clear()
   }

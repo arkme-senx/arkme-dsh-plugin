@@ -436,12 +436,21 @@ export async function callArkme<T>(
   options?.transportLifecycle?.onQueueEnter?.()
   if (conversationWindowRequested() && !await conversationWindowBridge()?.active()) throw new Error('会话窗口已失效，请关闭后重新打开')
   const auth = arkmeAuthStore.getSnapshot().auth
-  const accountKey = (operation.startsWith('team.app.') || operation === 'contacts.team-join') && auth?.status === 'authenticated'
+  const accountKey = (
+    operation.startsWith('team.app.')
+    || operation === 'contacts.team-join'
+    || operation.startsWith('recorders.local.')
+    || operation.startsWith('devices.')
+  ) && auth?.status === 'authenticated'
     ? `${auth.environment}:${auth.userId}` : undefined
   // A retained view can still hold the previous account's refs during teardown.
   // Reject it locally instead of replacing its scope with the latest login.
   if (accountKey !== undefined && params?.expectedAccountKey !== undefined && params.expectedAccountKey !== accountKey) {
-    throw new ArkmeClientError({ code: 'team-account-changed', message: '登录账号已变化，请重新打开团队消息', retryable: false })
+    throw new ArkmeClientError({
+      code: operation.startsWith('recorders.local.') || operation.startsWith('devices.') ? 'device-account-changed' : 'team-account-changed',
+      message: operation.startsWith('recorders.local.') || operation.startsWith('devices.') ? '登录账号已变化，请重新打开设备页' : '登录账号已变化，请重新打开团队消息',
+      retryable: false,
+    })
   }
   const socialAction = socialWriteAction(operation, params)
   if (socialAction !== undefined) {

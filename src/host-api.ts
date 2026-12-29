@@ -279,6 +279,9 @@ const EXPLICIT_ORIGIN_REQUIRED_OPERATIONS = new Set([
   'models.connector.enroll',
   'billing.order.create',
   'miniapps.desktop.bridge',
+  'devices.hardware.adopt',
+  'devices.hardware.remove-now',
+  'devices.sync-settings.set',
 ])
 
 const EXPLICIT_ORIGIN_REQUIRED_PREFIXES = [
@@ -512,6 +515,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
           : undefined,
         options.antigravityRemoteController,
         options.localRecorder,
+        options.localCase,
       ), measured => { phases = measured }, request.operation === 'source.timeline' && isLoopback(req.socket.remoteAddress)
         ? historyReadTrace(confirmationUrl.searchParams.get('historyTrace')) : undefined)
       const priority = req.headers[readPriorityHeader.toLowerCase()]
@@ -584,6 +588,7 @@ export async function dispatchArkmeHostOperation(
     'status' | 'enable' | 'disable' | 'testDispatch'
   >,
   localRecorder?: LocalRecorderOwner,
+  localCase?: LocalCaseOwner,
 ): Promise<unknown> {
   if (operation.startsWith('device.lock.') && Object.keys(params).length !== 0) {
     throw new ArkmePluginError('invalid-params', '锁定操作不接受验证结果或额外参数', false, 400)
@@ -617,6 +622,7 @@ export async function dispatchArkmeHostOperation(
       docsOpenHandoff,
       antigravityRemoteController,
       localRecorder,
+      localCase,
     })
   }
   throw new ArkmePluginError('operation-unknown', '不支持的Arkme 插件操作', false, 404)

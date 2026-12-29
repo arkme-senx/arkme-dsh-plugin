@@ -1808,10 +1808,37 @@ export class TeamAppService {
             avatarState = 'unavailable'
           }
         }
+        const authoritativelyResolved = p.avatarMode !== 'deferred' && avatarState === 'ready'
         return { ...(visitor ? {visitor} : {}), team: await this.team(selected, actor), totalCount: num(data.member_count), membershipRevision:num(data.membership_revision), canAddMembers:data.can_add_members===true, hasMore: data.has_more === true, avatarState,
           ...(data.next_cursor ? { nextPageCursor: await this.ref('member-cursor', { cursor: data.next_cursor, ...(context ? {team_id: id, conversation_uid: context.conversation_uid} : {}) }, actor) } : {}),
           items: await Promise.all(members.map(async v => {
             const memberOwnerId = recordOwnerId(v.user_id)
+            const jotmoId = v.jotmo_id ? str(v.jotmo_id) : ''
+            const cachedOrFresh = jotmoId !== '' ? presentations.get(jotmoId) : undefined
+            // On deferred reads, prefer the fresh snapshot avatar_url sealed via Team's own image channel
+            // so first paint shows real avatars without writing into ProfileService's shared avatar cache
+            // or letting stale 5m memberAvatars cache mask a newly uploaded photo.
+            let teamImage: { ref: string; key: string } | undefined
+            let snapshotFallback: import('../types.js').ArkmeGroupAvatarFallback | undefined
+            const rawUrl = str(v.avatar_url).trim()
+            if (!authoritativelyResolved && rawUrl !== '') {
+              if (rawUrl.startsWith('phone_avatar://')) {
+                snapshotFallback = parseTeamPhoneAvatarFallback(rawUrl)
+              } else {
+                try {
+                  const trustedUrl = trustedAvatarImageUrl(this.runtime.config.environment, rawUrl).toString()
+                  teamImage = {
+                    ref: await this.ref('image', { url: trustedUrl }, actor),
+                    key: await this.key(`image:${imagePresentationIdentity(trustedUrl)}`, actor),
+                  }
+                } catch { /* Reject untrusted optional avatar URLs cleanly. */ }
+              }
+            }
+            const avatarPresentation = teamImage !== undefined
+              ? { teamImage }
+              : snapshotFallback !== undefined
+                ? { avatarFallback: snapshotFallback }
+                : (cachedOrFresh ?? {})
             return {
               ...(memberOwnerId ? {
                 personKey: await this.key(`person:${memberOwnerId}`, actor),
@@ -1822,7 +1849,8 @@ export class TeamAppService {
               } : {}),
               key: await this.key(`member:${String(id)}:${memberOwnerId}`, actor),
               userRef: await this.ref('member', { team_id: id, user_id: memberOwnerId }, actor), displayName: str(v.display_name) || '用户',
-              ...(v.jotmo_id ? { jotmoId: str(v.jotmo_id), ...presentations.get(str(v.jotmo_id)) } : {}),
+              ...(jotmoId !== '' ? { jotmoId } : {}),
+              ...avatarPresentation,
               identityState: v.identity_state === 'ready' ? 'ready' as const : v.identity_state === 'unavailable' ? 'unavailable' as const : 'incomplete' as const,
               role: role(v.role), joinedAtMillis: num(v.joined_at), canRemove: v.can_remove === true, canSetRole: v.can_set_role === true,
             }
@@ -2072,24 +2100,23 @@ export class TeamAppService {
           if(!snapshot||!snapshot.groupMembershipUid||snapshot.groupMembershipUid!==source.groupDelegation.groupMembershipUid||snapshot.groupMembershipRevision!==source.groupDelegation.groupMembershipRevision||str(r.team_id)!==source.groupDelegation.teamId)throw invalid()
           const team=await this.team(r,actor),{name:_name,jotmoId:_id,...selection}=snapshot
           const hasPersonal=raw.has_personal_membership===true
-          if(!hasPersonal) {
-            return {state:'ready',membershipPolicy:'independent',teams:[{...team,representation:selection}],fixedIdentity:{team,selection}} satisfies TeamGroupContext
-          }
           const teamsByJotmo=new Map<string,ArkmeTeam&{representation?:import('../team-group-contract.js').TeamRepresentationSelection}>()
           teamsByJotmo.set(team.jotmoId,{...team,representation:selection})
-          try {
-            const personalRaw=await this.runtime.authenticatedChatPost<Record<string,unknown>>('/api/v1/chats/group-identity/context',{chat_session_uid:source.ownerRef},session,signal,{lane:'interactive-read',bypassCache:true})
-            if(personalRaw.state==='ready'&&personalRaw.membership_policy==='independent'&&Number.isSafeInteger(personalRaw.group_join_at)&&Array.isArray(personalRaw.teams)) {
-              for(const candidate of list(personalRaw.teams)) {
-                const candSnap=await codec.snapshot({...candidate,group_join_at:personalRaw.group_join_at},actor)
-                const candTeam=await this.team(candidate,actor)
-                if(candSnap&&!teamsByJotmo.has(candTeam.jotmoId)) {
-                  teamsByJotmo.set(candTeam.jotmoId,{...candTeam,representation:{teamRef:candSnap.teamRef,membershipKind:candSnap.membershipKind,membershipRevision:candSnap.membershipRevision,groupJoinAt:candSnap.groupJoinAt}})
+          if(hasPersonal) {
+            try {
+              const personalRaw=await this.runtime.authenticatedChatPost<Record<string,unknown>>('/api/v1/chats/group-identity/context',{chat_session_uid:source.ownerRef},session,signal,{lane:'interactive-read',bypassCache:true})
+              if(personalRaw.state==='ready'&&personalRaw.membership_policy==='independent'&&Number.isSafeInteger(personalRaw.group_join_at)&&Array.isArray(personalRaw.teams)) {
+                for(const candidate of list(personalRaw.teams)) {
+                  const candSnap=await codec.snapshot({...candidate,group_join_at:personalRaw.group_join_at},actor)
+                  const candTeam=await this.team(candidate,actor)
+                  if(candSnap&&!teamsByJotmo.has(candTeam.jotmoId)) {
+                    teamsByJotmo.set(candTeam.jotmoId,{...candTeam,representation:{teamRef:candSnap.teamRef,membershipKind:candSnap.membershipKind,membershipRevision:candSnap.membershipRevision,groupJoinAt:candSnap.groupJoinAt}})
+                  }
                 }
               }
-            }
-          } catch { /* fallback to current delegated team + personal speaking toggle */ }
-          return {state:'ready',membershipPolicy:'independent',teams:[...teamsByJotmo.values()],defaultIdentity:{team,selection},canSpeakPersonal:true} satisfies TeamGroupContext
+            } catch { /* fallback to current delegated team + personal speaking toggle */ }
+          }
+          return {state:'ready',membershipPolicy:'independent',teams:[...teamsByJotmo.values()],canSpeakPersonal:true} satisfies TeamGroupContext
         }
         const raw=await this.runtime.authenticatedChatPost<Record<string,unknown>>('/api/v1/chats/group-identity/context',{chat_session_uid:source.ownerRef},session,signal,{lane:'interactive-read',bypassCache:true})
         if(raw.state!=='ready'||raw.membership_policy!=='independent'||!Number.isSafeInteger(raw.group_join_at)||!Array.isArray(raw.teams))throw invalid()

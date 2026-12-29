@@ -111,10 +111,13 @@ function MemberReceiptPanelContent(props: MemberReceiptPanelProps & { account: s
         {state.detail !== undefined && state.detail.items.length === 0 && <div style={styles.panelState}>{tr("暂无更多人员信息")}</div>}
         {state.detail?.items.map(receipt => {
           const knownMember = membersByRef.get(receipt.memberRef)
+          const directoryPresentationVerified = members.complete && members.error === undefined
           const member = {
             ...receipt,
             displayName: knownMember?.displayName ?? receipt.displayName,
-            avatarRef: knownMember === undefined ? receipt.avatarRef : knownMember.avatarRef,
+            avatarRef: knownMember === undefined
+              ? receipt.avatarRef
+              : (knownMember.avatarRef ?? (directoryPresentationVerified ? undefined : receipt.avatarRef)),
           }
           const showPresence = props.source.kind === 'group_chat'
             && props.source.accessKind !== 'team_delegation'
@@ -134,6 +137,7 @@ function MemberReceiptPanelContent(props: MemberReceiptPanelProps & { account: s
             read={member.readStatus === 'read'}
             readAt={member.readAtMillis}
             avatar={<ArkmeUserAvatar lazy {...(member.avatarRef === undefined ? {} : { avatarRef: member.avatarRef })}
+              {...(member.avatarFallback === undefined ? {} : { fallback: member.avatarFallback })}
               size={24} label={tr('{v0} 的头像', { v0: member.displayName })} />}
             presenceDot={showPresence
               ? <ArkmeGroupMemberPresenceDot

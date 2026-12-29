@@ -772,6 +772,29 @@ describe('Team App owner adapter', () => {
     f.changeAccount()
     await expect(f.service.execute('team.app.members', { teamRef: c.teamRef, avatarMode: 'deferred' })).rejects.toMatchObject({ code: 'team-reference-invalid' })
   })
+  it('reuses snapshot avatar_url via teamImage channel and phone_avatar fallback in deferred team.app.members without masking new photos with stale empty cache', async () => {
+    let snapshotUrl = ''
+    const f = fixture(path => path.endsWith('official-feedback-target') ? channel : path.endsWith('members/snapshot') ? {
+      items: [
+        { user_id: 11, display_name: '林', jotmo_id: 'member_lin', ...(snapshotUrl ? { avatar_url: snapshotUrl } : {}), identity_state: 'ready', role: 1 },
+        { user_id: 12, display_name: '陈', jotmo_id: 'member_chen', avatar_url: 'phone_avatar://v1/2/88', identity_state: 'ready', role: 3 },
+      ],
+      member_count: 2, membership_revision: 2, can_add_members: true, has_more: false,
+    } : { teams: [{ ...channel, role: 1 }] })
+    const c = await f.service.execute('team.app.official', {}) as TeamChannel
+    // Warm an empty cached presentation for member_lin first.
+    f.avatars.publicAvatarPresentationsByArkmeIds.mockResolvedValueOnce(new Map([['member_lin', {}], ['member_chen', {}]]))
+    await f.service.execute('team.app.members', { teamRef: c.teamRef, avatarMode: 'wait' })
+    f.avatars.publicAvatarPresentationsByArkmeIds.mockClear()
+    // Member uploads a new photo; deferred read must surface the new snapshot via teamImage while keeping avatarState=pending.
+    snapshotUrl = 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/a.png?x-oss-signature=sig'
+    const page = await f.service.execute('team.app.members', { teamRef: c.teamRef, avatarMode: 'deferred' }) as TeamMembers
+    expect(page.avatarState).toBe('pending')
+    expect(f.avatars.publicAvatarPresentationsByArkmeIds).not.toHaveBeenCalled()
+    expect(page.items[0]?.teamImage?.ref).toBeTruthy()
+    expect(page.items[0]?.teamImage?.key).toMatch(/^[a-f0-9]{64}$/)
+    expect(page.items[1]?.avatarFallback).toEqual({ kind: 'phone_default', label: '88', colorIndex: 2 })
+  })
   it('rechecks membership on every byte request and never forwards provider credentials or URLs', async () => {
     let denied = false
     const f = fixture(path => path.endsWith('/open') ? { channel, conversation } : path.endsWith('/media') ? denied ? new Response(JSON.stringify({ code: 1004, data: { reason: 'not_accessible' } }), { headers: { 'content-type': 'application/json' } }) : new Response('bytes', { headers: { 'content-type': 'application/octet-stream' } }) : { conversation, messages: [message] })

@@ -846,6 +846,7 @@ export class ServiceRuntime {
       ...(this.config.teamBaseUrl ? [[this.config.teamBaseUrl, 'team'] as [string, ArkmeRequestService]] : []),
       [this.config.recordBaseUrl, 'record'],
       [this.config.audioBaseUrl, 'audio'],
+      [this.resolveDeviceBaseUrl(), 'device'],
       ...(this.config.deviceBaseUrl ? [[this.config.deviceBaseUrl, 'device'] as [string, ArkmeRequestService]] : []),
       [this.config.worldBaseUrl, 'world'],
       [this.config.relationBaseUrl, 'relation'],
@@ -897,6 +898,13 @@ export class ServiceRuntime {
       '/api/v1/audio/transcripts/current/query', '/api/v1/audio/transcripts/current/overview',
       '/api/v1/audio/speaker-directory/summary', '/api/v1/audio/speaker-directory/list',
       '/api/v1/audio/speaker-directory/similar', '/api/v1/audio/speaker-directory/voice-samples',
+      '/api/v1/audio/device-sync/settings/get',
+    ]).has(path)) return true
+    if (baseUrl.replace(/\/+$/, '') === this.resolveDeviceBaseUrl() && new Set([
+      '/api/v1/device/hardware/inventory',
+      '/api/v1/device/get-bound-ls',
+      '/api/v1/device/hardware/list',
+      '/api/v1/device/case/status',
     ]).has(path)) return true
     if (baseUrl === this.config.intelligentBaseUrl && path === '/api/v1/agent/product-guide/query') return true
     return false
@@ -1660,6 +1668,7 @@ export class ServiceRuntime {
         || entry.refreshOnUnauthorized !== first.refreshOnUnauthorized
         || entry.body.chat_session_uid !== first.body.chat_session_uid
         || entry.options.chatAccessRef !== first.options.chatAccessRef
+        || entry.options.extraHeaders?.['X-Chat-Send-Identity'] !== first.options.extraHeaders?.['X-Chat-Send-Identity']
         || entry.options.chatMessageActionsV2 !== first.options.chatMessageActionsV2)) return await scalar()
     const path = '/api/v1/chats/records/send-ordered'
 
@@ -1699,7 +1708,9 @@ export class ServiceRuntime {
             const send = () => {
               sent = true
               return this.fetchImpl(joinUrl(this.config.chatBaseUrl, path), { method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Accept-Language': 'zh-CN', Usersource: '3',
+                headers: {
+                  ...(first.options.extraHeaders ?? {}),
+                  'Content-Type': 'application/json', 'Accept-Language': 'zh-CN', Usersource: '3',
                   Authorization: `Bearer ${session.accessToken}`,
                   ...(first.options.chatAccessRef ? { 'X-Chat-Access-Ref': first.options.chatAccessRef } : {}),
                   ...(first.options.chatMessageActionsV2 ? { 'X-Arkme-Message-Actions': '2' } : {}) },
@@ -1850,6 +1861,34 @@ export class ServiceRuntime {
     return this.config.environment === 'prod' ? 'https://device.jotmo.cc' : 'https://jotmo-device.senguo.me'
   }
 
+  async authenticatedDeviceRead<T>(
+    path: string,
+    body: Record<string, unknown>,
+    initialSession?: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+    options: ArkmeRemoteRequestOptions = {},
+  ): Promise<T> {
+    const baseUrl = this.resolveDeviceBaseUrl()
+    let session = initialSession ?? await this.requireSession()
+    const lane = options.lane ?? 'interactive-read'
+    const requestOptions = () => this.authenticatedRequestOptions(session, 'device', lane, options)
+    try {
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
+    } catch (error) {
+      // jotmo-device UserAuthMiddleware returns HTTP 403 + code 40100 on expired JWT (no HTTP 401);
+      // session_ended arrives as auth-http-403, while business denials (40301/40302/40303/40306/40901) and
+      // HTTP 200 CASE_PROOF 40100 never carry upstreamStatus === 403 + arkme-code-40100.
+      const isExpiredDeviceToken =
+        error instanceof ArkmePluginError &&
+        (error.code === 'auth-http-401' || (error.upstreamStatus === 403 && error.code === 'arkme-code-40100'))
+      if (!isExpiredDeviceToken) {
+        throw error
+      }
+      session = await this.refreshAccessToken(session, signal)
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
+    }
+  }
+
   async authenticatedDevicePost<T>(
     path: string,
     body: Record<string, unknown>,
@@ -1861,13 +1900,18 @@ export class ServiceRuntime {
     let session = initialSession ?? await this.requireSession()
     const requestOptions = () => this.authenticatedRequestOptions(session, 'device', 'write', options)
     try {
-      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true)
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
     } catch (error) {
-      if (!(error instanceof ArkmePluginError) || !['auth-http-401', 'auth-http-403'].includes(error.code)) {
+      // jotmo-device returns HTTP 403 + code 40100 on expired JWT; refresh only on true token expiration,
+      // never on session_ended (auth-http-403), business rejections, or HTTP 200 CASE_PROOF 40100.
+      const isExpiredDeviceToken =
+        error instanceof ArkmePluginError &&
+        (error.code === 'auth-http-401' || (error.upstreamStatus === 403 && error.code === 'arkme-code-40100'))
+      if (!isExpiredDeviceToken) {
         throw error
       }
       session = await this.refreshAccessToken(session, signal)
-      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true)
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
     }
   }
 

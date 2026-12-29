@@ -61,6 +61,26 @@ export async function assertRecorderPortsAvailable(ports: readonly RecorderPort[
     throw new RecorderPortUnavailableError('录音器正在被其他客户端使用，请等待当前读取完成并退出该客户端后重试')
   }
 }
+const SERIAL_OPEN_TIMEOUT_MS = 5_000
+const SERIAL_FLUSH_TIMEOUT_MS = 3_000
+const SERIAL_WRITE_TIMEOUT_MS = 8_000
+const SERIAL_CLOSE_TIMEOUT_MS = 3_000
+
+async function withPortTimeout<T>(operation: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 /** No serial hardware is opened until the user asks to discover/sync. */
 export const recorderSerialProvider: RecorderSerialProvider = {
   async list() { return await (await import('serialport')).SerialPort.list() },
@@ -79,21 +99,66 @@ export const recorderSerialProvider: RecorderSerialProvider = {
     })
     port.on('error', (error: Error) => { failure = error; notify() })
     port.on('close', () => { failure ??= new Error('录音器已断开'); notify() })
-    const close = async () => { if (port.isOpen) await new Promise<void>(resolve => port.close(() => resolve())); notify() }
+    const close = async () => {
+      try {
+        if (port.isOpen) {
+          await withPortTimeout(
+            new Promise<void>(resolve => port.close(() => resolve())),
+            SERIAL_CLOSE_TIMEOUT_MS,
+            '关闭录音器串口超时',
+          ).catch(() => undefined)
+        }
+      } finally {
+        notify()
+      }
+    }
     try {
-      await new Promise<void>((resolve, reject) => port.open(error => error ? reject(error) : resolve()))
+      await new Promise<void>((resolve, reject) => {
+        let settled = false
+        let timedOut = false
+        const timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          timedOut = true
+          reject(new Error('打开录音器串口超时'))
+        }, SERIAL_OPEN_TIMEOUT_MS)
+        timer.unref?.()
+        port.open(error => {
+          clearTimeout(timer)
+          if (timedOut) {
+            if (!error && port.isOpen) {
+              port.close(() => undefined)
+            }
+            return
+          }
+          if (settled) return
+          settled = true
+          if (error) reject(error)
+          else resolve()
+        })
+      })
       // Keep the driver's default control lines, like the native reader; do
       // not forcibly lower DTR/RTS after opening a CDC recorder.
       // Match the native reader's initial TCIFLUSH. A previous client may have
       // closed during a block transfer, leaving bytes in the host input queue.
-      await new Promise<void>((resolve, reject) => port.flush(error => error ? reject(error) : resolve()))
+      await withPortTimeout(
+        new Promise<void>((resolve, reject) => port.flush(error => error ? reject(error) : resolve())),
+        SERIAL_FLUSH_TIMEOUT_MS,
+        '清空录音器串口缓冲超时',
+      )
       buffers = []; buffered = 0
     } catch (error) {
       await close()
       throw recorderOpenFailure(error)
     }
     return {
-      async write(data) { await new Promise<void>((resolve, reject) => port.write(data, error => error ? reject(error) : resolve())) },
+      async write(data) {
+        await withPortTimeout(
+          new Promise<void>((resolve, reject) => port.write(data, error => error ? reject(error) : resolve())),
+          SERIAL_WRITE_TIMEOUT_MS,
+          '写入录音器串口超时',
+        )
+      },
       async readExactly(length, signal) {
         const chunks: Buffer[] = []
         let received = 0
@@ -119,8 +184,17 @@ export const recorderSerialProvider: RecorderSerialProvider = {
     }
   },
 }
+
+/** Recovery USB CDC port exposed by JW_Recoder MCUboot (VID=0x2FE3, PID=0x0003). Never probed as normal recorder. */
+export function isRecorderRecoveryPort(port: RecorderPort): boolean {
+  const vid = port.vendorId?.toLowerCase()
+  const pid = port.productId?.toLowerCase()
+  return (vid === '2fe3' && pid === '0003') || /arkme recorder recovery/i.test(port.manufacturer ?? '')
+}
+
 export function isRecorderPort(port: RecorderPort): boolean {
-  // CP210x charging cases and unrelated generic serial devices are never probed.
+  if (isRecorderRecoveryPort(port)) return false
+  // CP210x charging cases, recovery ports, and unrelated generic serial devices are never probed.
   return port.vendorId?.toLowerCase() === '2fe3' && port.productId?.toLowerCase() === '0002'
     || /arkme recorder/i.test(port.manufacturer ?? '')
 }

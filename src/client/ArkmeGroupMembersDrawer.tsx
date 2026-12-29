@@ -95,7 +95,7 @@ export const GroupBotRow = memo(function GroupBotRow({ bot, onBotOpen, onBotCont
   </button>
 })
 
-/** Pure formatter for GroupMembersDrawer header count; avoids jarring "0人 · 1团队" on pure team groups. */
+/** Pure formatter for GroupMembersDrawer header count; avoids nested parentheses and "0人 · 1团队" on pure team groups. */
 export function formatGroupMembersDrawerCount(input: {
   memberCount: number
   botReady: boolean
@@ -108,7 +108,7 @@ export function formatGroupMembersDrawerCount(input: {
   const isPureTeamGroup = input.memberCount === 0 && input.teamReady && input.teamCount > 0
   if (isPureTeamGroup) {
     if (input.teamCount === 1 && input.singleOwnTeamMemberCount !== undefined && input.singleOwnTeamMemberCount > 0) {
-      parts.push(tr('{v0}团队（{v1}人）', { v0: input.teamCount, v1: input.singleOwnTeamMemberCount }))
+      parts.push(tr('{v0}人', { v0: input.singleOwnTeamMemberCount }))
     } else {
       parts.push(tr('{v0}团队', { v0: input.teamCount }))
     }

@@ -1759,7 +1759,7 @@ export function ArkmeSurface({
     setTeamGroupContextState({scope:teamIdentityScope,...(state?{state}:{})})
   },[teamIdentityScope])
   const selectedTeamIdentity=source?.kind==='group_chat'&&teamIdentityState.scope===teamIdentityScope?teamIdentityState.value:undefined
-  const speakAsPersonalInDelegatedGroup=source?.kind==='group_chat'&&source.accessKind==='team_delegation'&&teamIdentityState.scope===teamIdentityScope&&teamIdentityState.explicitPersonal===true&&teamIdentityState.value===undefined
+  const speakAsPersonalInDelegatedGroup=source?.kind==='group_chat'&&source.accessKind==='team_delegation'&&selectedTeamIdentity===undefined
   const selectTeamIdentity=(value:TeamGroupIdentity|undefined)=>setTeamIdentityState({scope:teamIdentityScope,...(value?{value}:{explicitPersonal:true})})
   const selectedTeamComposition = selectedTeamIdentity ? {
     draftScope: selectedTeamIdentity.team.key ?? selectedTeamIdentity.team.jotmoId,
@@ -6897,6 +6897,13 @@ export function ArkmeSurface({
       await commitRecordReedit()
       return
     }
+    if (speakAsPersonal) {
+      const ctxState = teamGroupContextState.scope === teamIdentityScope ? teamGroupContextState.state : undefined
+      if (ctxState?.refreshing === true || ctxState?.value?.fixedIdentity !== undefined || ctxState?.value?.canSpeakPersonal !== true) {
+        setError(tr('团队发言身份核验中，请稍后重试'))
+        return
+      }
+    }
     if (source === undefined || composerDraftKey === undefined) return
     if (composerArticleStore.get(articleDraftKey) && articleDraftKey && authenticatedUserId !== undefined) {
       const scope = captureComposerAsyncScope()
@@ -9953,7 +9960,8 @@ export function ArkmeSurface({
         if (!isCurrent()) controller.abort()
         controller.signal.throwIfAborted()
         const representation=forwardTargetPicker?.representations?.[arkmeForwardTargetKey(targetSource)]?.selection
-        const fingerprint=JSON.stringify([sourceRef,actionRefs,targetSource.sourceRef,normalizedCommentText,representation??null])
+        const speakAsPersonal=targetSource.accessKind==='team_delegation'&&representation===undefined
+        const fingerprint=JSON.stringify([sourceRef,actionRefs,targetSource.sourceRef,normalizedCommentText,representation??null,speakAsPersonal])
         let command=submissionScope.commands.get(targetSource.sourceRef)
         if(!command||command.fingerprint!==fingerprint){command={fingerprint,recordUid:crypto.randomUUID(),relationUid:crypto.randomUUID(),sendAtMillis:Date.now()};submissionScope.commands.set(targetSource.sourceRef,command)}
         return {
@@ -9966,6 +9974,7 @@ export function ArkmeSurface({
             relationUid: command.relationUid,
             sendAtMillis:command.sendAtMillis,
             ...(representation?{representation}:{}),
+            ...(speakAsPersonal?{speakAsPersonal:true}:{}),
             ...(normalizedCommentText === '' ? {} : { commentText: normalizedCommentText }),
           }, controller.signal),
         }
@@ -12114,7 +12123,7 @@ export function ArkmeSurface({
           onPrivateChat={() => { openPrivateChatForMember(visibleMemberMenu) }}
           onWorld={() => { openWorldForMember(visibleMemberMenu) }}
           onRecords={mode => { openMemberRecords(visibleMemberMenu, mode) }}
-          canRemove={source.kind === 'group_chat' && canManageGroupMembers && memberInteraction.member?.status === 'active' && !visibleMemberMenu.isSelf && memberInteraction.member?.isOwner === false}
+          canRemove={source.kind === 'group_chat' && canManageGroupMembers && memberInteraction.member?.status === 'active' && !visibleMemberMenu.isSelf && memberInteraction.member?.isOwner === false && memberInteraction.member?.membershipKind !== 'team_delegation'}
           onRemove={() => { if (memberInteraction.member) setMemberRemovalTarget(memberInteraction.member); closeMemberMenu() }}
           canMention={composerDraftKey !== undefined && composerMentionsEnabled}
           loading={memberInteraction.loading} error={memberInteraction.error} onRetry={memberInteraction.retry}

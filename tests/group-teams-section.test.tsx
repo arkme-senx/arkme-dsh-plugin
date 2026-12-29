@@ -15,8 +15,14 @@ vi.mock('../src/client/TeamPublicCardDialog.js', () => ({
     return createElement('div', { 'data-testid': 'public-card' }, `名片:${props.jotmoId}`)
   },
 }))
+const avatarProps = vi.hoisted(() => ({ calls: [] as Array<{ size?: number; avatarRef?: string; fallback?: unknown; label?: string }> }))
 vi.mock('../src/client/ArkmeTeamAvatar.js', () => ({ ArkmeTeamAvatar: () => null }))
-vi.mock('../src/client/ArkmeAvatar.js', () => ({ ArkmeUserAvatar: () => null }))
+vi.mock('../src/client/ArkmeAvatar.js', () => ({
+  ArkmeUserAvatar: (props: { size?: number; avatarRef?: string; fallback?: unknown; label?: string }) => {
+    avatarProps.calls.push(props)
+    return createElement('span', { 'data-testid': 'user-avatar', 'data-size': String(props.size ?? ''), 'data-avatar-ref': props.avatarRef ?? '', 'data-fallback': props.fallback ? JSON.stringify(props.fallback) : '' })
+  },
+}))
 vi.mock('../src/client/ArkmeDshMenu.js', () => ({
   ArkmeDshRowActionsMenu: ({ items, onSelect }: { items: { id: string; label: string }[]; onSelect(id: string): void }) =>
     createElement('div', {}, items.map(item => createElement('button', { key: item.id, onClick: () => onSelect(item.id) }, item.label))),
@@ -31,6 +37,7 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   localStorage.clear()
   publicCardProps.last = undefined
+  avatarProps.calls = []
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -105,7 +112,7 @@ it('uses the selected admission revision and reference for explicit approval', a
   expect(call).toHaveBeenCalledWith('team.app.group.command', expect.objectContaining({ action: 'approve', expectedRevision: 4, admissionRef: 'exact-admission', teamRef: 'pending-team', sourceRef: source.sourceRef, expectedAccountKey: 'test:90' }), expect.any(AbortSignal))
 })
 
-it('auto-expands the sole owned team in a pure team group, paginates members, allows collapse, and keeps public card secondary', async () => {
+it('flattens the sole owned team in a pure team group without a redundant parent header, hydrates deferred avatars, truncates long @ids, and paginates', async () => {
   const counts: Array<[string, number | undefined]> = []
   call.mockImplementation(async (operation, params: Record<string, unknown>) => {
     if (operation === 'team.app.teams') {
@@ -113,6 +120,18 @@ it('auto-expands the sole owned team in a pure team group, paginates members, al
     }
     if (operation === 'team.app.members') {
       if (!params.pageCursor) {
+        if (params.avatarMode === 'wait') {
+          return {
+            team: { key: 'k-sg', teamRef: 'app-team-sg', name: '森果云', jotmoId: 'senguoyun', currentUserRole: 'owner' },
+            totalCount: 2,
+            membershipRevision: 1,
+            canAddMembers: true,
+            hasMore: true,
+            nextPageCursor: 'cursor-2',
+            avatarState: 'ready',
+            items: [{ key: 'm1', userRef: 'u1', displayName: '张三', jotmoId: 'jw-very-long-team-member-identifier-001', avatarRef: 'arkme-profile-image-v1.hydrated', role: 'owner', isMe: true, canRemove: false }],
+          }
+        }
         return {
           team: { key: 'k-sg', teamRef: 'app-team-sg', name: '森果云', jotmoId: 'senguoyun', currentUserRole: 'owner' },
           totalCount: 2,
@@ -120,7 +139,8 @@ it('auto-expands the sole owned team in a pure team group, paginates members, al
           canAddMembers: true,
           hasMore: true,
           nextPageCursor: 'cursor-2',
-          items: [{ key: 'm1', userRef: 'u1', displayName: '张三', jotmoId: 'zhangsan', role: 'owner', isMe: true, canRemove: false }],
+          avatarState: 'pending',
+          items: [{ key: 'm1', userRef: 'u1', displayName: '张三', jotmoId: 'jw-very-long-team-member-identifier-001', role: 'owner', isMe: true, canRemove: false }],
         }
       }
       return {
@@ -129,7 +149,8 @@ it('auto-expands the sole owned team in a pure team group, paginates members, al
         membershipRevision: 1,
         canAddMembers: true,
         hasMore: false,
-        items: [{ key: 'm2', userRef: 'u2', displayName: '李四', jotmoId: 'lisi', role: 'member', canRemove: false }],
+        avatarState: 'ready',
+        items: [{ key: 'm2', userRef: 'u2', displayName: '李四', jotmoId: 'lisi', avatarFallback: { kind: 'phone_default', label: '88', colorIndex: 2 }, role: 'member', canRemove: false }],
       }
     }
     throw new Error(operation)
@@ -139,20 +160,73 @@ it('auto-expands the sole owned team in a pure team group, paginates members, al
     personalMemberCount: 0,
     onTeamMemberCountChange: (key, count) => { counts.push([key, count]) },
   })
-  expect(host.querySelector('[data-arkme-group-team-expandable="true"]')?.getAttribute('aria-expanded')).toBe('true')
+  // No redundant collapsible team parent row in pure single-own-team group.
+  expect(host.querySelector('[data-arkme-group-team-row]')).toBeNull()
+  expect(host.querySelector('[data-arkme-group-team-members-flat="true"]')).not.toBeNull()
   expect(document.body.textContent).toContain('张三（我）')
   expect(document.body.textContent).toContain('所有者')
   expect(counts).toEqual([['owner-row', 2]])
+  // Two-phase avatar hydration ran and populated avatarRef on the 32px flat avatar.
+  expect(call).toHaveBeenCalledWith('team.app.members', { teamRef: 'app-team-sg', limit: 50, avatarMode: 'wait' }, expect.any(AbortSignal))
+  const firstAvatar = host.querySelector('[data-testid="user-avatar"]')
+  expect(firstAvatar?.getAttribute('data-size')).toBe('32')
+  expect(firstAvatar?.getAttribute('data-avatar-ref')).toBe('arkme-profile-image-v1.hydrated')
+  // Flat member row removes the 34px nested left padding and keeps long @jotmoId single-line ellipsized.
+  const firstRow = host.querySelector<HTMLElement>('[data-arkme-group-team-member-row]')!
+  expect(firstRow.style.padding).not.toContain('34px')
+  const subtitle = host.querySelector<HTMLElement>('[title="@jw-very-long-team-member-identifier-001"]')!
+  expect(subtitle.style.whiteSpace).toBe('nowrap')
+  expect(subtitle.style.textOverflow).toBe('ellipsis')
+  expect(subtitle.style.overflow).toBe('hidden')
+  // Pagination loads page 2 without firing an extra wait call when avatarState is already ready.
   await click('加载更多（已显示 1/2）')
   expect(document.body.textContent).toContain('李四')
-  // Secondary public card button still opens TeamPublicCardDialog.
-  await click('资料')
+  const waitCalls = call.mock.calls.filter(([op, params]) => op === 'team.app.members' && (params as Record<string, unknown>)?.avatarMode === 'wait')
+  expect(waitCalls).toHaveLength(1)
+  // Flat pure-team drawer preserves the lightweight team public card entry.
+  await click('团队资料')
   expect(publicCardProps.last?.jotmoId).toBe('senguoyun')
-  // User can collapse the auto-expanded row without it snapping back open.
-  const expandBtn = host.querySelector<HTMLButtonElement>('[data-arkme-group-team-expandable="true"]')!
-  await act(async () => expandBtn.click())
-  expect(expandBtn.getAttribute('aria-expanded')).toBe('false')
+})
+
+it('revokes roster immediately when wait hydration returns member_management_forbidden and rebuilds on snapshot_stale', async () => {
+  const counts: Array<[string, number | undefined]> = []
+  let waitCalls = 0
+  call.mockImplementation(async (operation, params: Record<string, unknown>) => {
+    if (operation === 'team.app.teams') {
+      return [{ key: 'k-sg', teamRef: 'app-team-sg', name: '森果云', jotmoId: 'senguoyun', currentUserRole: 'member' }]
+    }
+    if (operation === 'team.app.members') {
+      if (params.avatarMode === 'deferred') {
+        return {
+          totalCount: 2, membershipRevision: 1, canAddMembers: false, hasMore: false, avatarState: 'pending',
+          items: [{ key: 'm1', userRef: 'u1', displayName: '张三', jotmoId: 'zhangsan', role: 'member', canRemove: false }],
+        }
+      }
+      waitCalls += 1
+      if (waitCalls === 1) {
+        const stale = new Error('名单已更新') as Error & { status: number; body: { code: string } }
+        stale.status = 409
+        stale.body = { code: 'team-snapshot_stale' }
+        throw stale
+      }
+      const forbidden = new Error('无权查看成员') as Error & { status: number; body: { code: string } }
+      forbidden.status = 403
+      forbidden.body = { code: 'team-member_management_forbidden' }
+      throw forbidden
+    }
+    throw new Error(operation)
+  })
+  const ownTeam = { key: 'owner-row', mentionRef: 'm', teamRef: 'participant-ref', name: '森果云', jotmoId: 'senguoyun', revision: 1, isOwner: true, canLeave: false }
+  await render(false, [ownTeam], {
+    personalMemberCount: 0,
+    onTeamMemberCountChange: (key, count) => { counts.push([key, count]) },
+  })
+  // First wait hit snapshot_stale -> rebuilt -> second wait hit forbidden -> revoked & degraded to public card row.
+  expect(waitCalls).toBe(2)
   expect(host.querySelector('[data-arkme-group-team-members]')).toBeNull()
+  expect(host.querySelector('[data-arkme-group-team-expandable="true"]')).toBeNull()
+  expect(host.querySelector('[data-arkme-group-team-row]')).not.toBeNull()
+  expect(counts.at(-1)).toEqual(['owner-row', undefined])
 })
 
 it('keeps external teams public-card-only and degrades owned team to public card on 403 revocation', async () => {
@@ -266,10 +340,11 @@ it('aborts in-flight pagination on collapse so late response cannot overwrite re
     throw new Error(operation)
   })
   const team = { key: 'row-50', teamKey: 'k-50', mentionRef: 'm', teamRef: 'p-ref', name: '森果云', jotmoId: 'senguoyun', revision: 1, canLeave: false }
-  await render(false, [team], { personalMemberCount: 0, onTeamMemberCountChange: (key, count) => { counts.push([key, count]) } })
+  await render(false, [team], { personalMemberCount: 1, onTeamMemberCountChange: (key, count) => { counts.push([key, count]) } })
+  const expandBtn = host.querySelector<HTMLButtonElement>('[data-arkme-group-team-expandable="true"]')!
+  await act(async () => expandBtn.click())
   const moreBtn = [...document.querySelectorAll('button')].find(btn => btn.textContent?.includes('加载更多'))!
   await act(async () => moreBtn.click())
-  const expandBtn = host.querySelector<HTMLButtonElement>('[data-arkme-group-team-expandable="true"]')!
   await act(async () => expandBtn.click())
   expect(staleSignal.aborted).toBe(true)
   await act(async () => expandBtn.click())
@@ -285,4 +360,7 @@ it('aborts in-flight pagination on collapse so late response cannot overwrite re
   expect(host.querySelector('[data-arkme-group-team-expandable="true"]')?.getAttribute('aria-expanded')).toBe('true')
   expect(document.body.textContent).toContain('重开新名单')
   expect(counts.at(-1)).toEqual(['row-50', 5])
+  // Secondary public card button still opens TeamPublicCardDialog in collapsible multi-party mode.
+  await click('资料')
+  expect(publicCardProps.last?.jotmoId).toBe('senguoyun')
 })

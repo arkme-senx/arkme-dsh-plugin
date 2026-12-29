@@ -1280,7 +1280,7 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
     await ownerNvs.startUpgrade(simNvs.caseId)
     const resNvs = await waitForUpgradeDone(ownerNvs, simNvs.caseId)
     expect(resNvs.upgradeJob?.state).toBe('failed')
-    expect(resNvs.upgradeJob?.detail).toContain('配置分区完整性')
+    expect(resNvs.upgradeJob?.detail).toContain('配置完整性')
     await ownerNvs.close()
 
     const dirRb = await mkdtemp(join(tmpdir(), 'local-case-rb-'))
@@ -1663,6 +1663,7 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
     const owner = new LocalCaseOwner(dir, makeService(), sim.createProvider(), true, 'r3-cu-ns', {
       rebootPollIntervalMs: 5,
       stage2RosterWaitMs: 50,
+      safetyLockCooldownMs: 0,
     })
     await owner.discover()
     await owner.startUpgrade(sim.caseId)
@@ -1680,7 +1681,9 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
 
     // Simulate process restart while commit_unknown persisted on disk -> new owner keeps guard & converges via FW_VERIFY once idle!
     await owner.close()
-    const restarted = new LocalCaseOwner(dir, makeService(), sim.createProvider(), true, 'r3-cu-ns')
+    const restarted = new LocalCaseOwner(dir, makeService(), sim.createProvider(), true, 'r3-cu-ns', {
+      safetyLockCooldownMs: 0,
+    })
     const bootSnap = await restarted.snapshot()
     expect(bootSnap.cases[0]!.upgradeJob?.doNotUnplug).toBe(true)
     expect(bootSnap.cases[0]!.upgradeJob?.errorCode).toBe('PENDANT_COMMIT_OUTCOME_UNKNOWN')
@@ -1833,7 +1836,7 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
           }
         },
         downloadDeviceFirmwareBinary: async () => builtPendant.binary,
-      }, sim.createProvider(), true, `r4-${code}-ns`, { rebootPollIntervalMs: 5, stage2RosterWaitMs: 50 })
+      }, sim.createProvider(), true, `r4-${code}-ns`, { rebootPollIntervalMs: 5, stage2RosterWaitMs: 50, safetyLockCooldownMs: 0 })
 
       await owner.discover()
       await owner.startUpgrade(sim.caseId)
@@ -2434,7 +2437,10 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
     await owner2.discover()
     await owner2.startUpgrade(sim2.caseId)
     const done2 = await waitForUpgradeDone(owner2, sim2.caseId)
-    expect(done2.upgradeJob?.state).toBe('failed')
+    // Post-commit stability timeout must fail closed in blocked+doNotUnplug instead of dropping safety guard.
+    expect(done2.upgradeJob?.state).toBe('blocked')
+    expect(done2.upgradeJob?.doNotUnplug).toBe(true)
+    expect(done2.pendingCaseVerification).toBeTruthy()
     expect(done2.upgradeJob?.detail).toContain('尚未完成稳定性确认')
     await owner2.close()
   })

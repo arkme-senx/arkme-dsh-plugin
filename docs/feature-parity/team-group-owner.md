@@ -23,7 +23,7 @@
   - `TeamAppService` 解析 `jotmo-team` 无损透传的 `effective_unread_count`、`has_muted_unread`、`has_personal_membership`、`owner_kind`、`owner_team_id`、`membership_role`、`muted`、`privacy_locked` 并在 Host 侧计算不透明布尔 `isOwnerTeam`（严禁将原始 `owner_team_id` 暴露给浏览器）；
   - `mergeTeamDirectoryRows` 仅折叠 `isOwnerTeam === true` 的外部群行至对应群主团队文件夹（团队普通参群保留外部入口，folders 拉取失败时 fail-open 恢复外部入口）；同步将脱敏文件夹摘要持久化到 `dsh-arkme:team-folders:v1:<accountKey>`（剥离 `preview`）实现冷启动 0 闪现；
   - 团队文件夹行按 `effectiveUnread` 区分未静音数字角标与静音红点；Dock 与「对话」Tab 总角标补入去重后的纯团队未读 `computeDelegatedTeamGroupBadgeCount`（不重不漏）；`SourceService.searchConversationNames` 合并授权团队群并按群 UID 去重；
-  - 从团队通道进入且持有活跃个人身份（`has_personal_membership == true`）时，`team.app.group.context` 下发 `defaultIdentity` + `canSpeakPersonal: true`（默认代表团队发言、可一键切个人身份发送 `speakAsPersonal: true` 绕过 `X-Chat-Access-Ref`；纯团队成员仍严格锁定 `fixedIdentity`）；
+  - 从团队通道进入群聊（无论是否持有活跃个人身份 `has_personal_membership`）时，`team.app.group.context` 均不再下发强锁 `fixedIdentity` 或自动覆盖的 `defaultIdentity`，统一返回 `canSpeakPersonal: true` 与可用团队列表（`teams`）；默认显示并按**个人身份**发言（发送保留 `X-Chat-Access-Ref` 并附带 `X-Chat-Send-Identity: personal`，省略 `body.representation`，撤权仍 fail-closed），可随时在下拉菜单主动切换为「我 · 团队名」代表团队发言；仅 `has_personal_membership == true` 时额外加载个人所属其他团队候选；
   - 转让弹窗保持 `keepPersonalMember` 默认 `true` 并明确说明推送与个人发言影响，拆分 `keepPersonalMember` / `keepOldTeamMember` 独立状态；关闭保留个人身份时立即 `forgetSource` 并刷新团队工作区，且 `team.group.changed` SSE 触发目录对账刷新。
 
 ## 2. Host + Tools + SDK + UI 能力矩阵

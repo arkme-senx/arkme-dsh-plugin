@@ -1595,13 +1595,22 @@ export function resolveDelegatedSendMode(source: Pick<ArkmeSourceRefPayload, 'gr
 
 export function sourceMessageCreation<T>(host: Pick<ChatServiceCore, 'runtime'>, source:Pick<ArkmeSourceRefPayload,'groupDelegation'>, path:Parameters<typeof postChatMessageCreation>[1], body:Record<string,unknown>, session?:ArkmeSessionCredentials, signal?:AbortSignal, options?:ArkmeRemoteRequestOptions & {speakAsPersonal?:boolean}) {
     const rawRep=body.representation===undefined?undefined:objectValue(body.representation)
-    const { useDelegation } = resolveDelegatedSendMode(source, rawRep, options?.speakAsPersonal)
+    const { useDelegation, speakAsPersonal } = resolveDelegatedSendMode(source, rawRep, options?.speakAsPersonal)
     const representation=useDelegation?bindGroupSourceRepresentation(source,rawRep):rawRep
     const baseOptions=options===undefined?undefined:(()=>{const {speakAsPersonal:_ignore,...rest}=options;return rest})()
     const request=source.groupDelegation
-      ? { ...baseOptions, ...(useDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {}), trackWriteOutcome: true }
+      ? {
+          ...baseOptions,
+          ...(useDelegation || speakAsPersonal ? { chatAccessRef: source.groupDelegation.accessRef } : {}),
+          ...(speakAsPersonal ? { extraHeaders: { ...(baseOptions?.extraHeaders ?? {}), 'X-Chat-Send-Identity': 'personal' } } : {}),
+          trackWriteOutcome: true,
+        }
       : baseOptions
-    const payload=useDelegation?{...body,representation}:body
+    const payload=useDelegation
+      ? {...body,representation}
+      : speakAsPersonal
+        ? {...body,send_identity:'personal'}
+        : body
     const send = () => postChatMessageCreation<T>(host.runtime,path,payload,session,signal,request)
     if (!groupInteractionTraceEnabled()) return send()
     const mentions = listValue(objectValue(objectValue(body.content_payload).mention_metadata).human_mentions)
