@@ -201,9 +201,10 @@ export function selectEffectiveCaseTelemetry(
     if (sameBoot && usbCandidate.parsed!.seq !== null && cloudCandidate.parsed!.seq !== null) {
       return cloudCandidate.parsed!.seq > usbCandidate.parsed!.seq ? cloudCandidate : usbCandidate
     }
-    const usbTs = usbCandidate.lastObservedAtMs ?? 0
-    const cloudTs = cloudCandidate.lastObservedAtMs ?? 0
-    if (cloudTs > usbTs) {
+    // Different boot_id (e.g. post-upgrade reboot): compare clock-skew-invariant observation age rather than raw wall clocks.
+    const usbAgeS = usbCandidate.displayAgeS ?? Number.POSITIVE_INFINITY
+    const cloudAgeS = cloudCandidate.displayAgeS ?? Number.POSITIVE_INFINITY
+    if (cloudAgeS < usbAgeS) {
       return cloudCandidate
     }
     return usbCandidate
@@ -424,11 +425,8 @@ export function projectBoxUploadDisplay(params: {
     }
     const volumeText =
       queueKnown ? `${formatBytesHuman(task!.itemBytes)} / ${formatBytesHuman(task!.itemTotalBytes)}` : null
-    const computedStreamBps =
-      task?.streamBytes && task.streamMs && task.streamMs > 0
-        ? Math.round((task.streamBytes * 1000) / task.streamMs)
-        : null
-    const speedText = phase === 'sending' ? formatSpeedHuman(task?.rateBps ?? computedStreamBps) : null
+    // Only render throughput when firmware explicitly reports rate_bps (stream_ms is monotonic uptime, not duration).
+    const speedText = phase === 'sending' ? formatSpeedHuman(task?.rateBps ?? null) : null
 
     return {
       kind: 'activity',
@@ -1067,15 +1065,19 @@ function projectBoundPendant(params: {
     detailSubtitle = params.assignedCaseShortId
       ? `请放回充电盒 ${params.assignedCaseShortId} 以完成启用`
       : '请放回充电盒以完成启用'
+  } else if (!hw.caseId) {
+    statusLabel = '未归属充电盒'
+    statusTone = 'muted'
+    detailSubtitle = '暂未归属充电盒，放入任意已绑定充电盒后将自动同步录音'
   } else if (assignedCaseEffective?.freshForDisplay && assignedCaseEffective.parsed?.rail === 'off') {
     // Isolate bay unpowered state from physical undocking: never claim the pendant is out of the case when bay rail is off.
     statusLabel = '仓位已断电'
     statusTone = 'warn'
-    detailSubtitle = '所属充电盒电量过低已暂停仓位供电，接通电源后可检测在仓状态'
+    detailSubtitle = '所属充电盒电量过低已暂停仓位供电，接通电源后可检测是否在盒中'
   } else if (assignedCaseEffective?.freshForDisplay && assignedCaseEffective.parsed?.usbScanPending) {
     statusLabel = '检测中'
     statusTone = 'muted'
-    detailSubtitle = '所属充电盒正在扫描在仓吊坠，请稍后刷新'
+    detailSubtitle = '所属充电盒正在扫描盒内吊坠，请稍后刷新'
   } else if (!assignedCaseEffective?.freshForDisplay || !assignedCaseEffective.parsed) {
     statusLabel = '状态待刷新'
     statusTone = 'muted'
@@ -1543,7 +1545,9 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
         subtitle: lowPowerOffline
           ? '充电盒电量过低已休眠，接通电源后将恢复在线'
           : '充电盒当前处于省电待机或离线状态；通过 USB 连接电脑可立即管理',
-        lastUpdatedLabel: lastUpdatedRel ? `上次更新 · ${lastUpdatedRel}` : null,
+        lastUpdatedLabel: lastUpdatedRel
+          ? (lowPowerOffline ? `上次更新 · ${lastUpdatedRel}` : lastUpdatedRel)
+          : null,
         canUsbConnect: input.desktopUsbSupported,
         usbSafetyWarning: preConnectSafetyNotice,
       }
@@ -1577,7 +1581,7 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
     } else {
       removeSetExpectedStates = buildExpectedStatesForDevices(hardwareById, boundCaseById, removeSetTargetIds)
       if (!removeSetExpectedStates) {
-        removeSetBlockedReason = '设备绑定版本尚未就绪，请刷新后再试'
+        removeSetBlockedReason = '设备状态尚未同步完成，请刷新后再试'
       }
     }
 

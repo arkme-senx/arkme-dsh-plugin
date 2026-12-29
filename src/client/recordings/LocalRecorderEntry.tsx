@@ -2,27 +2,22 @@
 import {
   ArrowsClockwise,
   CaretDown,
-  Clock,
   Cloud,
   DownloadSimple,
   GearSix,
   HardDrives,
   MagnifyingGlass,
   Microphone,
-  Pause,
-  Play,
   Plug,
   Warning,
   Waveform,
   X,
 } from './DeviceIcons.js'
-import { RecordingUtcOffsetChoice } from './RecordingUtcOffsetChoice.js'
 import { recordingBatchOffset } from '../../recording-time.js'
-import { formatArkmeDateTime, formatArkmeTime, useArkmeEffectiveTimeZone } from '../display-time-zone.js'
+import { useArkmeEffectiveTimeZone } from '../display-time-zone.js'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { callArkme } from '../api.js'
-import { arkmeTheme } from '../arkme-theme.js'
-import type { LocalRecorderAudio, LocalRecorderBatchImportResult, LocalRecorderDevice, LocalRecorderSnapshot, LocalRecorderRecordingPage, LocalRecorderRecording } from '../../local-recorder/contract.js'
+import type { LocalRecorderAudio, LocalRecorderBatchImportResult, LocalRecorderDevice, LocalRecorderSnapshot, LocalRecorderRecordingPage } from '../../local-recorder/contract.js'
 import type { CaseUpgradeConfirmConstraints, LocalCaseDiagnosticExport } from '../../local-case/contract.js'
 import type {
   AdoptPendantResult,
@@ -34,31 +29,22 @@ import type {
   RemoveNowResult,
 } from '../../local-device/cloud-contract.js'
 import type { PublicRecordingImportJob } from '../../recording-import-contract.js'
-import { tr } from '../locale.js'
-import { ArkmeLocalDateTimeInput, parseArkmeLocalDateTime } from '../ArkmeLocalDateTimeInput.js'
+import { tr, useArkmeLocale } from '../locale.js'
+import { parseArkmeLocalDateTime } from '../ArkmeLocalDateTimeInput.js'
 import { CloudCaseDetail } from './CloudCaseDetail.js'
 import { CaseStorageSheet } from './CaseStorageSheet.js'
 import { CaseWifiSheet } from './CaseWifiSheet.js'
+import { LegacyRecorderDetailPane, LegacyRecorderListPane } from './LegacyRecorderWorkspace.js'
+import { formatStorageBytes as bytes } from './device-format.js'
 import { LocalCaseDetail } from './LocalCaseDetail.js'
 import { PendantDetailView, type FrozenRemovalRequest } from './PendantDetailView.js'
 import recorderCss from './local-recorder.css?inline'
 
 type StructuredNotice = { kind: 'import_accepted' | 'info' | 'warning'; text: string }
 
-const bytes = (value: number) => value < 1000000 ? `${(value / 1000).toFixed(1)} KB` : `${(value / 1000000).toFixed(1)} MB`
-const duration = (millis: number) => `${Math.floor(millis / 3600000).toString().padStart(2, '0')}:${Math.floor(millis / 60000 % 60).toString().padStart(2, '0')}:${Math.floor(millis / 1000 % 60).toString().padStart(2, '0')}`
 const localDate = (stamp: number | null, zone: string) => stamp === null ? '' : new Date(stamp + recordingBatchOffset(stamp, zone)).toISOString().slice(0, 23)
-const date = (stamp: number | null, full = false) => stamp === null ? tr('时间待核对') : formatArkmeDateTime(stamp, undefined, { year: 'numeric', month: full ? 'long' : '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
-const firmware = (value: number | null | undefined) => value == null ? tr('未知') : `v${(value >>> 16) & 255}.${(value >>> 8) & 255}.${value & 255}`
-const stopReason = (row: LocalRecorderRecording, syncing: boolean, scanComplete: boolean) => {
-  if (!row.complete) return tr(syncing ? '尚在读取' : scanComplete ? '未完整关闭' : '待完整同步')
-  const reason = row.info?.stopReason
-  if (reason == null) return tr('未知')
-  const labels = ['正常结束', '插入 USB', '低电量', '存储已满', '内部错误', '静音自动结束', '模式变更', '手动暂停']
-  return labels[reason] ? tr(labels[reason]!) : tr('已结束')
-}
 
-function Glyph({ name, size = 16 }: { name: 'wave' | 'case' | 'clock' | 'drive' | 'alert' | 'sync' | 'play' | 'pause' | 'down' | 'search' | 'close' | 'chevron' | 'plug'; size?: number }) {
+function Glyph({ name, size = 16 }: { name: 'wave' | 'case' | 'alert' | 'sync' | 'down' | 'search' | 'close' | 'chevron' | 'plug'; size?: number }) {
   const props = { size, 'aria-hidden': true as const, weight: 'regular' as const }
   switch (name) {
     case 'search': return <MagnifyingGlass {...props} />
@@ -66,12 +52,8 @@ function Glyph({ name, size = 16 }: { name: 'wave' | 'case' | 'clock' | 'drive' 
     case 'chevron': return <CaretDown {...props} />
     case 'wave': return <Waveform {...props} />
     case 'case': return <HardDrives {...props} />
-    case 'clock': return <Clock {...props} />
-    case 'drive': return <HardDrives {...props} />
     case 'alert': return <Warning {...props} />
     case 'sync': return <ArrowsClockwise {...props} />
-    case 'play': return <Play {...props} weight="fill" />
-    case 'pause': return <Pause {...props} weight="fill" />
     case 'down': return <DownloadSimple {...props} />
     case 'plug': return <Plug {...props} />
   }
@@ -223,6 +205,7 @@ export function LocalRecorderPanel({
   initialTarget?: string | undefined
   onSnapshotChange?: ((snapshot: LocalRecorderSnapshot) => void) | undefined
 }) {
+  useArkmeLocale()
   const cloudModeEnabled = Boolean(accountKey)
   const displayTimeZone = useArkmeEffectiveTimeZone()
   const [editZone, setEditZone] = useState(displayTimeZone)
@@ -720,13 +703,150 @@ export function LocalRecorderPanel({
     } else void runTargetAction(activeRecorderScope, 'play', () => prepare(false))
   }
 
-  const playMillis = prepared?.recordingId === recording?.id ? prepared?.audio.durationMillis ?? 0 : recording?.info?.cachedDurationMillis ?? recording?.durationMillis ?? 0
-  const storage = device?.storage, usage = storage?.totalBytes ? Math.min(1, storage.usedBytes / storage.totalBytes) : 0
-  const storageColor = usage >= 0.98 ? arkmeTheme.danger : usage >= 0.9 ? arkmeTheme.warning : '#1683ff'
-  const endTime = recording?.info?.endAtMillis ?? (recording?.startAtMillis != null ? recording.startAtMillis + (recording.info?.cachedDurationMillis ?? recording.durationMillis) : null)
-  const info = recording?.info
+  const usage = device?.storage?.totalBytes ? Math.min(1, device.storage.usedBytes / device.storage.totalBytes) : 0
   const syncButton = <button type="button" className="arkme-rec-button" disabled={Boolean(activeRecorderBusy) || (!device?.connected && !syncing)} onClick={sync}>{tr(syncing ? '停止同步' : '同步新增录音')}</button>
   const discoverLabel = tr(discovering ? '正在查找…' : '查找设备')
+
+  const handleLoadMoreRecordings = () => {
+    if (!device) return
+    void runTargetAction(activeRecorderScope, 'more', async () => {
+      const page = await callArkme<LocalRecorderRecordingPage>(
+        'recorders.local.recordings',
+        { deviceId: device.id, offset: device.recordings.length, revision: device.updatedAtMillis },
+        lifetime.current?.signal,
+      )
+      if (!lifetime.current?.signal.aborted) {
+        setSnapshot(previous =>
+          previous && {
+            ...previous,
+            devices: previous.devices.map(row =>
+              row.id === device.id && row.updatedAtMillis === page.revision
+                ? { ...row, recordings: [...row.recordings, ...page.items] }
+                : row,
+            ),
+          },
+        )
+        setOverview(previous =>
+          previous && {
+            ...previous,
+            directRecorders: previous.directRecorders.map(row =>
+              row.id === device.id && row.updatedAtMillis === page.revision
+                ? { ...row, recordings: [...row.recordings, ...page.items] }
+                : row,
+            ),
+          },
+        )
+      }
+    })
+  }
+
+  const handleRunBatchImport = () => {
+    if (!device) return
+    const items = device.recordings
+      .filter(r => batchSelectedIds.includes(r.id) && r.complete && r.startAtMillis !== null)
+      .map(r => ({
+        recordingId: r.id,
+        startAtMillis: r.startAtMillis!,
+        ownership: batchOwnership,
+        timeZone: displayTimeZone,
+      }))
+    if (items.length === 0) return
+    void runTargetAction(activeRecorderScope, 'import-batch', async () => {
+      const res = await callArkme<LocalRecorderBatchImportResult>(
+        'recorders.local.import-batch',
+        { deviceId: device.id, items },
+        lifetime.current?.signal,
+      )
+      if (lifetime.current?.signal.aborted) return
+      setBatchSelectedIds([])
+      if (res.accepted.length > 0) {
+        onImportsAccepted?.(res.accepted.map(a => a.startAtMillis))
+      }
+      if (res.failed.length === 0) {
+        setNotice({ kind: 'import_accepted', text: `已将 ${res.accepted.length} 条录音加入即我导入队列，等待云端处理完成` })
+      } else {
+        setNotice({ kind: 'warning', text: `已加入 ${res.accepted.length} 条录音队列，${res.failed.length} 条未导入：${res.failed[0]!.message}` })
+      }
+    })
+  }
+
+  const handleToggleBatchRecording = (id: string, checked: boolean) => {
+    setBatchSelectedIds(prev => (checked ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter(item => item !== id)))
+  }
+
+  const handleConfirmSingleImport = () => {
+    if (!device || !recording) return
+    void runTargetAction(activeRecorderScope, 'import', async () => {
+      await callArkme<PublicRecordingImportJob>(
+        'recorders.local.import',
+        { deviceId: device.id, recordingId: recording.id, startAtMillis, ownership, timeZone: editZone },
+        lifetime.current?.signal,
+      )
+      if (!lifetime.current?.signal.aborted) {
+        if (Number.isFinite(startAtMillis)) onImportsAccepted?.([startAtMillis!])
+        setNotice({ kind: 'import_accepted', text: '已加入即我录音导入队列' })
+        setImportOpen(false)
+      }
+    })
+  }
+
+  const legacyListPaneNode = device ? (
+    <LegacyRecorderListPane
+      device={device}
+      recordingId={recordingId}
+      syncing={Boolean(syncing)}
+      progress={progress}
+      activeRecorderBusy={activeRecorderBusy}
+      batchOwnership={batchOwnership}
+      batchSelectedIds={batchSelectedIds}
+      syncButton={syncButton}
+      onSelectRecording={setRecordingId}
+      onChangeBatchOwnership={setBatchOwnership}
+      onToggleBatchRecording={handleToggleBatchRecording}
+      onRunBatchImport={handleRunBatchImport}
+      onLoadMore={handleLoadMoreRecordings}
+    />
+  ) : null
+
+  const legacyDetailPaneNode = device && recording ? (
+    <LegacyRecorderDetailPane
+      device={device}
+      recording={recording}
+      syncing={Boolean(syncing)}
+      activeRecorderBusy={activeRecorderBusy}
+      prepared={prepared}
+      playing={playing}
+      position={position}
+      audioRef={audio}
+      mediaUrl={mediaUrl}
+      importOpen={importOpen}
+      startAt={startAt}
+      editZone={editZone}
+      offsetMinutes={offsetMinutes}
+      ownership={ownership}
+      startAtMillis={startAtMillis}
+      onPlay={play}
+      onSeek={value => {
+        if (audio.current) audio.current.currentTime = value
+        setPosition(value)
+      }}
+      onTimeUpdate={setPosition}
+      onPlayingChange={setPlaying}
+      onAudioError={() => setError('本地音频暂不可用，请重新准备后重试')}
+      onSaveWav={() => {
+        void runTargetAction(activeRecorderScope, 'save', () => prepare(true))
+      }}
+      onToggleImportOpen={() => setImportOpen(open => !open)}
+      onChangeStartAt={next => {
+        startDirty.current = true
+        setStartAt(next)
+        setOffsetMinutes(undefined)
+      }}
+      onChangeOffsetMinutes={setOffsetMinutes}
+      onChangeOwnership={setOwnership}
+      onConfirmImport={handleConfirmSingleImport}
+    />
+  ) : null
 
   const showDeviceCenterRail = Boolean(
     cloudModeEnabled &&
@@ -938,7 +1058,7 @@ export function LocalRecorderPanel({
                       <GearSix size={15} aria-hidden="true" />
                       <span className="arkme-rail-item-copy">
                         <strong>{tr('自动整理与同步提醒')}</strong>
-                        <small>{tr('账号级录音同步偏好')}</small>
+                        <small>{tr('适用于当前账号下所有设备')}</small>
                       </span>
                     </button>
                   </div>
@@ -950,141 +1070,14 @@ export function LocalRecorderPanel({
         )}
 
         {/* Legacy Recorder Recording List Sidebar (non-cloud mode) */}
-        {showRecorderSidebar && device && <><aside className="arkme-rec-sidebar" aria-label={tr('设备与录音列表')}>
-          {(() => {
-            const loadMoreRecordings = () => {
-              void runTargetAction(activeRecorderScope, 'more', async () => {
-                const page = await callArkme<LocalRecorderRecordingPage>(
-                  'recorders.local.recordings',
-                  { deviceId: device.id, offset: device.recordings.length, revision: device.updatedAtMillis },
-                  lifetime.current?.signal,
-                )
-                if (!lifetime.current?.signal.aborted) {
-                  setSnapshot(previous =>
-                    previous && {
-                      ...previous,
-                      devices: previous.devices.map(row =>
-                        row.id === device.id && row.updatedAtMillis === page.revision
-                          ? { ...row, recordings: [...row.recordings, ...page.items] }
-                          : row,
-                      ),
-                    },
-                  )
-                  setOverview(previous =>
-                    previous && {
-                      ...previous,
-                      directRecorders: previous.directRecorders.map(row =>
-                        row.id === device.id && row.updatedAtMillis === page.revision
-                          ? { ...row, recordings: [...row.recordings, ...page.items] }
-                          : row,
-                      ),
-                    },
-                  )
-                }
-              })
-            }
-            return (
-              <>
-                <div className="arkme-rec-sidebar-top">
-                  <section className="arkme-rec-storage" aria-label={tr('录音器存储')}>
-                    <div><strong>{tr('存储')}</strong><small>{storage?.status === 'ready' ? `${tr('剩余')} ${bytes(storage.audioRemainingBytes ?? storage.remainingBytes)}` : tr('容量未知')}</small></div>
-                    {storage?.status === 'ready' ? <><div className="arkme-rec-capacity-row" title={`${tr('可录音区已用')} ${bytes(storage.usedBytes)} / ${bytes(storage.totalBytes)}`}>
-                      <small>{tr(storage.physicalBytes === undefined ? '可录音总量' : '总量')} {bytes(storage.physicalBytes ?? storage.totalBytes)}</small>
-                      <progress aria-label={tr('录音器存储已用容量')} max={1} value={usage} style={{ accentColor: storageColor, color: storageColor }} /><small style={{ color: storageColor }}>{Math.round(usage * 100)}%</small></div>
-                      {!device.connected && <small>{tr('上次连接时的数据')}</small>}</> : <small>{tr(storage?.status === 'unformatted' ? '存储尚未格式化，无法读取容量' : '当前固件未提供可用容量信息')}</small>}
-                  </section>
-                  <section className={`arkme-rec-sync ${syncing ? 'is-syncing' : ''}`} aria-label={tr('同步状态')}>
-                    <div className="arkme-rec-sync-title"><Glyph name="sync" /><strong>{tr(syncing ? '正在同步新增录音' : device.job ? '最近一次读取' : '同步录音')}</strong></div>
-                    {syncing && <progress aria-label={tr('录音同步进度')} max={1} {...(progress === null ? {} : { value: progress })} />}
-                    {device.job ? <p role="status">{tr(device.job.detail)}</p> : <p>{tr('读取新增录音，已下载内容会保留在本机。')}</p>}
-                    {syncButton}
-                  </section>
-                </div>
-                <div className="arkme-rec-list-heading"><span>{`${tr('当前录音器')} · ${device.recordingCount}`}</span>{syncing && <span className="arkme-rec-blue">{tr('同步中')} {progress === null ? '' : `${Math.floor(progress * 100)}%`}</span>}</div>
-                <div className="arkme-rec-list" role="list" aria-label={tr('本机录音列表')}>
-                  {device && !device.recordings.length && <p>{tr(syncing ? '正在建立录音索引，录音会逐步出现在这里。' : '点击“同步新增录音”读取录音列表。')}</p>}
-                  {device && device.recordings.some(r => r.complete && r.startAtMillis !== null) && (
-                    <div className="arkme-rec-batch-bar">
-                      <label className="arkme-rec-batch-owner">
-                        <span>{tr('批量归属')}</span>
-                        <select value={batchOwnership} onChange={event => setBatchOwnership(event.target.value as 'self' | 'other')}>
-                          <option value="self">{tr('自己')}</option>
-                          <option value="other">{tr('他人')}</option>
-                        </select>
-                      </label>
-                      <button
-                        type="button"
-                        className="arkme-rec-button arkme-case-mini-btn"
-                        disabled={Boolean(activeRecorderBusy) || batchSelectedIds.length === 0}
-                        onClick={() => {
-                          if (!device) return
-                          const items = device.recordings
-                            .filter(r => batchSelectedIds.includes(r.id) && r.complete && r.startAtMillis !== null)
-                            .map(r => ({
-                              recordingId: r.id,
-                              startAtMillis: r.startAtMillis!,
-                              ownership: batchOwnership,
-                              timeZone: displayTimeZone,
-                            }))
-                          if (items.length === 0) return
-                          void runTargetAction(activeRecorderScope, 'import-batch', async () => {
-                            const res = await callArkme<LocalRecorderBatchImportResult>(
-                              'recorders.local.import-batch',
-                              { deviceId: device.id, items },
-                              lifetime.current?.signal,
-                            )
-                            if (lifetime.current?.signal.aborted) return
-                            setBatchSelectedIds([])
-                            if (res.accepted.length > 0) {
-                              onImportsAccepted?.(res.accepted.map(a => a.startAtMillis))
-                            }
-                            if (res.failed.length === 0) {
-                              setNotice({ kind: 'import_accepted', text: `已将 ${res.accepted.length} 条录音加入即我导入队列，等待云端处理完成` })
-                            } else {
-                              setNotice({ kind: 'warning', text: `已加入 ${res.accepted.length} 条录音队列，${res.failed.length} 条未导入：${res.failed[0]!.message}` })
-                            }
-                          })
-                        }}
-                      >
-                        {tr(activeRecorderBusy === 'import-batch' ? '正在加入队列…' : `批量导入 (${batchSelectedIds.length})`)}
-                      </button>
-                    </div>
-                  )}
-                  {device?.recordings.map(row => {
-                    const batchEligible = row.complete && row.startAtMillis !== null
-                    const batchChecked = batchSelectedIds.includes(row.id)
-                    return (
-                      <div key={row.id} className="arkme-rec-row-wrap">
-                        {batchEligible && (
-                          <input
-                            type="checkbox"
-                            className="arkme-rec-row-check"
-                            aria-label={`${tr('选择录音')} ${date(row.startAtMillis)}`}
-                            checked={batchChecked}
-                            disabled={Boolean(activeRecorderBusy)}
-                            onChange={event => {
-                              setBatchSelectedIds(prev =>
-                                event.target.checked
-                                  ? (prev.includes(row.id) ? prev : [...prev, row.id])
-                                  : prev.filter(id => id !== row.id),
-                              )
-                            }}
-                          />
-                        )}
-                        <button type="button" data-recording-id={row.id} disabled={Boolean(activeRecorderBusy)} aria-pressed={row.id === recordingId} className={`arkme-rec-row ${row.id === recordingId ? 'is-selected' : ''}`} onClick={() => setRecordingId(row.id)}>
-                          <span className="arkme-rec-row-date">{date(row.startAtMillis)}</span><span className="arkme-rec-row-duration">{duration(row.durationMillis)}</span>
-                          <span className={row.complete ? 'arkme-rec-ready' : 'arkme-rec-partial'} title={tr(row.complete ? '可播放' : '已缓存部分')}><Glyph name={row.complete ? 'play' : 'down'} size={15} /></span>
-                        </button>
-                      </div>
-                    )
-                  })}
-                  {device && device.recordings.length < device.recordingCount && <button type="button" className="arkme-rec-link" disabled={Boolean(activeRecorderBusy)} onClick={loadMoreRecordings}>{tr('加载更多录音')}</button>}
-                </div>
-              </>
-            )
-          })()}
-        </aside>
-        <div role="separator" aria-label={tr('调整录音列表宽度')} aria-orientation="vertical" aria-valuemin={280} aria-valuemax={380} aria-valuenow={sidebarWidth} tabIndex={0} className="arkme-rec-resize" onPointerDown={event => { event.preventDefault(); drag.current = { x: event.clientX, width: sidebarWidth } }} onKeyDown={event => { if (['ArrowLeft', 'ArrowRight'].includes(event.key)) { event.preventDefault(); setSidebarWidth(width => Math.max(280, Math.min(380, width + (event.key === 'ArrowLeft' ? -16 : 16)))) } }} /></>}
+        {showRecorderSidebar && device && (
+          <>
+            <aside className="arkme-rec-sidebar" aria-label={tr('设备与录音列表')}>
+              {legacyListPaneNode}
+            </aside>
+            <div role="separator" aria-label={tr('调整录音列表宽度')} aria-orientation="vertical" aria-valuemin={280} aria-valuemax={380} aria-valuenow={sidebarWidth} tabIndex={0} className="arkme-rec-resize" onPointerDown={event => { event.preventDefault(); drag.current = { x: event.clientX, width: sidebarWidth } }} onKeyDown={event => { if (['ArrowLeft', 'ArrowRight'].includes(event.key)) { event.preventDefault(); setSidebarWidth(width => Math.max(280, Math.min(380, width + (event.key === 'ArrowLeft' ? -16 : 16)))) } }} />
+          </>
+        )}
 
         <main className="arkme-rec-detail" aria-label={tr(activeProjectedCase || activeCase ? '充电盒与吊坠详情' : activePendant ? '吊坠详情' : explicitSettings ? '自动整理与同步提醒' : '录音详情')}>
           {explicitSettings && overview?.syncSettings ? (
@@ -1247,139 +1240,7 @@ export function LocalRecorderPanel({
           ) : device && showDeviceCenterRail && !isCurrentReadonlyPendant ? (
             <div className="arkme-v2-workspace" aria-label={tr('设备与录音列表')}>
               <div className="arkme-v2-workspace-list">
-                <div className="arkme-rec-sidebar-top">
-                  <section className="arkme-rec-storage" aria-label={tr('录音器存储')}>
-                    <div><strong>{tr('存储')}</strong><small>{storage?.status === 'ready' ? `${tr('剩余')} ${bytes(storage.audioRemainingBytes ?? storage.remainingBytes)}` : tr('容量未知')}</small></div>
-                    {storage?.status === 'ready' ? <><div className="arkme-rec-capacity-row" title={`${tr('可录音区已用')} ${bytes(storage.usedBytes)} / ${bytes(storage.totalBytes)}`}>
-                      <small>{tr(storage.physicalBytes === undefined ? '可录音总量' : '总量')} {bytes(storage.physicalBytes ?? storage.totalBytes)}</small>
-                      <progress aria-label={tr('录音器存储已用容量')} max={1} value={usage} style={{ accentColor: storageColor, color: storageColor }} /><small style={{ color: storageColor }}>{Math.round(usage * 100)}%</small></div>
-                      {!device.connected && <small>{tr('上次连接时的数据')}</small>}</> : <small>{tr(storage?.status === 'unformatted' ? '存储尚未格式化，无法读取容量' : '当前固件未提供可用容量信息')}</small>}
-                  </section>
-                  <section className={`arkme-rec-sync ${syncing ? 'is-syncing' : ''}`} aria-label={tr('同步状态')}>
-                    <div className="arkme-rec-sync-title"><Glyph name="sync" /><strong>{tr(syncing ? '正在同步新增录音' : device.job ? '最近一次读取' : '同步录音')}</strong></div>
-                    {syncing && <progress aria-label={tr('录音同步进度')} max={1} {...(progress === null ? {} : { value: progress })} />}
-                    {device.job ? <p role="status">{tr(device.job.detail)}</p> : <p>{tr('读取新增录音，已下载内容会保留在本机。')}</p>}
-                    {syncButton}
-                  </section>
-                </div>
-                <div className="arkme-rec-list-heading"><span>{`${tr('当前录音器')} · ${device.recordingCount}`}</span>{syncing && <span className="arkme-rec-blue">{tr('同步中')} {progress === null ? '' : `${Math.floor(progress * 100)}%`}</span>}</div>
-                <div className="arkme-rec-list" role="list" aria-label={tr('本机录音列表')}>
-                  {!device.recordings.length && <p>{tr(syncing ? '正在建立录音索引，录音会逐步出现在这里。' : '点击“同步新增录音”读取录音列表。')}</p>}
-                  {device.recordings.some(r => r.complete && r.startAtMillis !== null) && (
-                    <div className="arkme-rec-batch-bar">
-                      <label className="arkme-rec-batch-owner">
-                        <span>{tr('批量归属')}</span>
-                        <select value={batchOwnership} onChange={event => setBatchOwnership(event.target.value as 'self' | 'other')}>
-                          <option value="self">{tr('自己')}</option>
-                          <option value="other">{tr('他人')}</option>
-                        </select>
-                      </label>
-                      <button
-                        type="button"
-                        className="arkme-rec-button arkme-case-mini-btn"
-                        disabled={Boolean(activeRecorderBusy) || batchSelectedIds.length === 0}
-                        onClick={() => {
-                          const items = device.recordings
-                            .filter(r => batchSelectedIds.includes(r.id) && r.complete && r.startAtMillis !== null)
-                            .map(r => ({
-                              recordingId: r.id,
-                              startAtMillis: r.startAtMillis!,
-                              ownership: batchOwnership,
-                              timeZone: displayTimeZone,
-                            }))
-                          if (items.length === 0) return
-                          void runTargetAction(activeRecorderScope, 'import-batch', async () => {
-                            const res = await callArkme<LocalRecorderBatchImportResult>(
-                              'recorders.local.import-batch',
-                              { deviceId: device.id, items },
-                              lifetime.current?.signal,
-                            )
-                            if (lifetime.current?.signal.aborted) return
-                            setBatchSelectedIds([])
-                            if (res.accepted.length > 0) {
-                              onImportsAccepted?.(res.accepted.map(a => a.startAtMillis))
-                            }
-                            if (res.failed.length === 0) {
-                              setNotice({ kind: 'import_accepted', text: `已将 ${res.accepted.length} 条录音加入即我导入队列，等待云端处理完成` })
-                            } else {
-                              setNotice({ kind: 'warning', text: `已加入 ${res.accepted.length} 条录音队列，${res.failed.length} 条未导入：${res.failed[0]!.message}` })
-                            }
-                          })
-                        }}
-                      >
-                        {tr(activeRecorderBusy === 'import-batch' ? '正在加入队列…' : `批量导入 (${batchSelectedIds.length})`)}
-                      </button>
-                    </div>
-                  )}
-                  {device.recordings.map(row => {
-                    const batchEligible = row.complete && row.startAtMillis !== null
-                    const batchChecked = batchSelectedIds.includes(row.id)
-                    return (
-                      <div key={row.id} className="arkme-rec-row-wrap">
-                        {batchEligible && (
-                          <input
-                            type="checkbox"
-                            className="arkme-rec-row-check"
-                            aria-label={`${tr('选择录音')} ${date(row.startAtMillis)}`}
-                            checked={batchChecked}
-                            disabled={Boolean(activeRecorderBusy)}
-                            onChange={event => {
-                              setBatchSelectedIds(prev =>
-                                event.target.checked
-                                  ? (prev.includes(row.id) ? prev : [...prev, row.id])
-                                  : prev.filter(id => id !== row.id),
-                              )
-                            }}
-                          />
-                        )}
-                        <button type="button" data-recording-id={row.id} disabled={Boolean(activeRecorderBusy)} aria-pressed={row.id === recordingId} className={`arkme-rec-row ${row.id === recordingId ? 'is-selected' : ''}`} onClick={() => setRecordingId(row.id)}>
-                          <span className="arkme-rec-row-date">{date(row.startAtMillis)}</span><span className="arkme-rec-row-duration">{duration(row.durationMillis)}</span>
-                          <span className={row.complete ? 'arkme-rec-ready' : 'arkme-rec-partial'} title={tr(row.complete ? '可播放' : '已缓存部分')}><Glyph name={row.complete ? 'play' : 'down'} size={15} /></span>
-                        </button>
-                      </div>
-                    )
-                  })}
-                  {device.recordings.length < device.recordingCount && (
-                    <button
-                      type="button"
-                      className="arkme-rec-link"
-                      disabled={Boolean(activeRecorderBusy)}
-                      onClick={() => {
-                        void runTargetAction(activeRecorderScope, 'more', async () => {
-                          const page = await callArkme<LocalRecorderRecordingPage>(
-                            'recorders.local.recordings',
-                            { deviceId: device.id, offset: device.recordings.length, revision: device.updatedAtMillis },
-                            lifetime.current?.signal,
-                          )
-                          if (!lifetime.current?.signal.aborted) {
-                            setSnapshot(previous =>
-                              previous && {
-                                ...previous,
-                                devices: previous.devices.map(row =>
-                                  row.id === device.id && row.updatedAtMillis === page.revision
-                                    ? { ...row, recordings: [...row.recordings, ...page.items] }
-                                    : row,
-                                ),
-                              },
-                            )
-                            setOverview(previous =>
-                              previous && {
-                                ...previous,
-                                directRecorders: previous.directRecorders.map(row =>
-                                  row.id === device.id && row.updatedAtMillis === page.revision
-                                    ? { ...row, recordings: [...row.recordings, ...page.items] }
-                                    : row,
-                                ),
-                              },
-                            )
-                          }
-                        })
-                      }}
-                    >
-                      {tr('加载更多录音')}
-                    </button>
-                  )}
-                </div>
+                {legacyListPaneNode}
               </div>
               <div className="arkme-v2-workspace-detail">
                 {!recording ? (
@@ -1390,60 +1251,7 @@ export function LocalRecorderPanel({
                     {!syncing && syncButton}
                   </div>
                 ) : (
-                  <>
-                    <div className="arkme-rec-recording-title">
-                      <h2>{date(recording.startAtMillis, true)}</h2>
-                      <p>{tr(recording.complete ? '完整录音文件' : '已缓存部分，可先试听')}{!device.connected && <span> · {tr('离线缓存')}</span>}</p>
-                    </div>
-                    <div className="arkme-rec-metrics">
-                      <Metric title="时长" value={duration(recording.durationMillis)} icon="clock" />
-                      <Metric title="文件大小" value={info ? bytes(info.audioBytes) : '—'} icon="drive" />
-                      <Metric title="结束原因" value={stopReason(recording, Boolean(syncing), device.job?.state === 'completed')} icon="alert" />
-                    </div>
-                    <section className="arkme-rec-audio-section" aria-label={tr('音频文件')}>
-                      <h3>{tr('音频文件')} · 1 {tr('个')}</h3>
-                      <div className="arkme-rec-audio-card">
-                        <div className="arkme-rec-file-heading">
-                          <span className="arkme-rec-file-icon"><Glyph name="wave" size={27} /></span>
-                          <div>
-                            <strong>{tr('完整录音文件')}</strong>
-                            <p>{date(recording.startAtMillis)}{recording.complete ? ' – ' : ` · ${tr('已缓存至')} `}{endTime === null ? tr('时间待核对') : formatArkmeTime(endTime, undefined, { hourCycle: 'h23' })}</p>
-                            <small>{tr('时长')} {duration(playMillis)} · {tr(prepared?.recordingId === recording.id ? (recording.info && prepared.audio.durationMillis < recording.info.cachedDurationMillis ? '有新增音频，播放时更新' : '音频已就绪') : recording.complete ? '已缓存，点击播放准备音频' : '已缓存部分，可先试听')}</small>
-                          </div>
-                          <button type="button" className="arkme-rec-button arkme-rec-primary" disabled={Boolean(activeRecorderBusy)} onClick={play}>{tr(activeRecorderBusy === 'play' ? '正在准备音频…' : playing ? '暂停' : '播放')}</button>
-                        </div>
-                        {prepared?.recordingId === recording.id && <audio ref={audio} preload="metadata" src={mediaUrl(prepared.audio.ref)} onTimeUpdate={() => setPosition(audio.current?.currentTime ?? 0)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)} onError={() => setError('本地音频暂不可用，请重新准备后重试')} />}
-                        <div className="arkme-rec-player">
-                          <button type="button" className="arkme-rec-play-toggle" aria-label={tr(playing ? '暂停录音' : '播放录音')} disabled={Boolean(activeRecorderBusy)} onClick={play}><Glyph name={playing ? 'pause' : 'play'} size={17} /></button>
-                          <input type="range" aria-label={tr('播放进度')} min={0} max={Math.max(1, playMillis / 1000)} step={0.1} value={Math.min(position, playMillis / 1000)} disabled={!prepared} onChange={event => { const value = Number(event.target.value); if (audio.current) audio.current.currentTime = value; setPosition(value) }} />
-                        </div>
-                        <div className="arkme-rec-time-row"><span>{duration(position * 1000)}</span><span>{duration(playMillis)}</span></div>
-                        <div className="arkme-rec-file-actions">
-                          <button type="button" className="arkme-rec-button" disabled={Boolean(activeRecorderBusy)} onClick={() => { void runTargetAction(activeRecorderScope, 'save', () => prepare(true)) }}>{tr('另存为 WAV')}</button>
-                          <button type="button" className="arkme-rec-button" disabled={Boolean(activeRecorderBusy) || !recording.complete} onClick={() => setImportOpen(open => !open)}>{tr('导入即我')}</button>
-                        </div>
-                        {!recording.complete && <p className="arkme-rec-hint">{tr('这条录音尚未结束或未同步完整，可先播放、另存为，完成同步后再导入。')}</p>}
-                        {importOpen && <div className="arkme-rec-import" role="group" aria-label={tr('确认导入即我')}>
-                          <div className="arkme-rec-import-field">
-                            <span>{tr('录音开始时间')}</span>
-                            <ArkmeLocalDateTimeInput label={tr('录音开始时间')} value={startAt} milliseconds onValueChange={next => { startDirty.current = true; setStartAt(next); setOffsetMinutes(undefined) }} />
-                            <span>{editZone}</span>
-                            <RecordingUtcOffsetChoice value={startAt} timeZone={editZone} offsetMinutes={offsetMinutes} label={tr('请选择 UTC 偏移')} onChange={setOffsetMinutes} />
-                          </div>
-                          <label>{tr('录音归属')}<select value={ownership} onChange={event => setOwnership(event.target.value as 'self' | 'other')}><option value="self">{tr('自己')}</option><option value="other">{tr('他人')}</option></select></label>
-                          <p>{tr('确认时间与归属后，音频将进入当前即我账号的导入队列。')}</p>
-                          <button type="button" className="arkme-rec-button arkme-rec-primary" disabled={Boolean(activeRecorderBusy) || !Number.isFinite(startAtMillis) || !recording.complete} onClick={() => { void runTargetAction(activeRecorderScope, 'import', async () => {
-                            await callArkme<PublicRecordingImportJob>('recorders.local.import', { deviceId: device.id, recordingId: recording.id, startAtMillis, ownership, timeZone: editZone }, lifetime.current?.signal)
-                            if (!lifetime.current?.signal.aborted) {
-                              if (Number.isFinite(startAtMillis)) onImportsAccepted?.([startAtMillis!])
-                              setNotice({ kind: 'import_accepted', text: '已加入即我录音导入队列' })
-                              setImportOpen(false)
-                            }
-                          }) }}>{tr(activeRecorderBusy === 'import' ? '正在导入…' : '确认导入')}</button>
-                        </div>}
-                      </div>
-                    </section>
-                  </>
+                  legacyDetailPaneNode
                 )}
               </div>
             </div>
@@ -1455,7 +1263,7 @@ export function LocalRecorderPanel({
                 ? (anyPortsDetected
                   ? '点击下方按钮即可安全读取设备状态（连接录音吊坠会暂停录音）。'
                   : desktopUsbSupported
-                    ? '通过 USB 连接充电盒（含在仓吊坠）或录音器，再点击下方或右上方“查找设备”。'
+                    ? '通过 USB 连接充电盒（含盒内吊坠）或录音器，再点击下方或右上方“查找设备”。'
                     : '在手机即我 App 绑定充电盒与录音吊坠后，即可在此查看云端状态与同步设置。')
                 : device.recordings.length ? '在左侧选择录音，查看详情并播放。' : syncing ? '已读取的录音会逐步显示在左侧列表。' : '点击“同步新增录音”读取设备中的录音。')}</p>
               {!device && desktopUsbSupported && (
@@ -1469,70 +1277,7 @@ export function LocalRecorderPanel({
               {device && !syncing && syncButton}
             </div>
           ) : (
-            <>
-              <div className="arkme-rec-recording-title">
-                <h2>{date(recording.startAtMillis, true)}</h2>
-                <p>{tr(recording.complete ? '完整录音文件' : '已缓存部分，可先试听')}{!device?.connected && <span> · {tr('离线缓存')}</span>}</p>
-              </div>
-              <div className="arkme-rec-metrics">
-                <Metric title="时长" value={duration(recording.durationMillis)} icon="clock" />
-                <Metric title="文件大小" value={info ? bytes(info.audioBytes) : '—'} icon="drive" />
-                <Metric title="结束原因" value={stopReason(recording, Boolean(syncing), device?.job?.state === 'completed')} icon="alert" />
-              </div>
-              <section className="arkme-rec-audio-section" aria-label={tr('音频文件')}>
-                <h3>{tr('音频文件')} · 1 {tr('个')}</h3>
-                <div className="arkme-rec-audio-card">
-                  <div className="arkme-rec-file-heading">
-                    <span className="arkme-rec-file-icon"><Glyph name="wave" size={27} /></span>
-                    <div>
-                      <strong>{tr('完整录音文件')}</strong>
-                      <p>{date(recording.startAtMillis)}{recording.complete ? ' – ' : ` · ${tr('已缓存至')} `}{endTime === null ? tr('时间待核对') : formatArkmeTime(endTime, undefined, { hourCycle: 'h23' })}</p>
-                      <small>{tr('时长')} {duration(playMillis)} · {tr(prepared?.recordingId === recording.id ? (recording.info && prepared.audio.durationMillis < recording.info.cachedDurationMillis ? '有新增音频，播放时更新' : '音频已就绪') : recording.complete ? '已缓存，点击播放准备音频' : '已缓存部分，可先试听')}</small>
-                    </div>
-                    <button type="button" className="arkme-rec-button arkme-rec-primary" disabled={Boolean(activeRecorderBusy)} onClick={play}>{tr(activeRecorderBusy === 'play' ? '正在准备音频…' : playing ? '暂停' : '播放')}</button>
-                  </div>
-                  {prepared?.recordingId === recording.id && <audio ref={audio} preload="metadata" src={mediaUrl(prepared.audio.ref)} onTimeUpdate={() => setPosition(audio.current?.currentTime ?? 0)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)} onError={() => setError('本地音频暂不可用，请重新准备后重试')} />}
-                  <div className="arkme-rec-player">
-                    <button type="button" className="arkme-rec-play-toggle" aria-label={tr(playing ? '暂停录音' : '播放录音')} disabled={Boolean(activeRecorderBusy)} onClick={play}><Glyph name={playing ? 'pause' : 'play'} size={17} /></button>
-                    <input type="range" aria-label={tr('播放进度')} min={0} max={Math.max(1, playMillis / 1000)} step={0.1} value={Math.min(position, playMillis / 1000)} disabled={!prepared} onChange={event => { const value = Number(event.target.value); if (audio.current) audio.current.currentTime = value; setPosition(value) }} />
-                  </div>
-                  <div className="arkme-rec-time-row"><span>{duration(position * 1000)}</span><span>{duration(playMillis)}</span></div>
-                  <div className="arkme-rec-file-actions">
-                    <button type="button" className="arkme-rec-button" disabled={Boolean(activeRecorderBusy)} onClick={() => { void runTargetAction(activeRecorderScope, 'save', () => prepare(true)) }}>{tr('另存为 WAV')}</button>
-                    <button type="button" className="arkme-rec-button" disabled={Boolean(activeRecorderBusy) || !recording.complete} onClick={() => setImportOpen(open => !open)}>{tr('导入即我')}</button>
-                  </div>
-                  {!recording.complete && <p className="arkme-rec-hint">{tr('这条录音尚未结束或未同步完整，可先播放、另存为，完成同步后再导入。')}</p>}
-                  {importOpen && <div className="arkme-rec-import" role="group" aria-label={tr('确认导入即我')}>
-                    <div className="arkme-rec-import-field">
-                      <span>{tr('录音开始时间')}</span>
-                      <ArkmeLocalDateTimeInput label={tr('录音开始时间')} value={startAt} milliseconds onValueChange={next => { startDirty.current = true; setStartAt(next); setOffsetMinutes(undefined) }} />
-                      <span>{editZone}</span>
-                      <RecordingUtcOffsetChoice value={startAt} timeZone={editZone} offsetMinutes={offsetMinutes} label={tr('请选择 UTC 偏移')} onChange={setOffsetMinutes} />
-                    </div>
-                    <label>{tr('录音归属')}<select value={ownership} onChange={event => setOwnership(event.target.value as 'self' | 'other')}><option value="self">{tr('自己')}</option><option value="other">{tr('他人')}</option></select></label>
-                    <p>{tr('确认时间与归属后，音频将进入当前即我账号的导入队列。')}</p>
-                    <button type="button" className="arkme-rec-button arkme-rec-primary" disabled={Boolean(activeRecorderBusy) || !Number.isFinite(startAtMillis) || !recording.complete} onClick={() => { void runTargetAction(activeRecorderScope, 'import', async () => {
-                      await callArkme<PublicRecordingImportJob>('recorders.local.import', { deviceId: device!.id, recordingId: recording.id, startAtMillis, ownership, timeZone: editZone }, lifetime.current?.signal)
-                      if (!lifetime.current?.signal.aborted) {
-                        if (Number.isFinite(startAtMillis)) onImportsAccepted?.([startAtMillis!])
-                        setNotice({ kind: 'import_accepted', text: '已加入即我录音导入队列' })
-                        setImportOpen(false)
-                      }
-                    }) }}>{tr(activeRecorderBusy === 'import' ? '正在导入…' : '确认导入')}</button>
-                  </div>}
-                </div>
-              </section>
-              {info && (
-                <details className="arkme-rec-info-section">
-                  <summary style={{ cursor: 'pointer', fontSize: 13, fontWeight: 550, color: 'var(--rec-secondary)', padding: '4px 8px' }}>{tr('更多详情')}</summary>
-                  <dl className="arkme-rec-info" style={{ marginTop: 8 }}>
-                    <dt>{tr('固件版本')}</dt><dd>{firmware(info.firmwareVersion)}</dd>
-                    <dt>{tr('录制增益')}</dt><dd>{info.gainStartDb == null ? tr('未知') : `${tr('起始')} ${info.gainStartDb >= 0 ? '+' : ''}${info.gainStartDb.toFixed(1)} dB`}{Boolean(info.gainChanges) && ` · ${info.gainChanges} ${tr('次调整')}`}</dd>
-                    <dt>{tr('状态')}</dt><dd>{tr(info.crcVerified ? '已完整缓存' : '待同步完成')}</dd>
-                  </dl>
-                </details>
-              )}
-            </>
+            legacyDetailPaneNode
           )}
         </main>
       </div>
@@ -1565,7 +1310,4 @@ export function LocalRecorderPanel({
       })()}
     </section>
   </div>
-}
-function Metric({ title, value, icon }: { title: string; value: string; icon: 'clock' | 'drive' | 'alert' }) {
-  return <div className="arkme-rec-metric"><div><Glyph name={icon} size={16} /><span>{tr(title)}</span></div><strong>{value}</strong></div>
 }

@@ -103,6 +103,7 @@ export interface CaseUpgradeConfirmConstraints {
   caseTargetVersion?: string | null | undefined
   pendants: Array<{
     pendantRef: string
+    shortId?: string | undefined
     targetVersion: string | null
   }>
 }

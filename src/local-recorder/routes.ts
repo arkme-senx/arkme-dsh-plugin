@@ -131,6 +131,7 @@ export async function callLocalRecorder(
               .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
               .map(p => ({
                 pendantRef: typeof p.pendantRef === 'string' ? p.pendantRef : '',
+                ...(typeof p.shortId === 'string' && p.shortId.trim() !== '' ? { shortId: p.shortId.trim() } : {}),
                 targetVersion: typeof p.targetVersion === 'string' ? p.targetVersion : null,
               }))
               .filter(p => p.pendantRef.length > 0),
@@ -180,7 +181,8 @@ export async function callLocalRecorder(
       case 'recorders.local.case.sd.clean-status': {
         if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
         const opId = typeof params.opId === 'string' ? params.opId : undefined
-        return await caseOwner.sdCleanStatus(caseId, opId, signal)
+        const allowReopen = typeof params.allowReopen === 'boolean' ? params.allowReopen : undefined
+        return await caseOwner.sdCleanStatus(caseId, opId, signal, allowReopen === undefined ? undefined : { allowReopen })
       }
       default: throw new ArkmePluginError('invalid-operation', '未知本地设备操作', false, 400)
     }

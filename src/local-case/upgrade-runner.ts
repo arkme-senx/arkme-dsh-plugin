@@ -79,6 +79,7 @@ export interface LocalCaseTimingOptions {
   romBaudRate?: number
   safetyLockCooldownMs?: number
   sdCleanPollIntervalMs?: number
+  wifiVerifyMaxPolls?: number
 }
 
 export interface UpgradeRunnerContext {
@@ -435,7 +436,7 @@ async function executeCaseRuntimeUartUpgrade(
   )
   const appDesc = parseEsp32S3AppImage(binary)
   if (appDesc.appElfSha256.toLowerCase() !== casePlan.image_hash.toLowerCase()) {
-    throw new Error('下载的充电盒固件 ELF 摘要与云端签名计划不一致')
+    throw new Error('下载的充电盒固件完整性校验未通过')
   }
 
   await ctx.updateJob({
@@ -677,13 +678,13 @@ async function executeCaseRomInactiveSlotUpgrade(
     const binary = await ctx.service.downloadDeviceFirmwareBinary(target.download_token, target.size, target.sha256, ctx.signal)
     const targetDesc = parseEsp32S3AppImage(binary)
     if (targetDesc.appElfSha256.toLowerCase() !== target.image_hash.toLowerCase()) {
-      throw new Error('下载固件的 ELF 摘要与云端清单不一致，已中止写入')
+      throw new Error('下载的固件完整性校验未通过，已中止写入')
     }
     if (targetDesc.projectName !== activeAppDesc.projectName) {
       throw new Error('下载固件的硬件适配标识与当前设备不匹配，已中止写入')
     }
     if (binary.length > slotPlan.targetPartition.size) {
-      throw new Error('下载固件体积超过空闲固件分区容量，已中止写入')
+      throw new Error('下载的固件体积超出设备可用更新空间，已中止写入')
     }
 
     const romBaud = ctx.timing.romBaudRate ?? 460800
@@ -700,8 +701,8 @@ async function executeCaseRomInactiveSlotUpgrade(
       stage: 'flashing_case',
       doNotUnplug: true,
       progressPct: 20,
-      currentStepLabel: '写入充电盒空闲分区',
-      detail: '正在向空闲分区写入新固件（原固件与绑定配置保持完好），请勿拔出 USB…',
+      currentStepLabel: '写入充电盒固件',
+      detail: '正在写入新固件（原固件与绑定数据保持完好），请勿拔出 USB…',
     })
 
     let lastPct = 20
@@ -723,7 +724,7 @@ async function executeCaseRomInactiveSlotUpgrade(
 
     const writtenSlotMd5 = await rom.spiFlashMd5(slotPlan.targetPartition.offset, binary.length, ctx.signal)
     if (writtenSlotMd5 !== md5Hex(binary)) {
-      throw new Error('空闲分区写入后校验不一致，未切换启动槽位，原固件完好')
+      throw new Error('固件写入后校验不一致，未切换版本，原固件保持完好')
     }
 
     const otaSector = buildEspOtaDataSector(slotPlan.nextSeq, ESP_OTA_IMG_NEW)
@@ -745,7 +746,7 @@ async function executeCaseRomInactiveSlotUpgrade(
       await rom.flashRegion(slotPlan.targetOtaDataOffset, otaSector, { signal: ctx.signal })
       const writtenOtaMd5 = await rom.spiFlashMd5(slotPlan.targetOtaDataOffset, ESP_OTA_DATA_SECTOR_SIZE, ctx.signal)
       if (writtenOtaMd5 !== md5Hex(otaSector)) {
-        throw new Error('启动槽位记录写入校验失败')
+        throw new Error('系统启动配置写入校验失败')
       }
     } catch (otaErr) {
       if (!otaDataWriteStarted) {
@@ -762,7 +763,7 @@ async function executeCaseRomInactiveSlotUpgrade(
       ctx.row.pendingCaseVerification = null
       await ctx.persistSafetyState?.().catch(() => undefined)
       ctx.onClearCommitDangerWindow?.()
-      throw new Error('配置分区完整性复核异常，请勿重复刷写并联系技术支持')
+      throw new Error('设备配置完整性校验异常，请勿重复升级并联系技术支持')
     }
 
     await ctx.updateJob({
@@ -1106,11 +1107,16 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
     if (ctx.confirmedTargets) {
       for (const confirmed of ctx.confirmedTargets.pendants) {
         if (!seenStage2Refs.has(confirmed.pendantRef) && !pendantResults.some(r => r.pendantRef === confirmed.pendantRef)) {
+          const resolvedShortId =
+            confirmed.shortId?.trim() ||
+            preUpgradeFreshByRef.get(confirmed.pendantRef)?.shortId ||
+            ctx.row.device.dockedPendants.find(p => p.pendantRef === confirmed.pendantRef)?.shortId ||
+            '待核对'
           pendantResults.push({
             pendantRef: confirmed.pendantRef,
-            shortId: confirmed.pendantRef.slice(-4).toUpperCase(),
+            shortId: resolvedShortId,
             status: 'blocked',
-            detail: '确认升级的在仓吊坠当前未检测到，未执行升级，请放好吊坠后刷新并重新确认',
+            detail: '确认升级的盒内吊坠当前未检测到，未执行升级，请放好吊坠后刷新并重新确认',
             targetDisplayVersion: sanitizePublicVersion(confirmed.targetVersion),
             errorCode: 'CONFIRMATION_STALE',
           })
@@ -1321,7 +1327,7 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
           doNotUnplug: true,
           progressPct: basePct + Math.floor(spanPct * 0.9),
           currentStepLabel: `核验吊坠 ${entry.shortId} 固件`,
-          detail: '正在核验吊坠运行版本与录音卷健康状态…',
+          detail: '正在核验吊坠运行版本与录音存储健康状态…',
         })
         await uart.verifyPendantInstalled(entry.rawSerial, target.image_hash, 30_000, ctx.signal)
 
@@ -1336,7 +1342,7 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
       } catch (err) {
         if (err instanceof CaseCommitOutcomeUnknownError) {
           const unknownDetail =
-            '吊坠提交指令已送达充电盒，但串口连接中断，充电盒可能仍在自主刷写与激活吊坠。请保持吊坠在仓并维持供电，稍后点击「刷新状态」自动复核结果。'
+            '吊坠更新指令已送达充电盒，但 USB 连接中断，充电盒可能仍在继续更新并激活吊坠。请保持吊坠在盒内并维持供电，稍后点击「刷新状态」自动复核结果。'
           if (entry.mode === 'upgrade' && entry.plan.image_hash) {
             ctx.row.pendingVerifications[entry.pendantRef] = {
               pendantRef: entry.pendantRef,
@@ -1354,12 +1360,12 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
           resultSlot.status = 'unconfirmed'
           resultSlot.detail = unknownDetail
           resultSlot.errorCode = 'PENDANT_COMMIT_OUTCOME_UNKNOWN'
-          const finalized = finalizeNonTerminalPendantResults(pendantResults, '前置吊坠刷写结果未确认，暂未继续')
+          const finalized = finalizeNonTerminalPendantResults(pendantResults, '前置吊坠更新结果未确认，暂未继续')
           await ctx.updateJob({
             state: 'blocked',
             stage: 'verifying_pendant',
             doNotUnplug: true,
-            currentStepLabel: `吊坠 ${entry.shortId} 刷写结果待确认`,
+            currentStepLabel: `吊坠 ${entry.shortId} 更新结果待确认`,
             detail: unknownDetail,
             pendantResults: finalized,
             errorCode: 'PENDANT_COMMIT_OUTCOME_UNKNOWN',
@@ -1391,17 +1397,17 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
         if (err instanceof Error && err.name === 'AbortError') {
           // Commit was ALREADY dispatched before abort: keep pending verification + doNotUnplug safety lock!
           const unknownDetail =
-            '吊坠提交指令已送达充电盒后任务被中断，充电盒可能仍在自主刷写与激活吊坠。请保持吊坠在仓供电，稍后点击「刷新状态」自动复核结果。'
+            '吊坠更新指令已送达充电盒后任务被中断，充电盒可能仍在继续更新并激活吊坠。请保持吊坠在盒内供电，稍后点击「刷新状态」自动复核结果。'
           ctx.onEnterCommitDangerWindow?.('pendant_commit_pending')
           resultSlot.status = 'unconfirmed'
           resultSlot.detail = unknownDetail
           resultSlot.errorCode = 'PENDANT_COMMIT_OUTCOME_UNKNOWN'
-          const finalized = finalizeNonTerminalPendantResults(pendantResults, '前置吊坠刷写结果未确认，暂未继续')
+          const finalized = finalizeNonTerminalPendantResults(pendantResults, '前置吊坠更新结果未确认，暂未继续')
           await ctx.updateJob({
             state: 'blocked',
             stage: 'verifying_pendant',
             doNotUnplug: true,
-            currentStepLabel: `吊坠 ${entry.shortId} 刷写结果待确认`,
+            currentStepLabel: `吊坠 ${entry.shortId} 更新结果待确认`,
             detail: unknownDetail,
             pendantResults: finalized,
             errorCode: 'PENDANT_COMMIT_OUTCOME_UNKNOWN',

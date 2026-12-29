@@ -11,6 +11,8 @@ import {
 } from './DeviceIcons.js'
 import type { ProjectedPendantView, RemoveNowExpectedStates } from '../../local-device/cloud-contract.js'
 import { tr } from '../locale.js'
+import { CaseModalDialog } from './CaseModalDialog.js'
+import { stableStatesKey } from './device-format.js'
 
 export interface FrozenRemovalRequest {
   accountKey: string
@@ -20,15 +22,6 @@ export interface FrozenRemovalRequest {
   deviceIds: string[]
   expectedStates: RemoveNowExpectedStates | null
   hasActiveTransfer: boolean
-}
-
-function stableStatesKey(states: RemoveNowExpectedStates | null): string {
-  if (!states) return ''
-  return JSON.stringify(
-    Object.keys(states)
-      .sort()
-      .map(key => [key, states[key]]),
-  )
 }
 
 export function PendantDetailView({
@@ -235,33 +228,16 @@ export function PendantDetailView({
       </section>
 
       {pendingRemoval && (
-        <div className="arkme-case-modal-backdrop" role="presentation" onClick={() => setPendingRemoval(null)}>
-          <div
-            className="arkme-case-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label={tr('确认移除这颗吊坠')}
-            onClick={event => event.stopPropagation()}
-          >
-            <div className="arkme-case-modal-head">
-              <div className="arkme-case-modal-title">
-                <ShieldCheck size={18} aria-hidden="true" />
-                <h3>{`${tr('确认移除')} · ${pendingRemoval.displayName}`}</h3>
-              </div>
-            </div>
-            <div className="arkme-case-modal-body">
-              <p>
-                {tr('移除后将从当前即我账号立即解绑该吊坠，吊坠内尚未上传的录音将在重新绑定或清理时丢失，不可恢复。')}
-              </p>
-              {pendingRemoval.hasActiveTransfer && (
-                <p className="arkme-case-danger-banner" role="alert">
-                  <Warning size={15} aria-hidden="true" />
-                  <span>{tr('检测到所属或所在充电盒可能正在同步或上传录音，立即移除可能导致这部分录音丢失。')}</span>
-                </p>
-              )}
-            </div>
-            <div className="arkme-case-modal-foot">
-              <button type="button" className="arkme-rec-button" onClick={() => setPendingRemoval(null)}>
+        <CaseModalDialog
+          ariaLabel={tr('确认移除这颗吊坠')}
+          title={`${tr('确认移除')} · ${pendingRemoval.displayName}`}
+          icon={<ShieldCheck size={18} aria-hidden="true" />}
+          busy={Boolean(busyAction)}
+          showCloseButton={false}
+          onClose={() => setPendingRemoval(null)}
+          footer={
+            <>
+              <button type="button" className="arkme-rec-button" disabled={Boolean(busyAction)} onClick={() => setPendingRemoval(null)}>
                 {tr('取消')}
               </button>
               <button
@@ -277,9 +253,19 @@ export function PendantDetailView({
               >
                 {tr('确认移除')}
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        >
+          <p>
+            {tr('移除后将从当前即我账号立即解绑该吊坠，吊坠内尚未上传的录音将在重新绑定或清理时丢失，不可恢复。')}
+          </p>
+          {pendingRemoval.hasActiveTransfer && (
+            <p className="arkme-case-danger-banner" role="alert">
+              <Warning size={15} aria-hidden="true" />
+              <span>{tr('检测到所属或所在充电盒可能正在同步或上传录音，立即移除可能导致这部分录音丢失。')}</span>
+            </p>
+          )}
+        </CaseModalDialog>
       )}
     </div>
   )

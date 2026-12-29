@@ -1,8 +1,9 @@
 // PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：充电盒 USB Wi-Fi 配网弹窗、2.4GHz 引导、4-AP 淘汰提示与零密码泄露)
 import { useState } from 'react'
-import { ArrowsClockwise, Lock, Trash, Warning, WifiHigh, X } from './DeviceIcons.js'
+import { ArrowsClockwise, Lock, Trash, Warning, WifiHigh } from './DeviceIcons.js'
 import { callArkme } from '../api.js'
 import { tr } from '../locale.js'
+import { CaseModalDialog } from './CaseModalDialog.js'
 import type {
   CaseWifiDeleteResult,
   CaseWifiSavedNetwork,
@@ -73,6 +74,13 @@ export function CaseWifiSheet({
     setNotice('')
     try {
       const res = await callArkme<CaseWifiScanResult>('recorders.local.case.wifi.scan', { caseId })
+      if (res.savedNetworks) {
+        setSaved(res.savedNetworks)
+        setSavedLoaded(true)
+      }
+      if (res.connectedSsid !== undefined) {
+        setConnectedSsid(res.connectedSsid)
+      }
       if (res.deferredLowBattery) {
         setNotice('充电盒当前电量较低，接通电源后再扫描附近网络。')
         setScanned([])
@@ -140,25 +148,30 @@ export function CaseWifiSheet({
     saved.length >= MAX_SAVED_APS && ssid.length > 0 && !saved.some(item => item.ssid === ssid)
 
   return (
-    <div className="arkme-case-modal-backdrop" role="presentation" onClick={() => { if (!saving) onClose() }}>
-      <div
-        className="arkme-case-modal arkme-case-modal-wide"
-        role="dialog"
-        aria-modal="true"
-        aria-label={tr('配置 Wi-Fi')}
-        onClick={event => event.stopPropagation()}
-      >
-        <div className="arkme-case-modal-head">
-          <div className="arkme-case-modal-title">
-            <WifiHigh size={18} aria-hidden="true" />
-            <h3>{`${tr('配置 Wi-Fi')} · ${caseName}`}</h3>
-          </div>
-          <button type="button" className="arkme-rec-icon-button" aria-label={tr('取消')} disabled={saving} onClick={onClose}>
-            <X size={16} aria-hidden="true" />
+    <CaseModalDialog
+      ariaLabel={tr('配置 Wi-Fi')}
+      title={`${tr('配置 Wi-Fi')} · ${caseName}`}
+      icon={<WifiHigh size={18} aria-hidden="true" />}
+      wide
+      busy={saving || Boolean(deletingKey)}
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className="arkme-rec-button" disabled={saving} onClick={onClose}>
+            {tr('完成')}
           </button>
-        </div>
-
-        <div className="arkme-case-modal-body">
+          <button
+            type="button"
+            className="arkme-rec-button arkme-rec-primary"
+            aria-label={tr('保存并连接')}
+            disabled={saving || ssid.length === 0}
+            onClick={() => void save()}
+          >
+            {tr(saving ? '正在保存并连接…' : '保存并连接')}
+          </button>
+        </>
+      }
+    >
           <p className="arkme-case-muted">
             {tr('充电盒仅支持 2.4GHz Wi-Fi 网络（不支持 5GHz），最多记住 4 个常用网络。')}
           </p>
@@ -282,23 +295,6 @@ export function CaseWifiSheet({
               </p>
             )}
           </div>
-        </div>
-
-        <div className="arkme-case-modal-foot">
-          <button type="button" className="arkme-rec-button" disabled={saving} onClick={onClose}>
-            {tr('完成')}
-          </button>
-          <button
-            type="button"
-            className="arkme-rec-button arkme-rec-primary"
-            aria-label={tr('保存并连接')}
-            disabled={saving || ssid.length === 0}
-            onClick={() => void save()}
-          >
-            {tr(saving ? '正在保存并连接…' : '保存并连接')}
-          </button>
-        </div>
-      </div>
-    </div>
+    </CaseModalDialog>
   )
 }

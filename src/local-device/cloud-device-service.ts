@@ -290,16 +290,26 @@ function isLegacyInventoryFallbackError(error: unknown): boolean {
 
 function formatCloudErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof ArkmePluginError) {
+    if (error.code === 'auth-http-401' || error.code === 'auth-http-403') {
+      return '登录状态已失效，请重新登录后重试'
+    }
+    if (error.code === 'arkme-code-40001') return '请求参数有误，请刷新设备状态后重试'
+    if (error.code === 'arkme-code-40100') return '登录状态已失效或设备校验未通过，请刷新或重新登录后重试'
     if (error.code === 'arkme-code-40301') return '设备尚未绑定到当前账号'
     if (error.code === 'arkme-code-40302') return '该设备已归属其他账号，当前账号无权操作'
     if (error.code === 'arkme-code-40303') return '该设备已被停用，请联系售后处理'
     if (error.code === 'arkme-code-40306') return '设备当前状态不允许此操作，请刷新后重试'
-    if (error.code === 'arkme-code-40900' || error.upstreamStatus === 409) {
+    if (error.code === 'arkme-code-40307') return '当前账号暂不可访问该吊坠'
+    if (error.code === 'arkme-code-40901' || error.code === 'arkme-code-40900' || error.upstreamStatus === 409) {
       return '设备状态已变化，请刷新设备列表后重试'
     }
+    if (error.code === 'arkme-code-42900' || error.upstreamStatus === 429) return '查询过于频繁，请稍后再试'
+    if (error.code === 'arkme-code-50001') return '服务暂时繁忙，请稍后重试'
     if (error.code === 'arkme-timeout') return '请求超时，请检查网络连接后重试'
     if (error.code === 'arkme-network-error') return '网络连接异常，请稍后重试'
-    return sanitizeUserText(error.message, fallback)
+    const clean = sanitizeUserText(error.message, fallback)
+    // Never leak unmapped raw English upstream messages (e.g. "server busy" / "recorder access denied") to users.
+    return /[\u4e00-\u9fff]/.test(clean) ? clean : fallback
   }
   return fallback
 }
@@ -318,7 +328,7 @@ function validateRemoveNowExpectedStates(
     const entry: RemoveNowExpectedStates[string] = {}
     if (raw.binding_revision !== undefined) {
       if (!CANONICAL_NON_NEG_INT_RE.test(raw.binding_revision)) {
-        throw new ArkmePluginError('invalid-params', '设备绑定版本参数无效', false, 400)
+        throw new ArkmePluginError('invalid-params', '设备状态校验参数无效', false, 400)
       }
       entry.binding_revision = raw.binding_revision
     }
@@ -330,7 +340,7 @@ function validateRemoveNowExpectedStates(
     }
     if (raw.access_generation !== undefined) {
       if (!CANONICAL_NON_NEG_INT_RE.test(raw.access_generation)) {
-        throw new ArkmePluginError('invalid-params', '设备访问代次参数无效', false, 400)
+        throw new ArkmePluginError('invalid-params', '设备状态校验参数无效', false, 400)
       }
       entry.access_generation = raw.access_generation
     }

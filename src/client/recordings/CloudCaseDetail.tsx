@@ -21,10 +21,12 @@ import type { CaseUpgradeConfirmConstraints } from '../../local-case/contract.js
 import type {
   ProjectedCaseView,
   ProjectedPendingAdoption,
-  RemoveNowExpectedStates,
 } from '../../local-device/cloud-contract.js'
 import { tr } from '../locale.js'
 import { BoxUploadPill } from './BoxUploadPill.js'
+import { CaseModalDialog } from './CaseModalDialog.js'
+import { CaseUpgradeJobCard, resolveVisibleCaseUpgradeJob } from './CaseUpgradeJobCard.js'
+import { stableStatesKey } from './device-format.js'
 import { LocalCaseDetail } from './LocalCaseDetail.js'
 import type { FrozenRemovalRequest } from './PendantDetailView.js'
 import {
@@ -32,15 +34,6 @@ import {
   UpgradeConfirmDialog,
   type FrozenUpgradeConfirmation,
 } from './UpgradeConfirmDialog.js'
-
-function stableStatesKey(states: RemoveNowExpectedStates | null): string {
-  if (!states) return ''
-  return JSON.stringify(
-    Object.keys(states)
-      .sort()
-      .map(key => [key, states[key]]),
-  )
-}
 
 export function CloudCaseDetail({
   accountKey,
@@ -125,13 +118,7 @@ export function CloudCaseDetail({
 
   const localCase = view.localCase
   const job = localCase?.upgradeJob ?? null
-  const jobPromoted = Boolean(
-    job &&
-      (job.state === 'running' ||
-        job.doNotUnplug ||
-        job.state === 'failed' ||
-        job.state === 'blocked'),
-  )
+  const visibleJob = resolveVisibleCaseUpgradeJob(localCase)
   const canUpgradeNow = Boolean(
     localCase &&
       view.authorization.canUpgradeUsb &&
@@ -176,7 +163,52 @@ export function CloudCaseDetail({
     })
   }
 
-  const progressPct = job ? Math.max(0, Math.min(100, Math.round(job.progressPct))) : 0
+  const wifiRowContent = (
+    <>
+      <span className={`arkme-entity-row-icon is-${view.wifiRow.tone}`} aria-hidden="true">
+        <WifiHigh size={17} />
+      </span>
+      <div className="arkme-entity-row-copy">
+        <div className="arkme-entity-row-top">
+          <span className="arkme-entity-row-label">Wi-Fi</span>
+          <strong className={`arkme-entity-row-value is-${view.wifiRow.tone}`}>{tr(view.wifiRow.label)}</strong>
+        </div>
+        <p className="arkme-case-muted">{tr(view.wifiRow.detail)}</p>
+        {!(view.wifiRow.canConfigureUsb && onOpenWifi) && view.wifiRow.hint && (
+          <small className="arkme-entity-hint">{tr(view.wifiRow.hint)}</small>
+        )}
+      </div>
+      {view.wifiRow.canConfigureUsb && onOpenWifi && (
+        <CaretRight size={15} className="arkme-entity-chevron" aria-hidden="true" />
+      )}
+    </>
+  )
+
+  const storageRowContent = (
+    <>
+      <span className={`arkme-entity-row-icon is-${view.storageRow.tone}`} aria-hidden="true">
+        <HardDrives size={17} />
+      </span>
+      <div className="arkme-entity-row-copy">
+        <div className="arkme-entity-row-top">
+          <span className="arkme-entity-row-label">{tr('存储空间')}</span>
+          <strong className={`arkme-entity-row-value is-${view.storageRow.tone}`}>{tr(view.storageRow.label)}</strong>
+        </div>
+        {view.storageRow.ratio !== null && view.storageRow.tone === 'warn' && (
+          <div className="arkme-case-bar" style={{ margin: '5px 0' }} aria-hidden="true">
+            <div className="arkme-case-bar-fill is-warn" style={{ width: `${Math.max(4, Math.round(view.storageRow.ratio * 100))}%` }} />
+          </div>
+        )}
+        <p className="arkme-case-muted">{tr(view.storageRow.detail)}</p>
+        {!(view.storageRow.canManageUsb && onOpenStorage) && view.storageRow.hint && (
+          <small className="arkme-entity-hint">{tr(view.storageRow.hint)}</small>
+        )}
+      </div>
+      {view.storageRow.canManageUsb && onOpenStorage && (
+        <CaretRight size={15} className="arkme-entity-chevron" aria-hidden="true" />
+      )}
+    </>
+  )
 
   return (
     <div className="arkme-case-workspace arkme-cloud-case-workspace">
@@ -246,32 +278,13 @@ export function CloudCaseDetail({
         )}
       </header>
 
-      {/* Promoted active/unsafe/failed upgrade card */}
-      {jobPromoted && job && (
-        <section className="arkme-case-card arkme-case-firmware is-running" aria-label={tr('固件更新')}>
-          {job.doNotUnplug && (
-            <p role="alert" className="arkme-case-danger-banner">
-              <Plug size={15} aria-hidden="true" />
-              <span>{tr('升级进行中，请勿拔出 USB 数据线或断开电源')}</span>
-            </p>
-          )}
-          <div className="arkme-case-job-head" style={{ marginTop: job.doNotUnplug ? 10 : 0 }}>
-            <strong>{job.currentStepLabel}</strong>
-            <span className="arkme-case-job-pct">{progressPct}%</span>
-          </div>
-          <div
-            className={`arkme-case-progress-track is-${job.state}`}
-            role="progressbar"
-            aria-label={tr('固件升级进度')}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={progressPct}
-            style={{ marginTop: 8 }}
-          >
-            <div className="arkme-case-progress-fill" style={{ width: `${progressPct}%` }} />
-          </div>
-          <p className="arkme-case-job-detail" style={{ marginTop: 8 }}>{job.detail}</p>
-        </section>
+      {/* Converged active / failed / blocked / completed upgrade card with per-pendant results */}
+      {visibleJob && localCase && (
+        <CaseUpgradeJobCard
+          job={visibleJob}
+          dockedPendantCount={localCase.dockedPendants.length}
+          standaloneCard
+        />
       )}
 
       {/* 2. Pendants Entity Card (Sub-devices) */}
@@ -417,32 +430,10 @@ export function CloudCaseDetail({
           <div className="arkme-entity-row-wrap">
             {view.wifiRow.canConfigureUsb && onOpenWifi ? (
               <button type="button" className="arkme-entity-row is-clickable" onClick={onOpenWifi}>
-                <span className={`arkme-entity-row-icon is-${view.wifiRow.tone}`} aria-hidden="true">
-                  <WifiHigh size={17} />
-                </span>
-                <div className="arkme-entity-row-copy">
-                  <div className="arkme-entity-row-top">
-                    <span className="arkme-entity-row-label">Wi-Fi</span>
-                    <strong className={`arkme-entity-row-value is-${view.wifiRow.tone}`}>{tr(view.wifiRow.label)}</strong>
-                  </div>
-                  <p className="arkme-case-muted">{tr(view.wifiRow.detail)}</p>
-                </div>
-                <CaretRight size={15} className="arkme-entity-chevron" aria-hidden="true" />
+                {wifiRowContent}
               </button>
             ) : (
-              <div className="arkme-entity-row">
-                <span className={`arkme-entity-row-icon is-${view.wifiRow.tone}`} aria-hidden="true">
-                  <WifiHigh size={17} />
-                </span>
-                <div className="arkme-entity-row-copy">
-                  <div className="arkme-entity-row-top">
-                    <span className="arkme-entity-row-label">Wi-Fi</span>
-                    <strong className={`arkme-entity-row-value is-${view.wifiRow.tone}`}>{tr(view.wifiRow.label)}</strong>
-                  </div>
-                  <p className="arkme-case-muted">{tr(view.wifiRow.detail)}</p>
-                  {view.wifiRow.hint && <small className="arkme-entity-hint">{tr(view.wifiRow.hint)}</small>}
-                </div>
-              </div>
+              <div className="arkme-entity-row">{wifiRowContent}</div>
             )}
           </div>
 
@@ -450,42 +441,10 @@ export function CloudCaseDetail({
           <div className="arkme-entity-row-wrap">
             {view.storageRow.canManageUsb && onOpenStorage ? (
               <button type="button" className="arkme-entity-row is-clickable" onClick={onOpenStorage}>
-                <span className={`arkme-entity-row-icon is-${view.storageRow.tone}`} aria-hidden="true">
-                  <HardDrives size={17} />
-                </span>
-                <div className="arkme-entity-row-copy">
-                  <div className="arkme-entity-row-top">
-                    <span className="arkme-entity-row-label">{tr('存储空间')}</span>
-                    <strong className={`arkme-entity-row-value is-${view.storageRow.tone}`}>{tr(view.storageRow.label)}</strong>
-                  </div>
-                  {view.storageRow.ratio !== null && view.storageRow.tone === 'warn' && (
-                    <div className="arkme-case-bar" style={{ margin: '5px 0' }} aria-hidden="true">
-                      <div className="arkme-case-bar-fill is-warn" style={{ width: `${Math.max(4, Math.round(view.storageRow.ratio * 100))}%` }} />
-                    </div>
-                  )}
-                  <p className="arkme-case-muted">{tr(view.storageRow.detail)}</p>
-                </div>
-                <CaretRight size={15} className="arkme-entity-chevron" aria-hidden="true" />
+                {storageRowContent}
               </button>
             ) : (
-              <div className="arkme-entity-row">
-                <span className={`arkme-entity-row-icon is-${view.storageRow.tone}`} aria-hidden="true">
-                  <HardDrives size={17} />
-                </span>
-                <div className="arkme-entity-row-copy">
-                  <div className="arkme-entity-row-top">
-                    <span className="arkme-entity-row-label">{tr('存储空间')}</span>
-                    <strong className={`arkme-entity-row-value is-${view.storageRow.tone}`}>{tr(view.storageRow.label)}</strong>
-                  </div>
-                  {view.storageRow.ratio !== null && view.storageRow.tone === 'warn' && (
-                    <div className="arkme-case-bar" style={{ margin: '5px 0' }} aria-hidden="true">
-                      <div className="arkme-case-bar-fill is-warn" style={{ width: `${Math.max(4, Math.round(view.storageRow.ratio * 100))}%` }} />
-                    </div>
-                  )}
-                  <p className="arkme-case-muted">{tr(view.storageRow.detail)}</p>
-                  {view.storageRow.hint && <small className="arkme-entity-hint">{tr(view.storageRow.hint)}</small>}
-                </div>
-              </div>
+              <div className="arkme-entity-row">{storageRowContent}</div>
             )}
           </div>
 
@@ -621,37 +580,16 @@ export function CloudCaseDetail({
 
       {/* Remove Device Set Confirmation Modal (frozen snapshot at modal open time) */}
       {pendingRemoval && (
-        <div className="arkme-case-modal-backdrop" role="presentation" onClick={() => setPendingRemoval(null)}>
-          <div
-            className="arkme-case-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label={tr('确认移除这套设备')}
-            onClick={event => event.stopPropagation()}
-          >
-            <div className="arkme-case-modal-head">
-              <div className="arkme-case-modal-title">
-                <ShieldCheck size={18} aria-hidden="true" />
-                <h3>{`${tr('确认移除这套设备')} · ${pendingRemoval.displayName}`}</h3>
-              </div>
-            </div>
-            <div className="arkme-case-modal-body">
-              <p>
-                {pendingRemoval.pendantCount > 0
-                  ? tr('移除后将从当前即我账号立即解绑充电盒及名下 {v0} 颗吊坠，设备本地尚未上传的录音将在下次联网或重新绑定时被清除，不可恢复。', {
-                      v0: String(pendingRemoval.pendantCount),
-                    })
-                  : tr('移除后将从当前即我账号立即解绑该充电盒，设备本地尚未上传的录音将被清除，不可恢复。')}
-              </p>
-              {pendingRemoval.hasActiveTransfer && (
-                <p className="arkme-case-danger-banner" role="alert">
-                  <Warning size={15} aria-hidden="true" />
-                  <span>{tr('检测到当前可能仍有录音正在同步或上传，立即移除可能导致这部分录音丢失。')}</span>
-                </p>
-              )}
-            </div>
-            <div className="arkme-case-modal-foot">
-              <button type="button" className="arkme-rec-button" onClick={() => setPendingRemoval(null)}>
+        <CaseModalDialog
+          ariaLabel={tr('确认移除这套设备')}
+          title={`${tr('确认移除这套设备')} · ${pendingRemoval.displayName}`}
+          icon={<ShieldCheck size={18} aria-hidden="true" />}
+          busy={Boolean(busyAction)}
+          showCloseButton={false}
+          onClose={() => setPendingRemoval(null)}
+          footer={
+            <>
+              <button type="button" className="arkme-rec-button" disabled={Boolean(busyAction)} onClick={() => setPendingRemoval(null)}>
                 {tr('取消')}
               </button>
               <button
@@ -667,9 +605,23 @@ export function CloudCaseDetail({
               >
                 {tr('确认移除')}
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        >
+          <p>
+            {pendingRemoval.pendantCount > 0
+              ? tr('移除后将从当前即我账号立即解绑充电盒及名下 {v0} 颗吊坠，设备本地尚未上传的录音将在下次联网或重新绑定时被清除，不可恢复。', {
+                  v0: String(pendingRemoval.pendantCount),
+                })
+              : tr('移除后将从当前即我账号立即解绑该充电盒，设备本地尚未上传的录音将被清除，不可恢复。')}
+          </p>
+          {pendingRemoval.hasActiveTransfer && (
+            <p className="arkme-case-danger-banner" role="alert">
+              <Warning size={15} aria-hidden="true" />
+              <span>{tr('检测到当前可能仍有录音正在同步或上传，立即移除可能导致这部分录音丢失。')}</span>
+            </p>
+          )}
+        </CaseModalDialog>
       )}
     </div>
   )

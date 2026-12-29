@@ -41,7 +41,7 @@ export function normalizeUsbPortLeaseKey(path: string, platform: string = proces
 
 export class UsbPortLeaseBusyError extends Error {
   readonly code = 'USB_PORT_LEASE_BUSY'
-  constructor(message = '该设备串口正在执行其他任务，请等待当前操作完成后再试') {
+  constructor(message = '该设备 USB 连接正在执行其他任务，请等待当前操作完成后再试') {
     super(message)
     this.name = 'UsbPortLeaseBusyError'
   }
@@ -64,7 +64,7 @@ export class LocalUsbPortLease {
     const platform = options.platform ?? process.platform
     const normalized = [...new Set(portPaths.map(p => normalizeUsbPortLeaseKey(p, platform)).filter(Boolean))]
     if (normalized.length === 0) {
-      throw new UsbPortLeaseBusyError(options.busyMessage ?? '设备串口路径无效')
+      throw new UsbPortLeaseBusyError(options.busyMessage ?? '设备连接路径无效')
     }
     const groupKey = options.groupKey?.trim() || normalized[0]!
     if (this.heldByGroupKey.has(groupKey)) {
@@ -87,7 +87,7 @@ export class LocalUsbPortLease {
     const isActive = () => !released && this.heldByGroupKey.get(groupKey)?.token === token
     const assertHeld = () => {
       if (!isActive()) {
-        throw new UsbPortLeaseBusyError('串口会话已失效，已安全停止当前操作')
+        throw new UsbPortLeaseBusyError('设备连接会话已中断，已安全停止当前操作')
       }
     }
     const release = () => {
@@ -170,15 +170,15 @@ export class LocalUsbPortLease {
       const waitSec = Math.max(1, Math.ceil(remainingMs / 1000))
       const msg =
         lock.reason === 'pendant_commit_pending'
-          ? `吊坠固件提交结果尚未确认，充电盒可能仍在自主刷写与激活吊坠，请保持供电等待约 ${waitSec} 秒后再刷新核对`
+          ? `吊坠固件更新结果尚未确认，充电盒可能仍在继续更新并激活吊坠，请保持供电等待约 ${waitSec} 秒后再刷新核对`
           : `充电盒固件切换结果尚未确认，设备可能正在重启与自检，请保持供电等待约 ${waitSec} 秒后再刷新核对`
       throw new UsbPortLeaseBusyError(msg)
     }
     if (!options.allowReconcileAfterCooldown) {
       const msg =
         lock.reason === 'pendant_commit_pending'
-          ? '该端口上的吊坠固件提交结果尚未确认，请先点击「刷新状态」核对结果'
-          : '该端口上的充电盒固件切换结果尚未确认，请先点击「刷新状态」核对结果'
+          ? '当前连接的吊坠固件更新结果尚未确认，请先点击「刷新状态」核对结果'
+          : '当前连接的充电盒固件切换结果尚未确认，请先点击「刷新状态」核对结果'
       throw new UsbPortLeaseBusyError(msg)
     }
   }

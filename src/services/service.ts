@@ -1872,8 +1872,13 @@ export class ServiceRuntime {
     try {
       return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
     } catch (error) {
-      // Only refresh on genuine HTTP 401 auth expiration; NEVER replay business 403 rejections.
-      if (!(error instanceof ArkmePluginError) || error.code !== 'auth-http-401') {
+      // jotmo-device UserAuthMiddleware returns HTTP 403 + code 40100 on expired JWT (no HTTP 401);
+      // session_ended arrives as auth-http-403, while business denials (40301/40302/40303/40306/40901) and
+      // HTTP 200 CASE_PROOF 40100 never carry upstreamStatus === 403 + arkme-code-40100.
+      const isExpiredDeviceToken =
+        error instanceof ArkmePluginError &&
+        (error.code === 'auth-http-401' || (error.upstreamStatus === 403 && error.code === 'arkme-code-40100'))
+      if (!isExpiredDeviceToken) {
         throw error
       }
       session = await this.refreshAccessToken(session, signal)
@@ -1894,8 +1899,12 @@ export class ServiceRuntime {
     try {
       return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
     } catch (error) {
-      // Only refresh on HTTP 401; business HTTP 403 (unauthorized/forbidden device) must fail closed without replay.
-      if (!(error instanceof ArkmePluginError) || error.code !== 'auth-http-401') {
+      // jotmo-device returns HTTP 403 + code 40100 on expired JWT; refresh only on true token expiration,
+      // never on session_ended (auth-http-403), business rejections, or HTTP 200 CASE_PROOF 40100.
+      const isExpiredDeviceToken =
+        error instanceof ArkmePluginError &&
+        (error.code === 'auth-http-401' || (error.upstreamStatus === 403 && error.code === 'arkme-code-40100'))
+      if (!isExpiredDeviceToken) {
         throw error
       }
       session = await this.refreshAccessToken(session, signal)

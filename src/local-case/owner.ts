@@ -254,7 +254,7 @@ export class LocalCaseOwner {
     try {
       return this.portLease.acquire([path], {
         label,
-        busyMessage: '该充电盒串口正在执行升级或读写任务',
+        busyMessage: '该充电盒 USB 连接正在执行升级或读写任务',
       })
     } catch (err) {
       if (err instanceof UsbPortLeaseBusyError) {
@@ -1299,7 +1299,14 @@ export class LocalCaseOwner {
 
   async wifiScan(caseId: string, signal?: AbortSignal): Promise<CaseWifiScanResult> {
     return await this.withVerifiedControlSession(caseId, 'local-case-wifi-scan', signal, async ctx => {
-      return await wifiScanOnUart(ctx.uart, 15_000, ctx.signal)
+      const scanRes = await wifiScanOnUart(ctx.uart, 15_000, ctx.signal)
+      // Piggyback WIFI_LIST on THIS SAME open session so scanning also populates saved APs without an extra CP210x reopen!
+      const savedNetworks = await wifiListOnUart(ctx.uart, 4_000, ctx.signal).catch(() => undefined)
+      return {
+        ...scanRes,
+        ...(savedNetworks ? { savedNetworks } : {}),
+        connectedSsid: ctx.status.wifiConnected ? ctx.status.wifiSsid : null,
+      }
     })
   }
 
@@ -1308,7 +1315,7 @@ export class LocalCaseOwner {
       const { result, latestStatus } = await wifiSetOnUart(ctx.uart, ssid, password, {
         commandTimeoutMs: 5_000,
         verifyIntervalMs: this.timing.powerSettleStepMs ? Math.max(100, this.timing.powerSettleStepMs) : 1_100,
-        maxVerifyPolls: 4,
+        maxVerifyPolls: this.timing.wifiVerifyMaxPolls ?? 10,
         statusTimeoutMs: this.timing.statusQueryTimeoutMs ?? 2_500,
         signal: ctx.signal,
       })
@@ -1394,13 +1401,28 @@ export class LocalCaseOwner {
             await delay(pollIntervalMs, undefined, { signal: controller.signal })
           }
           await this.guard(params.account)
-          const next = await querySdCleanStatusOnUart(
-            params.uart,
-            params.opId,
-            params.status.sdUsedBytes,
-            5_000,
-            controller.signal,
-          )
+          let next: SdCleanResult
+          try {
+            next = await querySdCleanStatusOnUart(
+              params.uart,
+              params.opId,
+              params.status.sdUsedBytes,
+              5_000,
+              controller.signal,
+            )
+          } catch (pollErr) {
+            if (controller.signal.aborted || (pollErr instanceof Error && pollErr.name === 'AbortError')) {
+              return
+            }
+            const errMsg = pollErr instanceof Error ? pollErr.message : String(pollErr)
+            const isPhysicalDisconnect = /已关闭|已断开|closed|disconnected|EIO|ENXIO|ENOENT|EBADF|EPIPE/i.test(errMsg)
+            if (isPhysicalDisconnect) {
+              throw pollErr
+            }
+            // Transient slow-card read timeout on a fragmented FAT32 volume: keep THIS single open handle alive
+            // rather than closing and letting UI polling reopen CP210x (which would hard-reset ESP32-S3 mid-clean!).
+            continue
+          }
           job.latestResult = next
           if (next.settled) {
             const refreshed = await params.uart
@@ -1440,8 +1462,30 @@ export class LocalCaseOwner {
           result: job.latestResult,
           recordedAtMillis: Date.now(),
         })
-      } catch {
-        /* USB disconnected or aborted: pendingSdCleanOp remains safely persisted for next reconnect reconciliation. */
+      } catch (err) {
+        // USB disconnected or unexpected monitor error: keep pendingSdCleanOp persisted AND cache a settled
+        // unconfirmed result so automated UI polling stops cleanly instead of reopening CP210x.
+        const isAbortOrAccount =
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === 'AbortError') ||
+          (err instanceof ArkmePluginError && (err.code === 'account-changed' || err.code === 'device-account-changed'))
+        if (!isAbortOrAccount) {
+          job.latestResult = {
+            opId: params.opId,
+            state: 'unconfirmed',
+            removed: job.latestResult.removed,
+            failed: job.latestResult.failed,
+            freedBytes: job.latestResult.freedBytes,
+            reason: 'disconnected',
+            message: '设备连接已中断，暂未确认清理结果，重新连接后可点击「核对清理结果」确认。',
+            settled: true,
+          }
+          this.recentSdCleanResults.set(jobKey, {
+            scope: params.account.scope,
+            result: job.latestResult,
+            recordedAtMillis: Date.now(),
+          })
+        }
       } finally {
         if (this.activeSdCleanJobs.get(jobKey) === job) {
           this.activeSdCleanJobs.delete(jobKey)
@@ -1546,7 +1590,12 @@ export class LocalCaseOwner {
     })
   }
 
-  async sdCleanStatus(caseId: string, requestedOpId?: string, signal?: AbortSignal): Promise<SdCleanResult> {
+  async sdCleanStatus(
+    caseId: string,
+    requestedOpId?: string,
+    signal?: AbortSignal,
+    options: { allowReopen?: boolean | undefined } = {},
+  ): Promise<SdCleanResult> {
     if (!VALID_CASE_ID.test(caseId)) throw localCaseFail('充电盒标识无效', 400)
     const account = await this.account()
     const jobKey = `${account.scope}:${caseId}`
@@ -1566,6 +1615,20 @@ export class LocalCaseOwner {
       (!requestedOpId || requestedOpId.trim() === recent.result.opId)
     ) {
       return recent.result
+    }
+
+    // Never allow background UI polling (`allowReopen: false`) to open a fresh CP210x handle (which resets ESP32-S3 on macOS!).
+    if (options.allowReopen === false) {
+      return {
+        opId: requestedOpId?.trim() || '',
+        state: 'unconfirmed',
+        removed: 0,
+        failed: 0,
+        freedBytes: 0,
+        reason: 'session_closed',
+        message: '暂未获取到最新清理进度，请点击「核对清理结果」确认。',
+        settled: true,
+      }
     }
 
     // 3. No active in-memory session (e.g. post-crash/disconnect persisted op): open verified session and reconcile exact opId.

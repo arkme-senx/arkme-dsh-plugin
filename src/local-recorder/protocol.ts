@@ -95,7 +95,7 @@ export class RecorderProtocol {
         return data
       }
       const data = await this.transport.readExactly(size, deadline)
-      if (crc32(data) !== header.readUInt32LE(20)) throw new Error('录音器数据 CRC 校验失败')
+      if (crc32(data) !== header.readUInt32LE(20)) throw new Error('录音器数据完整性校验失败')
       if (status !== 0) throw new RecorderStatusError(status)
       if (command === 1 && size !== length) throw new Error('录音器数据读取不完整')
       return data
@@ -191,7 +191,7 @@ export class RecorderProtocol {
   }
   async badBlocks(signal: AbortSignal): Promise<Buffer> {
     const data = await this.request(3, 0, 0, signal)
-    if (data.length !== 256) throw new Error('坏块表长度异常')
+    if (data.length !== 256) throw new Error('设备存储索引信息异常')
     return data
   }
   async storage(signal: AbortSignal) {

@@ -25,6 +25,9 @@ export interface CaseWifiScannedNetwork {
 export interface CaseWifiScanResult {
   networks: CaseWifiScannedNetwork[]
   deferredLowBattery: boolean
+  /** Saved AP list returned on the same open UART session when available (avoids extra CP210x reopen). */
+  savedNetworks?: CaseWifiSavedNetwork[]
+  connectedSsid?: string | null
 }
 
 export interface CaseWifiSetResult {
@@ -222,7 +225,7 @@ export async function wifiSetOnUart(
   }
   const commandTimeoutMs = options.commandTimeoutMs ?? 5_000
   const verifyIntervalMs = options.verifyIntervalMs ?? 1_100
-  const maxVerifyPolls = options.maxVerifyPolls ?? 4
+  const maxVerifyPolls = options.maxVerifyPolls ?? 10
   const statusTimeoutMs = options.statusTimeoutMs ?? 2_500
 
   await uart.drainQueuedLines()

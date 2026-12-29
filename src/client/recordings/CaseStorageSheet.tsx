@@ -1,10 +1,11 @@
 // PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：充电盒存储管理弹窗、上传后自动清理与已上传清理对账)
 import { useEffect, useState } from 'react'
-import { ArrowsClockwise, HardDrives, Trash, Warning, X } from './DeviceIcons.js'
+import { ArrowsClockwise, HardDrives, Trash, Warning } from './DeviceIcons.js'
 import { callArkme } from '../api.js'
 import { tr } from '../locale.js'
 import type { ProjectedCaseStorageRow } from '../../local-device/cloud-contract.js'
 import type { SdAutoCleanResult, SdCleanResult } from '../../local-case/sd-clean-uart.js'
+import { CaseModalDialog } from './CaseModalDialog.js'
 
 export function CaseStorageSheet({
   caseId,
@@ -42,6 +43,7 @@ export function CaseStorageSheet({
       const res = await callArkme<SdCleanResult>('recorders.local.case.sd.clean-status', {
         caseId,
         opId: pendingSdCleanOpId,
+        allowReopen: true,
       })
       setCleanResult(res)
       if (res.settled) {
@@ -63,7 +65,7 @@ export function CaseStorageSheet({
         try {
           const next = await callArkme<SdCleanResult>(
             'recorders.local.case.sd.clean-status',
-            { caseId, opId: cleanResult.opId },
+            { caseId, opId: cleanResult.opId, allowReopen: false },
             controller.signal,
           )
           if (!controller.signal.aborted) {
@@ -126,31 +128,18 @@ export function CaseStorageSheet({
   }
 
   return (
-    <div className="arkme-case-modal-backdrop" role="presentation" onClick={() => { if (!cleaning && !togglingAuto) onClose() }}>
-      <div
-        className="arkme-case-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={tr('管理存储')}
-        onClick={event => event.stopPropagation()}
-      >
-        <div className="arkme-case-modal-head">
-          <div className="arkme-case-modal-title">
-            <HardDrives size={18} aria-hidden="true" />
-            <h3>{`${tr('存储空间')} · ${caseName}`}</h3>
-          </div>
-          <button
-            type="button"
-            className="arkme-rec-icon-button"
-            aria-label={tr('取消')}
-            disabled={cleaning || togglingAuto}
-            onClick={onClose}
-          >
-            <X size={16} aria-hidden="true" />
-          </button>
-        </div>
-
-        <div className="arkme-case-modal-body">
+    <CaseModalDialog
+      ariaLabel={tr('管理存储')}
+      title={`${tr('存储空间')} · ${caseName}`}
+      icon={<HardDrives size={18} aria-hidden="true" />}
+      busy={cleaning || togglingAuto}
+      onClose={onClose}
+      footer={
+        <button type="button" className="arkme-rec-button" disabled={cleaning || togglingAuto} onClick={onClose}>
+          {tr('完成')}
+        </button>
+      }
+    >
           <div className="arkme-storage-summary-box">
             <strong>{tr(storage.label)}</strong>
             {storage.ratio !== null && (
@@ -228,14 +217,6 @@ export function CaseStorageSheet({
               )}
             </div>
           )}
-        </div>
-
-        <div className="arkme-case-modal-foot">
-          <button type="button" className="arkme-rec-button" disabled={cleaning || togglingAuto} onClick={onClose}>
-            {tr('完成')}
-          </button>
-        </div>
-      </div>
-    </div>
+    </CaseModalDialog>
   )
 }

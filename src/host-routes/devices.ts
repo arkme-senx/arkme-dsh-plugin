@@ -23,7 +23,7 @@ function optionalExpectedStates(params: Record<string, unknown>): RemoveNowExpec
     const entry: RemoveNowExpectedStates[string] = {}
     if (obj.binding_revision !== undefined) {
       if (typeof obj.binding_revision !== 'string') {
-        throw new ArkmePluginError('invalid-params', '设备绑定版本必须为字符串', false, 400)
+        throw new ArkmePluginError('invalid-params', '设备状态校验参数格式无效', false, 400)
       }
       entry.binding_revision = obj.binding_revision
     }
@@ -35,7 +35,7 @@ function optionalExpectedStates(params: Record<string, unknown>): RemoveNowExpec
     }
     if (obj.access_generation !== undefined) {
       if (typeof obj.access_generation !== 'string') {
-        throw new ArkmePluginError('invalid-params', '设备访问代次必须为字符串', false, 400)
+        throw new ArkmePluginError('invalid-params', '设备状态校验参数格式无效', false, 400)
       }
       entry.access_generation = obj.access_generation
     }

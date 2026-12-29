@@ -1280,7 +1280,7 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
     await ownerNvs.startUpgrade(simNvs.caseId)
     const resNvs = await waitForUpgradeDone(ownerNvs, simNvs.caseId)
     expect(resNvs.upgradeJob?.state).toBe('failed')
-    expect(resNvs.upgradeJob?.detail).toContain('配置分区完整性')
+    expect(resNvs.upgradeJob?.detail).toContain('配置完整性')
     await ownerNvs.close()
 
     const dirRb = await mkdtemp(join(tmpdir(), 'local-case-rb-'))
