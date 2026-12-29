@@ -223,6 +223,7 @@ const expectedServiceFiles = [
   'ai-points-contract.ts', 'ai-points-service.ts', 'ai-points-statistics-contract.ts', 'jiwo-beans-service.ts', 'account-usage-details-service.ts', 'account-usage-service.ts', 'data-management-service.ts', 'day-recap-service.ts',
   'archive-service.ts',
   'chat-policy.ts',
+  'chat-direct-bot.ts',
   'dictation-service.ts', 'realtime-dictation-service.ts', 'direct-message-admission-service.ts',
   'record-topic-assignment-service.ts',
   'record-deletion-service.ts',

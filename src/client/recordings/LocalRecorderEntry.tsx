@@ -76,7 +76,7 @@ function findBackgroundBanner(snap: LocalRecorderSnapshot | undefined) {
         : `${activeCase.name} · ${tr('待确认结果，请勿拔线')}`,
     }
   }
-  const syncingRec = snap.devices.find(row => row.job?.state === 'syncing')
+  const syncingRec = (snap.devices ?? []).find(row => row.job?.state === 'syncing')
   if (syncingRec?.job) {
     const t = syncingRec.job.transfer
     const pct = t?.totalBlocks ? Math.floor(Math.max(0, Math.min(1, t.scannedBlocks / t.totalBlocks)) * 100) : null
@@ -246,8 +246,8 @@ export function LocalRecorderPanel({
     setSnapshot(previous => {
       const next: LocalRecorderSnapshot = {
         ...value,
-        devices: value.devices.map(row => {
-          const old = previous?.devices.find(item => item.id === row.id && item.updatedAtMillis === row.updatedAtMillis)
+        devices: (value.devices ?? []).map(row => {
+          const old = (previous?.devices ?? []).find(item => item.id === row.id && item.updatedAtMillis === row.updatedAtMillis)
           return old && old.recordings.length > row.recordings.length ? { ...row, recordings: old.recordings } : row
         }),
       }
@@ -804,7 +804,7 @@ export function LocalRecorderPanel({
         setSnapshot(previous =>
           previous && {
             ...previous,
-            devices: previous.devices.map(row =>
+            devices: (previous.devices ?? []).map(row =>
               row.id === device.id && row.updatedAtMillis === page.revision
                 ? { ...row, recordings: [...row.recordings, ...page.items] }
                 : row,
