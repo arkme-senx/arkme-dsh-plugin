@@ -32,35 +32,35 @@ export interface UnifiedForwardAttempt {
   hasAttempt(key: string): boolean
   send(target: ForwardTarget, comment: string, signal: AbortSignal, representation?: TeamGroupIdentity, speakAsPersonal?: boolean): Promise<ArkmeSourceSendResult>
 }
-type ForwardIdentityIntent = { mode: 'personal' } | { mode: 'team'; jotmoId: string }
+type ForwardIdentityIntent = { mode: 'personal' } | { mode: 'team'; jotmoId: string; fallback: TeamGroupIdentity }
 
-function resolveDelegatedForwardIdentity(
+function resolveForwardTargetIdentity(
   intent: ForwardIdentityIntent | undefined,
   ctxState: TeamGroupIdentityContextState | undefined,
   isDelegatedGroup: boolean,
   hasExistingAttempt: boolean,
 ): { identity: TeamGroupIdentity | undefined; speakAsPersonal: boolean } {
-  if (!isDelegatedGroup) {
-    return { identity: undefined, speakAsPersonal: false }
-  }
   const fixedIdentity = ctxState?.value?.fixedIdentity
-  if (fixedIdentity) {
+  if (isDelegatedGroup && fixedIdentity) {
     return { identity: fixedIdentity, speakAsPersonal: false }
   }
   if (hasExistingAttempt) {
     return { identity: undefined, speakAsPersonal: false }
   }
-  if (ctxState?.refreshing === true || ctxState?.value === undefined) {
-    throw new Error(tr('团队发言身份核验中，请稍后重试'))
-  }
   if (intent?.mode === 'team') {
+    if (ctxState?.refreshing === true || ctxState?.value === undefined) {
+      throw new Error(tr('团队发言身份核验中，请稍后重试'))
+    }
     const matched = ctxState.value.teams.find(team => team.jotmoId === intent.jotmoId && team.representation !== undefined)
     if (!matched?.representation) {
       throw new Error(tr('所选团队身份已失效，请重新选择'))
     }
     return { identity: { team: matched, selection: matched.representation }, speakAsPersonal: false }
   }
-  if (ctxState.value.canSpeakPersonal !== true) {
+  if (!isDelegatedGroup) {
+    return { identity: undefined, speakAsPersonal: false }
+  }
+  if (ctxState?.refreshing === true || ctxState?.value === undefined || ctxState.value.canSpeakPersonal !== true) {
     throw new Error(tr('团队发言身份核验中，请稍后重试'))
   }
   return { identity: undefined, speakAsPersonal: true }
@@ -273,16 +273,8 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
           const ctxEntry = identityContexts[key]
           const ctxState = targetSourceRef !== undefined && ctxEntry?.sourceRef === targetSourceRef ? ctxEntry.state : undefined
           const isDelegatedGroup = chosen.kind === 'source' && chosen.source.kind === 'group_chat' && chosen.source.accessKind === 'team_delegation'
-          const resolved = resolveDelegatedForwardIdentity(intent, ctxState, isDelegatedGroup, attempt.hasAttempt(key))
-          const nonDelegatedIdentity = !isDelegatedGroup && intent?.mode === 'team'
-            ? ctxState?.value?.teams.find(team => team.jotmoId === intent.jotmoId && team.representation !== undefined)
-            : undefined
-          const effectiveIdentity = isDelegatedGroup
-            ? resolved.identity
-            : nonDelegatedIdentity?.representation
-              ? { team: nonDelegatedIdentity, selection: nonDelegatedIdentity.representation }
-              : undefined
-          const receipt = await attempt.send(chosen, comment, controller.current.signal, effectiveIdentity, resolved.speakAsPersonal)
+          const resolved = resolveForwardTargetIdentity(intent, ctxState, isDelegatedGroup, attempt.hasAttempt(key))
+          const receipt = await attempt.send(chosen, comment, controller.current.signal, resolved.identity, resolved.speakAsPersonal)
           if (!current()) return
           if (chosen.kind === 'team') refreshPublishedTeamMessages(accountKey, chosen.conversation.key)
           setResults(value => new Map(value).set(key, receipt.warningText || tr('已转发')))
@@ -315,8 +307,10 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
         : undefined
       const currentIdentity = matchedTeam?.representation
         ? { team: matchedTeam, selection: matchedTeam.representation }
-        : undefined
-      return [<div key={key} style={{ display: 'flex', alignItems: 'center', gap: 8 }}><span>{target.source.displayName}</span><TeamGroupIdentityPicker accountKey={accountKey} sourceRef={liveSourceRef} value={currentIdentity} disabled={sending || attempt.hasAttempt(key)} onContextChange={state => setIdentityContexts(previous => ({ ...previous, [key]: { sourceRef: liveSourceRef, state } }))} onSelect={value => setIdentities(previous => ({ ...previous, [key]: value ? { mode: 'team', jotmoId: value.team.jotmoId } : { mode: 'personal' } }))}/></div>]
+        : intent?.mode === 'team'
+          ? intent.fallback
+          : undefined
+      return [<div key={key} style={{ display: 'flex', alignItems: 'center', gap: 8 }}><span>{target.source.displayName}</span><TeamGroupIdentityPicker accountKey={accountKey} sourceRef={liveSourceRef} value={currentIdentity} disabled={sending || attempt.hasAttempt(key)} onContextChange={state => setIdentityContexts(previous => ({ ...previous, [key]: { sourceRef: liveSourceRef, state } }))} onSelect={value => setIdentities(previous => ({ ...previous, [key]: value ? { mode: 'team', jotmoId: value.team.jotmoId, fallback: value } : { mode: 'personal' } }))}/></div>]
     })}>
     <ul style={styles.forwardTargetList} aria-label={tr('转发对象列表')}>
 
