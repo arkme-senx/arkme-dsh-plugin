@@ -219,6 +219,7 @@ describe('Stage 3 direct USB pendant classification, recovery port isolation & l
       expect(snap.devices).toHaveLength(1)
       expect(snap.devices[0]!.connected).toBe(true)
       expect(snap.devices[0]!.usbMode).toBe('busy')
+      await expect(owner.sync(snap.devices[0]!.id)).rejects.toThrow(/正忙/)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

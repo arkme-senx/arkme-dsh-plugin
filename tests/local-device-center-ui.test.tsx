@@ -248,10 +248,12 @@ describe('Stage 1 Cloud Device Center & iOS v3.2 Entity-Proximity UI', () => {
       )
     })
 
-    // Click Wi-Fi row -> opens CaseWifiSheet, shows 4/4 saved APs and eviction warning when picking 5th SSID
+    // Click Wi-Fi row -> opens CaseWifiSheet passively (ZERO auto wifi.list on mount!), then explicit load shows 4/4 & eviction warning
     const wifiRowBtn = renderer!.root.findAllByType('button').find(b => nodeText(b).includes('Wi-Fi') && b.props.className?.includes('arkme-entity-row'))!
     await act(async () => { wifiRowBtn.props.onClick() })
+    expect(mocks.call.mock.calls.filter(([op]) => op === 'recorders.local.case.wifi.list')).toHaveLength(0)
     expect(JSON.stringify(renderer!.toJSON())).toContain('2.4GHz')
+    await act(async () => { findButton('读取已保存网络').props.onClick() })
     await act(async () => { findButton('扫描附近网络').props.onClick() })
     const pickNet = renderer!.root.findAllByType('button').find(b => nodeText(b).includes('New24G'))!
     await act(async () => { pickNet.props.onClick() })

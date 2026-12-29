@@ -1,5 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：充电盒 USB Wi-Fi 配网弹窗、2.4GHz 引导、4-AP 淘汰提示与零密码泄露)
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { ArrowsClockwise, Lock, Trash, Warning, WifiHigh, X } from './DeviceIcons.js'
 import { callArkme } from '../api.js'
 import { tr } from '../locale.js'
@@ -34,41 +34,37 @@ export function CaseWifiSheet({
   onClose(): void
 }) {
   const [saved, setSaved] = useState<CaseWifiSavedNetwork[]>([])
+  const [savedLoaded, setSavedLoaded] = useState(false)
   const [connectedSsid, setConnectedSsid] = useState<string | null>(initialConnectedSsid)
   const [scanned, setScanned] = useState<CaseWifiScannedNetwork[]>([])
   const [ssid, setSsid] = useState('')
   const [password, setPassword] = useState('')
-  const [loadingList, setLoadingList] = useState(true)
+  const [loadingList, setLoadingList] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [saving, setSaving] = useState(false)
   const [deletingKey, setDeletingKey] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
 
-  useEffect(() => {
-    const controller = new AbortController()
+  // Keep modal mount passive (zero auto serial open): user explicitly loads saved APs, scans, or saves.
+  const loadSavedList = async () => {
+    if (loadingList || saving || scanning) return
     setLoadingList(true)
     setError('')
-    void (async () => {
-      try {
-        const res = await callArkme<{
-          savedNetworks: CaseWifiSavedNetwork[]
-          connectedSsid: string | null
-        }>('recorders.local.case.wifi.list', { caseId }, controller.signal)
-        if (!controller.signal.aborted) {
-          setSaved(res.savedNetworks)
-          setConnectedSsid(res.connectedSsid)
-        }
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          setError(err instanceof Error ? err.message : '读取已保存 Wi-Fi 列表失败')
-        }
-      } finally {
-        if (!controller.signal.aborted) setLoadingList(false)
-      }
-    })()
-    return () => controller.abort()
-  }, [caseId])
+    try {
+      const res = await callArkme<{
+        savedNetworks: CaseWifiSavedNetwork[]
+        connectedSsid: string | null
+      }>('recorders.local.case.wifi.list', { caseId })
+      setSaved(res.savedNetworks)
+      setSavedLoaded(true)
+      setConnectedSsid(res.connectedSsid)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '读取已保存 Wi-Fi 列表失败')
+    } finally {
+      setLoadingList(false)
+    }
+  }
 
   const scan = async () => {
     if (scanning || saving) return
@@ -105,13 +101,10 @@ export function CaseWifiSheet({
       setPassword('')
       setNotice(res.message)
       if (res.connectedSsid !== null) setConnectedSsid(res.connectedSsid)
-      const list = await callArkme<{ savedNetworks: CaseWifiSavedNetwork[]; connectedSsid: string | null }>(
-        'recorders.local.case.wifi.list',
-        { caseId },
-      ).catch(() => null)
-      if (list) {
-        setSaved(list.savedNetworks)
-        setConnectedSsid(list.connectedSsid)
+      // Use savedNetworks returned on the SAME open UART session (zero second CP210x reopen/reset!).
+      if (res.savedNetworks) {
+        setSaved(res.savedNetworks)
+        setSavedLoaded(true)
       }
       onChanged()
     } catch (err) {
@@ -177,16 +170,32 @@ export function CaseWifiSheet({
           <div className="arkme-wifi-section">
             <div className="arkme-wifi-section-head">
               <strong>{tr('已保存的网络')}</strong>
-              <small className="arkme-case-muted">{`${saved.length} / ${MAX_SAVED_APS}`}</small>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                {savedLoaded && <small className="arkme-case-muted">{`${saved.length} / ${MAX_SAVED_APS}`}</small>}
+                <button
+                  type="button"
+                  className="arkme-rec-button arkme-case-mini-btn"
+                  aria-label={tr(savedLoaded ? '刷新已保存网络' : '读取已保存网络')}
+                  disabled={loadingList || saving || scanning}
+                  onClick={() => void loadSavedList()}
+                >
+                  <ArrowsClockwise size={12} className={loadingList ? 'arkme-case-spin' : undefined} aria-hidden="true" />
+                  <span>{tr(loadingList ? '正在读取…' : savedLoaded ? '刷新列表' : '读取已保存网络')}</span>
+                </button>
+              </div>
             </div>
-            {loadingList ? (
-              <p className="arkme-case-muted">{tr('正在读取已保存网络…')}</p>
+            {!savedLoaded ? (
+              <p className="arkme-case-muted">
+                {connectedSsid
+                  ? `${tr('当前已连接')}「${connectedSsid}」；${tr('点击右侧“读取已保存网络”可查看或删除已保存的 Wi-Fi。')}`
+                  : tr('点击右侧“读取已保存网络”可查看或管理充电盒已保存的 Wi-Fi，或直接扫描并添加新网络。')}
+              </p>
             ) : saved.length === 0 ? (
               <p className="arkme-case-muted">{tr('尚未保存 Wi-Fi 网络')}</p>
             ) : (
               <ul className="arkme-wifi-list">
-                {saved.map(item => (
-                  <li key={item.rawName} className="arkme-wifi-item">
+                {saved.map((item, index) => (
+                  <li key={`${item.rawName}#${index}`} className="arkme-wifi-item">
                     <div className="arkme-wifi-item-main">
                       <strong>{item.ssid}</strong>
                       {connectedSsid === item.ssid && <span className="arkme-case-pill is-ok">{tr('当前已连接')}</span>}

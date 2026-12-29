@@ -47,6 +47,7 @@ export interface LocalCaseSnapshotPort {
   hasActiveWork(): boolean
   snapshot(): Promise<{ supported: boolean; cases: LocalCaseDevice[]; casePortsPresent: boolean }>
   liveParsedStatusesForHost(): Promise<Map<string, LiveLocalCaseObservation>>
+  revokeRemovedCases?(caseIds: readonly string[]): Promise<void>
 }
 
 export interface CloudDeviceOverviewOptions {
@@ -360,6 +361,7 @@ export class CloudDeviceService {
     string,
     {
       submittedAtMs: number
+      reconcileAfterMonoMs: number
       mutationGen: number
       expectedBindingRevision: string | null
       expectedAccessGeneration: string | null
@@ -459,6 +461,7 @@ export class CloudDeviceService {
   } = {}): Promise<CloudInventorySnapshot> {
     const ctx = await this.ensureAccount(options.expectedAccountKey)
     const fetchStartGlobalGen = this.globalMutationGen
+    const fetchStartMonoMs = this.clock.nowMonotonicMs()
     const mutationSnap = this.snapshotMutationGenerations()
     const readOptions: ArkmeRemoteRequestOptions = {
       lane: options.background ? 'background-read' : 'interactive-read',
@@ -546,21 +549,26 @@ export class CloudDeviceService {
     const filteredHw = filterByFence(hardware)
     const presentIds = new Set([...filteredBound.map(b => b.deviceId), ...filteredHw.map(h => h.deviceId)])
 
-    // Reconcile pending ambiguous removals against an authoritative post-mutation atomic snapshot.
-    for (const [pendingId, pendingInfo] of [...this.pendingRemovals.entries()]) {
-      if (this.isSupersededByMutation(pendingId, mutationSnap)) continue
-      if (pendingInfo.mutationGen > fetchStartGlobalGen) continue
-      if (!presentIds.has(pendingId)) {
-        this.pendingRemovals.delete(pendingId)
-        this.telemetryByCaseId.delete(pendingId)
-        this.removedVersions.set(pendingId, {
-          bindingRevision: pendingInfo.expectedBindingRevision,
-          recordedAtWallMs: this.clock.nowWallMs(),
-        })
-      } else if (atomic) {
-        // Fresh post-timeout atomic inventory proves either a new rebind or that the timed-out
-        // request did not commit server-side: unblock remove so the user is never permanently locked out.
-        this.pendingRemovals.delete(pendingId)
+    // Reconcile pending ambiguous removals ONLY against an authoritative atomic inventory snapshot
+    // started strictly AFTER the removal entered pending_reconcile (never pre-timeout reads or 404/405 fallbacks!).
+    if (atomic) {
+      for (const [pendingId, pendingInfo] of [...this.pendingRemovals.entries()]) {
+        if (this.isSupersededByMutation(pendingId, mutationSnap)) continue
+        if (fetchStartGlobalGen < pendingInfo.mutationGen || fetchStartMonoMs < pendingInfo.reconcileAfterMonoMs) {
+          continue
+        }
+        if (!presentIds.has(pendingId)) {
+          this.pendingRemovals.delete(pendingId)
+          this.telemetryByCaseId.delete(pendingId)
+          this.removedVersions.set(pendingId, {
+            bindingRevision: pendingInfo.expectedBindingRevision,
+            recordedAtWallMs: this.clock.nowWallMs(),
+          })
+        } else {
+          // Fresh post-timeout atomic inventory proves either a new rebind or that the timed-out
+          // request did not commit server-side: unblock remove so the user is never permanently locked out.
+          this.pendingRemovals.delete(pendingId)
+        }
       }
     }
 
@@ -724,6 +732,7 @@ export class CloudDeviceService {
   ): Promise<ReadonlyMap<string, CloudCaseTelemetryRecord>> {
     const ctx = await this.ensureAccount(options.expectedAccountKey)
     const fetchStartGlobalGen = this.globalMutationGen
+    const fetchStartMonoMs = this.clock.nowMonotonicMs()
     const mutationSnap = this.snapshotMutationGenerations()
 
     const uniqueIds = caseIds
@@ -945,11 +954,16 @@ export class CloudDeviceService {
         error instanceof ArkmePluginError &&
         (error.writeOutcomeUnknown === true || error.code === 'arkme-timeout' || error.code === 'arkme-network-error')
       ) {
+        // Advance generation & monotonic boundary AFTER entering pending_reconcile so any 5s poll
+        // that started while remove-now was in flight CANNOT prematurely clear pendingRemovals.
+        const postTimeoutGen = this.bumpMutationGenerations(uniqueIds)
         const submittedAtMs = this.clock.nowWallMs()
+        const reconcileAfterMonoMs = this.clock.nowMonotonicMs()
         for (const id of uniqueIds) {
           this.pendingRemovals.set(id, {
             submittedAtMs,
-            mutationGen: removalMutationGen,
+            reconcileAfterMonoMs,
+            mutationGen: postTimeoutGen,
             expectedBindingRevision: preRemovalRevs.get(id) ?? null,
             expectedAccessGeneration: preRemovalAccessGens.get(id) ?? null,
           })
@@ -991,8 +1005,8 @@ export class CloudDeviceService {
       this.pendingRemovals.delete(id)
       this.telemetryByCaseId.delete(id)
     }
-    // Atomically prune confirmed-removed devices from in-memory inventory immediately so a failed
-    // follow-up refresh or getOverview({ refresh: false }) can NEVER resurrect them.
+    // Atomically prune confirmed-removed devices from in-memory inventory AND local USB telemetry cache
+    // immediately so an offline/cached USB case.json cannot resurface as an unredacted standalone card.
     if (this.inventory) {
       this.inventory = {
         ...this.inventory,
@@ -1001,6 +1015,7 @@ export class CloudDeviceService {
         adoptions: this.inventory.adoptions.filter(a => !removedSet.has(a.caseId) && !removedSet.has(a.recorderId)),
       }
     }
+    await options.localCase?.revokeRemovedCases?.(removedIds).catch(() => undefined)
 
     await this.fetchInventory({
       bypassInFlight: true,

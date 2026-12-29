@@ -35,10 +35,13 @@ describe('Stage 0 safety foundations (Codex P0/P1 regressions)', () => {
     h1.release()
     expect(lease.isPortHeld('/dev/cu.usbserial-110', 'darwin')).toBe(false)
 
-    // Non-PII physical safety lock persists independently of account scope until cleared or port vanishes
-    lease.markPhysicalSafetyLock('/dev/tty.usbserial-110', 'case_commit_pending', 'darwin')
+    // Non-PII physical safety lock persists across transient disappearance while cooldown is active,
+    // and prunes once missing AFTER cooldown expires.
+    lease.markPhysicalSafetyLock('/dev/tty.usbserial-110', 'case_commit_pending', 'darwin', 30_000)
     expect(lease.getPhysicalSafetyLock('/dev/cu.usbserial-110', 'darwin')?.reason).toBe('case_commit_pending')
-    lease.pruneMissingSafetyLocks(['/dev/cu.usbserial-999'], 'darwin')
+    lease.pruneMissingSafetyLocks(['/dev/cu.usbserial-999'], 'darwin', Date.now() + 5_000)
+    expect(lease.getPhysicalSafetyLock('/dev/cu.usbserial-110', 'darwin')).not.toBeNull()
+    lease.pruneMissingSafetyLocks(['/dev/cu.usbserial-999'], 'darwin', Date.now() + 45_000)
     expect(lease.getPhysicalSafetyLock('/dev/cu.usbserial-110', 'darwin')).toBeNull()
   })
 
@@ -286,7 +289,7 @@ describe('Stage 0 safety foundations (Codex P0/P1 regressions)', () => {
           prevBootId: 'boot_old',
           prevImageHash: 'a'.repeat(64),
           mode: 'uart_commit',
-          recordedAtMillis: Date.now(),
+          recordedAtMillis: Date.now() - 60_000,
         },
       }),
     )

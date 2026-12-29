@@ -174,6 +174,82 @@ export class LocalCaseOwner {
     }
   }
 
+  /**
+   * Check persisted `pending-verifications.json` BEFORE opening any physical serial port,
+   * so a process restart or transient USB re-enumeration inside an active commit danger window
+   * CANNOT prematurely open CP210x and hardware-reset an autonomously flashing device.
+   */
+  private async assertPersistedSafetyWindow(account: Account, caseId?: string): Promise<void> {
+    const now = Date.now()
+    const caseCooldown = this.timing.safetyLockCooldownMs ?? 40_000
+    const pendantCooldown = this.timing.safetyLockCooldownMs ?? 95_000
+    const checkSafety = (safety: StoredCaseSafetyState | null) => {
+      if (!safety) return
+      if (safety.pendingCaseVerification) {
+        const remainingMs = safety.pendingCaseVerification.recordedAtMillis + caseCooldown - now
+        if (remainingMs > 0) {
+          const waitSec = Math.max(1, Math.ceil(remainingMs / 1000))
+          throw localCaseFail(
+            `充电盒固件切换结果尚未确认，设备可能正在重启与自检，请保持供电等待约 ${waitSec} 秒后再刷新核对`,
+          )
+        }
+      }
+      if (safety.pendingVerifications) {
+        for (const pending of Object.values(safety.pendingVerifications)) {
+          if (pending.reason === 'commit_unknown') {
+            const remainingMs = pending.recordedAtMillis + pendantCooldown - now
+            if (remainingMs > 0) {
+              const waitSec = Math.max(1, Math.ceil(remainingMs / 1000))
+              throw localCaseFail(
+                `吊坠固件提交结果尚未确认，充电盒可能仍在自主刷写与激活吊坠，请保持供电等待约 ${waitSec} 秒后再刷新核对`,
+              )
+            }
+          }
+        }
+      }
+    }
+
+    if (caseId) {
+      checkSafety(await this.loadSafetyState(account, caseId))
+      return
+    }
+    let dirs: string[] = []
+    try {
+      dirs = await readdir(join(this.directory, account.scope))
+    } catch {
+      return
+    }
+    for (const dir of dirs) {
+      if (!/^[a-f0-9]{64}$/.test(dir)) continue
+      let raw: StoredCaseSafetyState | null = null
+      try {
+        raw = JSON.parse(
+          await readFile(join(this.directory, account.scope, dir, 'pending-verifications.json'), 'utf8'),
+        ) as StoredCaseSafetyState
+      } catch {
+        /* No safety file in this dir. */
+      }
+      if (raw && raw.version === 1) checkSafety(raw)
+    }
+  }
+
+  /**
+   * Revoke locally cached telemetry & live observations for cases confirmed removed from the account
+   * (preserves independent `pending-verifications.json` safety checkpoints).
+   */
+  async revokeRemovedCases(caseIds: readonly string[]): Promise<void> {
+    if (caseIds.length === 0) return
+    const account = await this.account()
+    for (const rawId of caseIds) {
+      const id = rawId.trim()
+      if (!VALID_CASE_ID.test(id)) continue
+      this.latestLiveParsed.delete(id)
+      this.blockedCases.delete(`${account.scope}:${id}`)
+      this.ports.delete(id)
+      await this.revokeTelemetryCache(account, id)
+    }
+  }
+
   private acquirePortLock(path: string, label = 'local-case'): UsbPortLeaseHandle {
     try {
       return this.portLease.acquire([path], {
@@ -538,6 +614,7 @@ export class LocalCaseOwner {
     options: { allowReconcileAfterCooldown?: boolean } = {},
   ): Promise<LocalCaseDevice> {
     this.assertSafePortAdmission(candidate.path, Boolean(options.allowReconcileAfterCooldown))
+    await this.assertPersistedSafetyWindow(account, expectedCaseId)
     const lease = this.acquirePortLock(candidate.path, 'local-case-probe')
     const session = new SingleCaseSerialSession(this.serial, candidate)
     try {
@@ -696,8 +773,33 @@ export class LocalCaseOwner {
       }
 
       // Reconcile pending case-self firmware verification BEFORE clearing safety lock.
+      // On macOS, opening CP210x resets ESP32-S3 (uptime_ms starts at 0). For legacy pre-1.3.7 firmware
+      // (ota_state omitted, requiring >=35s uptime) or pending_verify, stay on THIS SAME open handle
+      // within a bounded wait instead of closing and resetting again on the next refresh!
       if (pendingCaseVerification) {
-        const caseReconcile = reconcilePendingCaseVerification(pendingCaseVerification, status)
+        let caseReconcile = reconcilePendingCaseVerification(pendingCaseVerification, status)
+        const needsSameHandleStabilize =
+          !caseReconcile.clear &&
+          caseReconcile.outcome === 'still_pending' &&
+          ((!status.otaStateReported && !status.fwUartFrame) || status.otaState === 'pending_verify')
+        if (needsSameHandleStabilize) {
+          const waitBudgetMs = this.timing.rebootConfirmTimeoutMs ?? 42_000
+          const pollStepMs = this.timing.rebootPollIntervalMs ?? 2_000
+          const deadline = Date.now() + waitBudgetMs
+          while (!caseReconcile.clear && Date.now() < deadline) {
+            signal?.throwIfAborted()
+            if (pollStepMs > 0) {
+              await delay(Math.min(pollStepMs, Math.max(1, deadline - Date.now())), undefined, { signal })
+            }
+            const nextStatus = await uart
+              .queryStatus(this.timing.statusQueryTimeoutMs ?? 3000, signal)
+              .catch(() => null)
+            if (nextStatus && nextStatus.caseId === status.caseId) {
+              status = nextStatus
+              caseReconcile = reconcilePendingCaseVerification(pendingCaseVerification, status)
+            }
+          }
+        }
         if (caseReconcile.clear) {
           pendingCaseVerification = null
           this.portLease.clearPhysicalSafetyLock(candidate.path)
@@ -774,6 +876,19 @@ export class LocalCaseOwner {
       }
       for (const [bKey, entry] of this.blockedCases) {
         if (!visible.has(entry.portPath)) this.blockedCases.delete(bKey)
+      }
+      // Enforce persisted commit danger window BEFORE opening any candidate port (survives process restart!).
+      if (candidates.length > 0) {
+        try {
+          await this.assertPersistedSafetyWindow(account)
+        } catch (err) {
+          const snap = await this.snapshot()
+          return {
+            ...snap,
+            discovered: 0,
+            unavailableError: err instanceof Error ? err.message : '充电盒可能正在完成固件切换与自检，请稍后再试',
+          }
+        }
       }
       let discovered = 0
       let unavailableError: string | undefined
@@ -1034,7 +1149,15 @@ export class LocalCaseOwner {
 
       let status: ParsedCaseStatus
       try {
-        status = await uart.queryStatus(this.timing.statusQueryTimeoutMs ?? 3000, op.signal)
+        status = await uart.queryStatusSettled(
+          this.timing.statusQueryTimeoutMs ?? 3000,
+          op.signal,
+          this.timing.powerSettleStepMs ?? 600,
+          {
+            expectedEnv: env,
+            settleBudgetMs: this.timing.statusSettleBudgetMs,
+          },
+        )
       } catch (err) {
         op.signal.throwIfAborted()
         // Check if this is a production-locked MP case exposing DEVICE_IDENTITY only
@@ -1189,9 +1312,11 @@ export class LocalCaseOwner {
         statusTimeoutMs: this.timing.statusQueryTimeoutMs ?? 2_500,
         signal: ctx.signal,
       })
+      // Query updated saved AP list on THIS SAME open session so UI never needs a second macOS CP210x reopen!
+      const savedNetworks = await wifiListOnUart(ctx.uart, 4_000, ctx.signal).catch(() => undefined)
       const nextStatus = latestStatus ?? ctx.status
       await this.persistUpdatedStatus(ctx.account, ctx.candidate, ctx.env, nextStatus, ctx.proof, ctx.plan, ctx.stored)
-      return result
+      return savedNetworks ? { ...result, savedNetworks } : result
     })
   }
 

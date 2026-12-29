@@ -32,6 +32,8 @@ export interface CaseWifiSetResult {
   ssid: string
   connectedSsid: string | null
   message: string
+  /** Refreshed on the SAME open UART session right after save to avoid a second macOS CP210x reopen/reset! */
+  savedNetworks?: CaseWifiSavedNetwork[] | undefined
 }
 
 export interface CaseWifiDeleteResult {
@@ -375,6 +377,13 @@ export async function wifiDeleteOnUart(
   }
 
   const targetRawName = target.rawName
+  const beforeMatchingCount = before.filter(item => item.rawName === targetRawName).length
+  if (beforeMatchingCount > 1) {
+    // Open network "X" and secured literal "X (open)" emit indistinguishable WIFI_LIST lines:
+    // refuse to guess-delete so we NEVER wipe both networks in one click.
+    throw new Error('充电盒同时保存了同名开放网络与包含“(open)”后缀的网络，为防止误删请在即我手机 App 中删除该网络')
+  }
+
   // Check whether deleting stripped prefix would collide with a separate saved AP in `before`.
   const prefixCollides =
     target.rawName.endsWith(' (open)') &&
@@ -384,23 +393,26 @@ export async function wifiDeleteOnUart(
     // Unambiguous literal SSID (either no " (open)" suffix, or colliding prefix proves literal "X (open)").
     await sendWifiDeleteOnce(uart, targetRawName, timeoutMs, options.signal)
     const after = await wifiListOnUart(uart, timeoutMs, options.signal)
+    const afterCount = after.filter(item => item.rawName === targetRawName).length
     return {
-      deleted: !after.some(item => item.rawName === targetRawName),
+      deleted: afterCount < beforeMatchingCount,
       ssid: target.ssid,
       savedNetworks: after,
     }
   }
 
-  // No colliding prefix exists: try the open-network SSID first; only if target row remains, try literal rawName.
+  // No colliding prefix & unique rawName row: try open-network SSID first; ONLY if rawName count did NOT drop, try literal rawName.
   await sendWifiDeleteOnce(uart, target.ssid, timeoutMs, options.signal)
   let after = await wifiListOnUart(uart, timeoutMs, options.signal)
-  if (after.some(item => item.rawName === targetRawName) && targetRawName !== target.ssid) {
+  let afterCount = after.filter(item => item.rawName === targetRawName).length
+  if (afterCount >= beforeMatchingCount && targetRawName !== target.ssid) {
     await sendWifiDeleteOnce(uart, targetRawName, timeoutMs, options.signal)
     after = await wifiListOnUart(uart, timeoutMs, options.signal)
+    afterCount = after.filter(item => item.rawName === targetRawName).length
   }
 
   return {
-    deleted: !after.some(item => item.rawName === targetRawName),
+    deleted: afterCount < beforeMatchingCount,
     ssid: target.ssid,
     savedNetworks: after,
   }

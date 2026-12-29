@@ -654,6 +654,17 @@ async function executeCaseRomInactiveSlotUpgrade(
     targetImageHash = target.image_hash
 
     const targetVer = sanitizePublicVersion(target.target_display_version ?? target.target_version)
+    if (ctx.confirmedTargets) {
+      const confirmedCaseVer = sanitizePublicVersion(ctx.confirmedTargets.caseTargetVersion)
+      if (confirmedCaseVer !== null && (!targetVer || targetVer !== confirmedCaseVer)) {
+        throw new ArkmePluginError(
+          'CONFIRMATION_STALE',
+          '检测到充电盒目标固件版本与确认清单不一致，已安全中止并恢复原固件，请刷新后重新确认升级',
+          false,
+          409,
+        )
+      }
+    }
     await ctx.updateJob({
       stage: 'downloading_case',
       doNotUnplug: true,
@@ -880,7 +891,9 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
         confirmedCaseAction === 'upgrade_rom_inactive_slot'
       const liveCaseTargetVer = sanitizePublicVersion(casePlan.target_display_version ?? casePlan.target_version)
       const confirmedCaseTargetVer = sanitizePublicVersion(ctx.confirmedTargets.caseTargetVersion)
-      const versionChanged = Boolean(confirmedCaseTargetVer && liveCaseTargetVer && confirmedCaseTargetVer !== liveCaseTargetVer)
+      const versionChanged =
+        confirmedCaseTargetVer !== null &&
+        (!liveCaseTargetVer || confirmedCaseTargetVer !== liveCaseTargetVer)
       if (!confirmedCaseUpgrade || versionChanged) {
         await ctx.updateJob({
           state: 'blocked',
@@ -1035,7 +1048,9 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
           const confirmedPendant = ctx.confirmedTargets.pendants.find(item => item.pendantRef === pendantRef)
           const confirmedVer = sanitizePublicVersion(confirmedPendant?.targetVersion)
           const liveVer = sanitizePublicVersion(p.target_display_version ?? p.target_version)
-          const mismatch = !confirmedPendant || Boolean(confirmedVer && liveVer && confirmedVer !== liveVer)
+          const mismatch =
+            !confirmedPendant ||
+            (confirmedVer !== null && (!liveVer || confirmedVer !== liveVer))
           if (mismatch) {
             pendantResults.push({
               pendantRef,
@@ -1086,6 +1101,20 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
           targetDisplayVersion: null,
           errorCode: 'PENDANT_UNCONFIRMED',
         })
+      }
+    }
+    if (ctx.confirmedTargets) {
+      for (const confirmed of ctx.confirmedTargets.pendants) {
+        if (!seenStage2Refs.has(confirmed.pendantRef) && !pendantResults.some(r => r.pendantRef === confirmed.pendantRef)) {
+          pendantResults.push({
+            pendantRef: confirmed.pendantRef,
+            shortId: confirmed.pendantRef.slice(-4).toUpperCase(),
+            status: 'blocked',
+            detail: '确认升级的在仓吊坠当前未检测到，未执行升级，请放好吊坠后刷新并重新确认',
+            targetDisplayVersion: sanitizePublicVersion(confirmed.targetVersion),
+            errorCode: 'CONFIRMATION_STALE',
+          })
+        }
       }
     }
     await ctx.updateJob({ caseDone: true, pendantResults: [...pendantResults] })
@@ -1505,7 +1534,7 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
         }
       }
     } catch (err) {
-      if (ctx.signal.aborted) throw err
+      if (ctx.signal.aborted || isAuthOrEnvRejection(err)) throw err
       /* Leave finalScanComplete=false so transient error yields refreshable blocked state. */
     }
     const finalScanIncomplete = !finalScanComplete
@@ -1581,6 +1610,24 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
       const code = error instanceof ArkmePluginError ? error.code : 'auth-rejected'
       const msg = formatPlanError(error)
       await Promise.resolve(ctx.onAuthOrEnvRejected?.(code, msg, ctx.row.device.environment)).catch(() => undefined)
+      return
+    }
+    if (error instanceof ArkmePluginError && error.code === 'CONFIRMATION_STALE') {
+      const msg = formatPlanError(error, '目标固件版本与确认清单不一致，请刷新后重新确认升级')
+      try {
+        await ctx.updateJob({
+          state: 'blocked',
+          stage: 'idle',
+          doNotUnplug: false,
+          progressPct: 0,
+          currentStepLabel: '升级清单已变化，请重新确认',
+          detail: msg,
+          pendantResults: finalizeNonTerminalPendantResults(ctx.row.device.upgradeJob?.pendantResults ?? [], msg),
+          errorCode: 'CONFIRMATION_STALE',
+        })
+      } catch {
+        /* Account switched mid-flight. */
+      }
       return
     }
     const message = formatPlanError(error, '升级未完成，请检查 USB 连接后重试')

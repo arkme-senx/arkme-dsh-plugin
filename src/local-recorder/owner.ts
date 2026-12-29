@@ -215,6 +215,9 @@ export class LocalRecorderOwner {
     if (row.device.usbMode === 'current_pendant_readonly') {
       throw fail('该录音吊坠采用安全加密同步，请放回充电盒自动上传或使用手机即我 App 同步')
     }
+    if (row.device.usbMode === 'busy') {
+      throw fail('录音吊坠当前正忙，暂无法判定读取能力，请稍后重新点击「查找设备」检测')
+    }
     const group = recorderPortGroups(await this.serial.list()).find(ports => recorderPortGroupKey(ports[0]!) === recorderPortGroupKey(candidate))
     if (!group?.some(port => port.path === candidate.path)) throw fail('录音器连接已变化，请重新查找设备')
     try { await this.serial.assertAvailable?.(group) } catch (error) {
@@ -511,8 +514,8 @@ export class LocalRecorderOwner {
     const concurrency = 2
     let cursor = 0
     const worker = async () => {
-      while (cursor < items.length) {
-        if (controller.signal.aborted || stoppedByAccountOrAbort) break
+      while (true) {
+        if (controller.signal.aborted || stoppedByAccountOrAbort || cursor >= items.length) break
         try {
           await this.guard(pinnedAccount)
         } catch {
@@ -520,7 +523,10 @@ export class LocalRecorderOwner {
           controller.abort()
           break
         }
-        const item = items[cursor++]!
+        // Claim index synchronously AFTER await so concurrent workers can never oversubscribe the last item!
+        if (controller.signal.aborted || stoppedByAccountOrAbort || cursor >= items.length) break
+        const item = items[cursor++]
+        if (!item) break
         try {
           const job = await this.importAudio(id, item.recordingId, item.startAtMillis, item.ownership, item.timeZone, {
             pinnedAccount,

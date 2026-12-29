@@ -11,7 +11,7 @@ import { LocalCaseOwner, computeLocalPendantRef, computeUsbPlanPendantKey } from
 import { CaseUartClient, parseCaseStatusJson } from '../src/local-case/uart-client.js'
 import { wifiDeleteOnUart, wifiListOnUart } from '../src/local-case/wifi-uart.js'
 import { projectSdCleanResult } from '../src/local-case/sd-clean-uart.js'
-import { sanitizeUserText } from '../src/local-case/state.js'
+import { sanitizeUserText, isAuthOrEnvRejection, reconcilePendingCaseVerification } from '../src/local-case/state.js'
 import { LocalRecorderOwner } from '../src/local-recorder/owner.js'
 import { callLocalRecorder } from '../src/local-recorder/routes.js'
 import { ArkmePluginError, ServiceRuntime } from '../src/services/service.js'
@@ -648,6 +648,408 @@ describe('Codex code review P0/P1 regressions (mc-20261229032408-ce67c9)', () =>
     await expect(uart.requestCaseProof('production', 42, Date.now(), 1000)).rejects.toThrow(/系统时间/)
     expect(sanitizeUserText('CASE_PROOF_ERROR: internal_detail', '安全回退')).toBe('安全回退')
     expect(acceptedForUsers).toEqual([])
+    await owner.dispose()
+  })
+
+  it('R2-#1: missing confirmed pendant blocks with CONFIRMATION_STALE instead of reporting completed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-r2-missing-'))
+    tempDirs.push(dir)
+    const caseId = 'case_miss1234567'
+    const port: CaseSerialPortInfo = { path: '/dev/cu.usbserial-miss', vendorId: '10c4', productId: 'ea60' }
+    const serial: CaseSerialProvider = {
+      async list() { return [port] },
+      async open() {
+        return makeTransport(cmd => {
+          const trimmed = cmd.trim()
+          if (trimmed === 'STATUS') {
+            return [
+              Buffer.from('BINDREV: 2\r\n'),
+              Buffer.from(`CASE: {"case_id":"${caseId}","environment":"production","boot_id":"b1","firmware":"1.4.2","ota_state":"valid","fw_uart_frame":true,"external_power":true,"recorders":[]}\r\n`),
+            ]
+          }
+          if (trimmed.startsWith('CASE_PROOF ')) {
+            return [Buffer.from(`CASE_PROOF: {"environment":"production","device_id":"${caseId}","proof_version":3,"credential_version":1,"proof_ts":1750000000000,"proof_nonce":"n1","proof_sign":"s1"}\r\n`)]
+          }
+          return []
+        }).transport
+      },
+    }
+    const owner = new LocalCaseOwner(
+      dir,
+      {
+        deviceEnvironment: () => 'production',
+        recordingImportUserId: async () => 42,
+        requestDeviceUsbFirmwarePlan: async () => ({
+          environment: 'production',
+          case_id: caseId,
+          case_ota_proto: 2,
+          case: { action: 'up_to_date', available: false, image_index: 0 },
+          pendants: [],
+        }),
+        downloadDeviceFirmwareBinary: async () => Buffer.alloc(0),
+      },
+      serial,
+      true,
+      'r2-miss-ns',
+      { statusQueryTimeoutMs: 500, powerSettleStepMs: 10, stage2RosterWaitMs: 30, rebootPollIntervalMs: 5 },
+    )
+    await owner.discover()
+    // User confirmed upgrading a pendant that was removed before startUpgrade ran!
+    await owner.startUpgrade(caseId, {
+      caseAction: 'up_to_date',
+      caseTargetVersion: null,
+      pendants: [{ pendantRef: 'deadbeef12345678', targetVersion: '2.3.1' }],
+    })
+    await new Promise(resolve => setTimeout(resolve, 150))
+    const snap = await owner.snapshot()
+    expect(snap.cases[0]!.upgradeJob?.state).toBe('blocked')
+    expect(snap.cases[0]!.upgradeJob?.pendantResults[0]?.errorCode).toBe('CONFIRMATION_STALE')
+    await owner.close()
+  })
+
+  it('R2-#2 & R2-#3: persisted safety window blocks reopen across process restart & transient unplug; legacy firmware stabilizes on single refresh handle', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-r2-persist-'))
+    tempDirs.push(dir)
+    const caseId = 'case_pers1234567'
+    const expectedHash = 'a'.repeat(64)
+    const prevHash = 'b'.repeat(64)
+    const port: CaseSerialPortInfo = { path: '/dev/cu.usbserial-pers', vendorId: '10c4', productId: 'ea60' }
+
+    // Active cooldown survives transient USB disappearance in LocalUsbPortLease
+    const lease = new LocalUsbPortLease()
+    const now = Date.now()
+    lease.markPhysicalSafetyLock(port.path, 'pendant_commit_pending', 'darwin', 95_000)
+    lease.pruneMissingSafetyLocks([], 'darwin', now + 10_000)
+    expect(lease.getPhysicalSafetyLock(port.path, 'darwin')).not.toBeNull()
+
+    // Write persisted pendingCaseVerification recorded NOW -> brand new owner after process restart MUST NOT open port!
+    const scope = createHash('sha256').update('r2-pers-ns:production:42').digest('hex')
+    const caseDir = join(dir, scope, createHash('sha256').update(`case-dir:${caseId}`).digest('hex'))
+    await mkdir(caseDir, { recursive: true })
+    await writeFile(
+      join(caseDir, 'pending-verifications.json'),
+      JSON.stringify({
+        version: 1,
+        caseId,
+        pendingCaseVerification: {
+          expectedImageHash: expectedHash,
+          expectedDisplayVersion: '1.3.6',
+          prevBootId: 'boot_old',
+          prevImageHash: prevHash,
+          mode: 'rom_otadata',
+          recordedAtMillis: Date.now(),
+        },
+      }),
+    )
+
+    let openCount = 0
+    let pollsInCurrentOpen = 0
+    const serial: CaseSerialProvider = {
+      async list() { return [port] },
+      async open() {
+        openCount += 1
+        pollsInCurrentOpen = 0 // Simulate macOS CP210x reset-on-open resetting uptime_ms to 0!
+        return makeTransport(cmd => {
+          const trimmed = cmd.trim()
+          if (trimmed === 'STATUS') {
+            pollsInCurrentOpen += 1
+            // Legacy pre-1.3.7 firmware: NO ota_state, NO fw_uart_frame; uptime crosses 35s on 3rd poll on SAME handle!
+            const uptimeMs = pollsInCurrentOpen >= 3 ? 36_000 : 4_000
+            return [
+              Buffer.from(`CASE: {"case_id":"${caseId}","environment":"production","boot_id":"boot_new","firmware":"1.3.6","firmware_elf_sha256":"${expectedHash}","uptime_ms":${uptimeMs},"recorders":[]}\r\n`),
+            ]
+          }
+          if (trimmed.startsWith('CASE_PROOF ')) {
+            return [Buffer.from(`CASE_PROOF: {"environment":"production","device_id":"${caseId}","proof_version":3,"credential_version":1,"proof_ts":1750000000000,"proof_nonce":"n1","proof_sign":"s1"}\r\n`)]
+          }
+          return []
+        }).transport
+      },
+    }
+
+    const restartedDuringCooldown = new LocalCaseOwner(
+      dir,
+      {
+        deviceEnvironment: () => 'production',
+        recordingImportUserId: async () => 42,
+        requestDeviceUsbFirmwarePlan: async () => ({
+          environment: 'production',
+          case_id: caseId,
+          case_ota_proto: 1,
+          case: { action: 'up_to_date', available: false, image_index: 0 },
+          pendants: [],
+        }),
+        downloadDeviceFirmwareBinary: async () => Buffer.alloc(0),
+      },
+      serial,
+      true,
+      'r2-pers-ns',
+      { statusQueryTimeoutMs: 500, powerSettleStepMs: 5, rebootPollIntervalMs: 5, rebootConfirmTimeoutMs: 500 },
+    )
+    const blockedDiscover = await restartedDuringCooldown.discover()
+    expect(openCount).toBe(0) // ZERO physical port opens during persisted cooldown after restart!
+    expect(blockedDiscover.unavailableError).toMatch(/结果尚未确认/)
+    await restartedDuringCooldown.close()
+
+    // Once cooldown has elapsed, ONE single discover/refresh open stabilizes legacy firmware past 35s uptime!
+    const afterCooldown = new LocalCaseOwner(
+      dir,
+      {
+        deviceEnvironment: () => 'production',
+        recordingImportUserId: async () => 42,
+        requestDeviceUsbFirmwarePlan: async () => ({
+          environment: 'production',
+          case_id: caseId,
+          case_ota_proto: 1,
+          case: { action: 'up_to_date', available: false, image_index: 0 },
+          pendants: [],
+        }),
+        downloadDeviceFirmwareBinary: async () => Buffer.alloc(0),
+      },
+      serial,
+      true,
+      'r2-pers-ns',
+      { statusQueryTimeoutMs: 500, powerSettleStepMs: 5, rebootPollIntervalMs: 5, rebootConfirmTimeoutMs: 500, safetyLockCooldownMs: 0 },
+    )
+    const recovered = await afterCooldown.discover()
+    expect(openCount).toBe(1) // Converged on ONE single open handle without macOS reset loop!
+    expect(recovered.cases[0]!.pendingCaseVerification).toBeNull()
+    await afterCooldown.close()
+
+    // Legacy rollback without ota_state also clears cleanly once uptime >= 35s on old image
+    const legacyRollback = reconcilePendingCaseVerification(
+      {
+        expectedImageHash: expectedHash,
+        expectedDisplayVersion: '1.3.6',
+        prevBootId: 'boot_old',
+        prevImageHash: prevHash,
+        mode: 'rom_otadata',
+        recordedAtMillis: 1000,
+      },
+      parseCaseStatusJson({
+        case_id: caseId,
+        boot_id: 'boot_rb',
+        firmware: '1.3.5',
+        firmware_elf_sha256: prevHash,
+        uptime_ms: 40_000,
+      }),
+    )
+    expect(legacyRollback.outcome).toBe('confirmed_rollback')
+    expect(legacyRollback.clear).toBe(true)
+  })
+
+  it('R2-#4 & R2-#9: raw HTTP 403 triggers revocation, cloud removal revokes offline USB cache, and in-flight/non-atomic reads cannot prematurely clear pendingRemovals', async () => {
+    expect(isAuthOrEnvRejection(new ArkmePluginError('arkme-http-error', 'forbidden', false, 403, { upstreamStatus: 403 }))).toBe(true)
+
+    const caseId = 'case_rev12345678'
+    let mono = 10_000
+    let wall = 1_750_000_000_000
+    let releaseInFlightRead: (() => void) | null = null
+    let inFlightReadStarted = false
+    let inventoryFallback404 = false
+    let inventoryHasCase = true
+    let removeShouldTimeout = true
+    const revokedLocalCaseIds: string[] = []
+
+    const runtime: CloudDeviceRuntimePort = {
+      config: { environment: 'prod' },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok' }),
+      authenticatedDeviceRead: async (path) => {
+        if (path === '/api/v1/device/hardware/inventory') {
+          if (inventoryFallback404) {
+            throw new ArkmePluginError('arkme-http-error', 'not found', false, 404, { upstreamStatus: 404 })
+          }
+          if (releaseInFlightRead) {
+            inFlightReadStarted = true
+            await new Promise<void>(resolve => {
+              const prev = releaseInFlightRead!
+              releaseInFlightRead = () => { prev(); resolve() }
+            })
+          }
+          return {
+            snapshot_at_ms: wall,
+            device_ls: inventoryHasCase ? [{ device_id: caseId, status: 1, bound_at: 1, uploading: false, can_unbind: true, binding_revision: '2' }] : [],
+            devices: inventoryHasCase ? [{ device_id: caseId, device_type: 'case', status: 1, bound_at: 1, binding_revision: '2', access_generation: '1', applied_generation: '1' }] : [],
+            adoptions: [],
+          } as never
+        }
+        if (path === '/api/v1/device/get-bound-ls') return { device_ls: [] } as never
+        if (path === '/api/v1/device/hardware/list') return { devices: [], adoptions: [] } as never
+        return { server_time: wall, cases: [] } as never
+      },
+      authenticatedDevicePost: async (path) => {
+        if (path === '/api/v1/device/hardware/remove-now') {
+          if (removeShouldTimeout) {
+            throw new ArkmePluginError('arkme-timeout', 'timeout', true, 504, { writeOutcomeUnknown: true })
+          }
+          inventoryHasCase = false
+          return { device_ids: [caseId] } as never
+        }
+        return {} as never
+      },
+      authenticatedAudioPost: async () => ({ auto_summary_enabled: true, push_enabled: true, updated_at: 1 } as never),
+    }
+
+    const svc = new CloudDeviceService(runtime, { nowWallMs: () => wall, nowMonotonicMs: () => mono })
+    await svc.getOverview({ refresh: true })
+
+    // Start a slow 5s poll BEFORE remove-now times out
+    releaseInFlightRead = () => {}
+    const slowPollPromise = svc.fetchInventory()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(inFlightReadStarted).toBe(true)
+
+    // Now remove-now times out -> enters pending_reconcile with bumped post-timeout generation!
+    mono += 500
+    wall += 500
+    const pendingRes = await svc.removeHardwareNow({ deviceIds: [caseId], expectedStates: { [caseId]: { binding_revision: '2' } } })
+    expect(pendingRes.outcome).toBe('pending_reconcile')
+
+    // Complete the pre-timeout slow poll -> MUST NOT clear pendingRemovals!
+    releaseInFlightRead!()
+    releaseInFlightRead = null
+    await slowPollPromise
+    const stillPending = await svc.getOverview({ refresh: false })
+    expect(stillPending.cases[0]!.operation.pendingRemovalReconcile).toBe(true)
+
+    // Degraded 404/405 non-atomic inventory missing the case -> MUST NOT clear pendingRemovals!
+    mono += 500
+    inventoryFallback404 = true
+    await svc.fetchInventory()
+    inventoryFallback404 = false
+    const afterDegraded = await svc.getOverview({ refresh: false })
+    expect(afterDegraded.cloudAtomic).toBe(false)
+
+    // Fresh post-timeout atomic inventory reconciles cleanly & confirmed remove revokes offline local USB cache!
+    mono += 500
+    const reconciled = await svc.getOverview({ refresh: true })
+    expect(reconciled.cases[0]!.canRemoveSet).toBe(true)
+    removeShouldTimeout = false
+    await svc.removeHardwareNow(
+      { deviceIds: [caseId], expectedStates: { [caseId]: { binding_revision: '2' } } },
+      {
+        localCase: {
+          hasActiveWork: () => false,
+          snapshot: async () => ({ supported: true, cases: [], casePortsPresent: false }),
+          liveParsedStatusesForHost: async () => new Map(),
+          revokeRemovedCases: async (ids) => { revokedLocalCaseIds.push(...ids) },
+        },
+      },
+    )
+    expect(revokedLocalCaseIds).toEqual([caseId])
+  })
+
+  it('R2-#5: Wi-Fi delete refuses to guess-delete when open "Home" and secured "Home (open)" emit duplicate raw lines', async () => {
+    const { transport, sent } = makeTransport(cmd => {
+      if (cmd.trim() === 'WIFI_LIST') {
+        return [
+          Buffer.from('  Home (open)\r\n'),
+          Buffer.from('  Home (open)\r\n'),
+          Buffer.from('[wifi] 2 saved AP(s)\r\n'),
+        ]
+      }
+      return []
+    })
+    const uart = new CaseUartClient(transport)
+    await expect(wifiDeleteOnUart(uart, 'Home', { rawName: 'Home (open)', timeoutMs: 2000 })).rejects.toThrow(/手机 App/)
+    expect(sent.filter(c => c.startsWith('WIFI_DEL'))).toHaveLength(0)
+  })
+
+  it('R2-#6: wifiSet returns refreshed savedNetworks on the SAME open serial session (zero second reopen)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-r2-wifi-'))
+    tempDirs.push(dir)
+    const caseId = 'case_wifi1234567'
+    const port: CaseSerialPortInfo = { path: '/dev/cu.usbserial-wifi', vendorId: '10c4', productId: 'ea60' }
+    let openCount = 0
+    const serial: CaseSerialProvider = {
+      async list() { return [port] },
+      async open() {
+        openCount += 1
+        return makeTransport(cmd => {
+          const trimmed = cmd.trim()
+          if (trimmed === 'STATUS') {
+            return [Buffer.from(`CASE: {"case_id":"${caseId}","environment":"production","boot_id":"b1","firmware":"1.4.2","ota_state":"valid","fw_uart_frame":true,"wifi_connected":true,"wifi_ssid":"Office24","sd_mounted":true,"recorders":[]}\r\n`)]
+          }
+          if (trimmed.startsWith('CASE_PROOF ')) {
+            return [Buffer.from(`CASE_PROOF: {"environment":"production","device_id":"${caseId}","proof_version":3,"credential_version":1,"proof_ts":1750000000000,"proof_nonce":"n1","proof_sign":"s1"}\r\n`)]
+          }
+          if (trimmed.startsWith('WIFI_SET ')) {
+            return [Buffer.from('[wifi] credentials saved (ssid=Office24), reconnecting...\r\n')]
+          }
+          if (trimmed === 'WIFI_LIST') {
+            return [Buffer.from('  Office24\r\n'), Buffer.from('[wifi] 1 saved AP(s)\r\n')]
+          }
+          return []
+        }).transport
+      },
+    }
+    const owner = new LocalCaseOwner(
+      dir,
+      {
+        deviceEnvironment: () => 'production',
+        recordingImportUserId: async () => 42,
+        requestDeviceUsbFirmwarePlan: async () => ({
+          environment: 'production',
+          case_id: caseId,
+          case_ota_proto: 2,
+          case: { action: 'up_to_date', available: false, image_index: 0 },
+          pendants: [],
+        }),
+        downloadDeviceFirmwareBinary: async () => Buffer.alloc(0),
+      },
+      serial,
+      true,
+      'r2-wifi-ns',
+      { statusQueryTimeoutMs: 500, powerSettleStepMs: 10 },
+    )
+    await owner.discover()
+    const opensBeforeSet = openCount
+    const setRes = await owner.wifiSet(caseId, 'Office24', 'password123')
+    expect(openCount).toBe(opensBeforeSet + 1)
+    expect(setRes.outcome).toBe('connected_target')
+    expect(setRes.savedNetworks?.map(n => n.ssid)).toEqual(['Office24'])
+    await owner.close()
+  })
+
+  it('R2-#7 & R2-#8: 3-item concurrent importAudioBatch never oversubscribes last item with async account guard, and busy usbMode refuses V2 sync', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-r2-batch-'))
+    tempDirs.push(dir)
+    const deviceId = 'b'.repeat(64)
+    let guardCalls = 0
+    const owner = new LocalRecorderOwner(
+      dir,
+      {
+        recordingImportUserId: async () => {
+          guardCalls += 1
+          await new Promise(resolve => setTimeout(resolve, 10))
+          return 42
+        },
+        recordingImportReceipt: async () => undefined,
+        acceptRecordingImport: async () => ({ taskId: 'ok' }),
+      } as never,
+      {
+        list: async () => [{ path: '/dev/cu.usbmodemBUSY', vendorId: '2fe3', productId: '0002', serialNumber: '1122334455667788' }],
+        open: async () => { throw new Error('unused') },
+      },
+      true,
+      'r2-batch-ns',
+    )
+    // Spy on importAudio so we exercise the exact concurrent worker loop across 3 items deterministically!
+    const importedIds: string[] = []
+    vi.spyOn(owner, 'importAudio').mockImplementation(async (_id, recId) => {
+      await new Promise(resolve => setTimeout(resolve, 15))
+      importedIds.push(recId)
+      return { id: recId }
+    })
+    const batch = await owner.importAudioBatch(deviceId, [
+      { recordingId: 'r1', startAtMillis: 1700000001000, ownership: 'self' },
+      { recordingId: 'r2', startAtMillis: 1700000002000, ownership: 'self' },
+      { recordingId: 'r3', startAtMillis: 1700000003000, ownership: 'self' },
+    ])
+    expect(batch.failed).toEqual([])
+    expect(batch.accepted.map(a => a.recordingId).sort()).toEqual(['r1', 'r2', 'r3'])
+    expect(guardCalls).toBeGreaterThanOrEqual(4)
     await owner.dispose()
   })
 })

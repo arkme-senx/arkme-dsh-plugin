@@ -1681,7 +1681,9 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
 
     // Simulate process restart while commit_unknown persisted on disk -> new owner keeps guard & converges via FW_VERIFY once idle!
     await owner.close()
-    const restarted = new LocalCaseOwner(dir, makeService(), sim.createProvider(), true, 'r3-cu-ns')
+    const restarted = new LocalCaseOwner(dir, makeService(), sim.createProvider(), true, 'r3-cu-ns', {
+      safetyLockCooldownMs: 0,
+    })
     const bootSnap = await restarted.snapshot()
     expect(bootSnap.cases[0]!.upgradeJob?.doNotUnplug).toBe(true)
     expect(bootSnap.cases[0]!.upgradeJob?.errorCode).toBe('PENDANT_COMMIT_OUTCOME_UNKNOWN')

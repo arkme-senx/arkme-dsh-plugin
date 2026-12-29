@@ -156,7 +156,12 @@ export function sanitizeUserText(raw: string | null | undefined, fallback: strin
 }
 
 export function isAuthOrEnvRejection(error: unknown): boolean {
-  return error instanceof ArkmePluginError && AUTH_OR_ENV_REJECTION_CODES.has(error.code)
+  if (!(error instanceof ArkmePluginError)) return false
+  if (AUTH_OR_ENV_REJECTION_CODES.has(error.code)) return true
+  if (error.code === 'arkme-http-error' && (error.upstreamStatus === 403 || error.httpStatus === 403)) {
+    return true
+  }
+  return false
 }
 
 export function formatPlanError(error: unknown, fallback = '设备通信或固件服务异常，请检查 USB 连接后重试'): string {
@@ -384,7 +389,14 @@ export function reconcilePendingCaseVerification(
     }
   }
 
-  if (currentHash && prevHash && currentHash === prevHash && status.otaState === 'valid') {
+  const legacyRollbackStable =
+    !status.otaStateReported &&
+    !status.fwUartFrame &&
+    status.uptimeMs !== null &&
+    status.uptimeMs >= 35_000
+  const rollbackStateConfirmed = status.otaState === 'valid' || legacyRollbackStable
+
+  if (currentHash && prevHash && currentHash === prevHash && rollbackStateConfirmed) {
     if (bootChanged) {
       return {
         outcome: 'confirmed_rollback',
@@ -402,7 +414,7 @@ export function reconcilePendingCaseVerification(
     }
   }
 
-  if (status.otaState === 'valid' && bootChanged && currentHash && currentHash !== expectedHash) {
+  if (rollbackStateConfirmed && bootChanged && currentHash && currentHash !== expectedHash) {
     return {
       outcome: 'confirmed_rollback',
       clear: true,

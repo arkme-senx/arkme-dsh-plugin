@@ -23,9 +23,9 @@ export interface PhysicalPortSafetyLock {
 }
 
 const DEFAULT_SAFETY_LOCK_COOLDOWN_MS: Record<PhysicalPortSafetyLock['reason'], number> = {
-  case_commit_pending: 35_000,
-  rom_otadata_pending: 35_000,
-  pendant_commit_pending: 30_000,
+  case_commit_pending: 40_000,
+  rom_otadata_pending: 40_000,
+  pendant_commit_pending: 95_000,
 }
 
 export function normalizeUsbPortLeaseKey(path: string, platform: string = process.platform): string {
@@ -183,10 +183,15 @@ export class LocalUsbPortLease {
     }
   }
 
-  pruneMissingSafetyLocks(visiblePortPaths: readonly string[], platform: string = process.platform): void {
+  pruneMissingSafetyLocks(
+    visiblePortPaths: readonly string[],
+    platform: string = process.platform,
+    nowMs: number = Date.now(),
+  ): void {
     const visible = new Set(visiblePortPaths.map(p => normalizeUsbPortLeaseKey(p, platform)))
-    for (const key of this.physicalSafetyLocks.keys()) {
-      if (!visible.has(key)) {
+    for (const [key, lock] of this.physicalSafetyLocks) {
+      // Never prune an active commit danger window on transient USB re-enumeration/disappearance!
+      if (!visible.has(key) && nowMs >= lock.safeReopenAfterMillis) {
         this.physicalSafetyLocks.delete(key)
       }
     }

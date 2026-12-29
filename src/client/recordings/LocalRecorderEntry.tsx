@@ -744,7 +744,8 @@ export function LocalRecorderPanel({
   const anyPortsDetected = Boolean(snapshot?.casePortsPresent || snapshot?.recorderPortsPresent || overview?.casePortsPresent || overview?.recorderPortsPresent)
   const recoveryPortDetected = Boolean(snapshot?.recoveryPortsPresent || overview?.recoveryPortsPresent)
   const isCurrentReadonlyPendant = device?.usbMode === 'current_pendant_readonly'
-  const showRecorderSidebar = Boolean(device && !showDeviceCenterRail && !isCurrentReadonlyPendant)
+  const isBusyDirectRecorder = device?.usbMode === 'busy'
+  const showRecorderSidebar = Boolean(device && !showDeviceCenterRail && !isCurrentReadonlyPendant && !isBusyDirectRecorder)
   const showAnySidebar = showDeviceCenterRail || showRecorderSidebar
   const initialLoading = cloudModeEnabled ? overview === undefined && snapshot === undefined : snapshot === undefined
 
@@ -1212,6 +1213,35 @@ export function LocalRecorderPanel({
                     </small>
                   </div>
                 )}
+              </section>
+            </div>
+          ) : device && isBusyDirectRecorder ? (
+            <div className="arkme-case-workspace">
+              <section className="arkme-case-card arkme-cloud-conn-card" aria-label={tr('设备正忙')}>
+                <div className="arkme-cloud-conn-main">
+                  <div className="arkme-cloud-conn-emblem is-warn" aria-hidden="true">
+                    <Microphone size={20} />
+                  </div>
+                  <div className="arkme-cloud-conn-copy">
+                    <div className="arkme-cloud-conn-title-row">
+                      <h2>{device.name}</h2>
+                      <span className="arkme-case-pill is-warn">{tr('设备正忙')}</span>
+                    </div>
+                    <p className="arkme-case-muted">
+                      {tr('该录音吊坠当前正忙，暂无法判定可同步模式。请稍候或结束录音后点击「重新检测」。')}
+                    </p>
+                  </div>
+                  {desktopUsbSupported && (
+                    <button
+                      type="button"
+                      className="arkme-rec-button arkme-rec-primary"
+                      disabled={discoverDisabled}
+                      onClick={discover}
+                    >
+                      {tr('重新检测')}
+                    </button>
+                  )}
+                </div>
               </section>
             </div>
           ) : device && showDeviceCenterRail && !isCurrentReadonlyPendant ? (

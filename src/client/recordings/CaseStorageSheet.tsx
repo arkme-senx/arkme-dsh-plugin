@@ -32,34 +32,27 @@ export function CaseStorageSheet({
     setAutoClean(storage.autoClean)
   }, [storage.autoClean])
 
-  // If a prior manual SD_CLEAN op was interrupted/persisted, automatically reconcile its exact opId (never auto-resubmit).
-  useEffect(() => {
-    if (!pendingSdCleanOpId) return
-    const controller = new AbortController()
+  // Keep modal mount strictly passive (never auto-open CP210x on mount): explicit user click reconciles pending opId.
+  const handleReconcilePending = async () => {
+    if (!pendingSdCleanOpId || cleaning || togglingAuto) return
     setCleaning(true)
-    void (async () => {
-      try {
-        const res = await callArkme<SdCleanResult>(
-          'recorders.local.case.sd.clean-status',
-          { caseId, opId: pendingSdCleanOpId },
-          controller.signal,
-        )
-        if (!controller.signal.aborted) {
-          setCleanResult(res)
-          if (res.settled) {
-            setCleaning(false)
-            onChanged()
-          }
-        }
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          setCleaning(false)
-          setError(err instanceof Error ? err.message : '核对上次清理结果失败')
-        }
+    setError('')
+    setNotice('')
+    try {
+      const res = await callArkme<SdCleanResult>('recorders.local.case.sd.clean-status', {
+        caseId,
+        opId: pendingSdCleanOpId,
+      })
+      setCleanResult(res)
+      if (res.settled) {
+        setCleaning(false)
+        onChanged()
       }
-    })()
-    return () => controller.abort()
-  }, [caseId, pendingSdCleanOpId])
+    } catch (err) {
+      setCleaning(false)
+      setError(err instanceof Error ? err.message : '核对上次清理结果失败')
+    }
+  }
 
   // Poll SD_CLEAN STATUS while running
   useEffect(() => {
@@ -173,6 +166,22 @@ export function CaseStorageSheet({
 
           {error && <p role="alert" className="arkme-case-danger-banner"><Warning size={14} aria-hidden="true" /><span>{error}</span></p>}
           {notice && <p role="status" className="arkme-case-banner is-info"><span>{notice}</span></p>}
+
+          {pendingSdCleanOpId && !cleanResult && (
+            <div className="arkme-case-banner is-warn" role="status">
+              <Warning size={14} aria-hidden="true" />
+              <span>{tr('上次存储清理尚未确认最终结果，可点击右侧按钮核对。')}</span>
+              <button
+                type="button"
+                className="arkme-rec-button arkme-case-mini-btn"
+                aria-label={tr('核对清理结果')}
+                disabled={cleaning || togglingAuto}
+                onClick={() => void handleReconcilePending()}
+              >
+                {tr(cleaning ? '正在核对…' : '核对清理结果')}
+              </button>
+            </div>
+          )}
 
           {storage.canToggleAutoClean && autoClean !== null && (
             <label className="arkme-settings-toggle-row arkme-storage-toggle-card">
