@@ -1,6 +1,6 @@
-# 桌面端 Arko 统一市集与老 DSH 插件强隔离契约 v4
+# 桌面端 Arko 统一市集与老 DSH 插件强隔离契约 v5
 
-> 最新编辑时间：2026-12-27 01:03 (UTC-08:00)
+> 最新编辑时间：2026-12-29 01:22 (UTC-08:00)
 
 本契约记录桌面端（`arkme-dsh-plugin`）与 iOS 端对齐的「统一市集（已上架 | 我的作品）」产品口径、负向红线、老版 DSH 插件隔离边界与实测踩坑清单，供 Web / Android / HarmonyOS / 后续桌面端迭代先读后改。
 
@@ -35,6 +35,9 @@
   - `已上架 → 全部` 首屏展示「小游戏专区」横滑卡片（按 `miniAppKind='game'` + `sort='opens'` 独立拉取，`全部小游戏 ›` 一键切至 `小程序 → 小游戏`）；
   - `小程序`（`已上架` 与 `我的作品`）增加二级品类胶囊 `全部 | 实用工具 | 小游戏`，卡片区分紫色 `小游戏` 徽标与玩法人数标签（`单人小游戏` / `2人对战 · 可观战` / `3-6人同局`）；`+ 创作` 菜单拆分出独立 `创作小游戏`；
   - `ArkmeConversationMiniAppStrip` 在私聊（`direct`）与群聊（`group`）增加 `一起玩` 弹窗入口（`team_channel` 不展示），懒加载 `chat_kind` + `sort='chat_fit'` 联机游戏列表，私聊严禁展示「可观战」文案。
+- **全量小程序在用人数与「正在使用的人」名单弹窗（v5 新增）**：
+  - 统一市集公开小程序卡片、我的作品卡片与扩展详情指标均优先读取 `active_installer_count`（回退旧字段 `install_user_count`），并渲染 `top_installers` 叠放小头像 + 可点击 `N 人在用 ›` 胶囊（不触发整卡打开小程序）；
+  - 点击胶囊弹出 `ArkmeMiniAppPeopleModal`，通过 `miniapps.installers.list`（`POST /api/v1/miniapps/installers/list`）分页展示真实在用成员头像、昵称、`@即我号` 与开始使用日期（全量 `community`/`official`/`system` 小程序统一标准）。
 
 ## 3. 接口契约与源码锚点（零后端改动，复用线上 PROD 接口）
 

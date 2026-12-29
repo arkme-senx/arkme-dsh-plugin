@@ -5,6 +5,7 @@ import type {
   ArkmeExtensionShare,
   ArkmeExtensionSource,
   ArkmeExtensionVisibility,
+  ArkmeMiniAppTopInstallerPreview,
   MiniAppCatalogKind,
   MiniAppPendingCapabilityUpgradeSummary,
   MiniAppPlatformCapability,
@@ -52,6 +53,8 @@ export interface ArkmeMyExtensionItem {
     previewRevision?: number
     platformCapabilities?: MiniAppPlatformCapability[]
     pendingCapabilityUpgrades?: string[]
+    activeInstallerCount?: number
+    topInstallers?: ArkmeMiniAppTopInstallerPreview[]
 		source?: ArkmeExtensionSource
 		share?: ArkmeExtensionShare
   }

@@ -650,6 +650,10 @@ export class ArkmeOwnedExtensionInventory {
               ...(caps.pending_capability_upgrades === undefined ? {} : { pendingCapabilityUpgrades: caps.pending_capability_upgrades }),
             }
           })(),
+          ...(typeof row.published.active_installer_count === 'number'
+            ? { activeInstallerCount: row.published.active_installer_count }
+            : (typeof row.published.install_user_count === 'number' ? { activeInstallerCount: row.published.install_user_count } : {})),
+          ...(Array.isArray(row.published.top_installers) && row.published.top_installers.length > 0 ? { topInstallers: row.published.top_installers } : {}),
 			...(row.published.source === undefined ? {} : { source: row.published.source }),
 			...(row.published.share === undefined ? {} : { share: row.published.share }),
         },

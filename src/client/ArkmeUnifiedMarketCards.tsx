@@ -12,7 +12,7 @@ import { SquaresFour } from '@phosphor-icons/react/dist/icons/SquaresFour'
 import { Trash } from '@phosphor-icons/react/dist/icons/Trash'
 import { validateAppearanceTheme, validateMessageCardLayout, type AppearanceTheme, type MessageCardLayout } from '../appearance-theme.js'
 import type { ArkmeMyExtensionItem } from '../extensions/owned-types.js'
-import type { ArkmeExtensionCatalogItem, MiniAppPlatformCapability } from '../extensions/types.js'
+import type { ArkmeExtensionCatalogItem, ArkmeMiniAppTopInstallerPreview, MiniAppPlatformCapability } from '../extensions/types.js'
 import { formatMusicDuration, resolveMusicWorkDisplayAuthor, type MusicWorkSummaryView } from '../music-work-contract.js'
 import type { StickerPackSummary } from '../sticker-pack-contract.js'
 import type { ArkmeAppearanceThemeMarketItem } from '../types.js'
@@ -305,6 +305,106 @@ const cardStyles: Record<string, CSSProperties> = {
 
 // MARK: - 1. Published MiniApp Card (Whole-card direct open + `>` + top-right badge + `···` secondary menu)
 
+export function resolveMiniAppInstallerCount(
+  item: { active_installer_count?: number | undefined; install_user_count?: number | undefined },
+): number {
+  const raw = typeof item.active_installer_count === 'number'
+    ? item.active_installer_count
+    : (typeof item.install_user_count === 'number' ? item.install_user_count : 0)
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0
+}
+
+function UnifiedMarketMiniAppSocialProof({
+  extensionId,
+  count,
+  users,
+  onShowPeople,
+}: {
+  extensionId: string
+  count: number
+  users?: readonly ArkmeMiniAppTopInstallerPreview[] | undefined
+  onShowPeople?: (() => void) | undefined
+}) {
+  if (count <= 0) return null
+  const preview = (users ?? []).slice(0, 3)
+  const content = (
+    <>
+      {preview.length > 0 && (
+        <span style={{ display: 'inline-flex', alignItems: 'center', marginRight: 4 }} aria-hidden>
+          {preview.map((u, idx) => (
+            <span
+              key={u.user_id}
+              style={{
+                display: 'inline-flex',
+                marginLeft: idx === 0 ? 0 : -5,
+                borderRadius: '50%',
+                boxShadow: `0 0 0 1.5px ${arkmeTheme.layer1}`,
+              }}
+            >
+              <ArkmeUserAvatar
+                avatarRef={u.head_img?.trim() || undefined}
+                size={16}
+                label={(u.nick_name ?? u.jotmo_id ?? '').trim() || tr('即我用户')}
+                lazy
+              />
+            </span>
+          ))}
+        </span>
+      )}
+      <span>{tr('{v0} 人在用', { v0: String(count) })}</span>
+      {onShowPeople && <CaretRight size={11} weight="bold" style={{ marginLeft: 1, opacity: 0.75 }} aria-hidden />}
+    </>
+  )
+  if (!onShowPeople) {
+    return (
+      <span
+        data-unified-market-miniapp-people={extensionId}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          fontSize: 11.5,
+          color: arkmeTheme.tertiary,
+        }}
+      >
+        {content}
+      </span>
+    )
+  }
+  return (
+    <button
+      type="button"
+      data-unified-market-miniapp-people={extensionId}
+      aria-label={tr('查看正在使用的人（{v0} 人在用）', { v0: String(count) })}
+      onClick={e => {
+        e.stopPropagation()
+        onShowPeople()
+      }}
+      onKeyDown={e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.stopPropagation()
+        }
+      }}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 2,
+        padding: '2px 7px',
+        borderRadius: 999,
+        border: `1px solid ${arkmeTheme.border}`,
+        background: arkmeTheme.subtle,
+        color: arkmeTheme.secondary,
+        font: 'inherit',
+        fontSize: 11,
+        fontWeight: 500,
+        cursor: 'pointer',
+        lineHeight: 1.3,
+      }}
+    >
+      {content}
+    </button>
+  )
+}
+
 export function PublishedMiniAppCard({
   item,
   showCategoryBadge,
@@ -313,6 +413,7 @@ export function PublishedMiniAppCard({
   onDirectOpen,
   onOpenDetail,
   onCopyShare,
+  onShowPeople,
 }: {
   item: ArkmeExtensionCatalogItem
   showCategoryBadge: boolean
@@ -321,6 +422,7 @@ export function PublishedMiniAppCard({
   onDirectOpen(item: ArkmeExtensionCatalogItem): void
   onOpenDetail(item: ArkmeExtensionCatalogItem): void
   onCopyShare?(item: ArkmeExtensionCatalogItem): void
+  onShowPeople?(item: ArkmeExtensionCatalogItem): void
 }) {
   useArkmeLocale()
   const [menuOpen, setMenuOpen] = useState(false)
@@ -332,6 +434,7 @@ export function PublishedMiniAppCard({
   const isTeam = item.publisher_type === 'team' && (item.publisher_team_id ?? 0) > 0
   const authorName = (item.owner_name ?? item.author_nick_name ?? '').trim()
   const authorAvatar = (item.owner_avatar_ref ?? item.author_head_img ?? '').trim()
+  const installerCount = resolveMiniAppInstallerCount(item)
   const rel = formatRelativeMarketTime(effectiveMiniAppPublishedAtMs(item))
 
   useEffect(() => {
@@ -419,8 +522,13 @@ export function PublishedMiniAppCard({
                 </span>
               )}
               {authorName !== '' && <UnifiedMarketAuthorInline name={authorName} avatarRef={authorAvatar} isTeam={isTeam} />}
-              {typeof item.install_user_count === 'number' && item.install_user_count > 0 && (
-                <span style={cardStyles.metaText}>{tr('{v0} 人在用', { v0: String(item.install_user_count) })}</span>
+              {installerCount > 0 && (
+                <UnifiedMarketMiniAppSocialProof
+                  extensionId={item.extension_id}
+                  count={installerCount}
+                  users={item.top_installers}
+                  onShowPeople={onShowPeople ? () => onShowPeople(item) : undefined}
+                />
               )}
               {rel !== '' && <span style={cardStyles.metaText}>{rel}</span>}
             </div>
@@ -908,6 +1016,7 @@ export function MyMiniAppCard({
   onUnpublish,
   onOpenDetail,
   onUpgrade,
+  onShowPeople,
 }: {
   item: ArkmeMyExtensionItem
   showCategoryBadge: boolean
@@ -919,10 +1028,14 @@ export function MyMiniAppCard({
   onUnpublish(item: ArkmeMyExtensionItem): void
   onOpenDetail(item: ArkmeMyExtensionItem): void
   onUpgrade(item: ArkmeMyExtensionItem, caps: readonly MiniAppPlatformCapability[]): void
+  onShowPeople?(item: ArkmeMyExtensionItem): void
 }) {
   useArkmeLocale()
   const health = resolveMyExtensionPublishHealth(item)
   const extId = item.published?.extensionId ?? item.ownedRef
+  const installerCount = typeof item.published?.activeInstallerCount === 'number' && item.published.activeInstallerCount > 0
+    ? Math.trunc(item.published.activeInstallerCount)
+    : 0
   const isGame = isMyExtensionGame(item)
   const roomBadge = formatMiniAppRoomBadge(item.published?.roomSummary, { isGame })
   const isPublic = item.published?.visibility === 'public' && health.canExperience
@@ -1002,11 +1115,21 @@ export function MyMiniAppCard({
       </div>
     )}
 
-    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-      <span style={cardStyles.metaText}>
-        {item.published?.version ? `v${item.published.version}` : tr('本地草稿')}
-        {rel ? ` · ${rel}` : ''}
-      </span>
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <span style={cardStyles.metaText}>
+          {item.published?.version ? `v${item.published.version}` : tr('本地草稿')}
+          {rel ? ` · ${rel}` : ''}
+        </span>
+        {item.published && installerCount > 0 && (
+          <UnifiedMarketMiniAppSocialProof
+            extensionId={item.published.extensionId}
+            count={installerCount}
+            users={item.published.topInstallers}
+            onShowPeople={onShowPeople ? () => onShowPeople(item) : undefined}
+          />
+        )}
+      </div>
       <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
         {item.published && (
           <button type="button" style={cardStyles.secondaryBtn} onClick={() => onOpenDetail(item)}>{tr('详情')}</button>

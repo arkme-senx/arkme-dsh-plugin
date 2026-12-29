@@ -467,6 +467,14 @@ export class ExtensionPublishClient {
     return await this.post('/api/v1/miniapps/recent/list', input, signal)
   }
 
+  async listMiniAppInstallers(input: {
+    extension_id: string
+    limit?: number
+    cursor?: string
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppInstallersPage> {
+    return await this.post('/api/v1/miniapps/installers/list', input, signal)
+  }
+
   async touchRecentMiniApp(input: {
     extension_id: string
     source?: string

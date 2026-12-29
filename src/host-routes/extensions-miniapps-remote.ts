@@ -239,6 +239,21 @@ const reader = marketReader()
         ...(Number.isSafeInteger(teamId) && teamId > 0 ? { team_id: teamId } : {}),
       }, requestSignal)
   },
+  'miniapps.installers.list': async (ctx) => {
+const { params, requestSignal } = ctx
+const marketReader = () => resolveMarketReader(ctx)
+const reader = marketReader()
+      const extensionId = stringParam(params, 'extensionId').trim()
+      if (extensionId === '') {
+        throw new ArkmePluginError('miniapp-installers-extension-invalid', '小程序 ID 不能为空', false, 400)
+      }
+      const cursor = stringParam(params, 'cursor').trim()
+      return await reader.listMiniAppInstallers({
+        extension_id: extensionId,
+        limit: Math.min(50, Math.max(1, Math.trunc(numberParam(params, 'limit', 20)))),
+        ...(cursor === '' ? {} : { cursor }),
+      }, requestSignal)
+  },
   'miniapps.recent.touch': async (ctx) => {
 const { service, params, requestSignal } = ctx
 const marketReader = () => resolveMarketReader(ctx)

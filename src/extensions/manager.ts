@@ -813,6 +813,14 @@ export class ArkmeExtensionManager {
     return await this.client.listRecentMiniApps(input, signal)
   }
 
+  async listMiniAppInstallers(input: {
+    extension_id: string
+    limit?: number
+    cursor?: string
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppInstallersPage> {
+    return await this.client.listMiniAppInstallers(input, signal)
+  }
+
   async touchRecentMiniApp(input: {
     extension_id: string
     source?: string
