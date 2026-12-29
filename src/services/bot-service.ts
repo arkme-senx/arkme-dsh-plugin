@@ -443,7 +443,13 @@ export class BotService {
     const group = await this.openGroupSourceRef(groupSourceRef, session.userId)
     const groupTargetBody = await this.resolveGroupBotBindingBody(group, session, options.signal)
     const data = await this.runtime.authenticatedBotPost<Record<string, unknown>>(
-      '/api/v1/bot/group/list', groupTargetBody, session, options.signal,
+      '/api/v1/bot/group/list',
+      groupTargetBody,
+      session,
+      options.signal,
+      group.groupDelegation
+        ? { chatAccessRef: group.groupDelegation.accessRef, bypassCache: true, cacheMs: 0 }
+        : undefined,
     )
     if(group.groupDelegation)await this.source.authorizeGroupDelegation(group,session,options.signal)
     const items: ArkmeGroupBotList['items'] = []
@@ -454,7 +460,11 @@ export class BotService {
       // Bots still belong to the group and must remain manageable by its owner.
       if (provider === undefined) continue
       const summary = await this.groupBotSummaryFromData(raw, session.userId)
-      items.push({ ...summary, installed: booleanValue(raw.installed) })
+      items.push({
+        ...summary,
+        installed: booleanValue(raw.installed),
+        ...(typeof raw.can_manage === 'boolean' ? { canManage: raw.can_manage } : {}),
+      })
     }
     return {
       groupSourceRef,
@@ -480,6 +490,9 @@ export class BotService {
       { bot_id: bot.botId, ...groupTargetBody, subject_title: group.displayName },
       session,
       options.signal,
+      group.groupDelegation
+        ? { lane: 'write', chatAccessRef: group.groupDelegation.accessRef, bypassCache: true, cacheMs: 0 }
+        : undefined,
     )
     return await this.confirmGroupBotState(groupSourceRef, botRef, true, options.signal)
   }
@@ -496,7 +509,13 @@ export class BotService {
     ])
     const groupTargetBody = await this.resolveGroupBotBindingBody(group, session, options.signal)
     await this.runtime.authenticatedBotPost(
-      '/api/v1/bot/group/remove', { bot_id: bot.botId, ...groupTargetBody }, session, options.signal,
+      '/api/v1/bot/group/remove',
+      { bot_id: bot.botId, ...groupTargetBody },
+      session,
+      options.signal,
+      group.groupDelegation
+        ? { lane: 'write', chatAccessRef: group.groupDelegation.accessRef, bypassCache: true, cacheMs: 0 }
+        : undefined,
     )
     return await this.confirmGroupBotState(groupSourceRef, botRef, false, options.signal)
   }
@@ -509,7 +528,8 @@ export class BotService {
   ): Promise<ArkmeGroupBotMutationResult> {
     const list = await this.listGroupBots(groupSourceRef, signal === undefined ? {} : { signal })
     const item = list.items.find(candidate => candidate.botRef === botRef)
-    if (item?.installed !== expectedInstalled) {
+    const confirmed = expectedInstalled ? item?.installed === true : item?.installed !== true
+    if (!confirmed) {
       throw new ArkmePluginError('bot-group-state-unconfirmed', '无法确认 Bot 群聊安装状态', true, 503)
     }
     return { botRef, groupSourceRef, installed: expectedInstalled }
@@ -546,8 +566,15 @@ export class BotService {
   ): Promise<ArkmeMentionableBot[]> {
     const groupTargetBody = await this.resolveGroupBotBindingBody(group, session, signal)
     const data = await this.runtime.authenticatedBotPost<Record<string, unknown>>(
-      '/api/v1/bot/group/list', groupTargetBody, session, signal,
+      '/api/v1/bot/group/list',
+      groupTargetBody,
+      session,
+      signal,
+      group.groupDelegation
+        ? { chatAccessRef: group.groupDelegation.accessRef, bypassCache: true, cacheMs: 0 }
+        : undefined,
     )
+    if (group.groupDelegation) await this.source.authorizeGroupDelegation(group, session, signal)
     return listValue(data.bots).flatMap(value => {
       const raw = objectValue(value)
       if (arkmeNormalizeBotProvider(raw.provider) !== 'openclaw' || !booleanValue(raw.installed)) return []

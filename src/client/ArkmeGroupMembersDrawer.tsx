@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type { ArkmeConversationMemberItem, ArkmeCounterpartPresence, ArkmeSourceItem } from '../types.js'
 import type { ArkmeGroupBotItem } from '../tools/ports/bots.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
@@ -95,6 +95,34 @@ export const GroupBotRow = memo(function GroupBotRow({ bot, onBotOpen, onBotCont
   </button>
 })
 
+/** Pure formatter for GroupMembersDrawer header count; avoids jarring "0人 · 1团队" on pure team groups. */
+export function formatGroupMembersDrawerCount(input: {
+  memberCount: number
+  botReady: boolean
+  botCount: number
+  teamReady: boolean
+  teamCount: number
+  singleOwnTeamMemberCount?: number | undefined
+}): string {
+  const parts: string[] = []
+  const isPureTeamGroup = input.memberCount === 0 && input.teamReady && input.teamCount > 0
+  if (isPureTeamGroup) {
+    if (input.teamCount === 1 && input.singleOwnTeamMemberCount !== undefined && input.singleOwnTeamMemberCount > 0) {
+      parts.push(tr('{v0}团队（{v1}人）', { v0: input.teamCount, v1: input.singleOwnTeamMemberCount }))
+    } else {
+      parts.push(tr('{v0}团队', { v0: input.teamCount }))
+    }
+    if (input.botReady && input.botCount > 0) {
+      parts.push(tr('{v0} Bot', { v0: input.botCount }))
+    }
+    return parts.join(' · ')
+  }
+  parts.push(tr('{v0}人', { v0: input.memberCount }))
+  if (input.botReady) parts.push(tr('{v0} Bot', { v0: input.botCount }))
+  if (input.teamReady && input.teamCount > 0) parts.push(tr('{v0}团队', { v0: input.teamCount }))
+  return parts.join(' · ')
+}
+
 export function GroupMembersDrawer(props: {
   source: ArkmeSourceItem
   open: boolean
@@ -114,6 +142,20 @@ export function GroupMembersDrawer(props: {
   const memberPresence = useGroupMemberPresence(props.accountScope, props.source, snapshot.items, props.open)
   const bots = useGroupBots(props.accountScope, props.source.sourceRef, props.open)
   const teams = useGroupTeamMentions(props.accountScope ?? '', props.source.sourceRef, props.open)
+  const [teamMemberCounts, setTeamMemberCounts] = useState<Readonly<Record<string, number>>>({})
+  useEffect(() => { setTeamMemberCounts({}) }, [props.accountScope, props.source.sourceKey, props.source.sourceRef])
+  const handleTeamMemberCountChange = useCallback((teamKey: string, count: number | undefined) => {
+    setTeamMemberCounts(current => {
+      if (count === undefined) {
+        if (!(teamKey in current)) return current
+        const next = { ...current }
+        delete next[teamKey]
+        return next
+      }
+      if (current[teamKey] === count) return current
+      return { ...current, [teamKey]: count }
+    })
+  }, [])
   const loading = snapshot.refreshing
   const items = snapshot.items
   const memberWindow = useWindowedList({
@@ -134,13 +176,24 @@ export function GroupMembersDrawer(props: {
 
   if (!props.open) return null
   const visibleSnapshot = snapshot.ready ? snapshot : undefined
+  const showHeaderCount = visibleSnapshot !== undefined && !(items.length === 0 && teams.loading)
+  const singleOwnTeamMemberCount = teams.ready && teams.items.length === 1
+    ? teamMemberCounts[teams.items[0]!.key]
+    : undefined
   const visibleMembers = memberWindow.enabled ? items.slice(memberWindow.startIndex, memberWindow.endIndex) : items
   return <>
     <div style={styles.drawerScrim} aria-hidden onPointerDown={event => { event.preventDefault(); props.onClose() }} />
     <aside ref={panelRef} style={{ ...styles.drawer, ...resize.style }} aria-label={tr("群成员")}>
     {resize.handle}
-    <ArkmeRightPanelHeader title={<>{tr("群成员")}{visibleSnapshot !== undefined && <span style={{ fontSize: 12, fontWeight: 400, whiteSpace: 'nowrap' }}>
-      {`（${bots.ready ? tr('{v0}人 · {v1} Bot', { v0: items.length, v1: bots.items.length }) : tr('{v0}人', { v0: items.length })}${teams.ready && teams.items.length > 0 ? ` · ${tr('{v0}团队', { v0: teams.items.length })}` : ''}）`}
+    <ArkmeRightPanelHeader title={<>{tr("群成员")}{showHeaderCount && <span style={{ fontSize: 12, fontWeight: 400, whiteSpace: 'nowrap' }}>
+      {`（${formatGroupMembersDrawerCount({
+        memberCount: items.length,
+        botReady: bots.ready,
+        botCount: bots.items.length,
+        teamReady: teams.ready,
+        teamCount: teams.items.length,
+        singleOwnTeamMemberCount,
+      })}）`}
     </span>}</>}
       onClose={props.onClose} closeLabel={tr("关闭群成员")}
       actions={<button data-arkme-feedback="neutral" type="button" style={{ ...styles.closeButton, height: 30, marginTop: -3, width: 'auto', padding: '0 6px', fontSize: 14, fontWeight: 700, color: colors.primary }} onClick={props.onAdd}>{tr("添加")}</button>} />
@@ -161,7 +214,7 @@ export function GroupMembersDrawer(props: {
         onMemberOpen={props.onMemberOpen} onMemberContextMenu={props.onMemberContextMenu} onMemberHover={props.onMemberHover} />)}
       {bots.items.map(bot => <GroupBotRow key={bot.directoryKey || bot.botRef} bot={bot}
         onBotOpen={props.onBotOpen} onBotContextMenu={props.onBotContextMenu} onBotHover={props.onBotHover} />)}
-      {props.accountScope && <GroupTeamsSection accountKey={props.accountScope} source={props.source} teams={teams.items} canManage={teams.canManage} leaveAvailable={teams.leaveAvailable} ready={teams.ready} refresh={teams.retry} styles={styles} />}
+      {props.accountScope && <GroupTeamsSection accountKey={props.accountScope} source={props.source} teams={teams.items} canManage={teams.canManage} leaveAvailable={teams.leaveAvailable} ready={teams.ready} refresh={teams.retry} styles={styles} personalMemberCount={snapshot.ready ? items.length : undefined} onTeamMemberCountChange={handleTeamMemberCountChange} />}
       {teams.loading && <div style={styles.loading}>{tr('正在读取群团队…')}</div>}
       {teams.error && <button type="button" role="alert" style={styles.restrictionRetry} onClick={teams.retry}>{tr('团队列表加载失败，点击重试')}</button>}
       {bots.loading && !bots.ready && <div style={styles.loading}>{tr('正在读取群 Bot…')}</div>}

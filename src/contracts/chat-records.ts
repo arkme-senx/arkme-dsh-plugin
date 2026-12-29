@@ -1388,6 +1388,7 @@ export interface ArkmeConversationMemberItem {
   avatarRef?: string
   role: ArkmeGroupMemberRole
   status: ArkmeGroupMemberStatus
+  membershipKind?: 'personal_membership' | 'team_delegation'
   isSelf: boolean
   isOwner: boolean
   joinedAtMillis: number

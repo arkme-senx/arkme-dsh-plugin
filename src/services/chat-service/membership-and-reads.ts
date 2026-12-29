@@ -410,7 +410,15 @@ export async function sourceMembersPresentation(host: MembershipAndReadsHost, so
       unavailableProfileMemberRefs,
       removedMemberRefs: memberRefs.filter((_ref, index) => !returnedIds.includes(ids[index]!)),
     }
-    if (!options.signal?.aborted && cacheEpoch === (host.runtime.memberCacheEpoch?.() ?? 0)) await host.runtime.stateStore.mergeConversationMembers?.(session.userId, await memberCacheScope(host, source), result).catch(() => undefined)
+    const personalItems = items.filter(item => item.membershipKind !== 'team_delegation')
+    const personalMemberRefSet = new Set(personalItems.map(item => item.memberRef))
+    if (!options.signal?.aborted && cacheEpoch === (host.runtime.memberCacheEpoch?.() ?? 0)) {
+      await host.runtime.stateStore.mergeConversationMembers?.(session.userId, await memberCacheScope(host, source), {
+        ...result,
+        items: personalItems,
+        unavailableProfileMemberRefs: unavailableProfileMemberRefs.filter(ref => personalMemberRefSet.has(ref)),
+      }).catch(() => undefined)
+    }
     return result
   }
 
@@ -1461,23 +1469,40 @@ export async function messageReadReceiptDetail(host: MembershipAndReadsHost, sou
     if (options.basicOnly === true) {
       const cache = await host.runtime.stateStore.cachedConversationMembers?.(session.userId, await memberCacheScope(host, source)).catch(() => undefined)
       const cached = new Map(cache?.items.map(member => [member.memberRef, member]))
-      const items: ArkmeMessageReadReceiptDetail['items'] = []
-      for (const member of receiptMembers) {
+      const prepared = await Promise.all(receiptMembers.map(async member => {
         const memberRef = await host.sealChatMemberRef(session.userId, source.ownerRef, member.userId)
-        const known = cached.get(memberRef)
+        return { member, memberRef, known: cached.get(memberRef) }
+      }))
+      const missingAvatarUserIds = prepared
+        .filter(entry => entry.known?.avatarRef === undefined)
+        .map(entry => entry.member.userId)
+      const fallbackProfiles = missingAvatarUserIds.length === 0 || typeof host.profile?.publicProfileSummariesByUserIds !== 'function'
+        ? new Map()
+        : await host.profile.publicProfileSummariesByUserIds(missingAvatarUserIds, session, options.signal).catch(() => new Map())
+      const items: ArkmeMessageReadReceiptDetail['items'] = []
+      for (const { member, memberRef, known } of prepared) {
+        const profile = fallbackProfiles.get(member.userId)
         const names = resolveChatMemberDisplayNames({ userId: member.userId,
           remarkCandidates: [member.remarkName], memberNameCandidates: [member.memberName],
-          userNameCandidates: [member.userName] })
+          userNameCandidates: [member.userName, profile?.displayName] })
         const currentName = names.displayName !== '群成员'
+        const avatarRef = known?.avatarRef !== undefined
+          ? known.avatarRef
+          : profile?.avatarUrl !== undefined && typeof host.profile?.sealProfileImageRef === 'function'
+            ? await host.profile.sealProfileImageRef(session.userId, member.userId)
+            : undefined
         items.push({ memberRef, displayName: currentName ? names.displayName : known?.displayName ?? names.displayName, displayNameIsCurrent: currentName,
-          ...(known?.avatarRef === undefined ? {} : { avatarRef: known.avatarRef }), readStatus: member.readStatus,
+          ...(avatarRef === undefined ? {} : { avatarRef }), readStatus: member.readStatus,
           ...(member.readStatus === 'read' && member.readAtMillis > 0 ? { readAtMillis: member.readAtMillis } : {}) })
       }
       const readCount = items.filter(member => member.readStatus === 'read').length
       const unreadCount = items.length - readCount
-      if (host.runtime.stateStore.readReceipts) {
+      if (!options.signal?.aborted && host.runtime.stateStore.readReceipts) {
         try {
           const scopeKey = await memberCacheScope(host, source)
+          if (options.signal?.aborted) {
+            throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
+          }
           host.runtime.stateStore.readReceipts.writeChatSummaries(host.runtime.config.environment, session.userId, {
             conversationKind: source.kind,
             chatSessionUid: source.ownerRef,
@@ -1649,6 +1674,10 @@ export async function projectChatMembers(host: MembershipAndReadsHost, chatSessi
       )
       const role = chatMemberRole(item.role)
       const status = chatMemberStatus(item.status)
+      const rawMembershipKind = stringValue(item.membership_kind)
+      const membershipKind = rawMembershipKind === 'team_delegation' || rawMembershipKind === 'personal_membership'
+        ? rawMembershipKind
+        : undefined
       const extra = parsedObject(item.extra)
       const statsKnown = Number.isSafeInteger(extra.record_count) && numberValue(extra.record_count) >= 0
         && Number.isSafeInteger(extra.mention_count) && numberValue(extra.mention_count) >= 0
@@ -1665,6 +1694,7 @@ export async function projectChatMembers(host: MembershipAndReadsHost, chatSessi
         ...(profile?.avatarUrl === undefined || typeof userId !== 'number' ? {} : { avatarRef: await host.profile.sealProfileImageRef(session.userId, userId) }),
         role,
         status,
+        ...(membershipKind === undefined ? {} : { membershipKind }),
         isSelf: userId === session.userId,
         isOwner: role === 'owner',
         joinedAtMillis: Math.max(0, Math.trunc(numberValue(item.join_at))),

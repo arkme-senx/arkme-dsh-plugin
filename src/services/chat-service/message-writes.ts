@@ -25,6 +25,7 @@ import { type ChatServiceCore, type ArkmeChatHumanMentionRefPayload, type ArkmeM
 export interface MessageWritesHost extends ChatServiceCore {
   confirmSourceSend(input: import('../../file-transfer-contract.js').ArkmeFileSendInput, signal?: AbortSignal): Promise<ArkmeSourceSendResult|undefined|null|false>
   delegatedMediaSource(source: ArkmeSourceRefPayload, raw: Record<string,unknown>): Promise<ArkmeChatMediaSource|undefined>
+  memberRead(session: ArkmeSessionCredentials, source: ArkmeSourceRefPayload, path: string, body: Record<string, unknown>, signal?: AbortSignal, cacheMs?: number): Promise<Record<string, unknown>>
   favoriteStickers(signal?: AbortSignal): Promise<ArkmeFavoriteStickerList>
   forwardClientRequestId(targetChatSessionUid: string, references: readonly ArkmeMessageActionRefPayload[], sendAtMillis: number): string
   forwardReferencesOrderedForCommand(references: ArkmeMessageActionRefPayload[]): ArkmeMessageActionRefPayload[]
@@ -553,8 +554,40 @@ export async function humanMentionMetadata(host: MessageWritesHost, source: Arkm
       ? await host.rawChatMembers(source, true, session, signal)
       : []
     const membersByUserId = new Map(rawMembers.map(item => [Math.trunc(numberValue(item.user_id)), item]))
+    const sortedInputs = [...inputs].sort((left, right) => left.startIndex - right.startIndex)
+    const openedRefs = new Map<string, ArkmeChatHumanMentionRefPayload>()
+    const missingTargetIds = new Set<number>()
+    for (const input of sortedInputs) {
+      if (input.all === true) continue
+      const mentionRef = input.mentionRef?.trim() ?? ''
+      const memberRef = stringValue((input as unknown as Record<string, unknown>).memberRef).trim()
+      if (mentionRef === '' || memberRef !== '') continue
+      const reference = await host.openChatHumanMentionRef(mentionRef, session.userId, source.ownerRef)
+      openedRefs.set(mentionRef, reference)
+      if (reference.targetUserId !== session.userId && !membersByUserId.has(reference.targetUserId)) {
+        missingTargetIds.add(reference.targetUserId)
+      }
+    }
+    if (missingTargetIds.size > 0 && source.kind === 'group_chat') {
+      const idsToCheck = [...missingTargetIds]
+      for (let offset = 0; offset < idsToCheck.length; offset += 50) {
+        const batch = idsToCheck.slice(offset, offset + 50)
+        const data = await host.memberRead(session, source, '/api/v1/chats/members/by-user-ids', {
+          chat_session_uid: source.ownerRef,
+          user_ids: batch,
+          active_only: true,
+          include_stats: false,
+        }, signal)
+        for (const item of listValue(data.items).map(objectValue)) {
+          const userId = Math.trunc(numberValue(item.user_id))
+          if (userId > 0 && batch.includes(userId) && (numberValue(item.status) === 1 || stringValue(item.status) === 'active')) {
+            membersByUserId.set(userId, item)
+          }
+        }
+      }
+    }
     const mentions: Array<{ user_id: number; display_name_snapshot: string; start_index: number; length: number }> = []
-    for (const input of [...inputs].sort((left, right) => left.startIndex - right.startIndex)) {
+    for (const input of sortedInputs) {
       const rawInput = input as unknown as Record<string, unknown>
       const mentionRef = input.mentionRef?.trim() ?? ''
       const memberRef = stringValue(rawInput.memberRef).trim()
@@ -580,7 +613,7 @@ export async function humanMentionMetadata(host: MessageWritesHost, source: Arkm
         if (mentionRef === '' || memberRef !== '') {
           throw new ArkmePluginError('human-mention-invalid', '真人 mention 必须且只能携带 mention 引用', false)
         }
-        const reference = await host.openChatHumanMentionRef(mentionRef, session.userId, source.ownerRef)
+        const reference = openedRefs.get(mentionRef) ?? await host.openChatHumanMentionRef(mentionRef, session.userId, source.ownerRef)
         const targetUserId = reference.targetUserId
         if (targetUserId === session.userId) {
           throw new ArkmePluginError('human-mention-self-invalid', '不能 @ 自己', false)

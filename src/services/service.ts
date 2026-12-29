@@ -1668,6 +1668,7 @@ export class ServiceRuntime {
         || entry.refreshOnUnauthorized !== first.refreshOnUnauthorized
         || entry.body.chat_session_uid !== first.body.chat_session_uid
         || entry.options.chatAccessRef !== first.options.chatAccessRef
+        || entry.options.extraHeaders?.['X-Chat-Send-Identity'] !== first.options.extraHeaders?.['X-Chat-Send-Identity']
         || entry.options.chatMessageActionsV2 !== first.options.chatMessageActionsV2)) return await scalar()
     const path = '/api/v1/chats/records/send-ordered'
 
@@ -1707,7 +1708,9 @@ export class ServiceRuntime {
             const send = () => {
               sent = true
               return this.fetchImpl(joinUrl(this.config.chatBaseUrl, path), { method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Accept-Language': 'zh-CN', Usersource: '3',
+                headers: {
+                  ...(first.options.extraHeaders ?? {}),
+                  'Content-Type': 'application/json', 'Accept-Language': 'zh-CN', Usersource: '3',
                   Authorization: `Bearer ${session.accessToken}`,
                   ...(first.options.chatAccessRef ? { 'X-Chat-Access-Ref': first.options.chatAccessRef } : {}),
                   ...(first.options.chatMessageActionsV2 ? { 'X-Arkme-Message-Actions': '2' } : {}) },

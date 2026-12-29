@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.165",
+  "version": "3.0.167",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.165 更新",
-      "summary": "fix(arko): 兼容非 Promise fetcher 容错并同步 3 项旧版 Arko 头像断言单测",
-      "publishedAt": "2026-12-28T18:25:54.330Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.165"
+      "title": "Arkme 插件 3.0.167 更新",
+      "summary": "release: fix Tag Space sidebar SSR guard and hashtag click test",
+      "publishedAt": "2026-12-29T04:42:56.891Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.167"
     },
     "localHistory": {
       "version": 1

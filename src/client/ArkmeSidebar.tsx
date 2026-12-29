@@ -122,6 +122,12 @@ import {
   isOfficialCommonGroupsMiniAppId,
   type CommonGroupsMiniAppChangedDetail,
 } from './common-groups-miniapp-config.js'
+import {
+  TAG_SPACE_MINIAPP_DISPLAY_NAME,
+  arkmeTagSpaceMiniAppPref,
+  isOfficialTagSpaceMiniAppId,
+  resolveTagSpaceMiniAppExtensionId,
+} from './tag-space-miniapp-config.js'
 import { watchReactionLayoutCorrection, afterMessageVisible } from './reaction-locate-layout.js'
 import { reactionNotifications } from './reaction-notifications.js'
 import { ArkmeReactionPreview, ReactionAddIcon, ArkmeReactionSelections } from './ArkmeReactionPreview.js'
@@ -1753,7 +1759,7 @@ export function ArkmeSurface({
     setTeamGroupContextState({scope:teamIdentityScope,...(state?{state}:{})})
   },[teamIdentityScope])
   const selectedTeamIdentity=source?.kind==='group_chat'&&teamIdentityState.scope===teamIdentityScope?teamIdentityState.value:undefined
-  const speakAsPersonalInDelegatedGroup=source?.kind==='group_chat'&&source.accessKind==='team_delegation'&&teamIdentityState.scope===teamIdentityScope&&teamIdentityState.explicitPersonal===true&&teamIdentityState.value===undefined
+  const speakAsPersonalInDelegatedGroup=source?.kind==='group_chat'&&source.accessKind==='team_delegation'&&selectedTeamIdentity===undefined
   const selectTeamIdentity=(value:TeamGroupIdentity|undefined)=>setTeamIdentityState({scope:teamIdentityScope,...(value?{value}:{explicitPersonal:true})})
   const selectedTeamComposition = selectedTeamIdentity ? {
     draftScope: selectedTeamIdentity.team.key ?? selectedTeamIdentity.team.jotmoId,
@@ -3212,6 +3218,8 @@ export function ArkmeSurface({
     iconRef?: string
     accountKey: string
     conversationKey: string
+    launchParams?: Record<string, string>
+    launchParamsRevision?: number
   }>()
   const [, setCommonGroupsMiniAppRevision] = useState(0)
   useEffect(() => { setSidebarMiniApp(undefined) }, [conversationKey, authenticatedAccountKey, source?.privacyLocked, source?.accessKind])
@@ -6889,6 +6897,13 @@ export function ArkmeSurface({
       await commitRecordReedit()
       return
     }
+    if (speakAsPersonal) {
+      const ctxState = teamGroupContextState.scope === teamIdentityScope ? teamGroupContextState.state : undefined
+      if (ctxState?.refreshing === true || ctxState?.value?.fixedIdentity !== undefined || ctxState?.value?.canSpeakPersonal !== true) {
+        setError(tr('团队发言身份核验中，请稍后重试'))
+        return
+      }
+    }
     if (source === undefined || composerDraftKey === undefined) return
     if (composerArticleStore.get(articleDraftKey) && articleDraftKey && authenticatedUserId !== undefined) {
       const scope = captureComposerAsyncScope()
@@ -9945,7 +9960,8 @@ export function ArkmeSurface({
         if (!isCurrent()) controller.abort()
         controller.signal.throwIfAborted()
         const representation=forwardTargetPicker?.representations?.[arkmeForwardTargetKey(targetSource)]?.selection
-        const fingerprint=JSON.stringify([sourceRef,actionRefs,targetSource.sourceRef,normalizedCommentText,representation??null])
+        const speakAsPersonal=targetSource.accessKind==='team_delegation'&&representation===undefined
+        const fingerprint=JSON.stringify([sourceRef,actionRefs,targetSource.sourceRef,normalizedCommentText,representation??null,speakAsPersonal])
         let command=submissionScope.commands.get(targetSource.sourceRef)
         if(!command||command.fingerprint!==fingerprint){command={fingerprint,recordUid:crypto.randomUUID(),relationUid:crypto.randomUUID(),sendAtMillis:Date.now()};submissionScope.commands.set(targetSource.sourceRef,command)}
         return {
@@ -9958,6 +9974,7 @@ export function ArkmeSurface({
             relationUid: command.relationUid,
             sendAtMillis:command.sendAtMillis,
             ...(representation?{representation}:{}),
+            ...(speakAsPersonal?{speakAsPersonal:true}:{}),
             ...(normalizedCommentText === '' ? {} : { commentText: normalizedCommentText }),
           }, controller.signal),
         }
@@ -10383,13 +10400,31 @@ export function ArkmeSurface({
     if (!sidebarMiniAppEligible) setSidebarMiniApp(undefined)
   }, [sidebarMiniAppEligible])
   const miniAppEnv = auth?.environment ?? authStoreSnapshot.config?.environment
-  const openConversationSheetApp = useCallback((item: { extensionId: string; name: string; iconRef?: string }) => {
+  const openConversationSheetApp = useCallback((item: {
+    extensionId: string
+    name: string
+    iconRef?: string
+    launchParams?: Record<string, string>
+    forceOpen?: boolean
+  }) => {
     if (!authenticatedAccountKey) return
     if (activeSidebarMiniApp?.extensionId === item.extensionId) {
+      if (item.forceOpen === true) {
+        activateContextPanel('miniapp-sidebar')
+        setSidebarMiniApp((prev) => (prev ? {
+          ...prev,
+          ...(item.launchParams ? { launchParams: item.launchParams } : {}),
+          launchParamsRevision: (prev.launchParamsRevision ?? 0) + 1,
+        } : prev))
+        return
+      }
       setSidebarMiniApp(undefined)
       return
     }
-    if (isOfficialCommonGroupsMiniAppId(item.extensionId, authenticatedAccountKey)) {
+    if (
+      isOfficialCommonGroupsMiniAppId(item.extensionId, authenticatedAccountKey) ||
+      isOfficialTagSpaceMiniAppId(item.extensionId, miniAppEnv)
+    ) {
       setSidebarReadingDate(undefined)
     } else {
       const currentDate = getCalendarReadingDate()
@@ -10397,11 +10432,14 @@ export function ArkmeSurface({
     }
     activateContextPanel('miniapp-sidebar')
     setSidebarMiniApp({
-      ...item,
+      extensionId: item.extensionId,
+      name: item.name,
+      ...(item.iconRef ? { iconRef: item.iconRef } : {}),
+      ...(item.launchParams ? { launchParams: item.launchParams, launchParamsRevision: 1 } : {}),
       accountKey: authenticatedAccountKey,
       conversationKey,
     })
-  }, [activeSidebarMiniApp?.extensionId, authenticatedAccountKey, conversationKey, getCalendarReadingDate])
+  }, [activeSidebarMiniApp?.extensionId, authenticatedAccountKey, conversationKey, getCalendarReadingDate, miniAppEnv])
   useEffect(() => {
     void conversationMiniAppPrefRev
     if (!activeSidebarMiniApp || !authenticatedAccountKey) return
@@ -10415,6 +10453,13 @@ export function ArkmeSurface({
     if (
       isOfficialConversationStatisticsMiniAppId(activeSidebarMiniApp.extensionId, miniAppEnv) &&
       arkmeConversationStatisticsMiniAppPref.isUninstalled(authenticatedAccountKey)
+    ) {
+      setSidebarMiniApp(undefined)
+      return
+    }
+    if (
+      isOfficialTagSpaceMiniAppId(activeSidebarMiniApp.extensionId, miniAppEnv) &&
+      arkmeTagSpaceMiniAppPref.isUninstalled(authenticatedAccountKey)
     ) {
       setSidebarMiniApp(undefined)
     }
@@ -10809,6 +10854,37 @@ export function ArkmeSurface({
     refreshTimelineAfterOfflineContext: () => { void loadTimeline(undefined, true, 40, 'refresh').catch(() => {}) },
     retryTimelineNotice: () => { timelineRefreshScheduler.request(0) },
     openRecallDetail: target => { setRecallDetail({ scope: recallScope, target }) },
+    openTagSpace: (targetItem, tagText) => {
+      if (!source || source.privacyLocked === true) return
+      const normalized = tagText.trim().replace(/^[#＃]+/u, '').trim()
+      if (!normalized) return
+      const isSelf = !sourceIsChat || targetItem.isMe === true
+      const tagExtId = resolveTagSpaceMiniAppExtensionId(miniAppEnv)
+      const tagSpaceAvailable = Boolean(
+        tagExtId &&
+        authenticatedAccountKey &&
+        arkmeTagSpaceMiniAppPref.isEnabled(authenticatedAccountKey) &&
+        !arkmeTagSpaceMiniAppPref.isUninstalled(authenticatedAccountKey),
+      )
+      if (tagSpaceAvailable && sidebarMiniAppEligible) {
+        openConversationSheetApp({
+          extensionId: tagExtId,
+          name: tr(TAG_SPACE_MINIAPP_DISPLAY_NAME),
+          launchParams: {
+            tag: normalized,
+            is_self: isSelf ? 'true' : 'false',
+            entry_source: 'bubble_hashtag_tap',
+          },
+          forceOpen: true,
+        })
+        return
+      }
+      if (tagSpaceAvailable) {
+        arkmeUi.showTagSpace({ tag: normalized, isSelf, entrySource: 'bubble_hashtag_tap' })
+        return
+      }
+      arkmeUi.showTagSearch(normalized)
+    },
     openMemberRemovalFromWarning: (targetMemberRef, displayName) => {
       if (source?.kind !== 'group_chat') return
       const existing = conversationMemberByRef.get(targetMemberRef)
@@ -12047,7 +12123,7 @@ export function ArkmeSurface({
           onPrivateChat={() => { openPrivateChatForMember(visibleMemberMenu) }}
           onWorld={() => { openWorldForMember(visibleMemberMenu) }}
           onRecords={mode => { openMemberRecords(visibleMemberMenu, mode) }}
-          canRemove={source.kind === 'group_chat' && canManageGroupMembers && memberInteraction.member?.status === 'active' && !visibleMemberMenu.isSelf && memberInteraction.member?.isOwner === false}
+          canRemove={source.kind === 'group_chat' && canManageGroupMembers && memberInteraction.member?.status === 'active' && !visibleMemberMenu.isSelf && memberInteraction.member?.isOwner === false && memberInteraction.member?.membershipKind !== 'team_delegation'}
           onRemove={() => { if (memberInteraction.member) setMemberRemovalTarget(memberInteraction.member); closeMemberMenu() }}
           canMention={composerDraftKey !== undefined && composerMentionsEnabled}
           loading={memberInteraction.loading} error={memberInteraction.error} onRetry={memberInteraction.retry}
@@ -12324,12 +12400,15 @@ export function ArkmeSurface({
         const isOfficialCalendar = isOfficialConversationCalendarMiniAppId(activeSidebarMiniApp.extensionId, miniAppEnv)
         const isOfficialStatistics = isOfficialConversationStatisticsMiniAppId(activeSidebarMiniApp.extensionId, miniAppEnv)
         const isOfficialCommonGroups = isOfficialCommonGroupsMiniAppId(activeSidebarMiniApp.extensionId, authenticatedAccountKey)
+        const isOfficialTagSpace = isOfficialTagSpaceMiniAppId(activeSidebarMiniApp.extensionId, miniAppEnv)
         const isSelfWorkspace = isArkmeSelfWorkspaceSource(source)
         const launchSource = isOfficialCalendar
           ? (isSelfWorkspace ? 'desktop_quick_note_calendar' : 'desktop_conversation_calendar')
           : isOfficialStatistics
             ? 'desktop_conversation_statistics'
-            : 'conversation_sidebar'
+            : isOfficialTagSpace
+              ? (isSelfWorkspace ? 'desktop_quick_note_tags' : 'desktop_conversation_tags')
+              : 'conversation_sidebar'
         return <ArkmeMiniAppSidebarPanel
           key={`${authenticatedAccountKey}:${conversationKey}:${activeSidebarMiniApp.extensionId}`}
           accountKey={authenticatedAccountKey}
@@ -12346,7 +12425,9 @@ export function ArkmeSurface({
             ...(source.displayName ? { titleHint: source.displayName } : {}),
           }}
           conversationSource={source}
-          {...(isOfficialCommonGroups ? {} : { readingDate: activeSidebarReadingDate })}
+          {...(isOfficialCommonGroups || isOfficialTagSpace ? {} : { readingDate: activeSidebarReadingDate })}
+          {...(activeSidebarMiniApp.launchParams ? { launchParams: activeSidebarMiniApp.launchParams } : {})}
+          {...(activeSidebarMiniApp.launchParamsRevision !== undefined ? { launchParamsRevision: activeSidebarMiniApp.launchParamsRevision } : {})}
           onClose={() => setSidebarMiniApp(undefined)}
           onOpenConversationSource={(target, dismiss) => {
             activateSource(target)

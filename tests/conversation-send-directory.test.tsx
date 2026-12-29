@@ -28,6 +28,7 @@ import { ArkmeConversationMiniAppStrip } from '../src/client/ArkmeConversationMi
 import { ArkmeMiniAppSidebarPanel } from '../src/client/ArkmeMiniAppSidebarPanel.js'
 import { ConversationAnalysis } from '../src/client/statistics/ConversationAnalysis.js'
 import { arkmeConversationCalendarMiniAppPref } from '../src/client/conversation-calendar-miniapp-config.js'
+import { arkmeTagSpaceMiniAppPref } from '../src/client/tag-space-miniapp-config.js'
 import { arkmeConversationMembers } from '../src/client/conversation-members-store.js'
 import { emojiSample } from './fixtures/emoji.js'
 import { Profiler } from 'react'
@@ -3994,7 +3995,7 @@ describe('conversation send directory projection', () => {
     expect(highlighted).toEqual(expect.arrayContaining(['@狗才', '@🚀助手']))
   })
 
-  it('requests the global search dialog without replacing the conversation when a completed hashtag is clicked', async () => {
+  it('opens Tag Space sidebar by default and falls back to global search dialog without replacing the conversation when a completed hashtag is clicked', async () => {
     timeline = [{
       itemUid: 'tagged-message', sequence: 1, senderName: '朋友', isMe: false,
       sendAtMillis: 1, title: '', textContent: '跟进 ＃项目，明天复盘', status: 1,
@@ -4014,10 +4015,29 @@ describe('conversation send directory projection', () => {
 
     expect(preventDefault).toHaveBeenCalled()
     expect(stopPropagation).toHaveBeenCalled()
-    expect(arkmeUi.getSnapshot()).toMatchObject({
-      mode: 'source', searchTarget: { query: '#项目' },
+    const panels = renderer.root.findAllByType(ArkmeMiniAppSidebarPanel)
+    expect(panels).toHaveLength(1)
+    expect(panels[0]!.props.launchParams).toEqual({
+      tag: '项目',
+      is_self: 'false',
+      entry_source: 'bubble_hashtag_tap',
     })
-    expect(renderer.root.findAllByProps({ 'aria-label': '搜索' }).find(node => node.type === 'input')).toBeUndefined()
+    expect(arkmeUi.getSnapshot()).toMatchObject({ mode: 'source' })
+
+    // When Tag Space is disabled, clicking the hashtag falls back to global tag search without replacing the conversation.
+    try {
+      await act(async () => { arkmeTagSpaceMiniAppPref.setEnabled('test:42', false) })
+      await act(async () => {
+        tag.props.onClick({ preventDefault, stopPropagation })
+        await Promise.resolve()
+      })
+      expect(arkmeUi.getSnapshot()).toMatchObject({
+        mode: 'source', searchTarget: { query: '#项目' },
+      })
+      expect(renderer.root.findAllByProps({ 'aria-label': '搜索' }).find(node => node.type === 'input')).toBeUndefined()
+    } finally {
+      arkmeTagSpaceMiniAppPref.setEnabled('test:42', true)
+    }
   })
 
   it.each([target, group])('sends the first text using bootstrap policy without a capability round trip ($kind)', async source => {
@@ -13744,10 +13764,10 @@ describe('conversation send directory projection', () => {
         const ref = String(params?.sourceRef ?? '')
         if (ref === delegated3.sourceRef) {
           const changedTeam = makeDelegatedTeam('team-ref-del-3', 99)
-          return { state: 'ready', membershipPolicy: 'independent', groupJoinAt: 0, canSpeakPersonal: false, fixedIdentity: { team: changedTeam, selection: changedTeam.representation }, teams: [changedTeam] }
+          return { state: 'ready', membershipPolicy: 'independent', groupJoinAt: 0, canSpeakPersonal: true, teams: [changedTeam] }
         }
         const team = makeDelegatedTeam(ref === delegated2.sourceRef ? 'team-ref-del-2' : 'team-ref-del-1', 2)
-        return { state: 'ready', membershipPolicy: 'independent', groupJoinAt: 0, canSpeakPersonal: true, defaultIdentity: { team, selection: team.representation }, teams: [team] }
+        return { state: 'ready', membershipPolicy: 'independent', groupJoinAt: 0, canSpeakPersonal: true, teams: [team] }
       }
       if (operation === 'source.timeline') {
         const src = params?.sourceRef === other.sourceRef ? other
@@ -13769,7 +13789,14 @@ describe('conversation send directory projection', () => {
       renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
       await Promise.resolve(); await Promise.resolve()
     })
-    // Send uncertain message under delegated1 (default team identity).
+    // Explicitly select team identity before sending uncertain message under delegated1.
+    await act(async () => {
+      renderer!.root.findByType(TeamGroupIdentityPicker).props.onSelect({
+        team: makeDelegatedTeam('team-ref-del-1', 2),
+        selection: makeDelegatedTeam('team-ref-del-1', 2).representation,
+      })
+      await Promise.resolve()
+    })
     await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('委托群轮换sourceRef消息') })
     await act(async () => {
       renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()

@@ -11,6 +11,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type CSSPrope
 import { createPortal } from 'react-dom'
 import { ChatCircleText } from '@phosphor-icons/react/dist/icons/ChatCircleText'
 import { CalendarBlank } from '@phosphor-icons/react/dist/icons/CalendarBlank'
+import { Hash } from '@phosphor-icons/react/dist/icons/Hash'
 import { ListChecks } from '@phosphor-icons/react/dist/icons/ListChecks'
 import { PhoneCall } from '@phosphor-icons/react/dist/icons/PhoneCall'
 import { PuzzlePiece } from '@phosphor-icons/react/dist/icons/PuzzlePiece'
@@ -65,7 +66,7 @@ export interface ArkmeProductNavigationProps {
 }
 
 type NavigationItem = {
-  id: 'conversations' | 'contacts' | 'mail' | 'calls' | 'recordings' | 'calendar' | 'arrangements' | 'world' | 'explore' | 'docs' | 'extensions'
+  id: 'conversations' | 'contacts' | 'mail' | 'calls' | 'recordings' | 'calendar' | 'tags' | 'arrangements' | 'world' | 'explore' | 'docs' | 'extensions'
   label: string
   icon: Icon
 }
@@ -77,6 +78,7 @@ const items: NavigationItem[] = [
   { id: 'calls', get label() { return tr("通话") }, icon: PhoneCall },
   { id: 'recordings', get label() { return tr("录音") }, icon: Waveform },
   { id: 'calendar', get label() { return tr("日历") }, icon: CalendarBlank },
+  { id: 'tags', get label() { return tr("标签") }, icon: Hash },
   { id: 'arrangements', get label() { return tr("安排") }, icon: ListChecks },
   { id: 'world', get label() { return tr("世界") }, icon: GlobeHemisphereWest },
   { id: 'explore', get label() { return tr("探索") }, icon: GlobeHemisphereWest },
@@ -84,7 +86,7 @@ const items: NavigationItem[] = [
   { id: 'extensions', get label() { return tr("市集") }, icon: PuzzlePiece },
 ]
 
-const CORE_IDS = new Set<NavigationItem['id']>(['conversations', 'contacts', 'mail', 'recordings', 'calendar', 'docs'])
+const CORE_IDS = new Set<NavigationItem['id']>(['conversations', 'contacts', 'mail', 'recordings', 'calendar', 'tags', 'docs'])
 const MORE_ITEMS = items.filter(item => !CORE_IDS.has(item.id))
 
 const styles: Record<string, CSSProperties> = {
@@ -387,6 +389,7 @@ export function ArkmeProductNavigation({
     else if (id === 'world') arkmeUi.showWorld()
     else if (id === 'explore') arkmeUi.showExplore('profile')
     else if (id === 'calendar') arkmeUi.showCalendar()
+    else if (id === 'tags') arkmeUi.showTagSpace({ entrySource: 'desktop_nav_tags' })
     else if (id === 'arrangements') arkmeUi.showArrangements()
     else arkmeUi.activateConversationsTab()
   }

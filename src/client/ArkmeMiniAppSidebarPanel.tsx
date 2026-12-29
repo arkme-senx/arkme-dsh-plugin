@@ -31,6 +31,8 @@ export interface ArkmeMiniAppSidebarPanelProps {
   conversationContext: DesktopMiniAppSidebarConversationBinding
   conversationSource?: ArkmeSourceItem | undefined
   readingDate?: string | undefined
+  launchParams?: Record<string, string> | undefined
+  launchParamsRevision?: number | undefined
   launchSource?: string
   returnFocusRef?: RefObject<HTMLElement>
   onClose: () => void
@@ -119,6 +121,8 @@ export function ArkmeMiniAppSidebarPanel({
   conversationContext,
   conversationSource,
   readingDate,
+  launchParams,
+  launchParamsRevision,
   launchSource = 'conversation_sidebar',
   returnFocusRef,
   onClose,
@@ -129,6 +133,7 @@ export function ArkmeMiniAppSidebarPanel({
   const resize = useResizableNoteDetail(panelRef, 'miniapp-sidebar', tr('调整小程序侧边栏宽度'), undefined, true)
   const timezone = useArkmeEffectiveTimeZone()
   const [session, setSession] = useState<DesktopMiniAppSessionSummary | undefined>()
+  const [openedLaunchParamsRevision, setOpenedLaunchParamsRevision] = useState<number>(0)
   const [loading, setLoading] = useState(true)
   const [showSlowLoading, setShowSlowLoading] = useState(false)
   const [error, setError] = useState('')
@@ -141,6 +146,10 @@ export function ArkmeMiniAppSidebarPanel({
   onCloseRef.current = onClose
   const readingDateRef = useRef<string | undefined>(readingDate)
   readingDateRef.current = readingDate
+  const launchParamsRef = useRef<Record<string, string> | undefined>(launchParams)
+  launchParamsRef.current = launchParams
+  const launchParamsRevisionRef = useRef<number>(launchParamsRevision ?? 0)
+  launchParamsRevisionRef.current = launchParamsRevision ?? 0
   const conversationSourceRef = useRef<ArkmeSourceItem | undefined>(conversationSource)
   conversationSourceRef.current = conversationSource
   const timezoneRef = useRef(timezone)
@@ -196,6 +205,7 @@ export function ArkmeMiniAppSidebarPanel({
       try {
         const tz = timezoneRef.current
         const tzOffsetMillis = recordingBatchOffset(Date.now(), tz)
+        const initialRev = launchParamsRevisionRef.current
         const opened = await callArkme<DesktopMiniAppSessionSummary>(
           'miniapps.desktop.open',
           {
@@ -208,6 +218,9 @@ export function ArkmeMiniAppSidebarPanel({
             ...(readingDateRef.current && (conversationContext.kind === 'direct' || conversationContext.kind === 'group' || conversationContext.kind === 'quick_note')
               ? { readingDate: readingDateRef.current }
               : {}),
+            ...(launchParamsRef.current && Object.keys(launchParamsRef.current).length > 0
+              ? { launchParams: launchParamsRef.current }
+              : {}),
           },
           controller.signal,
         )
@@ -217,6 +230,7 @@ export function ArkmeMiniAppSidebarPanel({
         }
         globalThis.clearTimeout(slowLoadingTimer)
         sessionIdRef.current = opened.sessionId
+        setOpenedLaunchParamsRevision(initialRev)
         setSession(opened)
         setLoading(false)
         setShowSlowLoading(false)
@@ -239,7 +253,8 @@ export function ArkmeMiniAppSidebarPanel({
   }, [accountKey, extensionId, bindingKey, launchSource, reloadNonce, destroySessionIfOwned])
 
   useEffect(() => {
-    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
+    if (typeof document === 'undefined') return
+    const trigger = typeof HTMLElement !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : undefined
     const onKey = (event: KeyboardEvent) => {
       if (
         event.key !== 'Escape' ||
@@ -352,6 +367,9 @@ export function ArkmeMiniAppSidebarPanel({
           accountKey={accountKey}
           presentation="sidebar"
           {...(readingDate !== undefined ? { conversationReadingDate: readingDate } : {})}
+          {...(launchParams !== undefined && launchParamsRevision !== undefined
+            ? { liveLaunchParams: { revision: launchParamsRevision, initialRevision: openedLaunchParamsRevision, params: launchParams } }
+            : {})}
           {...(supportsLocateMessage ? { onLocateConversationMessage: handleLocateConversationMessage } : {})}
           onClose={onClose}
           onPopOutToWindow={handlePopOutToWindow}

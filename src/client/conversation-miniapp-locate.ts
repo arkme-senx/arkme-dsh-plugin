@@ -11,7 +11,7 @@ function asTrimmedString(v: unknown): string {
 }
 
 export interface ResolvedConversationLocateTarget {
-  mode: 'date' | 'analysis_source'
+  mode: 'date' | 'analysis_source' | 'record' | 'sequence'
   messageUid: string
   sendAtMillis: number
   recordOwnerUserId?: RecordOwnerId
@@ -120,6 +120,35 @@ export async function resolveAndLocateConversationMessage({
         sender,
         ...(hour === undefined ? {} : { hour }),
         weekday,
+      },
+      signal,
+    )
+  } else if (mode === 'record') {
+    const recordUid = asTrimmedString(payload.record_uid)
+    if (!recordUid) {
+      throw new Error(tr('缺少可定位的快记标识'))
+    }
+    resolved = await callArkme<ResolvedConversationLocateTarget>(
+      'miniapps.desktop.resolve-conversation-locate',
+      {
+        sessionId,
+        mode: 'record',
+        recordUid,
+      },
+      signal,
+    )
+  } else if (mode === 'sequence') {
+    const rawSeq = payload.sequence
+    const seq = typeof rawSeq === 'number' ? Math.trunc(rawSeq) : Number.parseInt(String(rawSeq ?? ''), 10)
+    if (!Number.isSafeInteger(seq) || seq <= 0) {
+      throw new Error(tr('无效的定位消息序号'))
+    }
+    resolved = await callArkme<ResolvedConversationLocateTarget>(
+      'miniapps.desktop.resolve-conversation-locate',
+      {
+        sessionId,
+        mode: 'sequence',
+        sequence: seq,
       },
       signal,
     )
