@@ -173,7 +173,7 @@ export function CloudCaseDetail({
           <span className="arkme-entity-row-label">Wi-Fi</span>
           <strong className={`arkme-entity-row-value is-${view.wifiRow.tone}`}>{tr(view.wifiRow.label)}</strong>
         </div>
-        <p className="arkme-case-muted">{tr(view.wifiRow.detail)}</p>
+        {view.wifiRow.detail && <p className="arkme-case-muted">{tr(view.wifiRow.detail)}</p>}
         {!(view.wifiRow.canConfigureUsb && onOpenWifi) && view.wifiRow.hint && (
           <small className="arkme-entity-hint">{tr(view.wifiRow.hint)}</small>
         )}
@@ -199,7 +199,7 @@ export function CloudCaseDetail({
             <div className="arkme-case-bar-fill is-warn" style={{ width: `${Math.max(4, Math.round(view.storageRow.ratio * 100))}%` }} />
           </div>
         )}
-        <p className="arkme-case-muted">{tr(view.storageRow.detail)}</p>
+        {view.storageRow.detail && <p className="arkme-case-muted">{tr(view.storageRow.detail)}</p>}
         {!(view.storageRow.canManageUsb && onOpenStorage) && view.storageRow.hint && (
           <small className="arkme-entity-hint">{tr(view.storageRow.hint)}</small>
         )}
@@ -228,7 +228,9 @@ export function CloudCaseDetail({
                 <span className="arkme-case-meta-note">{tr(view.connectionCard.lastUpdatedLabel)}</span>
               )}
             </div>
-            <p className="arkme-case-muted">{tr(view.connectionCard.subtitle)}</p>
+            {view.connectionCard.subtitle && (
+              <p className="arkme-case-muted">{tr(view.connectionCard.subtitle)}</p>
+            )}
           </div>
           <div className="arkme-case-actions">
             <button
@@ -315,7 +317,9 @@ export function CloudCaseDetail({
                       {tr(pendant.statusLabel)}
                     </span>
                   </div>
-                  <p className="arkme-case-muted">{tr(pendant.detailSubtitle)}</p>
+                  {pendant.detailSubtitle && (
+                    <p className="arkme-case-muted">{tr(pendant.detailSubtitle)}</p>
+                  )}
                 </div>
                 <CaretRight size={15} className="arkme-entity-chevron" aria-hidden="true" />
               </button>
@@ -461,7 +465,7 @@ export function CloudCaseDetail({
                   <span className="arkme-entity-row-label">{tr('电量')}</span>
                   <strong className={`arkme-entity-row-value is-${view.powerRow.tone}`}>{tr(view.powerRow.label)}</strong>
                 </div>
-                <p className="arkme-case-muted">{tr(view.powerRow.detail)}</p>
+                {view.powerRow.detail && <p className="arkme-case-muted">{tr(view.powerRow.detail)}</p>}
               </div>
             </div>
             {view.powerRow.lowBatteryBanner && (
@@ -492,9 +496,11 @@ export function CloudCaseDetail({
             <span className="arkme-entity-row-label">{tr('固件版本')}</span>
             <div className="arkme-about-value">
               <strong>{tr(view.about.firmwareVersionLabel)}</strong>
-              <span className={`arkme-case-pill is-${view.about.firmwareTone}`}>
-                {tr(view.about.firmwareStatusLabel)}
-              </span>
+              {view.about.firmwareStatusLabel && (
+                <span className={`arkme-case-pill is-${view.about.firmwareTone}`}>
+                  {tr(view.about.firmwareStatusLabel)}
+                </span>
+              )}
               {canUpgradeNow && (
                 <button
                   type="button"

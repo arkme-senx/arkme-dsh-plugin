@@ -150,7 +150,7 @@ export function CaseStorageSheet({
                 />
               </div>
             )}
-            <p className="arkme-case-muted">{tr(storage.detail)}</p>
+            {storage.detail && <p className="arkme-case-muted">{tr(storage.detail)}</p>}
           </div>
 
           {error && <p role="alert" className="arkme-case-danger-banner"><Warning size={14} aria-hidden="true" /><span>{error}</span></p>}

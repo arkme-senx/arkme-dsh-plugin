@@ -97,7 +97,9 @@ export function PendantDetailView({
                 {tr(pendant.statusLabel)}
               </span>
             </div>
-            <p className="arkme-case-muted">{tr(pendant.detailSubtitle)}</p>
+            {pendant.detailSubtitle && (
+              <p className="arkme-case-muted">{tr(pendant.detailSubtitle)}</p>
+            )}
           </div>
         </div>
 

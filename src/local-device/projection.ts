@@ -544,11 +544,11 @@ export function projectCasePower(params: {
     }
   }
 
-  // Aligned with iOS CasePowerPresentation: hide percentage when externally powered.
+  // Aligned with iOS CasePowerPresentation: hide percentage when externally powered; stay quiet when healthy.
   if (params.externalPower === true) {
     return {
       label: params.charging === true ? '充电中' : '已接入电源',
-      detail: '外接电源供电',
+      detail: params.charging === true ? '外接电源供电' : null,
       tone: 'ok',
       ratio: null,
       lowBatteryBanner: null,
@@ -569,7 +569,7 @@ export function projectCasePower(params: {
   const lowBattery = clampedPct !== null && clampedPct <= 15
   return {
     label: clampedPct !== null ? `${clampedPct}%` : '暂未读取',
-    detail: lowBattery ? '电量较低，请及时充电' : clampedPct !== null ? '电池供电' : '当前固件未提供电量信息',
+    detail: lowBattery ? '电量较低，请及时充电' : clampedPct !== null ? null : '当前固件未提供电量信息',
     tone: lowBattery ? 'warn' : clampedPct !== null ? 'ok' : 'muted',
     ratio: clampedPct !== null ? clampedPct / 100 : null,
     lowBatteryBanner: lowBattery ? '充电盒电量较低，建议尽快接通电源以保障自动上传。' : null,
@@ -676,9 +676,7 @@ export function projectCaseStorage(params: {
           ? `剩余空间不足（可用 ${formatBytesHuman(params.freeBytes)}），建议清理已上传录音`
           : params.autoClean === true
             ? '已开启上传后自动清理'
-            : params.freeBytes !== null
-              ? `可用 ${formatBytesHuman(params.freeBytes)}`
-              : '存储空间正常'
+            : null
     return {
       label: isReplace ? '已暂停写入' : label,
       detail,
@@ -694,7 +692,7 @@ export function projectCaseStorage(params: {
       canManageUsb,
       canToggleAutoClean,
       canCleanUploaded,
-      hint: !canManageUsb ? '通过 USB 连接电脑或在手机即我 App 中可管理充电盒存储' : null,
+      hint: null,
     }
   }
 
@@ -744,61 +742,61 @@ function projectCaseWifi(params: {
     const label = params.connected === true && params.ssid ? params.ssid : params.configured === false ? '未配网' : '暂未连接'
     return {
       label,
-      detail: params.connected === true && params.ssid ? '上次连接的 Wi-Fi' : '通过 USB 连接或靠近手机可配置 Wi-Fi',
+      detail: params.connected === true && params.ssid ? '上次连接的网络' : null,
       tone: 'muted',
       configured: params.configured,
       connected: params.connected,
       ssid: params.ssid,
       canConfigureUsb,
-      hint: !canConfigureUsb ? '通过 USB 连接电脑或使用手机即我 App 可配置 Wi-Fi' : null,
+      hint: null,
     }
   }
 
   if (params.connected === true) {
     return {
       label: params.ssid ?? 'Wi-Fi 已连接',
-      detail: '录音将自动通过 Wi-Fi 上传至即我',
+      detail: null,
       tone: 'ok',
       configured: true,
       connected: true,
       ssid: params.ssid,
       canConfigureUsb,
-      hint: !canConfigureUsb ? '通过 USB 连接电脑或使用手机即我 App 可切换网络' : null,
+      hint: null,
     }
   }
   if (params.inhibited === true) {
     return {
       label: '省电休眠',
-      detail: '当前电量较低，接通电源后将自动连网上传',
+      detail: '电量较低，接通电源后恢复连网',
       tone: 'muted',
       configured: params.configured,
       connected: false,
       ssid: params.ssid,
       canConfigureUsb,
-      hint: !canConfigureUsb ? '接通电源并连接电脑 USB 或手机即可配置 Wi-Fi' : null,
+      hint: null,
     }
   }
   if (params.configured === false) {
     return {
       label: '未配置 Wi-Fi',
-      detail: '配置 2.4GHz Wi-Fi 后，放回吊坠即可自动上传录音',
+      detail: '配置 2.4GHz Wi-Fi 后可自动上传录音',
       tone: 'warn',
       configured: false,
       connected: false,
       ssid: null,
       canConfigureUsb,
-      hint: !canConfigureUsb ? '通过 USB 连接充电盒或使用手机即我 App 进行配网' : null,
+      hint: null,
     }
   }
   return {
     label: '未连接 Wi-Fi',
-    detail: params.configured === true ? '已保存网络，当前未连接' : '连接网络后将自动上传录音',
+    detail: params.configured === true ? '已保存网络，当前未连接' : null,
     tone: 'muted',
     configured: params.configured,
     connected: false,
     ssid: params.ssid,
     canConfigureUsb,
-    hint: !canConfigureUsb ? '通过 USB 连接电脑或使用手机即我 App 可修改网络' : null,
+    hint: null,
   }
 }
 
@@ -1030,7 +1028,7 @@ function projectBoundPendant(params: {
 
   let statusLabel = '未在盒中'
   let statusTone: UiTone = 'muted'
-  let detailSubtitle = '放回充电盒即可自动同步并上传录音，或在手机即我 App 中查看实时状态'
+  let detailSubtitle: string | null = '放回充电盒后将自动同步录音'
   if (disabled) {
     statusLabel = '已停用'
     statusTone = 'warn'
@@ -1043,9 +1041,7 @@ function projectBoundPendant(params: {
     if (inlineSync?.active) {
       statusLabel = inlineSync.label
       statusTone = 'blue'
-      detailSubtitle = borrowedInOtherCase
-        ? `在充电盒 ${hostCaseShortId} 中 · 正在同步录音`
-        : '在盒中 · 正在将录音同步至充电盒'
+      detailSubtitle = borrowedInOtherCase ? `在充电盒 ${hostCaseShortId} 中` : null
     } else if (inlineSync?.tone === 'warn') {
       statusLabel = inlineSync.label
       statusTone = 'warn'
@@ -1053,11 +1049,11 @@ function projectBoundPendant(params: {
     } else if (borrowedInOtherCase) {
       statusLabel = `在充电盒 ${hostCaseShortId} 中`
       statusTone = 'ok'
-      detailSubtitle = `原属充电盒 ${params.assignedCaseShortId ?? '—'}，当前正通过充电盒 ${hostCaseShortId} 同步与充电`
+      detailSubtitle = `原属充电盒 ${params.assignedCaseShortId ?? '—'}`
     } else {
       statusLabel = '在盒中'
       statusTone = 'ok'
-      detailSubtitle = '已放回充电盒，录音将自动同步并上传'
+      detailSubtitle = null
     }
   } else if (hw.appliedGeneration === '0' && hw.accessGeneration && hw.accessGeneration !== '0') {
     statusLabel = '待放回启用'
@@ -1518,9 +1514,7 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
       connectionCard = {
         tone: upgrading || doNotUnplug ? 'blue' : 'ok',
         title: upgrading ? 'USB 升级中' : 'USB 已连接',
-        subtitle: mpIdentityOnly
-          ? '已通过 USB 识别身份；存储与配网请在手机即我 App 管理'
-          : '已通过电脑 USB 连接，可直接配置 Wi-Fi、管理存储与更新固件',
+        subtitle: mpIdentityOnly ? '存储与配网请在手机即我 App 管理' : null,
         lastUpdatedLabel: lastUpdatedRel ? `更新于 ${lastUpdatedRel}` : null,
         canUsbConnect: true,
         usbSafetyWarning: null,
@@ -1531,8 +1525,10 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
         tone: uploadingNow ? 'blue' : 'ok',
         title: uploadingNow ? '正在通过 Wi-Fi 上传' : '云端在线',
         subtitle: uploadingNow
-          ? '充电盒正在自动上传录音至即我账号'
-          : '充电盒在线同步中；连接电脑 USB 后可配置 Wi-Fi、管理存储或更新固件',
+          ? '正在通过 Wi-Fi 自动上传录音'
+          : input.desktopUsbSupported
+            ? '连接电脑 USB 可配置 Wi-Fi、管理存储或更新固件'
+            : null,
         lastUpdatedLabel: lastUpdatedRel ? `更新于 ${lastUpdatedRel}` : null,
         canUsbConnect: input.desktopUsbSupported,
         usbSafetyWarning: preConnectSafetyNotice,
@@ -1543,8 +1539,10 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
         tone: lowPowerOffline ? 'warn' : 'muted',
         title: lowPowerOffline ? '电量过低 · 待机' : '上次更新',
         subtitle: lowPowerOffline
-          ? '充电盒电量过低已休眠，接通电源后将恢复在线'
-          : '充电盒当前处于省电待机或离线状态；通过 USB 连接电脑可立即管理',
+          ? '电量过低已休眠，接通电源后恢复在线'
+          : input.desktopUsbSupported
+            ? '当前处于待机或离线，连接电脑 USB 可立即管理'
+            : '当前处于待机或离线状态',
         lastUpdatedLabel: lastUpdatedRel
           ? (lowPowerOffline ? `上次更新 · ${lastUpdatedRel}` : lastUpdatedRel)
           : null,
@@ -1556,8 +1554,8 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
         tone: bound?.uploading ? 'blue' : 'muted',
         title: bound?.uploading ? '正在上传录音' : '未连接',
         subtitle: input.desktopUsbSupported
-          ? '充电盒离线或尚未上报状态，通过 USB 连接电脑可立即查看与管理'
-          : '充电盒当前离线，联网后将自动同步状态',
+          ? '尚未同步状态，连接电脑 USB 可立即查看与管理'
+          : '尚未同步设备状态',
         lastUpdatedLabel: null,
         canUsbConnect: input.desktopUsbSupported,
         usbSafetyWarning: preConnectSafetyNotice,
@@ -1588,7 +1586,7 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
     const firmwareVer =
       formatVersionTag(localCase?.displayVersion ?? localCase?.firmwareVersion ?? parsed?.firmware ?? hw?.firmwareVersion) ??
       '暂未读取'
-    let firmwareStatusLabel = '连接电脑 USB 可检查更新'
+    let firmwareStatusLabel: string | null = null
     let firmwareTone: UiTone = 'muted'
     if (upgrading || doNotUnplug) {
       firmwareStatusLabel = '正在升级固件'

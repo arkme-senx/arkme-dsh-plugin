@@ -142,7 +142,7 @@ export interface ProjectedBoxUploadDisplay {
 export interface ProjectedCaseConnectionCard {
   tone: UiTone
   title: string
-  subtitle: string
+  subtitle: string | null
   lastUpdatedLabel: string | null
   canUsbConnect: boolean
   usbSafetyWarning: string | null
@@ -150,7 +150,7 @@ export interface ProjectedCaseConnectionCard {
 
 export interface ProjectedCaseWifiRow {
   label: string
-  detail: string
+  detail: string | null
   tone: UiTone
   configured: boolean | null
   connected: boolean | null
@@ -161,7 +161,7 @@ export interface ProjectedCaseWifiRow {
 
 export interface ProjectedCaseStorageRow {
   label: string
-  detail: string
+  detail: string | null
   tone: UiTone
   ratio: number | null
   mounted: boolean | null
@@ -179,7 +179,7 @@ export interface ProjectedCaseStorageRow {
 
 export interface ProjectedCasePowerRow {
   label: string
-  detail: string
+  detail: string | null
   tone: UiTone
   ratio: number | null
   lowBatteryBanner: string | null
@@ -228,7 +228,7 @@ export interface ProjectedPendantView {
   operation: DeviceOperationFact
   statusLabel: string
   statusTone: UiTone
-  detailSubtitle: string
+  detailSubtitle: string | null
   firmwareVersionLabel: string
   recoveryMode: boolean
   inlineSync: ProjectedPendantInlineSync | null
@@ -243,7 +243,7 @@ export interface ProjectedPendantView {
 export interface ProjectedCaseAbout {
   serial: string
   firmwareVersionLabel: string
-  firmwareStatusLabel: string
+  firmwareStatusLabel: string | null
   firmwareTone: UiTone
   environmentLabel: string
   sanitizedStatusItems: Array<{ label: string; value: string }>
