@@ -799,7 +799,17 @@ export class CaseUartClient {
       signal,
     )
     if (line.startsWith('CASE_PROOF_ERROR:')) {
-      throw new Error(`充电盒拒绝生成归属证明 (${line})`)
+      const reason = line.slice('CASE_PROOF_ERROR:'.length).trim().toLowerCase()
+      if (/env|environment/.test(reason)) {
+        throw new Error('充电盒运行环境与当前即我登录环境不一致，请核对环境后重试')
+      }
+      if (/time|clock|ts|timestamp/.test(reason)) {
+        throw new Error('设备身份核验未通过，请检查电脑系统时间是否准确后重试')
+      }
+      if (/wip|unbind|reset/.test(reason)) {
+        throw new Error('充电盒正在清理绑定数据，请等待完成后再试')
+      }
+      throw new Error('充电盒暂未通过身份核验，请重新连接 USB 后重试')
     }
     const parsed = JSON.parse(line.slice('CASE_PROOF: '.length)) as CaseProofPayload
     if (!parsed.device_id || !parsed.proof_sign || !parsed.proof_nonce) {

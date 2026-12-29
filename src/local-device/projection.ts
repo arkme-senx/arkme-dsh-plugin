@@ -1,6 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：单向纯投影引擎、跨盒唯一宿主裁决、4 态上传胶囊与零技术词隔离)
 import type { CaseUsbEnvironment, LocalCaseDevice } from '../local-case/contract.js'
-import { sanitizePublicVersion, shortDeviceSuffix } from '../local-case/state.js'
+import { computeLocalPendantRef, sanitizePublicVersion, shortDeviceSuffix } from '../local-case/state.js'
 import type { ParsedCaseStatus, ParsedCaseSyncTask, ParsedCaseUploadTask } from '../local-case/uart-client.js'
 import type { LocalRecorderSnapshot } from '../local-recorder/contract.js'
 import type {
@@ -131,7 +131,7 @@ interface EffectiveTelemetrySource {
   clockJumpPendingRevalidation: boolean
 }
 
-function selectEffectiveCaseTelemetry(
+export function selectEffectiveCaseTelemetry(
   localCase: LocalCaseDevice | null,
   localLive: LiveLocalCaseObservation | undefined,
   cloudRecord: CloudCaseTelemetryRecord | undefined,
@@ -183,20 +183,27 @@ function selectEffectiveCaseTelemetry(
     }
   }
 
-  // Prefer live USB telemetry when connected unless a same-boot cloud frame has strictly higher seq
-  // (control permission remains strictly orthogonal — cloud NEVER grants USB control).
+  // Unified recency/freshness arbitration between USB and cloud telemetry:
+  // - A stale (>150s) USB sample MUST NEVER suppress a fresh cloud frame.
+  // - When both are fresh: same boot_id compares seq strictly; cross-boot (e.g. post-upgrade reboot) compares observation time.
+  // - Control permission remains strictly orthogonal (cloud NEVER grants USB control).
   if (usbCandidate && cloudCandidate) {
+    if (!usbCandidate.freshForDisplay && cloudCandidate.freshForDisplay) {
+      return cloudCandidate
+    }
+    if (usbCandidate.freshForDisplay && !cloudCandidate.freshForDisplay) {
+      return usbCandidate
+    }
     const sameBoot =
-      usbCandidate.parsed?.bootId &&
-      cloudCandidate.parsed?.bootId &&
-      usbCandidate.parsed.bootId === cloudCandidate.parsed.bootId
-    if (
-      sameBoot &&
-      cloudCandidate.freshForDisplay &&
-      usbCandidate.parsed!.seq !== null &&
-      cloudCandidate.parsed!.seq !== null &&
-      cloudCandidate.parsed!.seq > usbCandidate.parsed!.seq
-    ) {
+      Boolean(usbCandidate.parsed?.bootId) &&
+      Boolean(cloudCandidate.parsed?.bootId) &&
+      usbCandidate.parsed!.bootId === cloudCandidate.parsed!.bootId
+    if (sameBoot && usbCandidate.parsed!.seq !== null && cloudCandidate.parsed!.seq !== null) {
+      return cloudCandidate.parsed!.seq > usbCandidate.parsed!.seq ? cloudCandidate : usbCandidate
+    }
+    const usbTs = usbCandidate.lastObservedAtMs ?? 0
+    const cloudTs = cloudCandidate.lastObservedAtMs ?? 0
+    if (cloudTs > usbTs) {
       return cloudCandidate
     }
     return usbCandidate
@@ -904,6 +911,7 @@ function buildExpectedStatesForDevices(
 function projectBoundPendant(params: {
   hw: CloudHardwareEntry
   assignedCaseShortId: string | null
+  assignedCaseEffective: EffectiveTelemetrySource | undefined
   host: AdjudicatedPendantHost | undefined
   hostEffective: EffectiveTelemetrySource | undefined
   hostLocalCase: LocalCaseDevice | null
@@ -913,7 +921,7 @@ function projectBoundPendant(params: {
   pendingRemoval: boolean
   anyUpgradeBlockingRemoval: boolean
 }): ProjectedPendantView {
-  const { hw, host, hostEffective, hostLocalCase } = params
+  const { hw, assignedCaseEffective, host, hostEffective, hostLocalCase } = params
   const shortId = shortDeviceSuffix(hw.deviceId)
   const disabled = hw.status === 2
   const borrowedInOtherCase = Boolean(host && host.caseId !== hw.caseId)
@@ -958,7 +966,12 @@ function projectBoundPendant(params: {
     host,
   )
 
-  const localDocked = hostLocalCase?.dockedPendants.find(p => p.shortId === shortId) ?? null
+  // Match health warning strictly via canonical full-serial pendantRef (never ambiguous 4-char shortId).
+  const expectedPendantRef = host ? computeLocalPendantRef(host.caseId, hw.deviceId) : null
+  const localDocked =
+    expectedPendantRef && hostLocalCase
+      ? (hostLocalCase.dockedPendants.find(p => p.pendantRef === expectedPendantRef) ?? null)
+      : null
   const healthWarning = localDocked?.healthWarning?.detail ?? null
   const badBlocksNotice =
     host?.badBlocks && host.badBlocks > 0
@@ -981,10 +994,18 @@ function projectBoundPendant(params: {
 
   const authorization: DeviceAuthorizationFact = {
     canReadTelemetry: !disabled,
-    canControlUsb: Boolean(host && host.source === 'usb_live' && hostLocalCase?.connected && !hostLocalCase.mpIdentityOnly),
+    // Control & upgrade authorization strictly require 15s freshForControl (never 150s display continuity).
+    canControlUsb: Boolean(
+      host &&
+        host.source === 'usb_live' &&
+        host.freshForControl &&
+        hostLocalCase?.connected &&
+        !hostLocalCase.mpIdentityOnly,
+    ),
     canUpgradeUsb: Boolean(
       host &&
         host.source === 'usb_live' &&
+        host.freshForControl &&
         hostLocalCase?.connected &&
         !hostLocalCase.mpIdentityOnly &&
         !borrowedInOtherCase,
@@ -1046,6 +1067,19 @@ function projectBoundPendant(params: {
     detailSubtitle = params.assignedCaseShortId
       ? `请放回充电盒 ${params.assignedCaseShortId} 以完成启用`
       : '请放回充电盒以完成启用'
+  } else if (assignedCaseEffective?.freshForDisplay && assignedCaseEffective.parsed?.rail === 'off') {
+    // Isolate bay unpowered state from physical undocking: never claim the pendant is out of the case when bay rail is off.
+    statusLabel = '仓位已断电'
+    statusTone = 'warn'
+    detailSubtitle = '所属充电盒电量过低已暂停仓位供电，接通电源后可检测在仓状态'
+  } else if (assignedCaseEffective?.freshForDisplay && assignedCaseEffective.parsed?.usbScanPending) {
+    statusLabel = '检测中'
+    statusTone = 'muted'
+    detailSubtitle = '所属充电盒正在扫描在仓吊坠，请稍后刷新'
+  } else if (!assignedCaseEffective?.freshForDisplay || !assignedCaseEffective.parsed) {
+    statusLabel = '状态待刷新'
+    statusTone = 'muted'
+    detailSubtitle = '所属充电盒当前离线或尚未同步状态，连接充电盒后可查看是否在盒中'
   }
 
   const firmwareVersionLabel =
@@ -1180,28 +1214,31 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
     }
   }
 
-  // Strictly isolate restricted/redacted local USB cases from cloud cards!
+  // Strictly isolate restricted/redacted local USB cases from cloud cards and non-redacted local-only cards!
   const nonRedactedLocalById = new Map<string, LocalCaseDevice>()
-  const localOnlyOrRedactedCases: LocalCaseDevice[] = []
+  const localOnlyById = new Map<string, LocalCaseDevice>()
+  const localOnlyCases: LocalCaseDevice[] = []
+  const redactedLocalCases: LocalCaseDevice[] = []
   for (const lc of localCases) {
     if (lc.telemetryRedacted) {
-      localOnlyOrRedactedCases.push(lc)
+      redactedLocalCases.push(lc)
     } else if (boundCaseById.has(lc.id) || hardwareById.has(lc.id)) {
       nonRedactedLocalById.set(lc.id, lc)
     } else {
-      localOnlyOrRedactedCases.push(lc)
+      localOnlyCases.push(lc)
+      localOnlyById.set(lc.id, lc)
     }
   }
 
   const allCaseIds = [
     ...orderedBoundCaseIds,
-    ...localOnlyOrRedactedCases.filter(c => !c.telemetryRedacted).map(c => c.id),
+    ...localOnlyCases.map(c => c.id),
   ]
 
-  // Compute effective telemetry per non-redacted case
+  // Compute effective telemetry per non-redacted case (NEVER look up redacted local cases here!)
   const effectiveByCaseId = new Map<string, EffectiveTelemetrySource>()
   for (const caseId of allCaseIds) {
-    const lc = nonRedactedLocalById.get(caseId) ?? localOnlyOrRedactedCases.find(c => c.id === caseId) ?? null
+    const lc = nonRedactedLocalById.get(caseId) ?? localOnlyById.get(caseId) ?? null
     const live = input.localLiveParsedByCaseId.get(caseId)
     const cloudRec = input.cloudTelemetryByCaseId.get(caseId)
     effectiveByCaseId.set(
@@ -1242,6 +1279,7 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
     const projected = projectBoundPendant({
       hw: rec,
       assignedCaseShortId: rec.caseId ? shortDeviceSuffix(rec.caseId) : null,
+      assignedCaseEffective: assignedCaseId ? effectiveByCaseId.get(assignedCaseId) : undefined,
       host,
       hostEffective: host ? effectiveByCaseId.get(host.caseId) : undefined,
       hostLocalCase: host ? (nonRedactedLocalById.get(host.caseId) ?? null) : null,
@@ -1697,7 +1735,10 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
       preConnectSafetyNotice,
     }
 
+    const viewKey = redacted ? `usb-restricted:${caseId}` : boundInCloud ? `cloud:${caseId}` : `usb:${caseId}`
+
     return {
+      viewKey,
       id: caseId,
       shortId,
       name: `充电盒 ${shortId}`,
@@ -1731,8 +1772,11 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
   for (const caseId of orderedBoundCaseIds) {
     projectedCases.push(buildCaseView(caseId, true, nonRedactedLocalById.get(caseId) ?? null))
   }
-  for (const localOnly of localOnlyOrRedactedCases) {
+  for (const localOnly of localOnlyCases) {
     projectedCases.push(buildCaseView(localOnly.id, false, localOnly))
+  }
+  for (const redactedCase of redactedLocalCases) {
+    projectedCases.push(buildCaseView(redactedCase.id, false, redactedCase))
   }
 
   // Single concise header summary badge aligned with iOS RecorderDevicesNavigationHeading

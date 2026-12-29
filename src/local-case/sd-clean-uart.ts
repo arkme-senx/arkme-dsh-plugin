@@ -143,6 +143,32 @@ export function projectSdCleanResult(params: {
     }
   }
 
+  // Strictly match payload.op against expectedOpId; never settle our op using another op's result!
+  if (payload.op !== '' && payload.op !== expectedOpId) {
+    if (payload.state === 'blocked' && (payload.reason ?? '').trim().toLowerCase() === 'other_op_running') {
+      return {
+        opId: expectedOpId,
+        state: 'blocked',
+        removed: 0,
+        failed: 0,
+        freedBytes: 0,
+        reason: 'other_op_running',
+        message: mapSdCleanBlockedReason('other_op_running'),
+        settled: true,
+      }
+    }
+    return {
+      opId: expectedOpId,
+      state: 'unconfirmed',
+      removed: 0,
+      failed: 0,
+      freedBytes: 0,
+      reason: 'op_mismatch',
+      message: '本次清理结果无法确认，请查看当前存储空间。',
+      settled: true,
+    }
+  }
+
   if (payload.state === 'running') {
     return {
       opId: payload.op || expectedOpId,

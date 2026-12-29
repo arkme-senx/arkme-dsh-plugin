@@ -98,6 +98,15 @@ export type CaseUpgradeStage =
   | 'done'
   | 'error'
 
+export interface CaseUpgradeConfirmConstraints {
+  caseAction?: CaseUsbPlanAction | null | undefined
+  caseTargetVersion?: string | null | undefined
+  pendants: Array<{
+    pendantRef: string
+    targetVersion: string | null
+  }>
+}
+
 export interface CaseUpgradeJobSnapshot {
   state: 'running' | 'completed' | 'failed' | 'blocked'
   stage: CaseUpgradeStage

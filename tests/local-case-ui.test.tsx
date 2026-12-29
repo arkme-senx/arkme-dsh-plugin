@@ -171,7 +171,17 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     await act(async () => { findButton('一键升级至最新固件').props.onClick() })
     expect(JSON.stringify(renderer!.toJSON())).toContain('确认开始升级')
     await act(async () => { findButton('确认开始升级').props.onClick() })
-    expect(mocks.call).toHaveBeenCalledWith('recorders.local.case.upgrade', { caseId: 'case_e83dc1e3f37c' }, expect.any(AbortSignal))
+    expect(mocks.call).toHaveBeenCalledWith(
+      'recorders.local.case.upgrade',
+      expect.objectContaining({
+        caseId: 'case_e83dc1e3f37c',
+        confirmedTargets: expect.objectContaining({
+          caseAction: 'require_rom_probe',
+          caseTargetVersion: '1.4.2',
+        }),
+      }),
+      expect.any(AbortSignal),
+    )
 
     await act(async () => { findButton('导出诊断').props.onClick() })
     expect(mocks.call).toHaveBeenCalledWith('recorders.local.case.diagnostics', { caseId: 'case_e83dc1e3f37c' }, expect.any(AbortSignal))

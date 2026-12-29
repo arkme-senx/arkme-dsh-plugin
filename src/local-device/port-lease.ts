@@ -19,6 +19,13 @@ export interface PhysicalPortSafetyLock {
   readonly portKey: string
   readonly reason: 'case_commit_pending' | 'pendant_commit_pending' | 'rom_otadata_pending'
   readonly recordedAtMillis: number
+  readonly safeReopenAfterMillis: number
+}
+
+const DEFAULT_SAFETY_LOCK_COOLDOWN_MS: Record<PhysicalPortSafetyLock['reason'], number> = {
+  case_commit_pending: 35_000,
+  rom_otadata_pending: 35_000,
+  pendant_commit_pending: 30_000,
 }
 
 export function normalizeUsbPortLeaseKey(path: string, platform: string = process.platform): string {
@@ -115,10 +122,21 @@ export class LocalUsbPortLease {
     portPath: string,
     reason: PhysicalPortSafetyLock['reason'],
     platform: string = process.platform,
+    cooldownMs?: number,
   ): void {
     const portKey = normalizeUsbPortLeaseKey(portPath, platform)
     if (!portKey) return
-    this.physicalSafetyLocks.set(portKey, { portKey, reason, recordedAtMillis: Date.now() })
+    const now = Date.now()
+    const effectiveCooldown =
+      typeof cooldownMs === 'number' && Number.isFinite(cooldownMs) && cooldownMs >= 0
+        ? cooldownMs
+        : DEFAULT_SAFETY_LOCK_COOLDOWN_MS[reason]
+    this.physicalSafetyLocks.set(portKey, {
+      portKey,
+      reason,
+      recordedAtMillis: now,
+      safeReopenAfterMillis: now + effectiveCooldown,
+    })
   }
 
   clearPhysicalSafetyLock(portPath: string, platform: string = process.platform): void {
@@ -131,6 +149,38 @@ export class LocalUsbPortLease {
     const portKey = normalizeUsbPortLeaseKey(portPath, platform)
     if (!portKey) return null
     return this.physicalSafetyLocks.get(portKey) ?? null
+  }
+
+  /**
+   * Unified admission gate before opening any physical serial port handle.
+   * - While inside the active commit/self-test cooldown window (`now < safeReopenAfterMillis`),
+   *   NO operation (including explicit refresh) may open the port (prevents macOS CP210x DTR/RTS reset).
+   * - After the cooldown elapses, ONLY explicit reconciliation (`allowReconcileAfterCooldown: true`)
+   *   may probe the port to confirm outcome and clear the lock; normal discovery/writes remain blocked.
+   */
+  assertSafeToOpenPort(
+    portPath: string,
+    options: { allowReconcileAfterCooldown?: boolean; platform?: string; nowMs?: number } = {},
+  ): void {
+    const lock = this.getPhysicalSafetyLock(portPath, options.platform ?? process.platform)
+    if (!lock) return
+    const now = options.nowMs ?? Date.now()
+    const remainingMs = lock.safeReopenAfterMillis - now
+    if (remainingMs > 0) {
+      const waitSec = Math.max(1, Math.ceil(remainingMs / 1000))
+      const msg =
+        lock.reason === 'pendant_commit_pending'
+          ? `吊坠固件提交结果尚未确认，充电盒可能仍在自主刷写与激活吊坠，请保持供电等待约 ${waitSec} 秒后再刷新核对`
+          : `充电盒固件切换结果尚未确认，设备可能正在重启与自检，请保持供电等待约 ${waitSec} 秒后再刷新核对`
+      throw new UsbPortLeaseBusyError(msg)
+    }
+    if (!options.allowReconcileAfterCooldown) {
+      const msg =
+        lock.reason === 'pendant_commit_pending'
+          ? '该端口上的吊坠固件提交结果尚未确认，请先点击「刷新状态」核对结果'
+          : '该端口上的充电盒固件切换结果尚未确认，请先点击「刷新状态」核对结果'
+      throw new UsbPortLeaseBusyError(msg)
+    }
   }
 
   pruneMissingSafetyLocks(visiblePortPaths: readonly string[], platform: string = process.platform): void {

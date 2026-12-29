@@ -15,13 +15,18 @@ import {
   Warning,
   WifiHigh,
 } from './DeviceIcons.js'
-import { useRef, useState } from 'react'
-import type { CaseDockedPendantSnapshot, CaseUpgradeJobSnapshot, LocalCaseDevice } from '../../local-case/contract.js'
+import { useEffect, useRef, useState } from 'react'
+import type {
+  CaseDockedPendantSnapshot,
+  CaseUpgradeConfirmConstraints,
+  CaseUpgradeJobSnapshot,
+  LocalCaseDevice,
+} from '../../local-case/contract.js'
 import { tr } from '../locale.js'
 import {
-  collectFrozenUpgradeTargets,
+  buildFrozenUpgradeConfirmation,
   UpgradeConfirmDialog,
-  type FrozenUpgradeTargetItem,
+  type FrozenUpgradeConfirmation,
 } from './UpgradeConfirmDialog.js'
 
 /** Physical bay count of the Jotmo charging case. */
@@ -458,11 +463,19 @@ export function LocalCaseDetail({
   device: LocalCaseDevice
   pending: string
   onRefresh(): void
-  onStartUpgrade(): void
+  onStartUpgrade(constraints?: CaseUpgradeConfirmConstraints): void
   onExportDiagnostics(): void
 }) {
   const maintenanceRef = useRef<HTMLElement>(null)
-  const [confirmTargets, setConfirmTargets] = useState<FrozenUpgradeTargetItem[] | null>(null)
+  const [confirmUpgrade, setConfirmUpgrade] = useState<FrozenUpgradeConfirmation | null>(null)
+
+  useEffect(() => {
+    if (!confirmUpgrade) return
+    const currentPlanTs = device.firmwarePlan?.checkedAtMillis ?? null
+    if (confirmUpgrade.caseId !== device.id || confirmUpgrade.planCheckedAtMillis !== currentPlanTs) {
+      setConfirmUpgrade(null)
+    }
+  }, [confirmUpgrade, device.firmwarePlan?.checkedAtMillis, device.id])
   const redacted = Boolean(device.telemetryRedacted)
   const plan = device.firmwarePlan
   const job = device.upgradeJob
@@ -700,9 +713,9 @@ export function LocalCaseDetail({
             className="arkme-rec-button arkme-rec-primary arkme-case-upgrade-cta"
             disabled={!upgradeEnabled}
             onClick={() => {
-              const frozen = collectFrozenUpgradeTargets(device)
-              if (frozen.length === 0) onStartUpgrade()
-              else setConfirmTargets(frozen)
+              const frozen = buildFrozenUpgradeConfirmation(device)
+              if (frozen.targets.length === 0) onStartUpgrade(frozen.constraints)
+              else setConfirmUpgrade(frozen)
             }}
           >
             <CaseIcon name="upgrade" size={14} />
@@ -978,16 +991,17 @@ export function LocalCaseDetail({
           </section>
         </>
       )}
-      {confirmTargets && (
+      {confirmUpgrade && (
         <UpgradeConfirmDialog
           device={device}
-          targets={confirmTargets}
+          targets={confirmUpgrade.targets}
           releaseNotes={plan?.caseReleaseNotes ?? null}
           submitting={pending === 'case-upgrade'}
-          onCancel={() => setConfirmTargets(null)}
+          onCancel={() => setConfirmUpgrade(null)}
           onConfirm={() => {
-            setConfirmTargets(null)
-            onStartUpgrade()
+            const frozenConstraints = confirmUpgrade.constraints
+            setConfirmUpgrade(null)
+            onStartUpgrade(frozenConstraints)
           }}
         />
       )}

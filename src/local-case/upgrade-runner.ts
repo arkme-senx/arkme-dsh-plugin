@@ -2,6 +2,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { ArkmePluginError } from '../services/service.js'
 import type {
+  CaseUpgradeConfirmConstraints,
   CaseUpgradeJobSnapshot,
   CaseUpgradePendantResult,
   CaseUsbEnvironment,
@@ -76,6 +77,8 @@ export interface LocalCaseTimingOptions {
   statusQueryTimeoutMs?: number
   romSyncAttempts?: number
   romBaudRate?: number
+  safetyLockCooldownMs?: number
+  sdCleanPollIntervalMs?: number
 }
 
 export interface UpgradeRunnerContext {
@@ -88,11 +91,14 @@ export interface UpgradeRunnerContext {
   service: UpgradeRunnerServicePort
   timing: LocalCaseTimingOptions
   signal: AbortSignal
+  confirmedTargets?: CaseUpgradeConfirmConstraints | undefined
   guardAccount: () => Promise<void>
   updateJob: (patch: Partial<CaseUpgradeJobSnapshot>) => Promise<void>
   persistSafetyState?: () => Promise<void>
   onEnterCommitDangerWindow?: (reason: 'case_commit_pending' | 'pendant_commit_pending' | 'rom_otadata_pending') => void
   onClearCommitDangerWindow?: () => void
+  onLiveStatusUpdated?: (status: ParsedCaseStatus | null) => void
+  onAuthOrEnvRejected?: (code: string, message: string, deviceEnv: CaseUsbEnvironment | null) => Promise<void> | void
 }
 
 async function readLiveStatusAndPlanOnSession(
@@ -478,6 +484,7 @@ async function executeCaseRuntimeUartUpgrade(
       onBeforeCommit: async () => {
         ctx.row.pendingCaseVerification = pendingCaseCheckpoint
         await ctx.persistSafetyState?.()
+        ctx.onLiveStatusUpdated?.(null)
         await ctx.updateJob({
           stage: 'rebooting_case',
           doNotUnplug: true,
@@ -719,6 +726,7 @@ async function executeCaseRomInactiveSlotUpgrade(
       jobStartedAtMillis: ctx.row.device.upgradeJob?.startedAtMillis,
     }
     await ctx.persistSafetyState?.()
+    ctx.onLiveStatusUpdated?.(null)
     ctx.onEnterCommitDangerWindow?.('rom_otadata_pending')
     let otaDataWriteStarted = false
     try {
@@ -859,6 +867,35 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
       return
     }
 
+    // Enforce user-confirmed case upgrade target constraints (prevent silently flashing a different version or unconfirmed case).
+    const caseNeedsUpgrade =
+      casePlan.action === 'upgrade_uart_runtime' ||
+      casePlan.action === 'require_rom_probe' ||
+      casePlan.action === 'upgrade_rom_inactive_slot'
+    if (ctx.confirmedTargets && caseNeedsUpgrade) {
+      const confirmedCaseAction = ctx.confirmedTargets.caseAction ?? null
+      const confirmedCaseUpgrade =
+        confirmedCaseAction === 'upgrade_uart_runtime' ||
+        confirmedCaseAction === 'require_rom_probe' ||
+        confirmedCaseAction === 'upgrade_rom_inactive_slot'
+      const liveCaseTargetVer = sanitizePublicVersion(casePlan.target_display_version ?? casePlan.target_version)
+      const confirmedCaseTargetVer = sanitizePublicVersion(ctx.confirmedTargets.caseTargetVersion)
+      const versionChanged = Boolean(confirmedCaseTargetVer && liveCaseTargetVer && confirmedCaseTargetVer !== liveCaseTargetVer)
+      if (!confirmedCaseUpgrade || versionChanged) {
+        await ctx.updateJob({
+          state: 'blocked',
+          stage: 'idle',
+          doNotUnplug: false,
+          progressPct: 0,
+          currentStepLabel: '升级清单已变化，请重新确认',
+          detail: '检测到充电盒目标固件版本或升级内容与确认清单不一致，已暂停执行，请刷新后重新确认升级。',
+          pendantResults: finalizeNonTerminalPendantResults(ctx.row.device.upgradeJob?.pendantResults ?? [], '升级清单已变化，未执行升级'),
+          errorCode: 'CONFIRMATION_STALE',
+        })
+        return
+      }
+    }
+
     // === Stage 1: Charging Case ===
     let caseJustUpgraded = false
     if (casePlan.action === 'upgrade_uart_runtime') {
@@ -994,6 +1031,23 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
           })
         }
       } else if (p.action === 'upgrade_uart_runtime' && p.available) {
+        if (ctx.confirmedTargets) {
+          const confirmedPendant = ctx.confirmedTargets.pendants.find(item => item.pendantRef === pendantRef)
+          const confirmedVer = sanitizePublicVersion(confirmedPendant?.targetVersion)
+          const liveVer = sanitizePublicVersion(p.target_display_version ?? p.target_version)
+          const mismatch = !confirmedPendant || Boolean(confirmedVer && liveVer && confirmedVer !== liveVer)
+          if (mismatch) {
+            pendantResults.push({
+              pendantRef,
+              shortId,
+              status: 'blocked',
+              detail: '在仓吊坠或目标固件版本与确认清单不一致，未执行升级，请刷新并重新确认',
+              targetDisplayVersion: targetVer,
+              errorCode: 'CONFIRMATION_STALE',
+            })
+            continue
+          }
+        }
         pendantResults.push({
           pendantRef,
           shortId,
@@ -1212,6 +1266,8 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
               recordedAtMillis: Date.now(),
               jobStartedAtMillis: currentJobStartedAt,
             }
+            await ctx.persistSafetyState?.()
+            ctx.onEnterCommitDangerWindow?.('pendant_commit_pending')
             await ctx.updateJob({})
             ctx.signal.throwIfAborted()
             commitDispatched = true
@@ -1241,6 +1297,8 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
         await uart.verifyPendantInstalled(entry.rawSerial, target.image_hash, 30_000, ctx.signal)
 
         delete ctx.row.pendingVerifications[entry.pendantRef]
+        await ctx.persistSafetyState?.().catch(() => undefined)
+        ctx.onClearCommitDangerWindow?.()
         const targetVer = sanitizePublicVersion(target.target_display_version ?? target.target_version)
         resultSlot.status = 'succeeded'
         resultSlot.detail = `已升级至 ${targetVer ?? '最新正式版'} 并核验通过`
@@ -1262,6 +1320,8 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
               jobStartedAtMillis: currentJobStartedAt,
             }
           }
+          await ctx.persistSafetyState?.().catch(() => undefined)
+          ctx.onEnterCommitDangerWindow?.('pendant_commit_pending')
           resultSlot.status = 'unconfirmed'
           resultSlot.detail = unknownDetail
           resultSlot.errorCode = 'PENDANT_COMMIT_OUTCOME_UNKNOWN'
@@ -1282,6 +1342,7 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
 
         if (!commitDispatched) {
           restorePreviousPending()
+          ctx.onClearCommitDangerWindow?.()
           resultSlot.status = classified.status
           resultSlot.detail = classified.detail
           resultSlot.errorCode = classified.errorCode
@@ -1326,6 +1387,9 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
             classified.errorCode === 'E8021')
 
         if (!certainPreActivation && entry.mode === 'upgrade' && entry.plan.image_hash) {
+          // Firmware explicitly replied over UART (no longer autonomously flashing), so clear the
+          // physical port cooldown lock while preserving the logical health_unconfirmed checkpoint.
+          ctx.onClearCommitDangerWindow?.()
           const isExplicitHealthCode = classified.errorCode === 'E8012' || classified.errorCode === 'E8013'
           const warnCode = isExplicitHealthCode
             ? classified.errorCode
@@ -1368,6 +1432,8 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
         } else {
           restorePreviousPending()
         }
+        await ctx.persistSafetyState?.().catch(() => undefined)
+        ctx.onClearCommitDangerWindow?.()
         resultSlot.status = classified.status
         resultSlot.detail = classified.detail
         resultSlot.errorCode = classified.errorCode
@@ -1417,6 +1483,7 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
           signal: ctx.signal,
         })
         finalScanComplete = scanSettled
+        ctx.onLiveStatusUpdated?.(finalStatus)
         ctx.row.device = buildBaseDeviceSnapshot(
           finalStatus,
           ctx.candidate,
@@ -1508,6 +1575,12 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
       } catch {
         /* Account switched mid-flight; safety lock & pendingCaseVerification remain persisted. */
       }
+      return
+    }
+    if (isAuthOrEnvRejection(error)) {
+      const code = error instanceof ArkmePluginError ? error.code : 'auth-rejected'
+      const msg = formatPlanError(error)
+      await Promise.resolve(ctx.onAuthOrEnvRejected?.(code, msg, ctx.row.device.environment)).catch(() => undefined)
       return
     }
     const message = formatPlanError(error, '升级未完成，请检查 USB 连接后重试')

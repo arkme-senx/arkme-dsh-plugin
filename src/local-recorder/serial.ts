@@ -113,11 +113,30 @@ export const recorderSerialProvider: RecorderSerialProvider = {
       }
     }
     try {
-      await withPortTimeout(
-        new Promise<void>((resolve, reject) => port.open(error => error ? reject(error) : resolve())),
-        SERIAL_OPEN_TIMEOUT_MS,
-        '打开录音器串口超时',
-      )
+      await new Promise<void>((resolve, reject) => {
+        let settled = false
+        let timedOut = false
+        const timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          timedOut = true
+          reject(new Error('打开录音器串口超时'))
+        }, SERIAL_OPEN_TIMEOUT_MS)
+        timer.unref?.()
+        port.open(error => {
+          clearTimeout(timer)
+          if (timedOut) {
+            if (!error && port.isOpen) {
+              port.close(() => undefined)
+            }
+            return
+          }
+          if (settled) return
+          settled = true
+          if (error) reject(error)
+          else resolve()
+        })
+      })
       // Keep the driver's default control lines, like the native reader; do
       // not forcibly lower DTR/RTS after opening a CDC recorder.
       // Match the native reader's initial TCIFLUSH. A previous client may have

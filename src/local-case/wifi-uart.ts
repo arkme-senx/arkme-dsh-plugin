@@ -134,7 +134,7 @@ export async function wifiListOnUart(
     const rawLine = await uart.nextRawLine(remaining, signal)
     const trimmed = rawLine.trim()
     if (WIFI_LIST_DONE_RE.test(trimmed)) {
-      return items
+      return disambiguateSavedWifiList(items)
     }
     if (/^\[wifi\]/i.test(trimmed)) {
       continue
@@ -143,6 +143,26 @@ export async function wifiListOnUart(
     if (parsed) items.push(parsed)
   }
   throw new Error('读取充电盒已保存 Wi-Fi 列表超时')
+}
+
+/**
+ * Firmware NVS stores APs keyed by unique SSID (`wifi_sta.c:find_ap_slot_by_ssid`).
+ * Therefore, if both `"X"` and `"X (open)"` appear in WIFI_LIST, `"X (open)"` CANNOT be
+ * an open network named `"X"` — its real literal SSID is `"X (open)"` (secured).
+ */
+export function disambiguateSavedWifiList(items: readonly CaseWifiSavedNetwork[]): CaseWifiSavedNetwork[] {
+  const exactRawNames = new Set(items.map(item => item.rawName))
+  return items.map(item => {
+    if (item.openSuffixAmbiguous && exactRawNames.has(item.ssid)) {
+      return {
+        ssid: item.rawName,
+        rawName: item.rawName,
+        isOpen: false,
+        openSuffixAmbiguous: false,
+      }
+    }
+    return item
+  })
 }
 
 export async function wifiScanOnUart(
@@ -323,8 +343,9 @@ async function sendWifiDeleteOnce(
 }
 
 /**
- * Delete one saved AP with explicit disambiguation for SSIDs ending in " (open)".
- * Verifies post-delete state via WIFI_LIST rather than blindly trusting line echo.
+ * Delete one saved AP with pre-delete target resolution and safe disambiguation for
+ * SSIDs ending in " (open)". Never guess-deletes a colliding secured AP whose name equals
+ * the stripped prefix; verifies that the exact target row disappeared in post-delete WIFI_LIST.
  */
 export async function wifiDeleteOnUart(
   uart: CaseUartClient,
@@ -340,24 +361,47 @@ export async function wifiDeleteOnUart(
   }
   const timeoutMs = options.timeoutMs ?? 4_000
   const before = await wifiListOnUart(uart, timeoutMs, options.signal)
-  await sendWifiDeleteOnce(uart, ssid, timeoutMs, options.signal)
-  let after = await wifiListOnUart(uart, timeoutMs, options.signal)
+  const requestedRawName = options.rawName
+  const target = requestedRawName
+    ? before.find(item => item.rawName === requestedRawName)
+    : before.find(item => item.rawName === ssid || item.ssid === ssid)
 
-  const rawName = options.rawName
-  if (
-    after.length === before.length &&
-    rawName &&
-    rawName !== ssid &&
-    after.some(item => item.rawName === rawName)
-  ) {
-    // Disambiguate literal SSID ending with " (open)"
-    await sendWifiDeleteOnce(uart, rawName, timeoutMs, options.signal)
+  if (!target) {
+    return {
+      deleted: false,
+      ssid,
+      savedNetworks: before,
+    }
+  }
+
+  const targetRawName = target.rawName
+  // Check whether deleting stripped prefix would collide with a separate saved AP in `before`.
+  const prefixCollides =
+    target.rawName.endsWith(' (open)') &&
+    before.some(item => item !== target && item.rawName === target.rawName.slice(0, -7))
+
+  if (!target.openSuffixAmbiguous || prefixCollides) {
+    // Unambiguous literal SSID (either no " (open)" suffix, or colliding prefix proves literal "X (open)").
+    await sendWifiDeleteOnce(uart, targetRawName, timeoutMs, options.signal)
+    const after = await wifiListOnUart(uart, timeoutMs, options.signal)
+    return {
+      deleted: !after.some(item => item.rawName === targetRawName),
+      ssid: target.ssid,
+      savedNetworks: after,
+    }
+  }
+
+  // No colliding prefix exists: try the open-network SSID first; only if target row remains, try literal rawName.
+  await sendWifiDeleteOnce(uart, target.ssid, timeoutMs, options.signal)
+  let after = await wifiListOnUart(uart, timeoutMs, options.signal)
+  if (after.some(item => item.rawName === targetRawName) && targetRawName !== target.ssid) {
+    await sendWifiDeleteOnce(uart, targetRawName, timeoutMs, options.signal)
     after = await wifiListOnUart(uart, timeoutMs, options.signal)
   }
 
   return {
-    deleted: after.length < before.length || !after.some(item => item.ssid === ssid && (!rawName || item.rawName === rawName)),
-    ssid,
+    deleted: !after.some(item => item.rawName === targetRawName),
+    ssid: target.ssid,
     savedNetworks: after,
   }
 }

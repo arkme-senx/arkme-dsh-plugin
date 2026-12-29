@@ -1,7 +1,7 @@
 // PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：升级前冻结目标清单、真实包体积与防拔线确认弹窗)
 import { useEffect } from 'react'
 import { ArrowRight, Plug, ShieldCheck, X } from './DeviceIcons.js'
-import type { LocalCaseDevice } from '../../local-case/contract.js'
+import type { CaseUpgradeConfirmConstraints, LocalCaseDevice } from '../../local-case/contract.js'
 import { tr } from '../locale.js'
 
 export interface FrozenUpgradeTargetItem {
@@ -10,6 +10,13 @@ export interface FrozenUpgradeTargetItem {
   currentVersion: string
   targetVersion: string
   sizeBytes: number | null
+}
+
+export interface FrozenUpgradeConfirmation {
+  caseId: string
+  planCheckedAtMillis: number | null
+  targets: FrozenUpgradeTargetItem[]
+  constraints: CaseUpgradeConfirmConstraints
 }
 
 function formatVersion(ver: string | null | undefined): string {
@@ -60,6 +67,35 @@ export function collectFrozenUpgradeTargets(device: LocalCaseDevice): FrozenUpgr
     }
   }
   return targets
+}
+
+/** Freeze both display targets and Host execution constraints at confirmation open time. */
+export function buildFrozenUpgradeConfirmation(device: LocalCaseDevice): FrozenUpgradeConfirmation {
+  const plan = device.firmwarePlan
+  const targets = collectFrozenUpgradeTargets(device)
+  const pendants: CaseUpgradeConfirmConstraints['pendants'] = []
+  for (const pendant of device.dockedPendants) {
+    if (
+      pendant.plan &&
+      pendant.plan.available &&
+      (pendant.plan.action === 'upgrade_uart_runtime' || pendant.plan.action === 'blocked_by_case')
+    ) {
+      pendants.push({
+        pendantRef: pendant.pendantRef,
+        targetVersion: pendant.plan.targetDisplayVersion ?? pendant.plan.targetVersion ?? null,
+      })
+    }
+  }
+  return {
+    caseId: device.id,
+    planCheckedAtMillis: plan?.checkedAtMillis ?? null,
+    targets,
+    constraints: {
+      caseAction: plan?.caseAction ?? null,
+      caseTargetVersion: plan?.caseTargetDisplayVersion ?? plan?.caseTargetVersion ?? null,
+      pendants,
+    },
+  }
 }
 
 export function UpgradeConfirmDialog({

@@ -177,12 +177,13 @@ describe('Stage 1 Cloud Device Center & iOS v3.2 Entity-Proximity UI', () => {
       expect.any(AbortSignal),
     )
 
-    // Navigate to Pendant Detail View & verify about section
+    // Navigate to Pendant Detail View & verify about section (ZERO raw 16-hex serial exposure!)
     const pendantBtn = renderer!.root.findAllByType('button').find(b => nodeText(b).includes('吊坠 1234') && b.props.className?.includes('arkme-rail-subitem'))!
     await act(async () => { pendantBtn.props.onClick() })
     const pendantUi = JSON.stringify(renderer!.toJSON())
     expect(pendantUi).toContain('吊坠 1234')
     expect(pendantUi).toContain('移除这颗吊坠')
+    expect(pendantUi).not.toContain('AABBCCDDEEFF1234')
 
     // Navigate to Sync Settings & toggle auto-summary (zero time_zone sent)
     const settingsBtn = renderer!.root.findAllByType('button').find(b => nodeText(b).includes('自动整理与同步提醒'))!
@@ -264,5 +265,196 @@ describe('Stage 1 Cloud Device Center & iOS v3.2 Entity-Proximity UI', () => {
     expect(sheetJson).not.toContain('格式化')
     await act(async () => { findButton('清理已上传录音').props.onClick() })
     expect(JSON.stringify(renderer!.toJSON())).toContain('暂无可清理的已上传录音；系统数据和未上传的录音也会计入已用空间。')
+  })
+
+  it('P0 (#1): auto-closes removal confirmation modal if 5s poll replaces target case or changes bound pendants', async () => {
+    const now = 1_750_000_000_000
+    const caseA = 'case_aaaaaaaa1111'
+    const caseB = 'case_bbbbbbbb2222'
+    const buildTwoCaseOverview = (includeA: boolean, extraPendantOnA = false): DeviceCenterOverview =>
+      projectDeviceCenterOverview({
+        accountKey: 'prod:42',
+        environment: 'production',
+        nowWallMs: now,
+        nowMonotonicMs: 20_000,
+        desktopUsbSupported: true,
+        cloudInventory: {
+          accountKey: 'production:42',
+          environment: 'production',
+          atomic: true,
+          snapshotAtMs: now,
+          fetchedAtMs: now,
+          boundCases: [
+            ...(includeA ? [{ deviceId: caseA, status: 1, boundAt: 1, uploading: false, canUnbind: true, bindingRevision: '1' }] : []),
+            { deviceId: caseB, status: 1, boundAt: 2, uploading: false, canUnbind: true, bindingRevision: '2' },
+          ],
+          hardware: [
+            ...(includeA ? [{ deviceId: caseA, deviceType: 'case' as const, status: 1, boundAt: 1, bindingRevision: '1', caseId: null, accessGeneration: '1', appliedGeneration: '1', firmwareVersion: '1.4.2' }] : []),
+            ...(includeA && extraPendantOnA ? [{ deviceId: 'AABBCCDDEEFF9999', deviceType: 'recorder' as const, status: 1, boundAt: 3, bindingRevision: '5', caseId: caseA, accessGeneration: '1', appliedGeneration: '1', firmwareVersion: '2.3.1' }] : []),
+            { deviceId: caseB, deviceType: 'case' as const, status: 1, boundAt: 2, bindingRevision: '2', caseId: null, accessGeneration: '1', appliedGeneration: '1', firmwareVersion: '1.4.2' },
+          ],
+          adoptions: [],
+        },
+        cloudError: null,
+        serverTimeMs: now,
+        cloudTelemetryByCaseId: new Map(),
+        pendingRemovalIds: new Set(),
+        localSnapshot: { supported: true, devices: [], cases: [], casePortsPresent: false },
+        localLiveParsedByCaseId: new Map(),
+        syncSettings: null,
+      })
+
+    let pollCount = 0
+    mocks.call.mockImplementation(async (operation: string) => {
+      if (operation === 'devices.hardware.overview') {
+        pollCount += 1
+        if (pollCount === 1) return buildTwoCaseOverview(true, false)
+        if (pollCount === 2) return buildTwoCaseOverview(true, true) // New pendant added to Case A!
+        return buildTwoCaseOverview(false, false) // Case A removed remotely -> view falls back to Case B!
+      }
+      return {}
+    })
+
+    await act(async () => {
+      renderer = create(
+        <LocalRecorderPanel accountKey="prod:42" mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />,
+      )
+    })
+
+    // Open remove confirm for Case A
+    await act(async () => { findButton('移除这套设备').props.onClick() })
+    expect(JSON.stringify(renderer!.toJSON())).toContain('确认移除这套设备 · 充电盒 1111')
+
+    // Advance 5s poll: new pendant added to Case A -> modal MUST auto-close!
+    await act(async () => { await vi.advanceTimersByTimeAsync(5100) })
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('确认移除这套设备 · 充电盒 1111')
+
+    // Open remove confirm for Case A again, then Case A disappears on next 5s poll (falling back to Case B)
+    await act(async () => { findButton('移除这套设备').props.onClick() })
+    expect(JSON.stringify(renderer!.toJSON())).toContain('确认移除这套设备 · 充电盒 1111')
+    await act(async () => { await vi.advanceTimersByTimeAsync(5100) })
+    // CloudCaseDetail remounted with key=cloud:caseB -> modal MUST be closed & remove-now NEVER called for Case B!
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('确认移除这套设备')
+    expect(mocks.call.mock.calls.filter(([op]) => op === 'devices.hardware.remove-now')).toHaveLength(0)
+  })
+
+  it('#6: logged-in Device Center exposes full V2 recorder workspace (recording selection, sync/stop, pagination, batch import)', async () => {
+    const now = 1_750_000_000_000
+    const recDevId = 'a'.repeat(64)
+    const makeRec = (id: string, ts: number) => ({
+      id,
+      sessionId: 1,
+      startAtMillis: ts,
+      durationMillis: 60_000,
+      complete: true,
+      endReason: 'normal',
+      info: {
+        audioBytes: 1_920_000,
+        cachedDurationMillis: 60_000,
+        endAtMillis: ts + 60_000,
+        firmwareVersion: '1.0.0',
+        gainStartDb: 0,
+        gainChanges: 0,
+        crcVerified: true,
+      },
+    })
+    const initialDevice = {
+      id: recDevId,
+      name: '即我录音器 V2',
+      connected: true,
+      usbMode: 'legacy_v2_sync' as const,
+      updatedAtMillis: 12345,
+      recordingCount: 3,
+      recordings: [makeRec('rec-1', now - 120_000), makeRec('rec-2', now - 60_000)],
+      storage: { status: 'ready' as const, totalBytes: 10_000_000, usedBytes: 2_000_000, remainingBytes: 8_000_000 },
+    }
+    const overviewWithV2 = projectDeviceCenterOverview({
+      accountKey: 'prod:42',
+      environment: 'production',
+      nowWallMs: now,
+      nowMonotonicMs: 20_000,
+      desktopUsbSupported: true,
+      cloudInventory: {
+        accountKey: 'production:42',
+        environment: 'production',
+        atomic: true,
+        snapshotAtMs: now,
+        fetchedAtMs: now,
+        boundCases: [],
+        hardware: [],
+        adoptions: [],
+      },
+      cloudError: null,
+      serverTimeMs: now,
+      cloudTelemetryByCaseId: new Map(),
+      pendingRemovalIds: new Set(),
+      localSnapshot: { supported: true, devices: [initialDevice], cases: [], recorderPortsPresent: true },
+      localLiveParsedByCaseId: new Map(),
+      syncSettings: null,
+    })
+
+    const onImportsAccepted = vi.fn()
+    mocks.call.mockImplementation(async (operation: string) => {
+      if (operation === 'devices.hardware.overview') return overviewWithV2
+      if (operation === 'recorders.local.recordings') {
+        return { revision: 12345, items: [makeRec('rec-3', now - 10_000)] }
+      }
+      if (operation === 'recorders.local.sync') {
+        return {
+          supported: true,
+          devices: [{ ...initialDevice, job: { state: 'syncing', blocks: 1, detail: '正在读取录音 (50%)' } }],
+        }
+      }
+      if (operation === 'recorders.local.import-batch') {
+        return {
+          accepted: [
+            { recordingId: 'rec-1', startAtMillis: now - 120_000, job: { id: 'j1' } },
+            { recordingId: 'rec-2', startAtMillis: now - 60_000, job: { id: 'j2' } },
+          ],
+          failed: [],
+        }
+      }
+      return overviewWithV2
+    })
+
+    await act(async () => {
+      renderer = create(
+        <LocalRecorderPanel
+          accountKey="prod:42"
+          mediaPath="/arkme-self/api/media"
+          onClose={() => {}}
+          onShowImports={() => {}}
+          onImportsAccepted={onImportsAccepted}
+        />,
+      )
+    })
+
+    // Both recordings, sync button, batch import, and Load More MUST be reachable in logged-in mode!
+    const rec2Btn = renderer!.root.findAllByType('button').find(b => b.props['data-recording-id'] === 'rec-2')
+    expect(rec2Btn).toBeDefined()
+    await act(async () => { rec2Btn!.props.onClick() })
+
+    // Load more pagination appends rec-3 and shows it in the reachable list!
+    await act(async () => { findButton('加载更多录音').props.onClick() })
+    expect(renderer!.root.findAllByType('button').some(b => b.props['data-recording-id'] === 'rec-3')).toBe(true)
+
+    // Select 2 recordings and trigger batch import!
+    const checkboxes = renderer!.root.findAllByType('input').filter(i => i.props.type === 'checkbox')
+    expect(checkboxes.length).toBeGreaterThanOrEqual(2)
+    await act(async () => { checkboxes[0]!.props.onChange({ target: { checked: true } }) })
+    await act(async () => { checkboxes[1]!.props.onChange({ target: { checked: true } }) })
+    const batchBtn = renderer!.root.findAllByType('button').find(b => nodeText(b).includes('批量导入 (2)'))!
+    await act(async () => { batchBtn.props.onClick() })
+    expect(mocks.call).toHaveBeenCalledWith(
+      'recorders.local.import-batch',
+      expect.objectContaining({ deviceId: recDevId }),
+      expect.any(AbortSignal),
+    )
+    expect(onImportsAccepted).toHaveBeenCalledWith([now - 120_000, now - 60_000])
+
+    // Sync button is reachable and triggers recorders.local.sync
+    await act(async () => { findButton('同步新增录音').props.onClick() })
+    expect(mocks.call).toHaveBeenCalledWith('recorders.local.sync', { deviceId: recDevId }, expect.any(AbortSignal))
+    expect(JSON.stringify(renderer!.toJSON())).toContain('停止同步')
   })
 })

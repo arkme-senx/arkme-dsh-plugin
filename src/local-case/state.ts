@@ -67,6 +67,7 @@ const UNSAFE_ERROR_TOKEN_RE =
 const AUTH_OR_ENV_REJECTION_CODES = new Set([
   'case-environment-mismatch',
   'case-environment-unknown',
+  'auth-http-403',
   'arkme-code-40301',
   'arkme-code-40302',
   'arkme-code-40303',
@@ -142,8 +143,13 @@ export function sanitizeUserText(raw: string | null | undefined, fallback: strin
   if (!trimmed || UNSAFE_ERROR_TOKEN_RE.test(trimmed)) {
     return fallback
   }
-  // Reject bare low-level error tokens / stack traces / raw JSON dumps, while preserving valid localized messages.
-  if (/^[\[{]/.test(trimmed) || /\b(?:E[78]0\d{2}|FW_BLE_|GATT|UART0|SD_DIAG|JSC1|BINDREV)\b/i.test(trimmed)) {
+  // Reject bare low-level error tokens / stack traces / raw JSON dumps / UART protocol prefixes, while preserving valid localized messages.
+  if (
+    /^[\[{]/.test(trimmed) ||
+    /\b(?:E[78]0\d{2}|FW_BLE_|CASE_PROOF_ERROR|SD_CLEAN:|WIFI_(?:LIST|SCAN|SET|DEL)|GATT|UART0|SD_DIAG|JSC1|BINDREV)\b/i.test(
+      trimmed,
+    )
+  ) {
     return fallback
   }
   return trimmed
@@ -158,6 +164,7 @@ export function formatPlanError(error: unknown, fallback = '设备通信或固�
     return error.message
   }
   if (error instanceof ArkmePluginError) {
+    if (error.code === 'auth-http-403') return '当前账号无权访问该充电盒或登录态已失效，请核对账号与设备归属后重试'
     if (error.code === 'arkme-code-40301') return '该充电盒尚未绑定到当前即我账号，请先在手机端完成绑定'
     if (error.code === 'arkme-code-40302') return '该充电盒已绑定在其他即我账号下，当前账号无权操作'
     if (error.code === 'arkme-code-40303') return '该充电盒已被停用，请联系售后处理'

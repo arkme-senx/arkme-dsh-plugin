@@ -250,6 +250,8 @@ export interface ProjectedCaseAbout {
 }
 
 export interface ProjectedCaseView {
+  /** Stable unique UI identity separating bound cloud cards (`cloud:<id>`) from unbound (`usb:<id>`) and restricted (`usb-restricted:<id>`) USB cards. */
+  viewKey: string
   id: string
   shortId: string
   name: string

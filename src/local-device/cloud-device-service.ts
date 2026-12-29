@@ -354,8 +354,17 @@ export class CloudDeviceService {
   private syncSettings: DeviceSyncSettings | null = null
   private readonly telemetryByCaseId = new Map<string, CloudCaseTelemetryRecord>()
   private readonly mutationGenByDeviceId = new Map<string, number>()
+  private globalMutationGen = 0
   private readonly removedVersions = new Map<string, { bindingRevision: string | null; recordedAtWallMs: number }>()
-  private readonly pendingRemovalIds = new Set<string>()
+  private readonly pendingRemovals = new Map<
+    string,
+    {
+      submittedAtMs: number
+      mutationGen: number
+      expectedBindingRevision: string | null
+      expectedAccessGeneration: string | null
+    }
+  >()
   private lastClockCheck: { wallMs: number; monotonicMs: number } | null = null
 
   constructor(
@@ -375,8 +384,9 @@ export class CloudDeviceService {
     this.syncSettings = null
     this.telemetryByCaseId.clear()
     this.mutationGenByDeviceId.clear()
+    this.globalMutationGen = 0
     this.removedVersions.clear()
-    this.pendingRemovalIds.clear()
+    this.pendingRemovals.clear()
     this.lastClockCheck = null
   }
 
@@ -429,10 +439,12 @@ export class CloudDeviceService {
     return new Map(this.mutationGenByDeviceId)
   }
 
-  private bumpMutationGenerations(deviceIds: readonly string[]): void {
+  private bumpMutationGenerations(deviceIds: readonly string[]): number {
+    this.globalMutationGen += 1
     for (const id of deviceIds) {
       this.mutationGenByDeviceId.set(id, (this.mutationGenByDeviceId.get(id) ?? 0) + 1)
     }
+    return this.globalMutationGen
   }
 
   private isSupersededByMutation(deviceId: string, snapshotGens: ReadonlyMap<string, number>): boolean {
@@ -446,6 +458,7 @@ export class CloudDeviceService {
     signal?: AbortSignal | undefined
   } = {}): Promise<CloudInventorySnapshot> {
     const ctx = await this.ensureAccount(options.expectedAccountKey)
+    const fetchStartGlobalGen = this.globalMutationGen
     const mutationSnap = this.snapshotMutationGenerations()
     const readOptions: ArkmeRemoteRequestOptions = {
       lane: options.background ? 'background-read' : 'interactive-read',
@@ -504,6 +517,11 @@ export class CloudDeviceService {
       throw new ArkmePluginError('device-account-changed', '登录账号已变化，请重新打开设备页', false, 409)
     }
 
+    // Never allow an in-flight pre-mutation read to overwrite a newer post-mutation inventory snapshot.
+    if (this.globalMutationGen !== fetchStartGlobalGen && this.inventory !== null) {
+      return this.inventory
+    }
+
     // Apply anti-resurrection removedVersions fence and mutation-generation isolation.
     const filterByFence = <T extends { deviceId: string; bindingRevision: string | null }>(items: T[]): T[] => {
       const out: T[] = []
@@ -528,11 +546,21 @@ export class CloudDeviceService {
     const filteredHw = filterByFence(hardware)
     const presentIds = new Set([...filteredBound.map(b => b.deviceId), ...filteredHw.map(h => h.deviceId)])
 
-    // Reconcile pending removal IDs once confirmed absent on an up-to-date post-mutation inventory read.
-    for (const pendingId of [...this.pendingRemovalIds]) {
-      if (!this.isSupersededByMutation(pendingId, mutationSnap) && !presentIds.has(pendingId)) {
-        this.pendingRemovalIds.delete(pendingId)
+    // Reconcile pending ambiguous removals against an authoritative post-mutation atomic snapshot.
+    for (const [pendingId, pendingInfo] of [...this.pendingRemovals.entries()]) {
+      if (this.isSupersededByMutation(pendingId, mutationSnap)) continue
+      if (pendingInfo.mutationGen > fetchStartGlobalGen) continue
+      if (!presentIds.has(pendingId)) {
+        this.pendingRemovals.delete(pendingId)
         this.telemetryByCaseId.delete(pendingId)
+        this.removedVersions.set(pendingId, {
+          bindingRevision: pendingInfo.expectedBindingRevision,
+          recordedAtWallMs: this.clock.nowWallMs(),
+        })
+      } else if (atomic) {
+        // Fresh post-timeout atomic inventory proves either a new rebind or that the timed-out
+        // request did not commit server-side: unblock remove so the user is never permanently locked out.
+        this.pendingRemovals.delete(pendingId)
       }
     }
 
@@ -641,12 +669,9 @@ export class CloudDeviceService {
             if (parsed.seq !== null && existing.parsed.seq !== null && parsed.seq < existing.parsed.seq) {
               continue
             }
-            if (
-              parsed.seq !== null &&
-              existing.parsed.seq !== null &&
-              parsed.seq === existing.parsed.seq &&
-              reportedAtMs <= existing.reportedAtMs
-            ) {
+            // Same (bootId, seq) is the SAME device telemetry snapshot: NEVER replace content or shorten observation age,
+            // even if reported_at shifted slightly on the server.
+            if (parsed.seq !== null && existing.parsed.seq !== null && parsed.seq === existing.parsed.seq) {
               const elapsedOldS = Math.max(0, (endMono - existing.receivedMonotonicMs) / 1000)
               const mergedDisplayAgeS = Math.max(existing.serverAgeAtReceiveS + elapsedOldS, displayAgeS)
               const mergedConservativeAgeS = Math.max(
@@ -698,6 +723,7 @@ export class CloudDeviceService {
     } = {},
   ): Promise<ReadonlyMap<string, CloudCaseTelemetryRecord>> {
     const ctx = await this.ensureAccount(options.expectedAccountKey)
+    const fetchStartGlobalGen = this.globalMutationGen
     const mutationSnap = this.snapshotMutationGenerations()
 
     const uniqueIds = caseIds
@@ -881,6 +907,7 @@ export class CloudDeviceService {
     const validatedExpected = validateRemoveNowExpectedStates(uniqueIds, input.expectedStates)
 
     const preRemovalRevs = new Map<string, string | null>()
+    const preRemovalAccessGens = new Map<string, string | null>()
     for (const id of uniqueIds) {
       const bound = this.inventory?.boundCases.find(b => b.deviceId === id)
       const hw = this.inventory?.hardware.find(h => h.deviceId === id)
@@ -888,9 +915,13 @@ export class CloudDeviceService {
         id,
         validatedExpected?.[id]?.binding_revision ?? hw?.bindingRevision ?? bound?.bindingRevision ?? null,
       )
+      preRemovalAccessGens.set(
+        id,
+        validatedExpected?.[id]?.access_generation ?? hw?.accessGeneration ?? null,
+      )
     }
 
-    this.bumpMutationGenerations(uniqueIds)
+    const removalMutationGen = this.bumpMutationGenerations(uniqueIds)
     const body: Record<string, unknown> = {
       device_ids: uniqueIds,
       ...(validatedExpected ? { expected_states: validatedExpected } : {}),
@@ -914,7 +945,15 @@ export class CloudDeviceService {
         error instanceof ArkmePluginError &&
         (error.writeOutcomeUnknown === true || error.code === 'arkme-timeout' || error.code === 'arkme-network-error')
       ) {
-        for (const id of uniqueIds) this.pendingRemovalIds.add(id)
+        const submittedAtMs = this.clock.nowWallMs()
+        for (const id of uniqueIds) {
+          this.pendingRemovals.set(id, {
+            submittedAtMs,
+            mutationGen: removalMutationGen,
+            expectedBindingRevision: preRemovalRevs.get(id) ?? null,
+            expectedAccessGeneration: preRemovalAccessGens.get(id) ?? null,
+          })
+        }
         const overview = await this.getOverview({
           refresh: false,
           expectedAccountKey: options.expectedAccountKey,
@@ -943,13 +982,24 @@ export class CloudDeviceService {
     }
 
     const nowWall = this.clock.nowWallMs()
+    const removedSet = new Set(removedIds)
     for (const id of removedIds) {
       this.removedVersions.set(id, {
         bindingRevision: preRemovalRevs.get(id) ?? null,
         recordedAtWallMs: nowWall,
       })
-      this.pendingRemovalIds.delete(id)
+      this.pendingRemovals.delete(id)
       this.telemetryByCaseId.delete(id)
+    }
+    // Atomically prune confirmed-removed devices from in-memory inventory immediately so a failed
+    // follow-up refresh or getOverview({ refresh: false }) can NEVER resurrect them.
+    if (this.inventory) {
+      this.inventory = {
+        ...this.inventory,
+        boundCases: this.inventory.boundCases.filter(c => !removedSet.has(c.deviceId)),
+        hardware: this.inventory.hardware.filter(h => !removedSet.has(h.deviceId)),
+        adoptions: this.inventory.adoptions.filter(a => !removedSet.has(a.caseId) && !removedSet.has(a.recorderId)),
+      }
     }
 
     await this.fetchInventory({
@@ -1056,7 +1106,7 @@ export class CloudDeviceService {
       cloudError,
       serverTimeMs: this.serverTimeMs,
       cloudTelemetryByCaseId: this.telemetryByCaseId,
-      pendingRemovalIds: this.pendingRemovalIds,
+      pendingRemovalIds: new Set(this.pendingRemovals.keys()),
       localSnapshot,
       localLiveParsedByCaseId: localLiveParsed,
       syncSettings: this.syncSettings,

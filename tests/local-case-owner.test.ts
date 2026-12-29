@@ -1663,6 +1663,7 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
     const owner = new LocalCaseOwner(dir, makeService(), sim.createProvider(), true, 'r3-cu-ns', {
       rebootPollIntervalMs: 5,
       stage2RosterWaitMs: 50,
+      safetyLockCooldownMs: 0,
     })
     await owner.discover()
     await owner.startUpgrade(sim.caseId)
@@ -1833,7 +1834,7 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
           }
         },
         downloadDeviceFirmwareBinary: async () => builtPendant.binary,
-      }, sim.createProvider(), true, `r4-${code}-ns`, { rebootPollIntervalMs: 5, stage2RosterWaitMs: 50 })
+      }, sim.createProvider(), true, `r4-${code}-ns`, { rebootPollIntervalMs: 5, stage2RosterWaitMs: 50, safetyLockCooldownMs: 0 })
 
       await owner.discover()
       await owner.startUpgrade(sim.caseId)

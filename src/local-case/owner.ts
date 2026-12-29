@@ -2,8 +2,10 @@
 import { createHash } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { ArkmePluginError } from '../services/service.js'
 import type {
+  CaseUpgradeConfirmConstraints,
   CaseUpgradeJobSnapshot,
   CaseUsbEnvironment,
   CaseUsbPlanResponse,
@@ -94,6 +96,14 @@ interface ActiveUpgradeJob {
   promise: Promise<void>
 }
 
+interface ActiveSdCleanJob {
+  scope: string
+  opId: string
+  controller: AbortController
+  latestResult: SdCleanResult
+  promise: Promise<void>
+}
+
 const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 
 async function atomicWrite(path: string, data: string): Promise<void> {
@@ -109,6 +119,8 @@ async function atomicWrite(path: string, data: string): Promise<void> {
 export class LocalCaseOwner {
   private readonly ports = new Map<string, CaseSerialPortInfo>()
   private readonly jobs = new Map<string, ActiveUpgradeJob>()
+  private readonly activeSdCleanJobs = new Map<string, ActiveSdCleanJob>()
+  private readonly recentSdCleanResults = new Map<string, { scope: string; result: SdCleanResult; recordedAtMillis: number }>()
   private readonly activeOperations = new Set<AbortController>()
   /** Ephemeral in-memory notices for cross-env / unauthorized cases: NEVER written to disk cache and NEVER include Wi-Fi/SD/pendant telemetry. */
   private readonly blockedCases = new Map<string, { scope: string; portPath: string; device: LocalCaseDevice }>()
@@ -148,7 +160,18 @@ export class LocalCaseOwner {
   }
 
   hasActiveWork(): boolean {
-    return this.jobs.size > 0 || this.portLease.hasAnyLease()
+    return this.jobs.size > 0 || this.activeSdCleanJobs.size > 0 || this.portLease.hasAnyLease()
+  }
+
+  private assertSafePortAdmission(path: string, allowReconcileAfterCooldown: boolean): void {
+    try {
+      this.portLease.assertSafeToOpenPort(path, { allowReconcileAfterCooldown })
+    } catch (err) {
+      if (err instanceof UsbPortLeaseBusyError) {
+        throw localCaseFail(err.message)
+      }
+      throw err
+    }
   }
 
   private acquirePortLock(path: string, label = 'local-case'): UsbPortLeaseHandle {
@@ -208,9 +231,15 @@ export class LocalCaseOwner {
       for (const [k, v] of this.latestLiveParsed) {
         if (v.scope !== scope) this.latestLiveParsed.delete(k)
       }
+      for (const [k, v] of this.recentSdCleanResults) {
+        if (v.scope !== scope) this.recentSdCleanResults.delete(k)
+      }
     }
     this.currentScope = scope
     for (const job of this.jobs.values()) {
+      if (job.scope !== scope) job.controller.abort()
+    }
+    for (const job of this.activeSdCleanJobs.values()) {
       if (job.scope !== scope) job.controller.abort()
     }
     return { userId, scope }
@@ -283,12 +312,35 @@ export class LocalCaseOwner {
     await rm(this.caseFile(account, caseId), { force: true }).catch(() => undefined)
   }
 
-  private async load(account: Account, caseId: string): Promise<StoredCase> {
-    const raw = JSON.parse(await readFile(this.caseFile(account, caseId), 'utf8')) as StoredCase
-    if (raw.version !== 1 || raw.device.id !== caseId) {
+  /**
+   * Unified ownership / environment revocation exit used across discovery, control sessions,
+   * and firmware upgrade: clears disk telemetry & in-memory live observations while keeping
+   * independent safety checkpoints (`pending-verifications.json`) intact.
+   */
+  private async revokeCaseAccess(
+    account: Account,
+    caseId: string,
+    candidate: CaseSerialPortInfo,
+    deviceEnv: CaseUsbEnvironment | null,
+    activeEnv: CaseUsbEnvironment,
+    rejectCode: string,
+    message: string,
+  ): Promise<LocalCaseDevice> {
+    const notice = buildBlockedNoticeDevice(caseId, deviceEnv, activeEnv, candidate, rejectCode, message)
+    this.blockedCases.set(`${account.scope}:${caseId}`, { scope: account.scope, portPath: candidate.path, device: notice })
+    this.latestLiveParsed.delete(caseId)
+    this.bindPortToCase(caseId, candidate)
+    await this.revokeTelemetryCache(account, caseId)
+    return notice
+  }
+
+  /** Single canonical loader that always merges independent `pending-verifications.json` into `case.json`. */
+  private async readMergedRowFromPath(account: Account, filePath: string, expectedCaseId?: string): Promise<StoredCase> {
+    const raw = JSON.parse(await readFile(filePath, 'utf8')) as StoredCase
+    if (raw.version !== 1 || !VALID_CASE_ID.test(raw.device.id) || (expectedCaseId && raw.device.id !== expectedCaseId)) {
       throw localCaseFail('本机充电盒状态缓存无效')
     }
-    const safety = await this.loadSafetyState(account, caseId)
+    const safety = await this.loadSafetyState(account, raw.device.id)
     if (safety) {
       raw.pendingVerifications = {
         ...(raw.pendingVerifications ?? {}),
@@ -302,6 +354,10 @@ export class LocalCaseOwner {
       }
     }
     return raw
+  }
+
+  private async load(account: Account, caseId: string): Promise<StoredCase> {
+    return await this.readMergedRowFromPath(account, this.caseFile(account, caseId), caseId)
   }
 
   private async save(account: Account, row: StoredCase): Promise<void> {
@@ -376,26 +432,12 @@ export class LocalCaseOwner {
       if (!/^[a-f0-9]{64}$/.test(dir)) continue
       try {
         const filePath = join(this.directory, account.scope, dir, 'case.json')
-        let row = JSON.parse(await readFile(filePath, 'utf8')) as StoredCase
-        if (row.version !== 1 || !VALID_CASE_ID.test(row.device.id)) continue
+        let row = await this.readMergedRowFromPath(account, filePath)
         if (blockedIds.has(row.device.id)) continue
-        const safety = await this.loadSafetyState(account, row.device.id)
-        if (safety) {
-          row.pendingVerifications = {
-            ...(row.pendingVerifications ?? {}),
-            ...(safety.pendingVerifications ?? {}),
-          }
-          if (safety.pendingCaseVerification !== undefined) {
-            row.pendingCaseVerification = safety.pendingCaseVerification
-          }
-          if (safety.pendingSdCleanOp !== undefined) {
-            row.pendingSdCleanOp = safety.pendingSdCleanOp
-          }
-        }
         const jobKey = `${account.scope}:${row.device.id}`
         const isActive = this.jobs.has(jobKey)
         if (row.device.upgradeJob?.state === 'running' && !isActive) {
-          row = JSON.parse(await readFile(filePath, 'utf8')) as StoredCase
+          row = await this.readMergedRowFromPath(account, filePath, row.device.id)
         }
         cases.push(
           projectCaseDevice(row, {
@@ -493,12 +535,9 @@ export class LocalCaseOwner {
     candidate: CaseSerialPortInfo,
     signal?: AbortSignal,
     expectedCaseId?: string,
-    options: { allowDuringSafetyLock?: boolean } = {},
+    options: { allowReconcileAfterCooldown?: boolean } = {},
   ): Promise<LocalCaseDevice> {
-    const safetyLock = this.portLease.getPhysicalSafetyLock(candidate.path)
-    if (safetyLock && !options.allowDuringSafetyLock) {
-      throw localCaseFail('该端口连接的充电盒可能正在完成固件重启与自检，请保持供电约 30 秒后再刷新核对')
-    }
+    this.assertSafePortAdmission(candidate.path, Boolean(options.allowReconcileAfterCooldown))
     const lease = this.acquirePortLock(candidate.path, 'local-case-probe')
     const session = new SingleCaseSerialSession(this.serial, candidate)
     try {
@@ -525,33 +564,33 @@ export class LocalCaseOwner {
         if (identity && identity.deviceType === 'case' && identity.deviceId && VALID_CASE_ID.test(identity.deviceId) && identity.isMassProduction) {
           assertExpectedCaseId(identity.deviceId, expectedCaseId)
           if (env !== 'production') {
-            const notice = buildBlockedNoticeDevice(
+            return await this.revokeCaseAccess(
+              account,
               identity.deviceId,
+              candidate,
               'production',
               env,
-              candidate,
               'case-environment-mismatch',
               '当前充电盒运行在生产环境，与当前即我登录环境（测试环境）不一致，已拦截操作以防跨环境误刷',
             )
-            this.blockedCases.set(`${account.scope}:${identity.deviceId}`, { scope: account.scope, portPath: candidate.path, device: notice })
-            this.bindPortToCase(identity.deviceId, candidate)
-            await this.revokeTelemetryCache(account, identity.deviceId)
-            return notice
           }
           this.blockedCases.delete(`${account.scope}:${identity.deviceId}`)
           let existingJob: CaseUpgradeJobSnapshot | null = null
           let pendingVerifications: Record<string, StoredPendingPendantVerification> = {}
           let pendingCaseVerification: StoredPendingCaseVerification | null = null
+          let pendingSdCleanOp: StoredPendingSdCleanOp | null = null
           try {
             const stored = await this.load(account, identity.deviceId)
             pendingVerifications = clonePendingVerifications(stored.pendingVerifications)
             pendingCaseVerification = stored.pendingCaseVerification ?? null
+            pendingSdCleanOp = stored.pendingSdCleanOp ?? null
             existingJob = recoverInterruptedJob(stored.device.upgradeJob, pendingVerifications, false, pendingCaseVerification).job
           } catch {
             const safety = await this.loadSafetyState(account, identity.deviceId)
             if (safety) {
               pendingVerifications = clonePendingVerifications(safety.pendingVerifications)
               pendingCaseVerification = safety.pendingCaseVerification ?? null
+              pendingSdCleanOp = safety.pendingSdCleanOp ?? null
             }
           }
           const row: StoredCase = {
@@ -559,6 +598,7 @@ export class LocalCaseOwner {
             device: buildMpIdentitySnapshot(identity, candidate, existingJob),
             ...(Object.keys(pendingVerifications).length > 0 ? { pendingVerifications } : {}),
             ...(pendingCaseVerification ? { pendingCaseVerification } : {}),
+            ...(pendingSdCleanOp ? { pendingSdCleanOp } : {}),
           }
           this.bindPortToCase(row.device.id, candidate)
           await this.save(account, row)
@@ -587,13 +627,7 @@ export class LocalCaseOwner {
       }
 
       if (authOrEnvRejected) {
-        const notice = buildBlockedNoticeDevice(status.caseId, status.environment, env, candidate, rejectCode, planError!)
-        this.blockedCases.set(blockedKey, { scope: account.scope, portPath: candidate.path, device: notice })
-        this.latestLiveParsed.delete(status.caseId)
-        this.bindPortToCase(status.caseId, candidate)
-        // Revoke displayable telemetry & plan cache ONLY; keep pending-verifications.json safety checkpoints intact.
-        await this.revokeTelemetryCache(account, status.caseId)
-        return notice
+        return await this.revokeCaseAccess(account, status.caseId, candidate, status.environment, env, rejectCode, planError!)
       }
 
       if (!plan || !proof) {
@@ -618,7 +652,7 @@ export class LocalCaseOwner {
           false,
           existingStored.pendingCaseVerification,
         ).job
-        // Preserve existing telemetry timestamp & mark firmwarePlan stale so UI never triggers upgrade on an unverified plan.
+        // Preserve existing telemetry timestamp, pending safety checkpoints (including SD_CLEAN op), and mark firmwarePlan stale.
         const preservedRow: StoredCase = {
           version: 1,
           device: {
@@ -634,6 +668,7 @@ export class LocalCaseOwner {
             ? { pendingVerifications: existingStored.pendingVerifications }
             : {}),
           ...(existingStored.pendingCaseVerification ? { pendingCaseVerification: existingStored.pendingCaseVerification } : {}),
+          ...(existingStored.pendingSdCleanOp ? { pendingSdCleanOp: existingStored.pendingSdCleanOp } : {}),
         }
         this.bindPortToCase(status.caseId, candidate)
         await this.save(account, preservedRow)
@@ -644,16 +679,19 @@ export class LocalCaseOwner {
       let existingJob: CaseUpgradeJobSnapshot | null = null
       let pendingVerifications: Record<string, StoredPendingPendantVerification> = {}
       let pendingCaseVerification: StoredPendingCaseVerification | null = null
+      let pendingSdCleanOp: StoredPendingSdCleanOp | null = null
       try {
         const stored = await this.load(account, status.caseId)
         pendingVerifications = clonePendingVerifications(stored.pendingVerifications)
         pendingCaseVerification = stored.pendingCaseVerification ?? null
+        pendingSdCleanOp = stored.pendingSdCleanOp ?? null
         existingJob = recoverInterruptedJob(stored.device.upgradeJob, pendingVerifications, false, pendingCaseVerification).job
       } catch {
         const safety = await this.loadSafetyState(account, status.caseId)
         if (safety) {
           pendingVerifications = clonePendingVerifications(safety.pendingVerifications)
           pendingCaseVerification = safety.pendingCaseVerification ?? null
+          pendingSdCleanOp = safety.pendingSdCleanOp ?? null
         }
       }
 
@@ -704,6 +742,7 @@ export class LocalCaseOwner {
         device: buildBaseDeviceSnapshot(status, candidate, env, proof.proof_nonce, plan, null, existingJob),
         ...(Object.keys(pendingVerifications).length > 0 ? { pendingVerifications } : {}),
         ...(pendingCaseVerification ? { pendingCaseVerification } : {}),
+        ...(pendingSdCleanOp ? { pendingSdCleanOp } : {}),
       }
       this.bindPortToCase(row.device.id, candidate)
       this.latestLiveParsed.set(row.device.id, {
@@ -745,8 +784,10 @@ export class LocalCaseOwner {
           discovered++
           continue
         }
-        if (this.portLease.getPhysicalSafetyLock(candidate.path)) {
-          unavailableError ??= '充电盒可能正在完成固件切换与自检，请保持供电等待约 30 秒后再刷新核对'
+        try {
+          this.portLease.assertSafeToOpenPort(candidate.path, { allowReconcileAfterCooldown: false })
+        } catch (err) {
+          unavailableError ??= err instanceof Error ? err.message : '充电盒可能正在完成固件切换与自检，请稍后再试'
           continue
         }
         try {
@@ -792,18 +833,24 @@ export class LocalCaseOwner {
         }
         return { supported: redetected.supported, cases: redetected.cases }
       }
-      await this.probeSinglePort(account, candidate, op.signal, caseId, { allowDuringSafetyLock: true })
+      await this.probeSinglePort(account, candidate, op.signal, caseId, { allowReconcileAfterCooldown: true })
       return this.snapshot()
     } finally {
       op.cleanup()
     }
   }
 
-  async startUpgrade(caseId: string): Promise<{ supported: boolean; cases: LocalCaseDevice[] }> {
+  async startUpgrade(
+    caseId: string,
+    confirmedTargets?: CaseUpgradeConfirmConstraints,
+  ): Promise<{ supported: boolean; cases: LocalCaseDevice[] }> {
     if (!VALID_CASE_ID.test(caseId)) throw localCaseFail('充电盒标识无效', 400)
     const account = await this.account()
     const jobKey = `${account.scope}:${caseId}`
     if (this.jobs.has(jobKey)) return this.snapshot()
+    if (this.activeSdCleanJobs.has(jobKey)) {
+      throw localCaseFail('充电盒正在清理已上传录音，请等待清理完成后再升级')
+    }
     if (this.blockedCases.has(jobKey)) {
       throw localCaseFail('该充电盒当前环境或归属未通过校验，请核对环境与账号后点击「刷新状态」')
     }
@@ -811,6 +858,7 @@ export class LocalCaseOwner {
     if (!this.supported || !candidate) {
       throw localCaseFail('请先通过 USB 连接充电盒并点击「查找设备」')
     }
+    this.assertSafePortAdmission(candidate.path, false)
 
     const lease = this.acquirePortLock(candidate.path, 'local-case-upgrade')
     const controller = new AbortController()
@@ -901,14 +949,30 @@ export class LocalCaseOwner {
       service: this.service,
       timing: this.timing,
       signal: controller.signal,
+      confirmedTargets,
       guardAccount: () => this.guard(account),
       updateJob,
       persistSafetyState,
       onEnterCommitDangerWindow: reason => {
-        this.portLease.markPhysicalSafetyLock(candidate.path, reason)
+        this.portLease.markPhysicalSafetyLock(candidate.path, reason, process.platform, this.timing.safetyLockCooldownMs)
       },
       onClearCommitDangerWindow: () => {
         this.portLease.clearPhysicalSafetyLock(candidate.path)
+      },
+      onLiveStatusUpdated: status => {
+        if (!status) {
+          this.latestLiveParsed.delete(caseId)
+        } else {
+          this.latestLiveParsed.set(caseId, {
+            scope: account.scope,
+            portPath: candidate.path,
+            parsed: status,
+            sampledAtMillis: status.sampledAtMillis,
+          })
+        }
+      },
+      onAuthOrEnvRejected: async (code, message, deviceEnv) => {
+        await this.revokeCaseAccess(account, caseId, candidate, deviceEnv, this.service.deviceEnvironment(), code, message)
       },
     })
       .finally(() => saveChain.catch(() => undefined))
@@ -937,6 +1001,7 @@ export class LocalCaseOwner {
       stored: StoredCase | null
       env: CaseUsbEnvironment
       signal: AbortSignal
+      retainForBackground: () => { session: SingleCaseSerialSession; lease: UsbPortLeaseHandle }
     }) => Promise<T>,
   ): Promise<T> {
     if (!VALID_CASE_ID.test(caseId)) throw localCaseFail('充电盒标识无效', 400)
@@ -945,6 +1010,9 @@ export class LocalCaseOwner {
     if (this.jobs.has(jobKey)) {
       throw localCaseFail('充电盒正在执行固件升级，请等待升级完成后再操作')
     }
+    if (this.activeSdCleanJobs.has(jobKey)) {
+      throw localCaseFail('充电盒正在执行存储清理任务，请等待完成后再操作')
+    }
     if (this.blockedCases.has(jobKey)) {
       throw localCaseFail('该充电盒当前环境或归属未通过校验，请核对环境与账号后点击「刷新状态」')
     }
@@ -952,12 +1020,11 @@ export class LocalCaseOwner {
     if (!this.supported || !candidate) {
       throw localCaseFail('请先通过 USB 连接充电盒并点击「查找设备」')
     }
-    if (this.portLease.getPhysicalSafetyLock(candidate.path)) {
-      throw localCaseFail('充电盒可能正在完成固件切换与自检，请保持供电约 30 秒后再操作')
-    }
+    this.assertSafePortAdmission(candidate.path, false)
     const op = this.linkOperationSignal(signal)
     const lease = this.acquirePortLock(candidate.path, label)
     const session = new SingleCaseSerialSession(this.serial, candidate)
+    let retainSessionOpen = false
     try {
       await this.serial.assertAvailable?.([candidate])
       const { uart } = await session.openIfNeeded()
@@ -981,7 +1048,14 @@ export class LocalCaseOwner {
       }
 
       assertExpectedCaseId(status.caseId, caseId)
-      assertActiveEnvironment(status, env)
+      try {
+        assertActiveEnvironment(status, env)
+      } catch (envErr) {
+        const msg = formatPlanError(envErr)
+        const rejectCode = envErr instanceof ArkmePluginError ? envErr.code : 'case-environment-mismatch'
+        await this.revokeCaseAccess(account, status.caseId, candidate, status.environment, env, rejectCode, msg)
+        throw localCaseFail(msg)
+      }
       if (status.ownershipWiping) {
         throw localCaseFail('充电盒正在执行解绑数据清理，请等待清理完成后再操作')
       }
@@ -1000,10 +1074,7 @@ export class LocalCaseOwner {
         if (isAuthOrEnvRejection(err)) {
           const msg = formatPlanError(err)
           const rejectCode = err instanceof ArkmePluginError ? err.code : 'auth-rejected'
-          const notice = buildBlockedNoticeDevice(status.caseId, status.environment, env, candidate, rejectCode, msg)
-          this.blockedCases.set(jobKey, { scope: account.scope, portPath: candidate.path, device: notice })
-          this.latestLiveParsed.delete(caseId)
-          await this.revokeTelemetryCache(account, caseId)
+          await this.revokeCaseAccess(account, status.caseId, candidate, status.environment, env, rejectCode, msg)
           throw localCaseFail(msg)
         }
         throw localCaseFail(formatPlanError(err, '未能核验充电盒当前账号权限，请联网后重试'))
@@ -1027,6 +1098,9 @@ export class LocalCaseOwner {
       if (stored?.pendingCaseVerification) {
         throw localCaseFail('充电盒上次固件切换结果尚未确认，请先点击「刷新状态」核对结果')
       }
+      if (hasUnknownCommitOutcome(stored?.pendingVerifications)) {
+        throw localCaseFail('有吊坠在提交固件后结果尚未确认，请保持供电并先点击「刷新状态」自动复核结果')
+      }
 
       return await run({
         account,
@@ -1038,10 +1112,16 @@ export class LocalCaseOwner {
         stored,
         env,
         signal: op.signal,
+        retainForBackground: () => {
+          retainSessionOpen = true
+          return { session, lease }
+        },
       })
     } finally {
-      await session.close()
-      lease.release()
+      if (!retainSessionOpen) {
+        await session.close()
+        lease.release()
+      }
       op.cleanup()
     }
   }
@@ -1148,7 +1228,115 @@ export class LocalCaseOwner {
     })
   }
 
+  /**
+   * Hold a SINGLE open serial session & port lease across the entire running SD_CLEAN lifecycle
+   * so polling SD_CLEAN STATUS NEVER closes & reopens CP210x (which would hardware-reset ESP32-S3 on macOS!).
+   */
+  private attachRunningSdCleanMonitor(params: {
+    account: Account
+    caseId: string
+    candidate: CaseSerialPortInfo
+    env: CaseUsbEnvironment
+    uart: CaseUartClient
+    status: ParsedCaseStatus
+    proof: CaseProofPayload
+    plan: CaseUsbPlanResponse
+    stored: StoredCase | null
+    opId: string
+    initialResult: SdCleanResult
+    session: SingleCaseSerialSession
+    lease: UsbPortLeaseHandle
+  }): void {
+    const jobKey = `${params.account.scope}:${params.caseId}`
+    const controller = new AbortController()
+    const pollIntervalMs = this.timing.sdCleanPollIntervalMs ?? 1_000
+    const maxRunMs = 120_000
+
+    const job: ActiveSdCleanJob = {
+      scope: params.account.scope,
+      opId: params.opId,
+      controller,
+      latestResult: params.initialResult,
+      promise: Promise.resolve(),
+    }
+    this.activeSdCleanJobs.set(jobKey, job)
+
+    job.promise = (async () => {
+      const deadline = Date.now() + maxRunMs
+      try {
+        while (!controller.signal.aborted && Date.now() < deadline) {
+          if (pollIntervalMs > 0) {
+            await delay(pollIntervalMs, undefined, { signal: controller.signal })
+          }
+          await this.guard(params.account)
+          const next = await querySdCleanStatusOnUart(
+            params.uart,
+            params.opId,
+            params.status.sdUsedBytes,
+            5_000,
+            controller.signal,
+          )
+          job.latestResult = next
+          if (next.settled) {
+            const refreshed = await params.uart
+              .queryStatus(this.timing.statusQueryTimeoutMs ?? 2_500, controller.signal)
+              .catch(() => params.status)
+            await this.persistUpdatedStatus(
+              params.account,
+              params.candidate,
+              params.env,
+              refreshed,
+              params.proof,
+              params.plan,
+              params.stored,
+              null,
+            )
+            this.recentSdCleanResults.set(jobKey, {
+              scope: params.account.scope,
+              result: next,
+              recordedAtMillis: Date.now(),
+            })
+            return
+          }
+        }
+        // Timed out without terminal answer: keep pendingSdCleanOp persisted so reconnect/manual check reconciles exact opId.
+        job.latestResult = {
+          opId: params.opId,
+          state: 'unconfirmed',
+          removed: job.latestResult.removed,
+          failed: job.latestResult.failed,
+          freedBytes: job.latestResult.freedBytes,
+          reason: 'timeout',
+          message: '清理任务耗时较长，暂未确认最终结果，请稍后查看当前存储空间。',
+          settled: true,
+        }
+        this.recentSdCleanResults.set(jobKey, {
+          scope: params.account.scope,
+          result: job.latestResult,
+          recordedAtMillis: Date.now(),
+        })
+      } catch {
+        /* USB disconnected or aborted: pendingSdCleanOp remains safely persisted for next reconnect reconciliation. */
+      } finally {
+        if (this.activeSdCleanJobs.get(jobKey) === job) {
+          this.activeSdCleanJobs.delete(jobKey)
+        }
+        await params.session.close()
+        params.lease.release()
+      }
+    })()
+  }
+
   async startSdClean(caseId: string, signal?: AbortSignal): Promise<SdCleanResult> {
+    if (!VALID_CASE_ID.test(caseId)) throw localCaseFail('充电盒标识无效', 400)
+    const account = await this.account()
+    const jobKey = `${account.scope}:${caseId}`
+    const existingActive = this.activeSdCleanJobs.get(jobKey)
+    if (existingActive) {
+      return existingActive.latestResult
+    }
+    this.recentSdCleanResults.delete(jobKey)
+
     return await this.withVerifiedControlSession(caseId, 'local-case-sd-clean', signal, async ctx => {
       // If a previous op was still persisted on the SAME bootId + localBindRev, query ONLY that original op_id
       // (never auto-resubmit a duplicate SD_CLEAN op!).
@@ -1163,6 +1351,22 @@ export class LocalCaseOwner {
         if (sameBoot && sameBind) {
           const reconciled = await querySdCleanStatusOnUart(ctx.uart, existingOp.opId, ctx.status.sdUsedBytes, 5_000, ctx.signal)
           if (reconciled.state === 'running') {
+            const { session, lease } = ctx.retainForBackground()
+            this.attachRunningSdCleanMonitor({
+              account: ctx.account,
+              caseId,
+              candidate: ctx.candidate,
+              env: ctx.env,
+              uart: ctx.uart,
+              status: ctx.status,
+              proof: ctx.proof,
+              plan: ctx.plan,
+              stored: ctx.stored,
+              opId: existingOp.opId,
+              initialResult: reconciled,
+              session,
+              lease,
+            })
             return reconciled
           }
           const refreshed = await ctx.uart.queryStatus(this.timing.statusQueryTimeoutMs ?? 2_500, ctx.signal).catch(() => ctx.status)
@@ -1193,12 +1397,53 @@ export class LocalCaseOwner {
       if (result.settled) {
         const refreshed = await ctx.uart.queryStatus(this.timing.statusQueryTimeoutMs ?? 2_500, ctx.signal).catch(() => ctx.status)
         await this.persistUpdatedStatus(ctx.account, ctx.candidate, ctx.env, refreshed, ctx.proof, ctx.plan, ctx.stored, null)
+        return result
       }
+
+      // Keep the SAME open serial session & lease alive while SD_CLEAN runs (zero reopen/reset on macOS!).
+      const { session, lease } = ctx.retainForBackground()
+      this.attachRunningSdCleanMonitor({
+        account: ctx.account,
+        caseId,
+        candidate: ctx.candidate,
+        env: ctx.env,
+        uart: ctx.uart,
+        status: ctx.status,
+        proof: ctx.proof,
+        plan: ctx.plan,
+        stored: ctx.stored,
+        opId,
+        initialResult: result,
+        session,
+        lease,
+      })
       return result
     })
   }
 
   async sdCleanStatus(caseId: string, requestedOpId?: string, signal?: AbortSignal): Promise<SdCleanResult> {
+    if (!VALID_CASE_ID.test(caseId)) throw localCaseFail('充电盒标识无效', 400)
+    const account = await this.account()
+    const jobKey = `${account.scope}:${caseId}`
+
+    // 1. Active single-session monitor running in Host: return live status directly without reopening CP210x!
+    const active = this.activeSdCleanJobs.get(jobKey)
+    if (active) {
+      return active.latestResult
+    }
+
+    // 2. Just-settled result cached from the same-session monitor: return exact terminal result without reopening!
+    const recent = this.recentSdCleanResults.get(jobKey)
+    if (
+      recent &&
+      recent.scope === account.scope &&
+      Date.now() - recent.recordedAtMillis <= 60_000 &&
+      (!requestedOpId || requestedOpId.trim() === recent.result.opId)
+    ) {
+      return recent.result
+    }
+
+    // 3. No active in-memory session (e.g. post-crash/disconnect persisted op): open verified session and reconcile exact opId.
     return await this.withVerifiedControlSession(caseId, 'local-case-sd-clean-status', signal, async ctx => {
       const persisted = ctx.stored?.pendingSdCleanOp ?? null
       const opId = persisted?.opId ?? (requestedOpId?.trim() || '')
@@ -1237,7 +1482,26 @@ export class LocalCaseOwner {
       if (result.settled) {
         const refreshed = await ctx.uart.queryStatus(this.timing.statusQueryTimeoutMs ?? 2_500, ctx.signal).catch(() => ctx.status)
         await this.persistUpdatedStatus(ctx.account, ctx.candidate, ctx.env, refreshed, ctx.proof, ctx.plan, ctx.stored, null)
+        return result
       }
+
+      // Still running after reconnect: keep THIS open handle alive to finish polling without another reopen!
+      const { session, lease } = ctx.retainForBackground()
+      this.attachRunningSdCleanMonitor({
+        account: ctx.account,
+        caseId,
+        candidate: ctx.candidate,
+        env: ctx.env,
+        uart: ctx.uart,
+        status: ctx.status,
+        proof: ctx.proof,
+        plan: ctx.plan,
+        stored: ctx.stored,
+        opId,
+        initialResult: result,
+        session,
+        lease,
+      })
       return result
     })
   }
@@ -1325,13 +1589,21 @@ export class LocalCaseOwner {
     for (const job of this.jobs.values()) {
       job.controller.abort()
     }
+    for (const job of this.activeSdCleanJobs.values()) {
+      job.controller.abort()
+    }
   }
 
   async close(): Promise<void> {
     this.closed = true
     this.cancelActive()
-    await Promise.allSettled([...this.jobs.values()].map(job => job.promise))
+    await Promise.allSettled([
+      ...[...this.jobs.values()].map(job => job.promise),
+      ...[...this.activeSdCleanJobs.values()].map(job => job.promise),
+    ])
     this.jobs.clear()
+    this.activeSdCleanJobs.clear()
+    this.recentSdCleanResults.clear()
     this.ports.clear()
     this.blockedCases.clear()
   }

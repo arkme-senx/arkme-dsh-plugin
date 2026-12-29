@@ -29,6 +29,16 @@ export async function callLocalRecorder(
   const caseId = typeof params.caseId === 'string' ? params.caseId : ''
   const recording = typeof params.recordingId === 'string' ? params.recordingId : ''
   try {
+    const expectedAccountKey = typeof params.expectedAccountKey === 'string' ? params.expectedAccountKey.trim() : ''
+    if (expectedAccountKey && typeof owner.currentAccountUserId === 'function') {
+      const currentUserId = String(await owner.currentAccountUserId())
+      const expectedUserId = expectedAccountKey.includes(':')
+        ? expectedAccountKey.slice(expectedAccountKey.lastIndexOf(':') + 1)
+        : expectedAccountKey
+      if (expectedUserId && expectedUserId !== currentUserId) {
+        throw new ArkmePluginError('account-changed', '登录账号已切换，请重新打开设备页', false, 409)
+      }
+    }
     switch (operation) {
       case 'recorders.local.snapshot': {
         for (let attempt = 0; attempt < 2; attempt++) {
@@ -80,7 +90,14 @@ export async function callLocalRecorder(
       case 'recorders.local.stop': return await owner.stop(id)
       case 'recorders.local.recordings': return await owner.recordings(id, Number(params.offset), Number(params.revision))
       case 'recorders.local.prepare': return await owner.prepare(id, recording)
-      case 'recorders.local.import': return await owner.importAudio(id, recording, Number(params.startAtMillis), String(params.ownership), params.timeZone === undefined ? undefined : String(params.timeZone))
+      case 'recorders.local.import': return await owner.importAudio(
+        id,
+        recording,
+        Number(params.startAtMillis),
+        String(params.ownership),
+        params.timeZone === undefined ? undefined : String(params.timeZone),
+        { signal },
+      )
       case 'recorders.local.import-batch': {
         const rawItems = Array.isArray(params.items) ? params.items : []
         const items = rawItems.map(entry => {
@@ -92,7 +109,7 @@ export async function callLocalRecorder(
             ...(typeof item.timeZone === 'string' ? { timeZone: item.timeZone } : {}),
           }
         })
-        return await owner.importAudioBatch(id, items)
+        return await owner.importAudioBatch(id, items, { signal })
       }
       case 'recorders.local.case.refresh': {
         if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
@@ -102,7 +119,26 @@ export async function callLocalRecorder(
       }
       case 'recorders.local.case.upgrade': {
         if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
-        const caseSnap = await caseOwner.startUpgrade(caseId)
+        const rawConfirmed = params.confirmedTargets
+        let confirmedTargets: import('../local-case/contract.js').CaseUpgradeConfirmConstraints | undefined
+        if (rawConfirmed && typeof rawConfirmed === 'object' && !Array.isArray(rawConfirmed)) {
+          const obj = rawConfirmed as Record<string, unknown>
+          const rawPendants = Array.isArray(obj.pendants) ? obj.pendants : []
+          confirmedTargets = {
+            caseAction: typeof obj.caseAction === 'string' ? obj.caseAction as import('../local-case/contract.js').CaseUsbPlanAction : null,
+            caseTargetVersion: typeof obj.caseTargetVersion === 'string' ? obj.caseTargetVersion : null,
+            pendants: rawPendants
+              .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+              .map(p => ({
+                pendantRef: typeof p.pendantRef === 'string' ? p.pendantRef : '',
+                targetVersion: typeof p.targetVersion === 'string' ? p.targetVersion : null,
+              }))
+              .filter(p => p.pendantRef.length > 0),
+          }
+        }
+        const caseSnap = confirmedTargets
+          ? await caseOwner.startUpgrade(caseId, confirmedTargets)
+          : await caseOwner.startUpgrade(caseId)
         const recSnap = await owner.snapshot()
         return mergeCaseSnapshot(recSnap, caseSnap)
       }

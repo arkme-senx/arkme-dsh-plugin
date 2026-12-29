@@ -1,5 +1,5 @@
-// PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：对标 iOS 吊坠详情页)
-import { useState } from 'react'
+// PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：对标 iOS 吊坠详情页；前端严禁展示或复制吊坠完整 16 位原始序列号)
+import { useEffect, useState } from 'react'
 import {
   CaretRight,
   Check,
@@ -9,29 +9,84 @@ import {
   Trash,
   Warning,
 } from './DeviceIcons.js'
-import type { ProjectedPendantView } from '../../local-device/cloud-contract.js'
+import type { ProjectedPendantView, RemoveNowExpectedStates } from '../../local-device/cloud-contract.js'
 import { tr } from '../locale.js'
 
+export interface FrozenRemovalRequest {
+  accountKey: string
+  targetKey: string
+  displayName: string
+  pendantCount: number
+  deviceIds: string[]
+  expectedStates: RemoveNowExpectedStates | null
+  hasActiveTransfer: boolean
+}
+
+function stableStatesKey(states: RemoveNowExpectedStates | null): string {
+  if (!states) return ''
+  return JSON.stringify(
+    Object.keys(states)
+      .sort()
+      .map(key => [key, states[key]]),
+  )
+}
+
 export function PendantDetailView({
+  accountKey,
   pendant,
   busyAction,
   onSelectCase,
   onRemovePendant,
+  onStaleRemovalDismissed,
 }: {
+  accountKey: string
   pendant: ProjectedPendantView
   busyAction: string
   onSelectCase(caseId: string): void
-  onRemovePendant(): void
+  onRemovePendant(frozen: FrozenRemovalRequest): void
+  onStaleRemovalDismissed?: ((reason: string) => void) | undefined
 }) {
   const [copied, setCopied] = useState(false)
-  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false)
+  const [pendingRemoval, setPendingRemoval] = useState<FrozenRemovalRequest | null>(null)
 
-  const copySerial = () => {
+  const currentStatesKey = stableStatesKey(pendant.removeExpectedStates)
+
+  useEffect(() => {
+    if (!pendingRemoval) return
+    const targetKey = `pendant:${pendant.id}`
+    const mismatch =
+      pendingRemoval.accountKey !== accountKey ||
+      pendingRemoval.targetKey !== targetKey ||
+      !pendant.canRemove ||
+      pendingRemoval.deviceIds.length !== 1 ||
+      pendingRemoval.deviceIds[0] !== pendant.id ||
+      stableStatesKey(pendingRemoval.expectedStates) !== currentStatesKey
+    if (mismatch) {
+      setPendingRemoval(null)
+      onStaleRemovalDismissed?.('吊坠归属或状态已更新，已取消本次移除确认，请核对后重新操作。')
+    }
+  }, [accountKey, currentStatesKey, onStaleRemovalDismissed, pendant.canRemove, pendant.id, pendingRemoval])
+
+  // Strictly display and copy ONLY the safe short identifier (NEVER expose raw 16-hex pendant serial in UI/DOM/clipboard).
+  const copyShortId = () => {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(pendant.id).catch(() => undefined)
+      void navigator.clipboard.writeText(pendant.shortId).catch(() => undefined)
     }
     setCopied(true)
     setTimeout(() => setCopied(false), 1800)
+  }
+
+  const openConfirmRemove = () => {
+    if (!pendant.canRemove) return
+    setPendingRemoval({
+      accountKey,
+      targetKey: `pendant:${pendant.id}`,
+      displayName: pendant.name,
+      pendantCount: 1,
+      deviceIds: [pendant.id],
+      expectedStates: pendant.removeExpectedStates ? structuredClone(pendant.removeExpectedStates) : null,
+      hasActiveTransfer: pendant.removeHasActiveTransfer,
+    })
   }
 
   return (
@@ -92,10 +147,10 @@ export function PendantDetailView({
         </div>
         <div className="arkme-case-card arkme-entity-list">
           <div className="arkme-about-row">
-            <span className="arkme-entity-row-label">{tr('序列号')}</span>
+            <span className="arkme-entity-row-label">{tr('设备尾号')}</span>
             <div className="arkme-about-value">
-              <code>{pendant.id}</code>
-              <button type="button" className="arkme-rec-button arkme-case-mini-btn" onClick={copySerial}>
+              <code>{pendant.shortId}</code>
+              <button type="button" className="arkme-rec-button arkme-case-mini-btn" onClick={copyShortId}>
                 {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
                 <span>{tr(copied ? '已复制' : '复制')}</span>
               </button>
@@ -166,7 +221,7 @@ export function PendantDetailView({
             className="arkme-danger-button"
             aria-label={tr('移除这颗吊坠')}
             disabled={!pendant.canRemove || Boolean(busyAction)}
-            onClick={() => setConfirmRemoveOpen(true)}
+            onClick={openConfirmRemove}
           >
             <Trash size={15} aria-hidden="true" />
             <span>{tr('移除这颗吊坠')}</span>
@@ -179,8 +234,8 @@ export function PendantDetailView({
         </div>
       </section>
 
-      {confirmRemoveOpen && (
-        <div className="arkme-case-modal-backdrop" role="presentation" onClick={() => setConfirmRemoveOpen(false)}>
+      {pendingRemoval && (
+        <div className="arkme-case-modal-backdrop" role="presentation" onClick={() => setPendingRemoval(null)}>
           <div
             className="arkme-case-modal"
             role="dialog"
@@ -191,14 +246,14 @@ export function PendantDetailView({
             <div className="arkme-case-modal-head">
               <div className="arkme-case-modal-title">
                 <ShieldCheck size={18} aria-hidden="true" />
-                <h3>{tr('确认移除这颗吊坠')}</h3>
+                <h3>{`${tr('确认移除')} · ${pendingRemoval.displayName}`}</h3>
               </div>
             </div>
             <div className="arkme-case-modal-body">
               <p>
                 {tr('移除后将从当前即我账号立即解绑该吊坠，吊坠内尚未上传的录音将在重新绑定或清理时丢失，不可恢复。')}
               </p>
-              {pendant.removeHasActiveTransfer && (
+              {pendingRemoval.hasActiveTransfer && (
                 <p className="arkme-case-danger-banner" role="alert">
                   <Warning size={15} aria-hidden="true" />
                   <span>{tr('检测到所属或所在充电盒可能正在同步或上传录音，立即移除可能导致这部分录音丢失。')}</span>
@@ -206,7 +261,7 @@ export function PendantDetailView({
               )}
             </div>
             <div className="arkme-case-modal-foot">
-              <button type="button" className="arkme-rec-button" onClick={() => setConfirmRemoveOpen(false)}>
+              <button type="button" className="arkme-rec-button" onClick={() => setPendingRemoval(null)}>
                 {tr('取消')}
               </button>
               <button
@@ -215,8 +270,9 @@ export function PendantDetailView({
                 aria-label={tr('确认移除')}
                 disabled={Boolean(busyAction)}
                 onClick={() => {
-                  setConfirmRemoveOpen(false)
-                  onRemovePendant()
+                  const frozen = pendingRemoval
+                  setPendingRemoval(null)
+                  onRemovePendant(frozen)
                 }}
               >
                 {tr('确认移除')}

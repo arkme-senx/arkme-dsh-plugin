@@ -1,5 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：对标 iOS v3.2 实体亲密性充电盒详情页)
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   ArrowsClockwise,
   CaretRight,
@@ -17,20 +17,33 @@ import {
   Warning,
   WifiHigh,
 } from './DeviceIcons.js'
+import type { CaseUpgradeConfirmConstraints } from '../../local-case/contract.js'
 import type {
   ProjectedCaseView,
   ProjectedPendingAdoption,
+  RemoveNowExpectedStates,
 } from '../../local-device/cloud-contract.js'
 import { tr } from '../locale.js'
 import { BoxUploadPill } from './BoxUploadPill.js'
 import { LocalCaseDetail } from './LocalCaseDetail.js'
+import type { FrozenRemovalRequest } from './PendantDetailView.js'
 import {
-  collectFrozenUpgradeTargets,
+  buildFrozenUpgradeConfirmation,
   UpgradeConfirmDialog,
-  type FrozenUpgradeTargetItem,
+  type FrozenUpgradeConfirmation,
 } from './UpgradeConfirmDialog.js'
 
+function stableStatesKey(states: RemoveNowExpectedStates | null): string {
+  if (!states) return ''
+  return JSON.stringify(
+    Object.keys(states)
+      .sort()
+      .map(key => [key, states[key]]),
+  )
+}
+
 export function CloudCaseDetail({
+  accountKey,
   view,
   busyAction,
   desktopUsbSupported,
@@ -41,25 +54,61 @@ export function CloudCaseDetail({
   onSelectPendant,
   onAdoptPendant,
   onRemoveSet,
+  onStaleRemovalDismissed,
   onOpenWifi,
   onOpenStorage,
 }: {
+  accountKey: string
   view: ProjectedCaseView
   busyAction: string
   desktopUsbSupported: boolean
   onRefreshCloud(): void
   onConnectOrRefreshUsb(): void
-  onStartUpgrade(): void
+  onStartUpgrade(constraints?: CaseUpgradeConfirmConstraints): void
   onExportDiagnostics(): void
   onSelectPendant(pendantId: string): void
   onAdoptPendant(adoption: ProjectedPendingAdoption): void
-  onRemoveSet(): void
+  onRemoveSet(frozen: FrozenRemovalRequest): void
+  onStaleRemovalDismissed?: ((reason: string) => void) | undefined
   onOpenWifi?: (() => void) | undefined
   onOpenStorage?: (() => void) | undefined
 }) {
   const [copiedSerial, setCopiedSerial] = useState(false)
-  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false)
-  const [confirmTargets, setConfirmTargets] = useState<FrozenUpgradeTargetItem[] | null>(null)
+  const [pendingRemoval, setPendingRemoval] = useState<FrozenRemovalRequest | null>(null)
+  const [confirmUpgrade, setConfirmUpgrade] = useState<FrozenUpgradeConfirmation | null>(null)
+
+  const currentRemoveIdsKey = view.removeSetTargetIds.join(',')
+  const currentRemoveStatesKey = stableStatesKey(view.removeSetExpectedStates)
+
+  useEffect(() => {
+    if (!pendingRemoval) return
+    const mismatch =
+      pendingRemoval.accountKey !== accountKey ||
+      pendingRemoval.targetKey !== view.viewKey ||
+      !view.canRemoveSet ||
+      pendingRemoval.deviceIds.join(',') !== currentRemoveIdsKey ||
+      stableStatesKey(pendingRemoval.expectedStates) !== currentRemoveStatesKey
+    if (mismatch) {
+      setPendingRemoval(null)
+      onStaleRemovalDismissed?.('设备清单或绑定状态已更新，已取消本次移除确认，请核对后重新操作。')
+    }
+  }, [
+    accountKey,
+    currentRemoveIdsKey,
+    currentRemoveStatesKey,
+    onStaleRemovalDismissed,
+    pendingRemoval,
+    view.canRemoveSet,
+    view.viewKey,
+  ])
+
+  useEffect(() => {
+    if (!confirmUpgrade) return
+    const currentPlanTs = view.localCase?.firmwarePlan?.checkedAtMillis ?? null
+    if (!view.localCase || confirmUpgrade.caseId !== view.localCase.id || confirmUpgrade.planCheckedAtMillis !== currentPlanTs) {
+      setConfirmUpgrade(null)
+    }
+  }, [confirmUpgrade, view.localCase])
 
   // Restricted or unbound local-only USB case renders the dedicated safe LocalCaseDetail view.
   if (view.localCase?.telemetryRedacted || (!view.boundInCloud && view.localCase)) {
@@ -106,12 +155,25 @@ export function CloudCaseDetail({
 
   const handleOpenUpgradeConfirm = () => {
     if (!localCase || !canUpgradeNow) return
-    const frozen = collectFrozenUpgradeTargets(localCase)
-    if (frozen.length === 0) {
-      onStartUpgrade()
+    const frozen = buildFrozenUpgradeConfirmation(localCase)
+    if (frozen.targets.length === 0) {
+      onStartUpgrade(frozen.constraints)
       return
     }
-    setConfirmTargets(frozen)
+    setConfirmUpgrade(frozen)
+  }
+
+  const handleOpenRemoveConfirm = () => {
+    if (!view.canRemoveSet || view.removeSetTargetIds.length === 0) return
+    setPendingRemoval({
+      accountKey,
+      targetKey: view.viewKey,
+      displayName: view.name,
+      pendantCount: view.boundPendants.length,
+      deviceIds: [...view.removeSetTargetIds],
+      expectedStates: view.removeSetExpectedStates ? structuredClone(view.removeSetExpectedStates) : null,
+      hasActiveTransfer: view.removeSetHasActiveTransfer,
+    })
   }
 
   const progressPct = job ? Math.max(0, Math.min(100, Math.round(job.progressPct))) : 0
@@ -527,7 +589,7 @@ export function CloudCaseDetail({
               className="arkme-danger-button"
               aria-label={tr('移除这套设备')}
               disabled={!view.canRemoveSet || Boolean(busyAction)}
-              onClick={() => setConfirmRemoveOpen(true)}
+              onClick={handleOpenRemoveConfirm}
             >
               <Trash size={15} aria-hidden="true" />
               <span>{tr('移除这套设备')}</span>
@@ -542,23 +604,24 @@ export function CloudCaseDetail({
       )}
 
       {/* Upgrade Confirmation Modal */}
-      {confirmTargets && localCase && (
+      {confirmUpgrade && localCase && (
         <UpgradeConfirmDialog
           device={localCase}
-          targets={confirmTargets}
+          targets={confirmUpgrade.targets}
           releaseNotes={localCase.firmwarePlan?.caseReleaseNotes ?? null}
           submitting={busyAction === 'case-upgrade'}
-          onCancel={() => setConfirmTargets(null)}
+          onCancel={() => setConfirmUpgrade(null)}
           onConfirm={() => {
-            setConfirmTargets(null)
-            onStartUpgrade()
+            const frozenConstraints = confirmUpgrade.constraints
+            setConfirmUpgrade(null)
+            onStartUpgrade(frozenConstraints)
           }}
         />
       )}
 
-      {/* Remove Device Set Confirmation Modal */}
-      {confirmRemoveOpen && (
-        <div className="arkme-case-modal-backdrop" role="presentation" onClick={() => setConfirmRemoveOpen(false)}>
+      {/* Remove Device Set Confirmation Modal (frozen snapshot at modal open time) */}
+      {pendingRemoval && (
+        <div className="arkme-case-modal-backdrop" role="presentation" onClick={() => setPendingRemoval(null)}>
           <div
             className="arkme-case-modal"
             role="dialog"
@@ -569,18 +632,18 @@ export function CloudCaseDetail({
             <div className="arkme-case-modal-head">
               <div className="arkme-case-modal-title">
                 <ShieldCheck size={18} aria-hidden="true" />
-                <h3>{tr('确认移除这套设备')}</h3>
+                <h3>{`${tr('确认移除这套设备')} · ${pendingRemoval.displayName}`}</h3>
               </div>
             </div>
             <div className="arkme-case-modal-body">
               <p>
-                {view.boundPendants.length > 0
+                {pendingRemoval.pendantCount > 0
                   ? tr('移除后将从当前即我账号立即解绑充电盒及名下 {v0} 颗吊坠，设备本地尚未上传的录音将在下次联网或重新绑定时被清除，不可恢复。', {
-                      v0: String(view.boundPendants.length),
+                      v0: String(pendingRemoval.pendantCount),
                     })
                   : tr('移除后将从当前即我账号立即解绑该充电盒，设备本地尚未上传的录音将被清除，不可恢复。')}
               </p>
-              {view.removeSetHasActiveTransfer && (
+              {pendingRemoval.hasActiveTransfer && (
                 <p className="arkme-case-danger-banner" role="alert">
                   <Warning size={15} aria-hidden="true" />
                   <span>{tr('检测到当前可能仍有录音正在同步或上传，立即移除可能导致这部分录音丢失。')}</span>
@@ -588,7 +651,7 @@ export function CloudCaseDetail({
               )}
             </div>
             <div className="arkme-case-modal-foot">
-              <button type="button" className="arkme-rec-button" onClick={() => setConfirmRemoveOpen(false)}>
+              <button type="button" className="arkme-rec-button" onClick={() => setPendingRemoval(null)}>
                 {tr('取消')}
               </button>
               <button
@@ -597,8 +660,9 @@ export function CloudCaseDetail({
                 aria-label={tr('确认移除')}
                 disabled={Boolean(busyAction)}
                 onClick={() => {
-                  setConfirmRemoveOpen(false)
-                  onRemoveSet()
+                  const frozen = pendingRemoval
+                  setPendingRemoval(null)
+                  onRemoveSet(frozen)
                 }}
               >
                 {tr('确认移除')}

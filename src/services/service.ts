@@ -1870,14 +1870,14 @@ export class ServiceRuntime {
     const lane = options.lane ?? 'interactive-read'
     const requestOptions = () => this.authenticatedRequestOptions(session, 'device', lane, options)
     try {
-      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true)
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
     } catch (error) {
       // Only refresh on genuine HTTP 401 auth expiration; NEVER replay business 403 rejections.
       if (!(error instanceof ArkmePluginError) || error.code !== 'auth-http-401') {
         throw error
       }
       session = await this.refreshAccessToken(session, signal)
-      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true)
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
     }
   }
 
@@ -1892,14 +1892,14 @@ export class ServiceRuntime {
     let session = initialSession ?? await this.requireSession()
     const requestOptions = () => this.authenticatedRequestOptions(session, 'device', 'write', options)
     try {
-      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true)
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
     } catch (error) {
       // Only refresh on HTTP 401; business HTTP 403 (unauthorized/forbidden device) must fail closed without replay.
       if (!(error instanceof ArkmePluginError) || error.code !== 'auth-http-401') {
         throw error
       }
       session = await this.refreshAccessToken(session, signal)
-      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true)
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
     }
   }
 

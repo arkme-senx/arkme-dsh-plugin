@@ -214,17 +214,21 @@ describe('Stage 2 SD storage management & single-op reconciliation', () => {
     expect(rebootUnconfirmed.state).toBe('unconfirmed')
   })
 
-  it('persists SD_CLEAN op_id in LocalCaseOwner and reconciles ONLY original op_id across reconnect/reboot without auto-resubmitting', async () => {
+  it('holds one open serial session during running SD_CLEAN, preserves op_id across rediscovery, and reconciles ONLY original op_id on reboot', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'arkme-stage2-sd-'))
     try {
       const caseId = 'case_aabbccddeeff'
       let currentBoot = 'boot_1'
+      let openCount = 0
+      let statusPollCount = 0
+      let settleOnSecondPoll = true
       const receivedSdCleanCommands: string[] = []
       const port: CaseSerialPortInfo = { path: '/dev/cu.usbserial-stage2', vendorId: '10c4', productId: 'ea60' }
 
       const serial: CaseSerialProvider = {
         async list() { return [port] },
         async open() {
+          openCount += 1
           const { transport } = makeChunkedTransport((cmd) => {
             const trimmed = cmd.trim()
             if (trimmed === 'STATUS') {
@@ -240,7 +244,11 @@ describe('Stage 2 SD storage management & single-op reconciliation', () => {
               receivedSdCleanCommands.push(trimmed)
               if (trimmed.startsWith('SD_CLEAN STATUS ')) {
                 const op = trimmed.slice('SD_CLEAN STATUS '.length)
-                return [Buffer.from(`SD_CLEAN: {"op":"${op}","state":"running","removed":2,"failed":0,"freed_bytes":4096}\r\n`)]
+                statusPollCount += 1
+                if (settleOnSecondPoll && statusPollCount >= 2) {
+                  return [Buffer.from(`SD_CLEAN: {"op":"${op}","state":"done","removed":3,"failed":0,"freed_bytes":8192}\r\n`)]
+                }
+                return [Buffer.from(`SD_CLEAN: {"op":"${op}","state":"running","removed":1,"failed":0,"freed_bytes":2048}\r\n`)]
               }
               const op = trimmed.slice('SD_CLEAN '.length)
               return [Buffer.from(`SD_CLEAN: {"op":"${op}","state":"running","removed":0,"failed":0,"freed_bytes":0}\r\n`)]
@@ -251,42 +259,78 @@ describe('Stage 2 SD storage management & single-op reconciliation', () => {
         },
       }
 
-      const owner = new LocalCaseOwner(
-        dir,
-        {
-          deviceEnvironment: () => 'production',
-          recordingImportUserId: async () => 42,
-          requestDeviceUsbFirmwarePlan: async () => ({
-            environment: 'production',
-            case_id: caseId,
-            case_ota_proto: 2,
-            case: { action: 'up_to_date', available: false, image_index: 0 },
-            pendants: [],
-          }),
-          downloadDeviceFirmwareBinary: async () => Buffer.alloc(0),
-        },
-        serial,
-        true,
-        'stage2-test',
-        { statusQueryTimeoutMs: 500, powerSettleStepMs: 10 },
-      )
+      const makeOwner = () =>
+        new LocalCaseOwner(
+          dir,
+          {
+            deviceEnvironment: () => 'production',
+            recordingImportUserId: async () => 42,
+            requestDeviceUsbFirmwarePlan: async () => ({
+              environment: 'production',
+              case_id: caseId,
+              case_ota_proto: 2,
+              case: { action: 'up_to_date', available: false, image_index: 0 },
+              pendants: [],
+            }),
+            downloadDeviceFirmwareBinary: async () => Buffer.alloc(0),
+          },
+          serial,
+          true,
+          'stage2-test',
+          { statusQueryTimeoutMs: 500, powerSettleStepMs: 10, sdCleanPollIntervalMs: 15 },
+        )
 
-      await owner.discover()
-      const first = await owner.startSdClean(caseId)
+      // Part 1: Normal running SD_CLEAN polls on the SAME open serial handle (zero CP210x reopen!) until done.
+      const owner1 = makeOwner()
+      await owner1.discover()
+      const opensBeforeClean = openCount
+      const first = await owner1.startSdClean(caseId)
       expect(first.state).toBe('running')
       const originalOpId = first.opId
+      expect(openCount).toBe(opensBeforeClean + 1)
 
-      // Calling startSdClean again while original op is persisted on same bootId MUST query original opId, NOT send a new SD_CLEAN!
-      const second = await owner.startSdClean(caseId)
-      expect(second.state).toBe('running')
-      expect(second.opId).toBe(originalOpId)
-      expect(receivedSdCleanCommands).toEqual([`SD_CLEAN ${originalOpId}`, `SD_CLEAN STATUS ${originalOpId}`])
+      // Repeated startSdClean or sdCleanStatus while active returns in-memory status with ZERO new serial open!
+      const during = await owner1.sdCleanStatus(caseId, originalOpId)
+      expect(during.opId).toBe(originalOpId)
+      expect(openCount).toBe(opensBeforeClean + 1)
 
-      // Simulate reboot (boot_id changes to boot_2): querying status MUST return unconfirmed & clear persisted op!
+      // Wait briefly for the same-session monitor to observe terminal done
+      await new Promise(resolve => setTimeout(resolve, 120))
+      const settled = await owner1.sdCleanStatus(caseId, originalOpId)
+      expect(settled.state).toBe('done')
+      expect(settled.removed).toBe(3)
+      expect(openCount).toBe(opensBeforeClean + 1) // Still ZERO extra port opens!
+      await owner1.close()
+
+      // Part 2: Interrupted SD_CLEAN survives real discover() & restart, reconciles original opId, and reports unconfirmed on reboot.
+      settleOnSecondPoll = false
+      receivedSdCleanCommands.length = 0
+      const owner2 = makeOwner()
+      await owner2.discover()
+      const started2 = await owner2.startSdClean(caseId)
+      expect(started2.state).toBe('running')
+      const persistedOpId = started2.opId
+      await owner2.close() // Simulate abrupt restart/disconnect while running
+
+      const restarted = makeOwner()
+      // Real discover() MUST preserve pendingSdCleanOp instead of deleting pending-verifications.json!
+      const discovered = await restarted.discover()
+      expect(discovered.cases[0]!.pendingSdCleanOpId).toBe(persistedOpId)
+
+      // Calling startSdClean after restart on same bootId MUST query ONLY original opId, never auto-submit a new op!
+      const reconciled = await restarted.startSdClean(caseId)
+      expect(reconciled.opId).toBe(persistedOpId)
+      expect(receivedSdCleanCommands.filter(c => !c.startsWith('SD_CLEAN STATUS '))).toEqual([`SD_CLEAN ${persistedOpId}`])
+      await restarted.close()
+
+      // Reboot (boot_id changes to boot_2): querying status MUST return unconfirmed & clear persisted op!
       currentBoot = 'boot_2'
-      const afterReboot = await owner.sdCleanStatus(caseId)
+      const afterRebootOwner = makeOwner()
+      await afterRebootOwner.discover()
+      const afterReboot = await afterRebootOwner.sdCleanStatus(caseId)
       expect(afterReboot.state).toBe('unconfirmed')
       expect(afterReboot.settled).toBe(true)
+      await afterRebootOwner.close()
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
