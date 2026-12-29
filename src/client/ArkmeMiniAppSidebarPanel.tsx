@@ -253,7 +253,8 @@ export function ArkmeMiniAppSidebarPanel({
   }, [accountKey, extensionId, bindingKey, launchSource, reloadNonce, destroySessionIfOwned])
 
   useEffect(() => {
-    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
+    if (typeof document === 'undefined') return
+    const trigger = typeof HTMLElement !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : undefined
     const onKey = (event: KeyboardEvent) => {
       if (
         event.key !== 'Escape' ||
