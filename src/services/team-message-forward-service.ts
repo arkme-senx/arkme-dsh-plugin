@@ -90,7 +90,7 @@ export class TeamMessageForwardService {
          trackWriteOutcome:true,
        }]
      : []
-    const raw=objectValue(await postChatMessageCreation(this.runtime,'/api/v1/chats/records/forward',{chat_session_uid:nativeTarget.ownerRef,client_request_id:input.requestId,source_items:selected.map(source=>({source_type:'team_message',team_source:source})),send_at:input.sendAtMillis,...(comment?{comment_text:comment}:{}),...(representation?{representation}:{})},session,signal,...requestOptions))
+    const raw=objectValue(await postChatMessageCreation(this.runtime,'/api/v1/chats/records/forward',{chat_session_uid:nativeTarget.ownerRef,client_request_id:input.requestId,source_items:selected.map(source=>({source_type:'team_message',team_source:source})),send_at:input.sendAtMillis,...(comment?{comment_text:comment}:{}),...(representation?{representation}:{}),...(speakAsPersonal?{send_identity:'personal'}:{})},session,signal,...requestOptions))
     const itemUid=stringValue(raw.record_uid),sequence=typeof raw.seq==='number'&&Number.isSafeInteger(raw.seq)&&raw.seq>0?raw.seq:0
     if(!itemUid||!sequence)throw unknown()
     result={sourceRef:target.sourceRef,itemUid,status:1,sequence,localState:'synced'}

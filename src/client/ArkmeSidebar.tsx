@@ -6867,13 +6867,6 @@ export function ArkmeSurface({
     const sendStartedAt = Date.now()
     const scope = captureComposerAsyncScope()
     const teamIdentityAtSendStart = selectedTeamIdentity
-    if (speakAsPersonalInDelegatedGroup) {
-      const ctxState = teamGroupContextState.scope === teamIdentityScope ? teamGroupContextState.state : undefined
-      if (ctxState?.refreshing === true || ctxState?.value?.fixedIdentity !== undefined || ctxState?.value?.canSpeakPersonal !== true) {
-        setError(tr('团队发言身份核验中，请稍后重试'))
-        return
-      }
-    }
     const representationAtSendStart = teamIdentityAtSendStart?.selection
     const speakAsPersonalAtSendStart = speakAsPersonalInDelegatedGroup
     const roleAtSendStart = source !== undefined && isArkmeSelfWorkspaceSource(source) ? selectedSelfRole : undefined
@@ -6903,6 +6896,13 @@ export function ArkmeSurface({
     if (activeRecordReeditComposer !== undefined) {
       await commitRecordReedit()
       return
+    }
+    if (speakAsPersonal) {
+      const ctxState = teamGroupContextState.scope === teamIdentityScope ? teamGroupContextState.state : undefined
+      if (ctxState?.refreshing === true || ctxState?.value?.fixedIdentity !== undefined || ctxState?.value?.canSpeakPersonal !== true) {
+        setError(tr('团队发言身份核验中，请稍后重试'))
+        return
+      }
     }
     if (source === undefined || composerDraftKey === undefined) return
     if (composerArticleStore.get(articleDraftKey) && articleDraftKey && authenticatedUserId !== undefined) {

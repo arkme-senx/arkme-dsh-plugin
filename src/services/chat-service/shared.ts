@@ -1606,7 +1606,11 @@ export function sourceMessageCreation<T>(host: Pick<ChatServiceCore, 'runtime'>,
           trackWriteOutcome: true,
         }
       : baseOptions
-    const payload=useDelegation?{...body,representation}:body
+    const payload=useDelegation
+      ? {...body,representation}
+      : speakAsPersonal
+        ? {...body,send_identity:'personal'}
+        : body
     const send = () => postChatMessageCreation<T>(host.runtime,path,payload,session,signal,request)
     if (!groupInteractionTraceEnabled()) return send()
     const mentions = listValue(objectValue(objectValue(body.content_payload).mention_metadata).human_mentions)
