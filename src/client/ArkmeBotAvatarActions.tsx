@@ -116,6 +116,7 @@ export function ArkmeBotAvatarActionMenu(props: {
   const { resolution, loading } = useBotAvatarResolution(props)
   const group = resolution?.group
   const canMention = group?.installed === true && group.provider === 'openclaw'
+  const canRemoveThisBot = group?.installed === true && (group.canManage === true || (group.canManage === undefined && props.canRemove))
   const mentionLabel = `@${group?.name || props.identity.name}`
   return <ArkmeActionMenu
     label={tr('{v0} 的 Bot 操作', { v0: props.identity.name })}
@@ -132,7 +133,7 @@ export function ArkmeBotAvatarActionMenu(props: {
         disabled: !props.identity.directoryKey, onSelect: () => props.onRecords('mentioned') },
       { id: 'owner-records', label: <ArkmeMemberRecordCountLabel label="看TA的快记" />,
         disabled: !props.identity.directoryKey, onSelect: () => props.onRecords('owner') },
-      props.canRemove && group?.installed === true && { id: 'remove', label: tr('移出群聊'), danger: true,
+      canRemoveThisBot && { id: 'remove', label: tr('移出群聊'), danger: true,
         onSelect: () => props.onRemove(group) },
       !loading && group === undefined && resolution?.personal === undefined
         && { type: 'label', id: 'unavailable', text: tr('该 Bot 暂不可用') },

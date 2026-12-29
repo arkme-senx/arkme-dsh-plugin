@@ -1257,6 +1257,14 @@ ${strictFlagSnippet}${bootstrapSnippet}${bootEpochSnippet}${bootCacheSnippet}
         location: {
           query: function (p) { return call('mp.data.location.query', p || {}); }
         },
+        tag: {
+          tree: function (p) { return call('mp.data.tag.tree', p || {}); },
+          records: function (p) { return call('mp.data.tag.records', p || {}); },
+          conversationMessages: function (p) { return call('mp.data.tag.conversationMessages', p || {}); },
+          suppress: function (p) { return call('mp.data.tag.suppress', p || {}); },
+          restore: function (p) { return call('mp.data.tag.restore', p || {}); },
+          listSuppressed: function (p) { return call('mp.data.tag.listSuppressed', p || {}); }
+        },
         person: {
           resolve: function (p) { return call('mp.data.person.resolve', p || {}); }
         },

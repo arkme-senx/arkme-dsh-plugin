@@ -10,6 +10,7 @@ import { resolveDingTalkImportMiniAppExtensionId } from './chat-import-miniapp-c
 import { tr, useArkmeLocale } from './locale.js'
 import { miniAppWindowBridge, openMiniAppInWindowOrFallback } from './miniapp-window.js'
 import { resolveCalendarMiniAppExtensionId } from './calendar-miniapp-config.js'
+import { arkmeTagSpaceMiniAppPref, resolveTagSpaceMiniAppExtensionId } from './tag-space-miniapp-config.js'
 import { arkmeUi } from './ui-controller.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
 
@@ -194,6 +195,33 @@ export function ArkmeMiniAppPlayerHost() {
       ...(calendarDate ? { launchParams: { date: calendarDate } } : {}),
     })
   }, [ui.calendarOpen, ui.calendarInitialDate, authScope])
+
+  useEffect(() => {
+    if (ui.tagSpaceOpen !== true || !authScope) return
+    const launchParams = ui.tagSpaceLaunchParams
+    arkmeUi.hideTagSpace()
+    const extensionId = resolveTagSpaceMiniAppExtensionId(authScope)
+    const fallbackTag = launchParams?.tag?.trim() ?? ''
+    if (
+      !extensionId ||
+      !arkmeTagSpaceMiniAppPref.isEnabled(authScope) ||
+      arkmeTagSpaceMiniAppPref.isUninstalled(authScope)
+    ) {
+      if (fallbackTag) {
+        arkmeUi.showTagSearch(fallbackTag)
+      } else {
+        arkmeUi.showSearch()
+      }
+      return
+    }
+    arkmeUi.openMiniApp({
+      extensionId,
+      singleInstance: true,
+      launchSource: launchParams?.entry_source || 'desktop_tags',
+      accountKey: authScope,
+      ...(launchParams && Object.keys(launchParams).length > 0 ? { launchParams } : {}),
+    })
+  }, [ui.tagSpaceOpen, ui.tagSpaceRevision, ui.tagSpaceLaunchParams, authScope])
 
   useEffect(() => {
     if (!launchRequest || launchRequest.revision === handledRevisionRef.current) return

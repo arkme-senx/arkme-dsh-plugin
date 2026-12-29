@@ -1111,6 +1111,7 @@ export class TeamAppService {
           key:await new GroupTeamMentionCodec(this.runtime).key(source!,row),
           mentionRef:await new GroupTeamMentionCodec(this.runtime).seal(source!,row),
           teamRef,
+          teamKey:await this.key(`team:${id}`,actor),
           name:str(row.team_name),
           jotmoId:str(row.team_jotmo_id),
           revision:num(row.revision),

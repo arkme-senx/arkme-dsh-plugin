@@ -1,6 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { tr, useArkmeLocale } from './locale.js'
-import { Fragment, useState, type ClipboardEvent, type CSSProperties, type ReactNode } from 'react'
+import { createContext, Fragment, useContext, useState, type ClipboardEvent, type CSSProperties, type ReactNode } from 'react'
 import { arkmeEmojiById, type ArkmeEmoji } from './arkme-emoji.js'
 import { arkmeEmojiTextRuns } from '../arkme-emoji-text.js'
 import type { ArkmeTimelineMentionTarget } from '../types.js'
@@ -203,13 +203,15 @@ function renderEntityHighlightedPlainText(
   return parts
 }
 
+export const ArkmeTagClickContext = createContext<((tagText: string) => void) | undefined>(undefined)
+
 export function ArkmeMentionText({
   text,
   mentionTargets,
   readMentionMembers,
   interactive = true,
   highlightTags = true,
-  onTagClick = tagText => { arkmeUi.showTagSearch(tagText) },
+  onTagClick,
   onMentionClick,
   isMentionClickable,
   globalStart = 0,
@@ -228,6 +230,10 @@ export function ArkmeMentionText({
   entitySpans?: readonly VerifiedRecordEntitySpan[]
   onEntityMentionClick?: ArkmeEntityMentionClickHandler
 }) {
+  const contextOnTagClick = useContext(ArkmeTagClickContext)
+  const resolvedTagClick = onTagClick ?? contextOnTagClick ?? ((tagText: string) => {
+    arkmeUi.showTagSearch(tagText)
+  })
   let runCursor = 0
   return <>{arkmeVisibleMentionRuns(text, highlightTags, mentionTargets).map((run, index) => {
     const runGlobalStart = globalStart + runCursor
@@ -248,10 +254,10 @@ export function ArkmeMentionText({
         role="link"
         tabIndex={0}
         style={clickableTagStyle}
-        onClick={event => { event.preventDefault(); event.stopPropagation(); onTagClick(run.text) }}
+        onClick={event => { event.preventDefault(); event.stopPropagation(); resolvedTagClick(run.text) }}
         onKeyDown={event => {
           if (event.key !== 'Enter' && event.key !== ' ') return
-          event.preventDefault(); event.stopPropagation(); onTagClick(run.text)
+          event.preventDefault(); event.stopPropagation(); resolvedTagClick(run.text)
         }}
       >{run.text}</span>
       : mentionClick !== undefined
