@@ -370,6 +370,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'extensions.my-list'
   | 'miniapps.team.list'
   | 'miniapps.recent.list'
+  | 'miniapps.installers.list'
   | 'miniapps.recent.touch'
   | 'miniapps.desktop.open'
   | 'miniapps.desktop.open-system'

@@ -163,6 +163,10 @@ function projectCloudOwnedExtension(cloud: ArkmeExtensionCatalogItem): ArkmeMyEx
       ...(cloud.preview_revision === undefined ? {} : { previewRevision: cloud.preview_revision }),
       ...(caps.platform_capabilities === undefined ? {} : { platformCapabilities: caps.platform_capabilities }),
       ...(caps.pending_capability_upgrades === undefined ? {} : { pendingCapabilityUpgrades: caps.pending_capability_upgrades }),
+      ...(typeof cloud.active_installer_count === 'number'
+        ? { activeInstallerCount: cloud.active_installer_count }
+        : (typeof cloud.install_user_count === 'number' ? { activeInstallerCount: cloud.install_user_count } : {})),
+      ...(Array.isArray(cloud.top_installers) && cloud.top_installers.length > 0 ? { topInstallers: cloud.top_installers } : {}),
       ...(cloud.source === undefined ? {} : { source: cloud.source }),
       ...(cloud.share === undefined ? {} : { share: cloud.share }),
     },
@@ -274,6 +278,14 @@ export class ArkmeCloudMarketClient {
     team_id?: number
   } = {}, signal?: AbortSignal): Promise<{ items?: unknown[] }> {
     return await this.client.listRecentMiniApps(input, signal)
+  }
+
+  async listMiniAppInstallers(input: {
+    extension_id: string
+    limit?: number
+    cursor?: string
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppInstallersPage> {
+    return await this.client.listMiniAppInstallers(input, signal)
   }
 
   async touchRecentMiniApp(input: {

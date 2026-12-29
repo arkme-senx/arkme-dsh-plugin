@@ -250,6 +250,9 @@ export interface ArkmeExtensionCatalogItem {
   open_count?: number
   view_count?: number
   install_user_count?: number
+  active_installer_count?: number
+  top_installers?: ArkmeMiniAppTopInstallerPreview[]
+  trust_tier?: 'community' | 'official' | 'system' | string
   installed_version?: string
   update_available?: boolean
   package_name?: string
@@ -270,6 +273,29 @@ export interface ArkmeExtensionCatalogItem {
   pending_capability_upgrades?: string[]
 	source?: ArkmeExtensionSource
 	share?: ArkmeExtensionShare
+}
+
+export interface ArkmeMiniAppTopInstallerPreview {
+  user_id: number
+  jotmo_id?: string
+  nick_name?: string
+  head_img?: string
+}
+
+export interface ArkmeMiniAppInstallerItem {
+  user_id: number
+  jotmo_id?: string
+  nick_name?: string
+  head_img?: string
+  installed_at?: number
+}
+
+export interface ArkmeMiniAppInstallersPage {
+  extension_id: string
+  total_installers: number
+  items: ArkmeMiniAppInstallerItem[]
+  has_more: boolean
+  next_cursor?: string
 }
 
 export interface ArkmeExtensionMetadataUpdateInput {

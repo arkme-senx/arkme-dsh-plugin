@@ -595,7 +595,7 @@ export function formatCompactCount(value: number): string {
 }
 
 export function extensionDetailMetricLabels(
-  item: Pick<ArkmeExtensionCatalogItem, 'rating_summary' | 'install_user_count' | 'comment_count' | 'open_count' | 'view_count'>,
+  item: Pick<ArkmeExtensionCatalogItem, 'rating_summary' | 'install_user_count' | 'active_installer_count' | 'comment_count' | 'open_count' | 'view_count'>,
 ): string[] {
   const labels: string[] = []
   if (item.rating_summary !== undefined) {
@@ -604,15 +604,21 @@ export function extensionDetailMetricLabels(
   if (item.comment_count !== undefined) labels.push(tr('评论 {v0}', { v0: formatCompactCount(item.comment_count) }))
   const views = item.open_count ?? item.view_count
   if (views !== undefined) labels.push(tr('查看 {v0}', { v0: formatCompactCount(views) }))
-  if (item.install_user_count !== undefined) labels.push(tr('安装 {v0}', { v0: formatCompactCount(item.install_user_count) }))
+  const installerCount = item.active_installer_count ?? item.install_user_count
+  if (installerCount !== undefined) {
+    labels.push(item.active_installer_count !== undefined
+      ? tr('在用 {v0}', { v0: formatCompactCount(installerCount) })
+      : tr('安装 {v0}', { v0: formatCompactCount(installerCount) }))
+  }
   return labels
 }
 
 export function ArkmeExtensionDetailMetrics({ item }: {
-  item: Pick<ArkmeExtensionCatalogItem, 'rating_summary' | 'install_user_count' | 'comment_count' | 'open_count' | 'view_count'>
+  item: Pick<ArkmeExtensionCatalogItem, 'rating_summary' | 'install_user_count' | 'active_installer_count' | 'comment_count' | 'open_count' | 'view_count'>
 }) {
   const views = item.open_count ?? item.view_count
-  if (item.rating_summary === undefined && item.install_user_count === undefined && item.comment_count === undefined && views === undefined) return null
+  const installerCount = item.active_installer_count ?? item.install_user_count
+  if (item.rating_summary === undefined && installerCount === undefined && item.comment_count === undefined && views === undefined) return null
   return <div style={extensionDetailStyles.detailMetrics} aria-label={tr('扩展统计')} data-extension-detail-metrics="compact">
     {item.rating_summary !== undefined && <span style={extensionDetailStyles.detailMetric} aria-label={tr('评分 {v0}', { v0: item.rating_summary.average.toFixed(1) })}>
       <StarIcon />{item.rating_summary.average.toFixed(1)}
@@ -623,8 +629,8 @@ export function ArkmeExtensionDetailMetrics({ item }: {
     {views !== undefined && <span style={extensionDetailStyles.detailMetric} aria-label={tr('查看次数 {v0}', { v0: String(views) })}>
       <EyeIcon />{formatCompactCount(views)}
     </span>}
-    {item.install_user_count !== undefined && <span style={extensionDetailStyles.detailMetric} aria-label={tr('{v0} 人已安装', { v0: String(item.install_user_count) })}>
-      <InstallUsersIcon />{formatCompactCount(item.install_user_count)}
+    {installerCount !== undefined && <span style={extensionDetailStyles.detailMetric} aria-label={item.active_installer_count !== undefined ? tr('{v0} 人在用', { v0: String(installerCount) }) : tr('{v0} 人已安装', { v0: String(installerCount) })}>
+      <InstallUsersIcon />{formatCompactCount(installerCount)}
     </span>}
   </div>
 }
@@ -1477,17 +1483,21 @@ export function useExtensionDetailController({
       }
       if (isOwned) {
         try {
-          const preview = await callArkme<ArkmeExtensionInstallPreview>('extensions.install.preview', { extensionId: targetExtensionId })
+          const preloadedBase = listed ?? ownedListed
+          const [preview, ownedPage] = await Promise.all([
+            callArkme<ArkmeExtensionInstallPreview>('extensions.install.preview', { extensionId: targetExtensionId }),
+            preloadedBase === undefined
+              ? callArkme<ArkmeExtensionCatalogPage>('extensions.my-list').catch(() => undefined)
+              : Promise.resolve(undefined),
+          ])
+          const base = preloadedBase ?? ownedPage?.items.find(item => item.extension_id === targetExtensionId)
           setDetail({
+            ...(base ?? {}),
             extension_id: targetExtensionId,
-            name: listed?.name ?? preview.manifest.name,
-            description: listed?.description ?? preview.manifest.description,
-            ...(listed?.owner_user_id === undefined ? {} : { owner_user_id: listed.owner_user_id }),
-            ...(listed?.owner_name === undefined ? {} : { owner_name: listed.owner_name }),
-            ...(listed?.owner_arkme_id === undefined ? {} : { owner_arkme_id: listed.owner_arkme_id }),
-            ...(listed?.icon_ref === undefined ? {} : { icon_ref: listed.icon_ref }),
-            ...mergeFreshCapabilityCompat(preview, listed),
-            visibility: listed?.visibility ?? 'private',
+            name: base?.name ?? preview.manifest.name,
+            description: base?.description ?? preview.manifest.description,
+            ...mergeFreshCapabilityCompat(preview, base),
+            visibility: base?.visibility ?? 'private',
             version: preview.version,
             manifest: preview.manifest,
           })

@@ -1098,4 +1098,267 @@ describe('Desktop Unified Market UI', () => {
     expect(el2.querySelector('[data-legacy-dsh-market-header="true"]')).not.toBeNull()
     consoleErrorSpy.mockRestore()
   })
+
+  it('displays active_installer_count with top_installers avatars on MiniApp cards and opens paginated people modal without launching MiniApp', async () => {
+    const openCalls: string[] = []
+    const peopleCalls: Array<{ extensionId?: string; cursor?: string }> = []
+
+    vi.spyOn(clientApi, 'callArkme').mockImplementation(async (op, params) => {
+      if (op === 'extensions.updates') return []
+      if (op === 'sticker-packs.subscriptions.list') return { items: [] }
+      if (op === 'appearance.theme.market.query') return { items: [], hasMore: false }
+      if (op === 'sticker-packs.market.list') return { items: [], has_more: false }
+      if (op === 'music-works.public.list') return { items: [], has_more: false }
+      if (op === 'extensions.catalog.list') {
+        return {
+          items: [
+            {
+              extension_id: 'mp-attendance-official',
+              name: '考勤打卡',
+              description: '团队考勤打卡小程序',
+              visibility: 'public',
+              trust_tier: 'official',
+              artifact_kind: 'arkme-miniapp',
+              publisher_type: 'team',
+              publisher_team_id: 2,
+              author_nick_name: '即我',
+              active_installer_count: 5,
+              top_installers: [
+                { user_id: 11, jotmo_id: 'arkmets', nick_name: 'Tison', head_img: 'av_11' },
+                { user_id: 22, jotmo_id: 'alice', nick_name: 'Alice', head_img: 'av_22' },
+              ],
+              public_published_at: 1_760_000_500_000,
+            },
+          ],
+          total: 1,
+        }
+      }
+      if (op === 'miniapps.desktop.open') {
+        openCalls.push(String((params as { extensionId?: string } | undefined)?.extensionId ?? ''))
+        return {}
+      }
+      if (op === 'miniapps.installers.list') {
+        const p = (params ?? {}) as { extensionId?: string; cursor?: string }
+        peopleCalls.push({ extensionId: p.extensionId, cursor: p.cursor })
+        if (!p.cursor) {
+          return {
+            extension_id: 'mp-attendance-official',
+            total_installers: 5,
+            items: [
+              { user_id: 11, jotmo_id: 'arkmets', nick_name: 'Tison', head_img: 'av_11', installed_at: 1_760_000_500_000 },
+              { user_id: 22, jotmo_id: 'alice', nick_name: 'Alice', head_img: 'av_22', installed_at: 1_760_000_400_000 },
+            ],
+            has_more: true,
+            next_cursor: '2',
+          }
+        }
+        return {
+          extension_id: 'mp-attendance-official',
+          total_installers: 5,
+          items: [
+            { user_id: 33, jotmo_id: 'bob', nick_name: 'Bob', installed_at: 1_760_000_300_000 },
+          ],
+          has_more: false,
+        }
+      }
+      if (op === 'extensions.mine.list') {
+        return {
+          items: [
+            {
+              ownedRef: 'cloud:mp-owned-1',
+              name: '我的官方小工具',
+              description: '测试计数',
+              states: ['published'],
+              halves: { host: false, client: false },
+              published: {
+                extensionId: 'mp-owned-1',
+                version: '1.0.0',
+                visibility: 'public',
+                status: 'active',
+                artifactKind: 'arkme-miniapp',
+                activeInstallerCount: 3,
+                topInstallers: [{ user_id: 11, nick_name: 'Tison' }],
+              },
+              publish: { allowed: false, reason: '已发布' },
+            },
+          ],
+          warnings: [],
+        }
+      }
+      return { items: [], has_more: false }
+    })
+
+    const el = renderNode(<ArkmeUnifiedMarketPage currentUserId={11} />)
+    await flushPromises()
+
+    const pill = el.querySelector<HTMLButtonElement>('[data-unified-market-miniapp-people="mp-attendance-official"]')
+    expect(pill).not.toBeNull()
+    expect(pill?.textContent).toContain('5 人在用')
+
+    await act(async () => { pill!.click() })
+    await flushPromises()
+
+    // Clicking the people pill MUST NOT launch the miniapp
+    expect(openCalls).toHaveLength(0)
+    expect(peopleCalls).toEqual([{ extensionId: 'mp-attendance-official', cursor: undefined }])
+    const modal = el.querySelector('[data-miniapp-people-modal="mp-attendance-official"]')
+    expect(modal).not.toBeNull()
+    expect(modal?.textContent).toContain('正在使用的人（5）')
+    expect(modal?.textContent).toContain('Tison')
+    expect(modal?.textContent).toContain('@arkmets')
+    expect(modal?.textContent).toContain('Alice')
+
+    const loadMoreBtn = modal!.querySelector<HTMLButtonElement>('[data-miniapp-people-load-more="true"]')
+    expect(loadMoreBtn).not.toBeNull()
+    await act(async () => { loadMoreBtn!.click() })
+    await flushPromises()
+    expect(peopleCalls).toHaveLength(2)
+    expect(peopleCalls[1]).toEqual({ extensionId: 'mp-attendance-official', cursor: '2' })
+    expect(modal?.textContent).toContain('Bob')
+
+    const closeBtn = modal!.querySelector<HTMLButtonElement>('[data-miniapp-people-close="true"]')!
+    await act(async () => { closeBtn.click() })
+    await flushPromises()
+    expect(el.querySelector('[data-miniapp-people-modal="mp-attendance-official"]')).toBeNull()
+
+    // Switch to 我的作品 and verify MyMiniAppCard renders activeInstallerCount pill too
+    const mineTab = el.querySelector<HTMLButtonElement>('[data-unified-market-section="mine"]')!
+    await act(async () => { mineTab.click() })
+    await flushPromises()
+    const myPill = el.querySelector<HTMLButtonElement>('[data-unified-market-miniapp-people="mp-owned-1"]')
+    expect(myPill).not.toBeNull()
+    expect(myPill?.textContent).toContain('3 人在用')
+  })
+
+  it('handles people modal load-more error/retry, incomplete cursor notice, resolveMiniAppInstallerCount sanitization, and host-route clamping', async () => {
+    const { resolveMiniAppInstallerCount } = await import('../src/client/ArkmeUnifiedMarketCards.js')
+    const { ArkmeExtensionDetailModal } = await import('../src/client/ArkmeExtensionDetailModal.js')
+    const { extensionsMiniAppsRemoteHostRoutes } = await import('../src/host-routes/extensions-miniapps-remote.js')
+
+    // 1. resolveMiniAppInstallerCount prefers active_installer_count, falls back to install_user_count, and sanitizes negatives/NaN
+    expect(resolveMiniAppInstallerCount({ active_installer_count: 7, install_user_count: 2 })).toBe(7)
+    expect(resolveMiniAppInstallerCount({ active_installer_count: 0, install_user_count: 4 })).toBe(0)
+    expect(resolveMiniAppInstallerCount({ install_user_count: 4 })).toBe(4)
+    expect(resolveMiniAppInstallerCount({ active_installer_count: -3 })).toBe(0)
+    expect(resolveMiniAppInstallerCount({ active_installer_count: Number.NaN })).toBe(0)
+
+    // 2. Host-route parameter validation & clamping for miniapps.installers.list
+    const routeCalls: Array<{ extension_id: string; limit?: number; cursor?: string }> = []
+    const mockCtx = (params: Record<string, unknown>) => ({
+      params,
+      requestSignal: undefined,
+      cloudMarketClient: {
+        listMiniAppInstallers: async (input: { extension_id: string; limit?: number; cursor?: string }) => {
+          routeCalls.push(input)
+          return { extension_id: input.extension_id, total_installers: 1, items: [], has_more: false }
+        },
+      },
+    })
+    await expect(
+      extensionsMiniAppsRemoteHostRoutes['miniapps.installers.list']!(mockCtx({ extensionId: '   ' }) as never),
+    ).rejects.toThrow('小程序 ID 不能为空')
+    await extensionsMiniAppsRemoteHostRoutes['miniapps.installers.list']!(mockCtx({ extensionId: 'mp-1', limit: 999, cursor: '   ' }) as never)
+    await extensionsMiniAppsRemoteHostRoutes['miniapps.installers.list']!(mockCtx({ extensionId: 'mp-2', limit: 0, cursor: 'c2' }) as never)
+    expect(routeCalls).toEqual([
+      { extension_id: 'mp-1', limit: 50 },
+      { extension_id: 'mp-2', limit: 1, cursor: 'c2' },
+    ])
+
+    // 3. People modal shows inline error & retry on page-2 failure, then recovers; incomplete cursor shows hint
+    let page2Attempt = 0
+    vi.spyOn(clientApi, 'callArkme').mockImplementation(async (op, params) => {
+      if (op === 'extensions.updates') return []
+      if (op === 'sticker-packs.subscriptions.list') return { items: [] }
+      if (op === 'appearance.theme.market.query') return { items: [], hasMore: false }
+      if (op === 'sticker-packs.market.list') return { items: [], has_more: false }
+      if (op === 'music-works.public.list') return { items: [], has_more: false }
+      if (op === 'extensions.catalog.list') {
+        return {
+          items: [{
+            extension_id: 'mp-retry-test',
+            name: '重试测试应用',
+            description: '分页容错',
+            visibility: 'public',
+            artifact_kind: 'arkme-miniapp',
+            active_installer_count: 4,
+            top_installers: [{ user_id: 11, nick_name: 'Tison', head_img: 'av_11' }],
+            public_published_at: 1_760_000_500_000,
+          }],
+          total: 1,
+        }
+      }
+      if (op === 'miniapps.installers.list') {
+        const p = (params ?? {}) as { cursor?: string }
+        if (!p.cursor) {
+          return {
+            extension_id: 'mp-retry-test',
+            total_installers: 4,
+            items: [{ user_id: 11, nick_name: 'Tison', installed_at: 1_760_000_500_000 }],
+            has_more: true,
+            next_cursor: 'p2',
+          }
+        }
+        page2Attempt += 1
+        if (page2Attempt === 1) throw new Error('网络抖动')
+        return {
+          extension_id: 'mp-retry-test',
+          total_installers: 4,
+          items: [{ user_id: 22, nick_name: 'Alice', installed_at: 1_760_000_400_000 }],
+          has_more: true,
+          next_cursor: '',
+        }
+      }
+      if (op === 'extensions.my-list') {
+        return {
+          items: [{
+            extension_id: 'mp-owned-preview',
+            name: '我的考勤',
+            description: '描述',
+            visibility: 'public',
+            artifact_kind: 'arkme-miniapp',
+            latest_stable_version: '1.0.0',
+            active_installer_count: 9,
+          }],
+          total: 1,
+        }
+      }
+      if (op === 'extensions.install.preview') {
+        return {
+          extension_id: 'mp-owned-preview',
+          version: '1.0.0',
+          manifest: { name: '我的考勤', description: '描述', version: '1.0.0', permissions: [] },
+        }
+      }
+      if (op === 'extensions.installed-list') return []
+      if (op === 'extensions.reviews.list') return { items: [], total: 0 }
+      return { items: [], has_more: false }
+    })
+
+    const el = renderNode(<ArkmeUnifiedMarketPage currentUserId={11} />)
+    await flushPromises()
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-unified-market-miniapp-people="mp-retry-test"]')!.click()
+    })
+    await flushPromises()
+    const modal = el.querySelector('[data-miniapp-people-modal="mp-retry-test"]')!
+    await act(async () => {
+      modal.querySelector<HTMLButtonElement>('[data-miniapp-people-load-more="true"]')!.click()
+    })
+    await flushPromises()
+    expect(modal.querySelector('[data-miniapp-people-load-more-error="true"]')?.textContent).toContain('网络抖动')
+    await act(async () => {
+      modal.querySelector<HTMLButtonElement>('[data-miniapp-people-retry-more="true"]')!.click()
+    })
+    await flushPromises()
+    expect(modal.querySelector('[data-miniapp-people-load-more-error="true"]')).toBeNull()
+    expect(modal.textContent).toContain('Alice')
+    expect(modal.querySelector('[data-miniapp-people-incomplete="true"]')).not.toBeNull()
+
+    // 4. F1 regression: isOwned detail modal with successful preview preserves active_installer_count metric
+    renderNode(
+      <ArkmeExtensionDetailModal extensionId="mp-owned-preview" isOwned onClose={() => undefined} />,
+    )
+    await flushPromises(6)
+    expect(document.body.querySelector('[data-extension-detail-metrics="compact"]')?.textContent).toContain('9')
+  }, 15_000)
 })
