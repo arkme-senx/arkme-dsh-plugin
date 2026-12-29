@@ -427,6 +427,34 @@ export class ArkmeDesktopMiniAppRuntime {
     }
   }
 
+  /**
+   * Verifies that `sessionId` is an active quick_note conversation-bound MiniApp session
+   * belonging to the currently authenticated user and holding confirmed `record:read`
+   * with `range === 'all'` so quick_note record locate never relies on optional `chat:read`
+   * and cannot probe cross-topic records when narrowed to `topics`.
+   */
+  async verifyBoundConversationQuickNoteRecordRead(
+    sessionId: string,
+  ): Promise<{ context: DesktopMiniAppConversationContext; userId: number; accountScope: string } | undefined> {
+    const session = this.sessions.get(sessionId.trim())
+    if (!session || !session.conversationContext || session.conversationContext.kind !== 'quick_note') return undefined
+    const currentUid = (await this.options.currentUserId()) ?? 0
+    if (currentUid <= 0) return undefined
+    if (session.userId !== undefined && session.userId > 0 && currentUid !== session.userId) {
+      return undefined
+    }
+    if (!session.grantsConfirmed) return undefined
+    const recordGrant = session.grantedPermissions.find((g) => g.scope === 'record:read')
+    const hasFullRecordAccess = Boolean(recordGrant && recordGrant.range === 'all')
+    if (!hasFullRecordAccess) return undefined
+    const env = this.options.environment ?? 'prod'
+    return {
+      context: { ...session.conversationContext },
+      userId: currentUid,
+      accountScope: `${env}:${currentUid}`,
+    }
+  }
+
   private notifyCacheProtectionReleased(): void {
     this.cacheProtectionReleaseEpoch += 1
     if (this.cachePruneDeferred && !this.cacheGcAbortController.signal.aborted) {

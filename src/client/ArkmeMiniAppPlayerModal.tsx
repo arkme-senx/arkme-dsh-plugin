@@ -131,6 +131,7 @@ export interface ArkmeMiniAppPlayerModalProps {
   onPopOutToWindow?: () => void
   onOpenConversationSource?: (source: ArkmeSourceItem, dismiss: boolean) => void
   conversationReadingDate?: string | undefined
+  liveLaunchParams?: { revision: number; initialRevision?: number; params: Record<string, string> } | undefined
   onLocateConversationMessage?: (
     sessionId: string,
     payload: Record<string, unknown>,
@@ -161,6 +162,7 @@ export function ArkmeMiniAppPlayerModal({
   onPopOutToWindow,
   onOpenConversationSource,
   conversationReadingDate,
+  liveLaunchParams,
   onLocateConversationMessage,
   onSizeModeChange,
   onVisitStarted,
@@ -702,8 +704,7 @@ export function ArkmeMiniAppPlayerModal({
     [activeSession.extensionId, activeSession.sourceKind, resolvedAccountKey],
   )
 
-  const deliverOfficialStatsLaunchParams = useCallback((nextParams: Record<string, string>, seq: number) => {
-    if (!isOfficialStatisticsMiniAppId(activeSession.extensionId)) return
+  const deliverLiveLaunchParams = useCallback((nextParams: Record<string, string>, seq: number) => {
     if (seq > 0 && seq <= lastAppliedLaunchSeqRef.current) return
     if (seq > 0) lastAppliedLaunchSeqRef.current = seq
     const sid = activeSessionIdRef.current
@@ -715,7 +716,22 @@ export function ArkmeMiniAppPlayerModal({
     } else {
       pendingLaunchParamsRef.current = { seq, launchParams: { ...nextParams } }
     }
-  }, [activeSession.extensionId])
+  }, [])
+
+  const deliverOfficialStatsLaunchParams = useCallback((nextParams: Record<string, string>, seq: number) => {
+    if (!isOfficialStatisticsMiniAppId(activeSession.extensionId)) return
+    deliverLiveLaunchParams(nextParams, seq)
+  }, [activeSession.extensionId, deliverLiveLaunchParams])
+
+  const lastDeliveredExternalRevRef = useRef<number>(
+    liveLaunchParams?.initialRevision ?? liveLaunchParams?.revision ?? 0,
+  )
+  useEffect(() => {
+    if (!liveLaunchParams) return
+    if (liveLaunchParams.revision <= lastDeliveredExternalRevRef.current) return
+    lastDeliveredExternalRevRef.current = liveLaunchParams.revision
+    deliverLiveLaunchParams(liveLaunchParams.params, liveLaunchParams.revision)
+  }, [liveLaunchParams, deliverLiveLaunchParams])
 
   useEffect(() => {
     if (!officialStatsWindowKey) return

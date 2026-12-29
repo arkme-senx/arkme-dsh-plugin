@@ -882,12 +882,21 @@ if (!miniAppDesktopRuntime) {
         throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
       }
       const sessionId = stringParam(params, 'sessionId').trim()
-      const verified = await miniAppDesktopRuntime.verifyBoundConversationChatRead(sessionId)
+      const mode = stringParam(params, 'mode').trim()
+      const verified = mode === 'record'
+        ? await miniAppDesktopRuntime.verifyBoundConversationQuickNoteRecordRead(sessionId)
+        : await miniAppDesktopRuntime.verifyBoundConversationChatRead(sessionId)
       if (!verified) {
-        throw new ArkmePluginError('miniapp-conversation-session-required', '仅当前账号已授权 chat:read 且绑定对话的小程序会话可解析定位目标', false, 403)
+        throw new ArkmePluginError(
+          'miniapp-conversation-session-required',
+          mode === 'record'
+            ? '仅当前账号已授权 record:read 且绑定快记上下文的小程序会话可按记录定位'
+            : '仅当前账号已授权 chat:read 且绑定对话的小程序会话可解析定位目标',
+          false,
+          403,
+        )
       }
       const { context: bound, accountScope } = verified
-      const mode = stringParam(params, 'mode').trim()
       if (mode === 'authorize_only') {
         return { authorized: true as const }
       }
@@ -1012,6 +1021,52 @@ if (!miniAppDesktopRuntime) {
           return { mode: 'analysis_source' as const, ...target }
         }
         throw new ArkmePluginError('miniapp-locate-scope-invalid', '不支持的分析定位范围', false, 400)
+      }
+      if (mode === 'record') {
+        if (bound.kind !== 'quick_note') {
+          throw new ArkmePluginError('miniapp-locate-mode-unsupported', '按记录定位仅支持快记上下文', false, 400)
+        }
+        const recordUid = stringParam(params, 'recordUid').trim()
+        if (!recordUid || recordUid.length > 160) {
+          throw new ArkmePluginError('miniapp-locate-record-invalid', '无效的快记标识', false, 400)
+        }
+        const detail = await service.personalRecordDetail(recordUid, requestSignal)
+        if (!detail || detail.status !== 1) {
+          throw new ArkmePluginError('miniapp-locate-record-not-found', '未找到可定位的快记记录', false, 404)
+        }
+        return {
+          mode: 'record' as const,
+          messageUid: detail.itemUid,
+          sendAtMillis: detail.sendAtMillis,
+        }
+      }
+      if (mode === 'sequence') {
+        if (bound.kind !== 'direct' && bound.kind !== 'group') {
+          throw new ArkmePluginError('miniapp-locate-mode-unsupported', '按序号定位仅支持私聊或群聊上下文', false, 400)
+        }
+        const boundSourceRef = bound.sourceRef?.trim() ?? ''
+        if (!boundSourceRef) {
+          throw new ArkmePluginError('miniapp-conversation-ref-invalid', '缺少有效的对话引用', false, 400)
+        }
+        const seq = numberParam(params, 'sequence', 0)
+        if (!Number.isSafeInteger(seq) || seq <= 0) {
+          throw new ArkmePluginError('miniapp-locate-sequence-invalid', '无效的定位消息序号', false, 400)
+        }
+        const page = await service.readSource(boundSourceRef, {
+          cursor: { beforeSequence: seq + 1 },
+          limit: 10,
+          ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        })
+        const matched = page.items.find((it) => it.sequence === seq)
+        if (!matched) {
+          throw new ArkmePluginError('miniapp-locate-sequence-not-found', '未找到对应序号的对话消息', false, 404)
+        }
+        return {
+          mode: 'sequence' as const,
+          messageUid: matched.itemUid,
+          sendAtMillis: matched.sendAtMillis,
+          ...(matched.recordOwnerUserId !== undefined ? { recordOwnerUserId: matched.recordOwnerUserId } : {}),
+        }
       }
       throw new ArkmePluginError('miniapp-locate-mode-invalid', '不支持的小程序定位模式', false, 400)
   },
