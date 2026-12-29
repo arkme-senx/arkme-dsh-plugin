@@ -73,6 +73,10 @@ export function cachedMemberItem(value: unknown): ArkmeConversationMemberItem | 
     if (typeof item[field] !== 'string') return undefined
     result[field] = item[field]
   }
+  if (item.membershipKind !== undefined) {
+    if (item.membershipKind !== 'personal_membership' && item.membershipKind !== 'team_delegation') return undefined
+    result.membershipKind = item.membershipKind
+  }
   return result
 }
 

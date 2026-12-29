@@ -202,7 +202,6 @@ function ScopedIdentityPicker({ accountKey, sourceRef, selfAvatarRef, disabled =
   }, [context.retry])
   useEffect(() => { if (disabled) close() }, [disabled, close])
   const fixed=context.value?.fixedIdentity
-  const defaultIdentity=context.value?.defaultIdentity
   const canSpeakPersonal=context.value?.canSpeakPersonal===true
   const selectRef=useRef(onSelect);selectRef.current=onSelect
   const contextChangeRef=useRef(onContextChange);contextChangeRef.current=onContextChange
@@ -214,14 +213,6 @@ function ScopedIdentityPicker({ accountKey, sourceRef, selfAvatarRef, disabled =
     })
   },[context.value, context.refreshing, context.error])
   useEffect(() => () => { contextChangeRef.current?.(undefined) }, [])
-  const defaultAppliedRef=useRef(false)
-  useEffect(()=>{if(fixed)selectRef.current?.(fixed)},[fixed])
-  useEffect(()=>{
-    if(!fixed && defaultIdentity && !defaultAppliedRef.current){
-      defaultAppliedRef.current=true
-      if(!value)selectRef.current?.(defaultIdentity)
-    }
-  },[fixed,defaultIdentity,value])
   if (!value && !canChooseTeamGroupIdentity(context.value) && !context.error) return null
   const retry = context.error && <span role="status" style={styles.hint}>{tr('团队身份暂不可用')}
     <button type="button" style={styles.link} title={context.error} onClick={context.retry}>{tr('重试')}</button></span>

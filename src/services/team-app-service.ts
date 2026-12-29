@@ -2072,24 +2072,23 @@ export class TeamAppService {
           if(!snapshot||!snapshot.groupMembershipUid||snapshot.groupMembershipUid!==source.groupDelegation.groupMembershipUid||snapshot.groupMembershipRevision!==source.groupDelegation.groupMembershipRevision||str(r.team_id)!==source.groupDelegation.teamId)throw invalid()
           const team=await this.team(r,actor),{name:_name,jotmoId:_id,...selection}=snapshot
           const hasPersonal=raw.has_personal_membership===true
-          if(!hasPersonal) {
-            return {state:'ready',membershipPolicy:'independent',teams:[{...team,representation:selection}],fixedIdentity:{team,selection}} satisfies TeamGroupContext
-          }
           const teamsByJotmo=new Map<string,ArkmeTeam&{representation?:import('../team-group-contract.js').TeamRepresentationSelection}>()
           teamsByJotmo.set(team.jotmoId,{...team,representation:selection})
-          try {
-            const personalRaw=await this.runtime.authenticatedChatPost<Record<string,unknown>>('/api/v1/chats/group-identity/context',{chat_session_uid:source.ownerRef},session,signal,{lane:'interactive-read',bypassCache:true})
-            if(personalRaw.state==='ready'&&personalRaw.membership_policy==='independent'&&Number.isSafeInteger(personalRaw.group_join_at)&&Array.isArray(personalRaw.teams)) {
-              for(const candidate of list(personalRaw.teams)) {
-                const candSnap=await codec.snapshot({...candidate,group_join_at:personalRaw.group_join_at},actor)
-                const candTeam=await this.team(candidate,actor)
-                if(candSnap&&!teamsByJotmo.has(candTeam.jotmoId)) {
-                  teamsByJotmo.set(candTeam.jotmoId,{...candTeam,representation:{teamRef:candSnap.teamRef,membershipKind:candSnap.membershipKind,membershipRevision:candSnap.membershipRevision,groupJoinAt:candSnap.groupJoinAt}})
+          if(hasPersonal) {
+            try {
+              const personalRaw=await this.runtime.authenticatedChatPost<Record<string,unknown>>('/api/v1/chats/group-identity/context',{chat_session_uid:source.ownerRef},session,signal,{lane:'interactive-read',bypassCache:true})
+              if(personalRaw.state==='ready'&&personalRaw.membership_policy==='independent'&&Number.isSafeInteger(personalRaw.group_join_at)&&Array.isArray(personalRaw.teams)) {
+                for(const candidate of list(personalRaw.teams)) {
+                  const candSnap=await codec.snapshot({...candidate,group_join_at:personalRaw.group_join_at},actor)
+                  const candTeam=await this.team(candidate,actor)
+                  if(candSnap&&!teamsByJotmo.has(candTeam.jotmoId)) {
+                    teamsByJotmo.set(candTeam.jotmoId,{...candTeam,representation:{teamRef:candSnap.teamRef,membershipKind:candSnap.membershipKind,membershipRevision:candSnap.membershipRevision,groupJoinAt:candSnap.groupJoinAt}})
+                  }
                 }
               }
-            }
-          } catch { /* fallback to current delegated team + personal speaking toggle */ }
-          return {state:'ready',membershipPolicy:'independent',teams:[...teamsByJotmo.values()],defaultIdentity:{team,selection},canSpeakPersonal:true} satisfies TeamGroupContext
+            } catch { /* fallback to current delegated team + personal speaking toggle */ }
+          }
+          return {state:'ready',membershipPolicy:'independent',teams:[...teamsByJotmo.values()],canSpeakPersonal:true} satisfies TeamGroupContext
         }
         const raw=await this.runtime.authenticatedChatPost<Record<string,unknown>>('/api/v1/chats/group-identity/context',{chat_session_uid:source.ownerRef},session,signal,{lane:'interactive-read',bypassCache:true})
         if(raw.state!=='ready'||raw.membership_policy!=='independent'||!Number.isSafeInteger(raw.group_join_at)||!Array.isArray(raw.teams))throw invalid()

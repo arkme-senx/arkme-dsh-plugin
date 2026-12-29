@@ -221,7 +221,7 @@ it.each(['current', 'retained'] as const)('keeps the original compact personal i
   expect(host.querySelector('[data-role-action="personal"]')).toBeNull()
   expect(onSelect).not.toHaveBeenCalledWith(undefined)
 })
-it('auto-defaults to team identity and allows switching to personal identity when canSpeakPersonal is true', async () => {
+it('defaults to personal identity without auto-applying defaultIdentity and allows switching to team identity and back', async () => {
   const identity = { team: teams[0]!, selection: { ...selection, groupMembershipUid: 'team-owner-g1-2', groupMembershipRevision: 1 } }
   call.mockResolvedValue({
     state: 'ready',
@@ -232,8 +232,7 @@ it('auto-defaults to team identity and allows switching to personal identity whe
   })
   const onSelect = vi.fn()
   await mount(<TeamGroupIdentityPicker accountKey="prod:90" sourceRef="group-ref" value={undefined} onSelect={onSelect} />)
-  expect(onSelect).toHaveBeenCalledWith(identity)
-  onSelect.mockClear()
+  expect(onSelect).not.toHaveBeenCalled()
   await mount(<TeamGroupIdentityPicker accountKey="prod:90" sourceRef="group-ref" value={identity} onSelect={onSelect} />)
   const trigger = document.querySelector<HTMLButtonElement>('[aria-haspopup="dialog"]')
   expect(trigger).not.toBeNull()

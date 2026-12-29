@@ -13744,10 +13744,10 @@ describe('conversation send directory projection', () => {
         const ref = String(params?.sourceRef ?? '')
         if (ref === delegated3.sourceRef) {
           const changedTeam = makeDelegatedTeam('team-ref-del-3', 99)
-          return { state: 'ready', membershipPolicy: 'independent', groupJoinAt: 0, canSpeakPersonal: false, fixedIdentity: { team: changedTeam, selection: changedTeam.representation }, teams: [changedTeam] }
+          return { state: 'ready', membershipPolicy: 'independent', groupJoinAt: 0, canSpeakPersonal: true, teams: [changedTeam] }
         }
         const team = makeDelegatedTeam(ref === delegated2.sourceRef ? 'team-ref-del-2' : 'team-ref-del-1', 2)
-        return { state: 'ready', membershipPolicy: 'independent', groupJoinAt: 0, canSpeakPersonal: true, defaultIdentity: { team, selection: team.representation }, teams: [team] }
+        return { state: 'ready', membershipPolicy: 'independent', groupJoinAt: 0, canSpeakPersonal: true, teams: [team] }
       }
       if (operation === 'source.timeline') {
         const src = params?.sourceRef === other.sourceRef ? other
@@ -13769,7 +13769,14 @@ describe('conversation send directory projection', () => {
       renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
       await Promise.resolve(); await Promise.resolve()
     })
-    // Send uncertain message under delegated1 (default team identity).
+    // Explicitly select team identity before sending uncertain message under delegated1.
+    await act(async () => {
+      renderer!.root.findByType(TeamGroupIdentityPicker).props.onSelect({
+        team: makeDelegatedTeam('team-ref-del-1', 2),
+        selection: makeDelegatedTeam('team-ref-del-1', 2).representation,
+      })
+      await Promise.resolve()
+    })
     await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('委托群轮换sourceRef消息') })
     await act(async () => {
       renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()

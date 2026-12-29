@@ -983,14 +983,14 @@ export async function reconcileUncertainChatExtensionCreate(host: TopicAndExtens
     if (options.signal?.aborted) return undefined
     const receiptTimeout = AbortSignal.timeout(5_000)
     const receiptSignal = options.signal ? AbortSignal.any([options.signal, receiptTimeout]) : receiptTimeout
-    const { useDelegation } = resolveDelegatedSendMode(source, selectedRepresentation, options.speakAsPersonal)
+    const { useDelegation, speakAsPersonal } = resolveDelegatedSendMode(source, selectedRepresentation, options.speakAsPersonal)
     const receiptOptions: ArkmeRemoteRequestOptions & { refreshOnUnauthorized?: boolean } = {
       lane: 'interactive-read',
       bypassCache: true,
       cacheMs: 0,
       requestTimeoutMs: 5_000,
       refreshOnUnauthorized: false,
-      ...(useDelegation && source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {}),
+      ...(useDelegation || speakAsPersonal ? source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {} : {}),
     }
     let receipt: Record<string, unknown>
     try {

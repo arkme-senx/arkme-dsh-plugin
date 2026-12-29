@@ -234,7 +234,7 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
           if (chosen.kind === 'source' && !attempt.hasAttempt(key)) await requireDirectMessageSendAllowed(chosen.source, controller.current.signal)
           if (chosen.kind === 'team' && (chosen.conversation.blocked || !chosen.conversation.channel.enabled) && !attempt.hasAttempt(key)) throw new Error(tr('该团队对话暂时不能发送'))
           const chosenIdentity = identities[key]
-          const speakAsPersonal = chosen.kind === 'source' && chosen.source.accessKind === 'team_delegation' && chosenIdentity === null
+          const speakAsPersonal = chosen.kind === 'source' && chosen.source.accessKind === 'team_delegation' && (chosenIdentity === null || chosenIdentity === undefined)
           const receipt = await attempt.send(chosen, comment, controller.current.signal, chosenIdentity ?? undefined, speakAsPersonal)
           if (!current()) return
           if (chosen.kind === 'team') refreshPublishedTeamMessages(accountKey, chosen.conversation.key)
