@@ -1021,6 +1021,7 @@ describe('Desktop unified MiniApp cache, mp.local disk persistence, and Local-Fi
     // Seed a pre-existing resolved cache (e.g. formerly authorized user), then open via shareRef: meta must be removed.
     allowDirect = true
     const seeded = await rt.openCloud({ extensionId: extId })
+    expect(rt.getLatestSession()?.sessionId).toBe(seeded.sessionId)
     rt.destroySession(seeded.sessionId)
     const metaFiles = fs.readdirSync(cacheDirectory).filter((n) => n.startsWith('resolved-meta'))
     expect(metaFiles.length).toBeGreaterThan(0)
@@ -1029,10 +1030,11 @@ describe('Desktop unified MiniApp cache, mp.local disk persistence, and Local-Fi
 
     allowDirect = false
     const viaShare = await rt.openCloud({ extensionId: extId, shareRef })
-    rt.destroySession(viaShare.sessionId)
+    // R3-001: keep share session alive and verify generic marketplace `latest` slot excludes it.
+    expect(rt.getLatestSession()).toBeUndefined()
     expect(fs.existsSync(metaPath)).toBe(false)
 
-    // Subsequent direct open online (after share rotation) and offline MUST fail closed rather than reusing cache.
+    // Subsequent direct open online (after share rotation) and offline MUST fail closed even while share session stays open.
     const callsBeforeDirect = resolveCalls
     await expect(rt.openCloud({ extensionId: extId })).rejects.toThrow('share rotated')
     expect(resolveCalls).toBe(callsBeforeDirect + 1)
@@ -1040,5 +1042,6 @@ describe('Desktop unified MiniApp cache, mp.local disk persistence, and Local-Fi
     offlineDirect = true
     await expect(rt.openCloud({ extensionId: extId })).rejects.toThrow('fetch failed')
     expect(resolveCalls).toBe(callsBeforeDirect + 2)
+    rt.destroySession(viaShare.sessionId)
   })
 })

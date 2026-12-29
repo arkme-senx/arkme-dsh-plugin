@@ -94,6 +94,7 @@ import {
   type VerifiedDesktopOpenPolicyPlan,
 } from './desktop-runtime/open-policy.js'
 import {
+  isValidSystemMiniAppId,
   MINIAPP_ID_RE,
   MINIAPP_TASK_FORM_CODE_RE,
   MINIAPP_TASK_FORM_PROD_ORIGIN,
@@ -1867,10 +1868,6 @@ export class ArkmeDesktopMiniAppRuntime {
       throw new Error('服务端未返回小程序安装包下载地址')
     }
     const extensionId = resolved.extension_id?.trim() || requestedExtensionId
-    if (!MINIAPP_ID_RE.test(extensionId)) {
-      throw new Error(`服务端返回了无效的小程序 ID：${extensionId}`)
-    }
-
     const resolvedTrustTier: MiniAppTrustTier | undefined =
       resolved.trust_tier === 'system' || resolved.trust_tier === 'official' || resolved.trust_tier === 'community'
         ? resolved.trust_tier
@@ -1878,6 +1875,10 @@ export class ArkmeDesktopMiniAppRuntime {
     const resolvedSystemSlug = typeof resolved.system_slug === 'string' && resolved.system_slug.trim() !== ''
       ? resolved.system_slug.trim()
       : undefined
+    const isSystemCandidate = resolvedTrustTier === 'system' && resolvedSystemSlug !== undefined
+    if (!(isSystemCandidate ? isValidSystemMiniAppId(extensionId, resolvedSystemSlug) : MINIAPP_ID_RE.test(extensionId))) {
+      throw new Error(`服务端返回了无效的小程序 ID：${extensionId}`)
+    }
 
     // Fail-closed Ed25519 signature verification (parity with iOS MiniAppSignatureVerifier)
     const resolvedExecutionModel = typeof resolved.execution_model === 'string' && resolved.execution_model.trim() !== ''
@@ -2904,7 +2905,7 @@ export class ArkmeDesktopMiniAppRuntime {
       throw new Error('云端系统组件身份校验失败（trust_tier/system_slug 不匹配）')
     }
     const extensionId = (resolved.extension_id ?? '').trim()
-    if (!MINIAPP_ID_RE.test(extensionId)) {
+    if (!isValidSystemMiniAppId(extensionId, slug)) {
       throw new Error(`系统组件返回无效的小程序 ID：${extensionId}`)
     }
     if (resolved.artifact_kind && resolved.artifact_kind !== ARKME_MINIAPP_FORMAT) {
@@ -2941,7 +2942,9 @@ export class ArkmeDesktopMiniAppRuntime {
     }
     const shaPrefix = artifactSha256.slice(0, 12)
     const { extractDir, manifestPath, releaseExtractDir } = await this.ensureCachedBundleExtracted({
-      dirName: `sys-${slug}-${extensionId}-${version}-${shaPrefix}`,
+      dirName: extensionId === `sys-${slug}`
+        ? `${extensionId}-${version}-${shaPrefix}`
+        : `sys-${slug}-${extensionId}-${version}-${shaPrefix}`,
       artifactUrl: resolved.artifact_url,
       ...(resolved.artifact_headers ? { artifactHeaders: resolved.artifact_headers } : {}),
       artifactSha256,
@@ -3675,7 +3678,9 @@ export class ArkmeDesktopMiniAppRuntime {
       commonGroupCursors: new Map(),
     }
     this.sessions.set(sessionId, session)
-    if (!options?.excludeFromLatest) {
+    // Single write-gate: conversation-bound and shareRef-authorized sessions never leak into
+    // the generic marketplace `latest` preload slot.
+    if (!options?.excludeFromLatest && !input.shareRef?.trim() && !input.conversationContext) {
       this.latestSessionId = sessionId
     }
     while (this.sessions.size > 24) {
