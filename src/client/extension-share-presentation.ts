@@ -64,21 +64,13 @@ export async function resolveExtensionShareForDeepLink(
 				...(artifactKind === undefined ? {} : { artifactKind }),
 			}
 		}
-		try {
-			return {
-				kind: 'catalog',
-				detail: await caller<ArkmeExtensionCatalogItem>(
-					'extensions.catalog.detail',
-					{ extensionId: target.extension_id },
-					signal,
-				),
-			}
-		} catch (detailError) {
-			if (signal?.aborted === true || (detailError as Error).name === 'AbortError') throw detailError
-			return {
-				kind: 'readonly',
-				detail: await caller<ArkmeSharedExtensionDetail>('extensions.share.detail', { shareRef }, signal),
-			}
+		return {
+			kind: 'catalog',
+			detail: await caller<ArkmeExtensionCatalogItem>(
+				'extensions.catalog.detail',
+				{ extensionId: target.extension_id },
+				signal,
+			),
 		}
 	} catch (caught) {
 		if (signal?.aborted === true || (caught as Error).name === 'AbortError') throw caught

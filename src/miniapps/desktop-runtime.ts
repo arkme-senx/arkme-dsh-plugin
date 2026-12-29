@@ -2372,7 +2372,8 @@ export class ArkmeDesktopMiniAppRuntime {
         savedAt: nowMs,
         lastOpenedAt: nowMs,
       }
-      if (manifestPrivacyTier === 'strict_isolated') {
+      const isPrivateShareOpen = resolved.visibility === 'private' && Boolean(input.shareRef?.trim())
+      if (manifestPrivacyTier === 'strict_isolated' || isPrivateShareOpen) {
         this.localStorageManager.deleteResolvedCloudMeta(this.options.environment ?? 'prod', userId, extensionId)
       } else {
         try {

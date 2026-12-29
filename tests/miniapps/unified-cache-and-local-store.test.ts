@@ -969,4 +969,76 @@ describe('Desktop unified MiniApp cache, mp.local disk persistence, and Local-Fi
     await rt.clearMiniAppCache({ extensionId: calExtId })
     expect(clearHookCalledWith).toEqual({ environment: 'test', userId: 11, extensionId: calExtId })
   })
+
+  it('does not persist or reuse Local-First resolved metadata when a private MiniApp is opened via shareRef', async () => {
+    const { publicKey, privateKey } = genCryptoKeyPair('ed25519')
+    const rawPubB64 = Buffer.from(publicKey.export({ format: 'der', type: 'spki' })).subarray(-32).toString('base64')
+    const extId = 'mp-22223333444455556666777788889999'
+    const shareRef = 'extshare_0123456789abcdef0123456789abcdef'
+    const pkg = buildSignedBundle({ extId, name: '私有分享看板', version: '1.0.0', privateKey })
+    const cacheDirectory = makeTempDir('arkme-private-share-cache-')
+    let allowDirect = false
+    let offlineDirect = false
+    let resolveCalls = 0
+
+    const rt = new ArkmeDesktopMiniAppRuntime({
+      cacheDirectory,
+      environment: 'test',
+      trustedSigningKeys: { 'test-k1': rawPubB64 },
+      currentUserId: async () => 11,
+      webPort: 36555,
+      runtimeInvoke: async () => ({ ok: true, result: {} }),
+      extensionPost: async (endpoint: string, body?: unknown) => {
+        if (endpoint === '/api/v1/extensions/resolve-install') {
+          resolveCalls += 1
+          const sentShareRef = (body as { share_ref?: string } | undefined)?.share_ref
+          if (sentShareRef === shareRef || allowDirect) {
+            return {
+              extension_id: extId,
+              version: '1.0.0',
+              artifact_kind: 'arkme-miniapp',
+              artifact_url: 'https://cdn.example.test/private-share.zip',
+              artifact_sha256: pkg.packed.artifactSha256,
+              manifest_sha256: pkg.manifestSha,
+              published_at: pkg.publishedAt,
+              signing_key_id: 'test-k1',
+              signature: pkg.sig,
+              visibility: 'private',
+              open_policy: { policy_version: 'v2', mode: 'direct_auto', redline_safe: true, auto_grants: [] },
+            } as never
+          }
+          if (offlineDirect) {
+            throw Object.assign(new Error('fetch failed'), { code: 'ENOTFOUND' })
+          }
+          throw Object.assign(new Error('share rotated'), { status: 403 })
+        }
+        return {} as never
+      },
+      fetchImpl: (async () => new Response(new Uint8Array(pkg.packed.zipBytes), { status: 200 })) as typeof fetch,
+    })
+    activeRuntimes.push(rt)
+
+    // Seed a pre-existing resolved cache (e.g. formerly authorized user), then open via shareRef: meta must be removed.
+    allowDirect = true
+    const seeded = await rt.openCloud({ extensionId: extId })
+    rt.destroySession(seeded.sessionId)
+    const metaFiles = fs.readdirSync(cacheDirectory).filter((n) => n.startsWith('resolved-meta'))
+    expect(metaFiles.length).toBeGreaterThan(0)
+    const metaPath = path.join(cacheDirectory, metaFiles[0]!, 'test_u11', `${extId}.json`)
+    expect(fs.existsSync(metaPath)).toBe(true)
+
+    allowDirect = false
+    const viaShare = await rt.openCloud({ extensionId: extId, shareRef })
+    rt.destroySession(viaShare.sessionId)
+    expect(fs.existsSync(metaPath)).toBe(false)
+
+    // Subsequent direct open online (after share rotation) and offline MUST fail closed rather than reusing cache.
+    const callsBeforeDirect = resolveCalls
+    await expect(rt.openCloud({ extensionId: extId })).rejects.toThrow('share rotated')
+    expect(resolveCalls).toBe(callsBeforeDirect + 1)
+
+    offlineDirect = true
+    await expect(rt.openCloud({ extensionId: extId })).rejects.toThrow('fetch failed')
+    expect(resolveCalls).toBe(callsBeforeDirect + 2)
+  })
 })

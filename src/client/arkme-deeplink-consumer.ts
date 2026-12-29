@@ -25,6 +25,9 @@ export const ARKME_MINIAPP_HASH_MAX_FIELD_LEN = 256
 export const ARKME_MINIAPP_HASH_MAX_PAGE_LEN = 128
 
 const MINIAPP_EXTENSION_ID_RE = /^(?:mp-[0-9a-f]{32}|sys-[a-z0-9-]{1,124})$/
+const DESKTOP_SYSTEM_MINIAPP_SLUGS: Readonly<Record<string, string>> = {
+	'sys-account-devices': 'account-devices',
+}
 const SHARE_REF_RE = /^extshare_[0-9a-f]{32}$/
 const MINIAPP_PAGE_RE = /^[a-zA-Z0-9/_-]{1,128}$/
 const TEAM_JOTMO_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/
@@ -111,6 +114,19 @@ function sanitizeMiniAppPage(rawValue: string): string | undefined {
 		|| !MINIAPP_PAGE_RE.test(cleaned)
 	) return undefined
 	return cleaned
+}
+
+function canOmitZeroUserId(page: string | undefined, hasTaskLocator: boolean): boolean {
+	const lowerPage = page?.toLowerCase()
+	return lowerPage === 'alerts' || ((lowerPage === 'task' || !lowerPage) && hasTaskLocator)
+}
+
+function resolveMiniAppOpenTarget(
+	extensionId: string,
+): { extensionId: string } | { systemSlug: string } | undefined {
+	if (!extensionId.startsWith('sys-')) return { extensionId }
+	const systemSlug = DESKTOP_SYSTEM_MINIAPP_SLUGS[extensionId]
+	return systemSlug === undefined ? undefined : { systemSlug }
 }
 
 function isValidRouteParam(key: string, value: string): boolean {
@@ -216,8 +232,9 @@ export function parseMiniAppHashDeepLink(
 	}
 
 	if (rawUserId !== undefined) {
-		if (rawUserId === '0' && page?.toLowerCase() === 'alerts') {
-			// Contract: explicit user_id=0 on alerts means all-team alerts; normalize by omitting user_id.
+		const hasTaskLocator = Boolean(launchParams.ticket_uid || launchParams.task_id || launchParams.conversation_id)
+		if (rawUserId === '0' && canOmitZeroUserId(page, hasTaskLocator)) {
+			// Contract: explicit user_id=0 means all-team alerts or server-resolved task owner; omit it.
 		} else if (!isValidRouteParam('user_id', rawUserId)) {
 			return undefined
 		} else {
@@ -417,10 +434,16 @@ export function bindArkmeDeepLinks(options: BindArkmeDeepLinksOptions): () => vo
 		}
 
 		if (intent.kind === 'miniapp-open') {
+			const openTarget = resolveMiniAppOpenTarget(intent.extensionId)
+			if (openTarget === undefined) {
+				failedAttempt = { accountScope, hash: currentHash }
+				reportError(new Error('当前桌面端暂不支持打开该系统小程序'), intent)
+				return
+			}
 			clearHashIfMatching(options.location, options.history, currentHash)
 			lastConsumed = { accountScope, canonicalKey, atMs: now() }
 			options.ui.openMiniApp({
-				extensionId: intent.extensionId,
+				...openTarget,
 				...(intent.shareRef === undefined ? {} : { shareRef: intent.shareRef }),
 				launchSource: intent.shareRef === undefined ? 'miniapp_deeplink' : 'share',
 				accountKey: accountScope,
@@ -470,11 +493,17 @@ export function bindArkmeDeepLinks(options: BindArkmeDeepLinksOptions): () => vo
 						reportError(new Error('该小程序链接所属环境与当前登录账号不一致'), intent)
 						return
 					}
+					const openTarget = resolveMiniAppOpenTarget(miniAppExtensionId)
+					if (openTarget === undefined) {
+						failedAttempt = { accountScope, hash: currentHash }
+						reportError(new Error('当前桌面端暂不支持打开该系统小程序'), intent)
+						return
+					}
 					failedAttempt = undefined
 					clearHashIfMatching(options.location, options.history, currentHash)
 					lastConsumed = { accountScope, canonicalKey, atMs: now() }
 					options.ui.openMiniApp({
-						extensionId: miniAppExtensionId,
+						...openTarget,
 						shareRef: intent.shareRef,
 						launchSource: 'share',
 						accountKey: accountScope,

@@ -521,6 +521,7 @@ export function buildMiniAppWindowKey(
     launchParams?: Record<string, unknown>
     launchTeamHint?: MiniAppLaunchTeamHint
     launchTeamRef?: string
+    shareRef?: string
     singleInstance?: boolean
     conversationKey?: string
   },
@@ -529,18 +530,20 @@ export function buildMiniAppWindowKey(
   const slug = input.systemSlug?.trim() ?? ''
   const ext = slug !== '' ? `system:${slug}` : (input.extensionId?.trim() ?? '')
   const verSuffix = slug === '' && input.version?.trim() ? `@${input.version.trim()}` : ''
+  const cleanShareRef = input.shareRef?.trim() ?? ''
+  const shareScope = cleanShareRef === '' ? '' : `:share:${fnv1aHex64(cleanShareRef)}`
   const convKey = input.conversationKey?.trim() ?? ''
   if (input.sourceKind === 'local') {
     return `local:${acct}:${ext}${convKey ? `:conv:${convKey}` : ''}`.slice(0, 512)
   }
   if (slug === '' && isOfficialStatisticsMiniAppId(ext, acct) && !convKey) {
-    return `cloud:${acct}:${ext}${verSuffix}`.slice(0, 512)
+    return `cloud:${acct}:${ext}${verSuffix}${shareScope}`.slice(0, 512)
   }
   const paramsKey = input.singleInstance === true ? '' : canonicalMiniAppLaunchParamsKey(input.launchParams)
   const teamScope = canonicalTeamScopeKey(input.launchParams, input.launchTeamHint, input.launchTeamRef)
   const baseSuffix = teamScope === '' ? paramsKey : `${teamScope}|${paramsKey}`
   const suffix = convKey === '' ? baseSuffix : `conv:${convKey}|${baseSuffix}`
-  return `cloud:${acct}:${ext}${verSuffix}:${suffix}`.slice(0, 512)
+  return `cloud:${acct}:${ext}${verSuffix}${shareScope}:${suffix}`.slice(0, 512)
 }
 
 function canonicalConversationWindowKey(ctx?: DesktopMiniAppOpenConversationContext): string {
@@ -744,6 +747,7 @@ export async function openMiniAppInWindowOrFallback(input: {
     ...(input.launchParams === undefined ? {} : { launchParams: input.launchParams }),
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
+    ...(cleanShareRef ? { shareRef: cleanShareRef } : {}),
     ...(input.singleInstance === true ? { singleInstance: true } : {}),
     ...(convKey ? { conversationKey: convKey } : {}),
   })
@@ -840,11 +844,12 @@ export async function openMiniAppInWindowOrFallback(input: {
         : { launchParams: session.launchParams ?? input.launchParams }),
       ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
       ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
+      ...(cleanShareRef ? { shareRef: cleanShareRef } : {}),
       ...(input.singleInstance === true ? { singleInstance: true } : {}),
       ...(convKey ? { conversationKey: convKey } : {}),
     })
 
-    if (finalWindowKey !== initialWindowKey && !singleInstanceWithParams) {
+    if (!cleanShareRef && finalWindowKey !== initialWindowKey && !singleInstanceWithParams) {
       const focusedByFinal = await bridge.focusExisting(acct, finalWindowKey).catch(() => false)
       if (focusedByFinal) {
         if ((session.launchParams ?? input.launchParams) !== undefined && isOfficialStatisticsMiniAppId(session.extensionId)) {

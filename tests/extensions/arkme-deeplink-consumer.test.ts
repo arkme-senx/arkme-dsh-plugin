@@ -14,7 +14,7 @@ import { ArkmeUiController } from '../../src/client/ui-controller.js'
 import type {
 	ExtensionShareDeepLinkTarget,
 } from '../../src/client/extension-share-presentation.js'
-import { openMiniAppInWindowOrFallback } from '../../src/client/miniapp-window.js'
+import { buildMiniAppWindowKey, openMiniAppInWindowOrFallback } from '../../src/client/miniapp-window.js'
 import { arkmeAuthStore } from '../../src/client/auth-store.js'
 import * as apiModule from '../../src/client/api.js'
 
@@ -594,5 +594,151 @@ describe('shareRef end-to-end forwarding', () => {
 		}))
 		expect(windowResult).toMatchObject({ mode: 'window', reused: false, session: fakeSession })
 		expect(onClosedCb).toBeUndefined()
+	})
+
+	it('normalizes user_id=0 on task routes, maps sys-account-devices to systemSlug, and isolates/replaces shareRef windows on team completion', async () => {
+		// R2-001: user_id=0 allowed/omitted on explicit or inferred task routes with locator; rejected on member or locator-less task.
+		expect(
+			parseMiniAppHashDeepLink(`#/arkme/miniapp?extensionId=${MINIAPP_ID}&page=task&user_id=0&conversation_id=conv-1`, 'prod:7'),
+		).toMatchObject({
+			extensionId: MINIAPP_ID,
+			page: 'task',
+			launchParams: { page: 'task', conversation_id: 'conv-1' },
+		})
+		expect(
+			parseMiniAppHashDeepLink(`#/arkme/miniapp?extensionId=${MINIAPP_ID}&user_id=0&ticket_uid=t-9`, 'prod:7'),
+		).toMatchObject({
+			extensionId: MINIAPP_ID,
+			launchParams: { ticket_uid: 't-9' },
+		})
+		expect(parseMiniAppHashDeepLink(`#/arkme/miniapp?extensionId=${MINIAPP_ID}&page=task&user_id=0`, 'prod:7')).toBeUndefined()
+		expect(parseMiniAppHashDeepLink(`#/arkme/miniapp?extensionId=${MINIAPP_ID}&page=member&user_id=0`, 'prod:7')).toBeUndefined()
+
+		// R2-003: sys-account-devices routes through systemSlug (both direct and share); unsupported sys-* reports error.
+		{
+			const target = new EventTarget()
+			const { location, history } = createFakeLocationHistory('#/arkme/miniapp?extensionId=sys-account-devices&tab=devices')
+			const authStore = createFakeAuthStore({ status: 'authenticated', environment: 'prod', userId: 7 } as ArkmeAuthStoreSnapshot['auth'])
+			const ui = new ArkmeUiController()
+			ui.authChanged(true, true)
+			const openMiniAppSpy = vi.spyOn(ui, 'openMiniApp')
+			const dispose = bindArkmeDeepLinks({ location, history, target, authStore, ui })
+			try {
+				expect(openMiniAppSpy).toHaveBeenCalledWith({
+					systemSlug: 'account-devices',
+					launchSource: 'miniapp_deeplink',
+					accountKey: 'prod:7',
+					launchParams: { tab: 'devices' },
+				})
+			} finally {
+				dispose()
+			}
+		}
+		{
+			const target = new EventTarget()
+			const { location, history } = createFakeLocationHistory(`#/arkme/extensions/share/${SHARE_REF}`)
+			const authStore = createFakeAuthStore({ status: 'authenticated', environment: 'prod', userId: 7 } as ArkmeAuthStoreSnapshot['auth'])
+			const ui = new ArkmeUiController()
+			ui.authChanged(true, true)
+			const openMiniAppSpy = vi.spyOn(ui, 'openMiniApp')
+			const dispose = bindArkmeDeepLinks({
+				location,
+				history,
+				target,
+				authStore,
+				ui,
+				resolveSharePresentation: async () => ({ kind: 'miniapp', extensionId: 'sys-account-devices', artifactKind: 'arkme-miniapp' }),
+			})
+			try {
+				await vi.waitFor(() => {
+					expect(openMiniAppSpy).toHaveBeenCalledTimes(1)
+				})
+				expect(openMiniAppSpy).toHaveBeenCalledWith({
+					systemSlug: 'account-devices',
+					shareRef: SHARE_REF,
+					launchSource: 'share',
+					accountKey: 'prod:7',
+				})
+			} finally {
+				dispose()
+			}
+		}
+		{
+			const target = new EventTarget()
+			const { location, history } = createFakeLocationHistory('#/arkme/miniapp?extensionId=sys-unsupported')
+			const authStore = createFakeAuthStore({ status: 'authenticated', environment: 'prod', userId: 7 } as ArkmeAuthStoreSnapshot['auth'])
+			const ui = new ArkmeUiController()
+			ui.authChanged(true, true)
+			const openMiniAppSpy = vi.spyOn(ui, 'openMiniApp')
+			const onError = vi.fn()
+			const dispose = bindArkmeDeepLinks({ location, history, target, authStore, ui, onError })
+			try {
+				expect(openMiniAppSpy).not.toHaveBeenCalled()
+				expect(onError).toHaveBeenCalledTimes(1)
+			} finally {
+				dispose()
+			}
+		}
+
+		// R2-002 + R2-006: window keys isolate shareRef vs direct and rotated shareRef; team-enriched share session hands off to bridge.open without focusExisting discard.
+		const directKey = buildMiniAppWindowKey('prod:7', { sourceKind: 'cloud', extensionId: MINIAPP_ID })
+		const shareKeyA = buildMiniAppWindowKey('prod:7', { sourceKind: 'cloud', extensionId: MINIAPP_ID, shareRef: SHARE_REF })
+		const shareKeyB = buildMiniAppWindowKey('prod:7', { sourceKind: 'cloud', extensionId: MINIAPP_ID, shareRef: OTHER_SHARE_REF })
+		expect(shareKeyA).not.toBe(directKey)
+		expect(shareKeyA).not.toBe(shareKeyB)
+
+		const enrichedSession = {
+			sessionId: 'sess-enriched',
+			sourceKind: 'cloud' as const,
+			extensionId: MINIAPP_ID,
+			name: '团队分享小程序',
+			version: '1.0.0',
+			launchParams: { team_id: '42', team_jotmo_id: 'team_alpha' },
+		}
+		const callSpy = vi.spyOn(apiModule, 'callArkme').mockResolvedValue(enrichedSession)
+		vi.spyOn(arkmeAuthStore, 'getSnapshot').mockReturnValue({
+			auth: { status: 'authenticated', environment: 'prod', userId: 7 },
+			ready: true,
+			loading: false,
+		} as ArkmeAuthStoreSnapshot)
+		const focusExisting = vi.fn().mockResolvedValue(true)
+		const openWindow = vi.fn().mockResolvedValue(true)
+		;(globalThis as { arkmeMiniApp?: unknown }).arkmeMiniApp = {
+			version: 1,
+			account: vi.fn().mockResolvedValue(true),
+			focusExisting,
+			open: openWindow,
+			context: vi.fn().mockResolvedValue(null),
+			active: vi.fn().mockResolvedValue(true),
+			visitStarted: vi.fn().mockResolvedValue(true),
+			setTitle: vi.fn().mockResolvedValue(true),
+			setBounds: vi.fn().mockResolvedValue(true),
+			prefillArko: vi.fn().mockResolvedValue(true),
+			close: vi.fn().mockResolvedValue(undefined),
+			onContextChanged: () => () => {},
+			onInvalidated: () => () => {},
+			onPrefillArko: () => () => {},
+			onClosed: () => () => {},
+		}
+		const res = await openMiniAppInWindowOrFallback({
+			extensionId: MINIAPP_ID,
+			shareRef: SHARE_REF,
+			launchSource: 'share',
+			launchTeamHint: { teamId: 42 },
+			accountKey: 'prod:7',
+		})
+		expect(res).toMatchObject({ mode: 'window', reused: false, session: enrichedSession })
+		expect(focusExisting).not.toHaveBeenCalled()
+		expect(openWindow).toHaveBeenCalledWith(expect.objectContaining({
+			sessionId: 'sess-enriched',
+			windowKey: buildMiniAppWindowKey('prod:7', {
+				sourceKind: 'cloud',
+				extensionId: MINIAPP_ID,
+				shareRef: SHARE_REF,
+				launchParams: { team_id: '42', team_jotmo_id: 'team_alpha' },
+				launchTeamHint: { teamId: 42 },
+			}),
+		}))
+		expect(callSpy).toHaveBeenCalledWith('miniapps.desktop.open', expect.objectContaining({ shareRef: SHARE_REF }))
 	})
 })

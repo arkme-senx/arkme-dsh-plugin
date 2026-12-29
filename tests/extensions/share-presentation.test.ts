@@ -87,4 +87,33 @@ describe('extension share presentation routing', () => {
 			'extensions.share.detail',
 		])
 	})
+
+	it('calls extensions.share.detail only once when target, catalog detail, and readonly fallback all fail', async () => {
+		const readonlyError = new Error('readonly unavailable')
+		const caller = vi.fn(async (operation: string) => {
+			if (operation === 'extensions.share.resolve-target') {
+				return { extension_id: 'ext-private-1', artifact_kind: 'dsh-bundle-tgz' }
+			}
+			if (operation === 'extensions.catalog.detail') throw new Error('catalog failed')
+			throw readonlyError
+		})
+
+		await expect(resolveExtensionShareForDeepLink(SHARE_REF, undefined, caller)).rejects.toBe(readonlyError)
+		expect(caller.mock.calls.map(call => call[0])).toEqual([
+			'extensions.share.resolve-target',
+			'extensions.catalog.detail',
+			'extensions.share.detail',
+		])
+
+		caller.mockClear()
+		const targetFailCaller = vi.fn(async (operation: string) => {
+			if (operation === 'extensions.share.resolve-target') throw new Error('target failed')
+			throw readonlyError
+		})
+		await expect(resolveExtensionShareForDeepLink(SHARE_REF, undefined, targetFailCaller)).rejects.toBe(readonlyError)
+		expect(targetFailCaller.mock.calls.map(call => call[0])).toEqual([
+			'extensions.share.resolve-target',
+			'extensions.share.detail',
+		])
+	})
 })
