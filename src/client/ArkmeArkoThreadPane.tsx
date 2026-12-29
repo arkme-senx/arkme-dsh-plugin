@@ -1,6 +1,6 @@
 import { PaperPlaneRight } from '@phosphor-icons/react/dist/icons/PaperPlaneRight'
 import { StopCircle } from '@phosphor-icons/react/dist/icons/StopCircle'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MutableRefObject } from 'react'
 import type { ArkmeArkoMessagePage } from '../arko-history-contract.js'
 import {
   extractStickerPackLaunchRefs,
@@ -55,6 +55,13 @@ import {
   type DesktopPendingScreenshotAction,
 } from './arko/DesktopScreenshotConfirmCard.js'
 import { isArkoThreadRunActive, pollArkoRunStatus } from './arko/arko-polling.js'
+import {
+  evaluateArkoViewportScroll,
+  readArkoScrollMetrics,
+  shouldStartArkoEntryAtBottom,
+  snapArkoViewportToBottom,
+  type ArkoScrollSnapRecord,
+} from './arko/arko-viewport-scroll.js'
 import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
 import { createStickerPackLinkRenderer } from './ArkmeStickerPackLaunchCard.js'
 import { ArkmeMessageStickerCards } from './ArkmeStickerWorkshopJobCard.js'
@@ -366,6 +373,17 @@ export function ArkmeArkoThreadPane({
   const [activeRun, setActiveRun] = useState<{ sessionId: number; assistantMsgId: number; runUid: string }>()
   const [arkoNavMode, setArkoNavMode] = useArkoNavMode()
   const bodyRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const hasPendingThreadOriginAnchor = ui.arkoOriginAnchor?.origin.surface === 'arko_thread'
+    && ui.arkoOriginAnchor.origin.sessionId === sessionId
+  const hasPendingThreadOriginAnchorRef = useRef(hasPendingThreadOriginAnchor)
+  useLayoutEffect(() => {
+    hasPendingThreadOriginAnchorRef.current = hasPendingThreadOriginAnchor
+  }, [hasPendingThreadOriginAnchor])
+  const initialStartAtBottom = shouldStartArkoEntryAtBottom({ hasPendingOriginAnchor: hasPendingThreadOriginAnchor })
+  const pendingSnapToBottomRef = useRef(initialStartAtBottom)
+  const followTailRef = useRef(initialStartAtBottom)
+  const lastProgrammaticSnapRef = useRef<ArkoScrollSnapRecord | undefined>(undefined)
   const sendingRef = useRef(false)
   const accountKeyRef = useRef(accountKey)
   useLayoutEffect(() => {
@@ -419,6 +437,9 @@ export function ArkmeArkoThreadPane({
     )
     if (matched?.messageId !== undefined) {
       const matchedId = matched.messageId
+      pendingSnapToBottomRef.current = false
+      followTailRef.current = false
+      lastProgrammaticSnapRef.current = undefined
       setHighlightedMsgId(matchedId)
       requestAnimationFrame(() => {
         const el = bodyRef.current?.querySelector(`[data-arkme-thread-message-id="${String(matchedId)}"]`)
@@ -443,11 +464,97 @@ export function ArkmeArkoThreadPane({
     ? desktopEngine.status === 'ready'
     : (typeof document !== 'undefined' && isLocalHarnessReady(userId, accountKey))
 
-  const scrollToBottom = useCallback(() => {
-    const node = bodyRef.current
-    if (!node) return
-    requestAnimationFrame(() => { node.scrollTop = node.scrollHeight })
+  const snapBodyToBottom = useCallback((node: HTMLDivElement) => {
+    lastProgrammaticSnapRef.current = snapArkoViewportToBottom(node)
   }, [])
+
+  const scrollToBottom = useCallback((force = false) => {
+    if (force) {
+      followTailRef.current = true
+      pendingSnapToBottomRef.current = true
+    }
+    requestAnimationFrame(() => {
+      const node = bodyRef.current
+      if (!node || !followTailRef.current) return
+      snapBodyToBottom(node)
+    })
+  }, [snapBodyToBottom])
+
+  const sizeObserverRef = useRef<ResizeObserver | null>(null)
+  const ensureSizeObserver = useCallback(() => {
+    if (typeof ResizeObserver === 'undefined') return null
+    if (sizeObserverRef.current === null) {
+      sizeObserverRef.current = new ResizeObserver(() => {
+        const node = bodyRef.current
+        if (node && followTailRef.current) {
+          snapBodyToBottom(node)
+        }
+      })
+    }
+    return sizeObserverRef.current
+  }, [snapBodyToBottom])
+  useEffect(() => () => {
+    sizeObserverRef.current?.disconnect()
+    sizeObserverRef.current = null
+  }, [])
+  const attachObservedNode = useCallback((
+    ref: MutableRefObject<HTMLDivElement | null>,
+    node: HTMLDivElement | null,
+  ) => {
+    const prev = ref.current
+    if (prev === node) return
+    const observer = ensureSizeObserver()
+    ref.current = node
+    if (observer !== null) {
+      if (prev !== null) {
+        if (typeof observer.unobserve === 'function') {
+          observer.unobserve(prev)
+        } else {
+          observer.disconnect()
+          if (bodyRef.current !== null) observer.observe(bodyRef.current)
+          if (contentRef.current !== null) observer.observe(contentRef.current)
+          return
+        }
+      }
+      if (node !== null) observer.observe(node)
+    }
+  }, [ensureSizeObserver])
+  const setBodyNode = useCallback((node: HTMLDivElement | null) => {
+    attachObservedNode(bodyRef, node)
+  }, [attachObservedNode])
+  const setContentNode = useCallback((node: HTMLDivElement | null) => {
+    attachObservedNode(contentRef, node)
+  }, [attachObservedNode])
+
+  useLayoutEffect(() => {
+    const startAtBottom = shouldStartArkoEntryAtBottom({ hasPendingOriginAnchor: hasPendingThreadOriginAnchorRef.current })
+    pendingSnapToBottomRef.current = startAtBottom
+    followTailRef.current = startAtBottom
+    lastProgrammaticSnapRef.current = undefined
+  }, [accountKey, sessionId])
+
+  useLayoutEffect(() => {
+    const node = bodyRef.current
+    if (!node || !pendingSnapToBottomRef.current || messages.length === 0) return
+    pendingSnapToBottomRef.current = false
+    followTailRef.current = true
+    snapBodyToBottom(node)
+    let frame2 = 0
+    const frame1 = requestAnimationFrame(() => {
+      if (bodyRef.current && followTailRef.current) {
+        snapBodyToBottom(bodyRef.current)
+      }
+      frame2 = requestAnimationFrame(() => {
+        if (bodyRef.current && followTailRef.current) {
+          snapBodyToBottom(bodyRef.current)
+        }
+      })
+    })
+    return () => {
+      cancelAnimationFrame(frame1)
+      if (frame2) cancelAnimationFrame(frame2)
+    }
+  }, [accountKey, messages, sessionId, snapBodyToBottom])
 
   const loadThreadMessages = useCallback(async (signal?: AbortSignal) => {
     const requestAccountKey = accountKey
@@ -639,7 +746,7 @@ export function ArkmeArkoThreadPane({
       { id: localUserId, sessionId, role: 'user', text, status: 'done', createdAtMillis: now },
       { id: localAssistantId, sessionId, role: 'assistant', text: '', status: 'sending', runStatus: 'queued', createdAtMillis: now + 1 },
     ])
-    scrollToBottom()
+    scrollToBottom(true)
     try {
       const result = await callArkme<ArkmeArkoAskResult>('arko.ask', {
         text,
@@ -899,7 +1006,29 @@ export function ArkmeArkoThreadPane({
           />
       </ArkoConversationHeader>}
 
-      <div ref={bodyRef} style={styles.body}>
+      <div
+        ref={setBodyNode}
+        data-arko-thread-viewport
+        style={styles.body}
+        onWheel={() => { lastProgrammaticSnapRef.current = undefined }}
+        onTouchStart={() => { lastProgrammaticSnapRef.current = undefined }}
+        onScroll={event => {
+          const node = event.currentTarget
+          const decision = evaluateArkoViewportScroll({
+            metrics: readArkoScrollMetrics(node),
+            inHistoryWindow: false,
+            wasFollowingTail: followTailRef.current,
+            pendingBottomSnap: pendingSnapToBottomRef.current,
+            lastProgrammaticSnap: lastProgrammaticSnapRef.current,
+          })
+          followTailRef.current = decision.followTail
+          if (decision.clearProgrammaticSnap) lastProgrammaticSnapRef.current = undefined
+          if (decision.resnapToBottom) {
+            snapBodyToBottom(node)
+          }
+        }}
+      >
+        <div ref={setContentNode} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         {error !== '' && <div role="alert" style={styles.statusBanner}>{error}</div>}
         {loading && messages.length === 0 && <div style={{ fontSize: 12.5, color: arkmeTheme.tertiary, textAlign: 'center', padding: '24px 0' }}>
           {tr('正在加载分支对话…')}
@@ -1035,6 +1164,7 @@ export function ArkmeArkoThreadPane({
             </div>
           </div>
         })}
+        </div>
       </div>
 
       <footer style={styles.composerWrap}>
