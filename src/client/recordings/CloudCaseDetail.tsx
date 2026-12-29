@@ -12,7 +12,6 @@ import {
   Microphone,
   Plug,
   Plus,
-  ShieldCheck,
   Trash,
   Warning,
   WifiHigh,
@@ -58,7 +57,7 @@ export function CloudCaseDetail({
   onRefreshCloud(): void
   onConnectOrRefreshUsb(): void
   onStartUpgrade(constraints?: CaseUpgradeConfirmConstraints): void
-  onExportDiagnostics(): void
+  onExportDiagnostics(): void | Promise<boolean>
   onSelectPendant(pendantId: string): void
   onAdoptPendant(adoption: ProjectedPendingAdoption): void
   onRemoveSet(frozen: FrozenRemovalRequest): void
@@ -67,6 +66,7 @@ export function CloudCaseDetail({
   onOpenStorage?: (() => void) | undefined
 }) {
   const [copiedSerial, setCopiedSerial] = useState(false)
+  const [exportedDiag, setExportedDiag] = useState(false)
   const [pendingRemoval, setPendingRemoval] = useState<FrozenRemovalRequest | null>(null)
   const [confirmUpgrade, setConfirmUpgrade] = useState<FrozenUpgradeConfirmation | null>(null)
 
@@ -163,21 +163,27 @@ export function CloudCaseDetail({
     })
   }
 
+  const handleExportDiagnostics = async () => {
+    const ok = await onExportDiagnostics()
+    if (ok !== false) {
+      setExportedDiag(true)
+      setTimeout(() => setExportedDiag(false), 2400)
+    }
+  }
+
   const wifiRowContent = (
     <>
       <span className={`arkme-entity-row-icon is-${view.wifiRow.tone}`} aria-hidden="true">
         <WifiHigh size={17} />
       </span>
       <div className="arkme-entity-row-copy">
-        <div className="arkme-entity-row-top">
-          <span className="arkme-entity-row-label">Wi-Fi</span>
-          <strong className={`arkme-entity-row-value is-${view.wifiRow.tone}`}>{tr(view.wifiRow.label)}</strong>
-        </div>
+        <span className="arkme-entity-row-label">Wi-Fi</span>
         {view.wifiRow.detail && <p className="arkme-case-muted">{tr(view.wifiRow.detail)}</p>}
         {!(view.wifiRow.canConfigureUsb && onOpenWifi) && view.wifiRow.hint && (
           <small className="arkme-entity-hint">{tr(view.wifiRow.hint)}</small>
         )}
       </div>
+      <strong className={`arkme-entity-row-value is-${view.wifiRow.tone}`}>{tr(view.wifiRow.label)}</strong>
       {view.wifiRow.canConfigureUsb && onOpenWifi && (
         <CaretRight size={15} className="arkme-entity-chevron" aria-hidden="true" />
       )}
@@ -190,10 +196,7 @@ export function CloudCaseDetail({
         <HardDrives size={17} />
       </span>
       <div className="arkme-entity-row-copy">
-        <div className="arkme-entity-row-top">
-          <span className="arkme-entity-row-label">{tr('存储空间')}</span>
-          <strong className={`arkme-entity-row-value is-${view.storageRow.tone}`}>{tr(view.storageRow.label)}</strong>
-        </div>
+        <span className="arkme-entity-row-label">{tr('存储空间')}</span>
         {view.storageRow.ratio !== null && view.storageRow.tone === 'warn' && (
           <div className="arkme-case-bar" style={{ margin: '5px 0' }} aria-hidden="true">
             <div className="arkme-case-bar-fill is-warn" style={{ width: `${Math.max(4, Math.round(view.storageRow.ratio * 100))}%` }} />
@@ -204,11 +207,15 @@ export function CloudCaseDetail({
           <small className="arkme-entity-hint">{tr(view.storageRow.hint)}</small>
         )}
       </div>
+      <strong className={`arkme-entity-row-value is-${view.storageRow.tone}`}>{tr(view.storageRow.label)}</strong>
       {view.storageRow.canManageUsb && onOpenStorage && (
         <CaretRight size={15} className="arkme-entity-chevron" aria-hidden="true" />
       )}
     </>
   )
+
+  const usbConnectNeedsAttention =
+    view.observation.channel !== 'cloud_live' || view.wifiRow.configured === false
 
   return (
     <div className="arkme-case-workspace arkme-cloud-case-workspace">
@@ -246,7 +253,7 @@ export function CloudCaseDetail({
             {desktopUsbSupported && !view.localCase?.connected && (
               <button
                 type="button"
-                className="arkme-rec-button arkme-rec-primary arkme-case-tool-btn"
+                className={`arkme-rec-button ${usbConnectNeedsAttention ? 'arkme-rec-primary' : 'arkme-rec-soft-primary'} arkme-case-tool-btn`}
                 aria-label={tr('连接 USB')}
                 disabled={Boolean(busyAction) || view.operation.upgrading}
                 onClick={onConnectOrRefreshUsb}
@@ -461,12 +468,10 @@ export function CloudCaseDetail({
                 <Lightning size={17} />
               </span>
               <div className="arkme-entity-row-copy">
-                <div className="arkme-entity-row-top">
-                  <span className="arkme-entity-row-label">{tr('电量')}</span>
-                  <strong className={`arkme-entity-row-value is-${view.powerRow.tone}`}>{tr(view.powerRow.label)}</strong>
-                </div>
+                <span className="arkme-entity-row-label">{tr('电量')}</span>
                 {view.powerRow.detail && <p className="arkme-case-muted">{tr(view.powerRow.detail)}</p>}
               </div>
+              <strong className={`arkme-entity-row-value is-${view.powerRow.tone}`}>{tr(view.powerRow.label)}</strong>
             </div>
             {view.powerRow.lowBatteryBanner && (
               <p className="arkme-entity-footer-note is-warn" role="status">{tr(view.powerRow.lowBatteryBanner)}</p>
@@ -516,7 +521,10 @@ export function CloudCaseDetail({
           </div>
 
           <details className="arkme-about-diag-details">
-            <summary>{tr('运行状态与排查')}</summary>
+            <summary>
+              <span>{tr('运行状态与排查')}</span>
+              <CaretRight size={13} className="arkme-details-chevron" aria-hidden="true" />
+            </summary>
             <div className="arkme-about-diag-body">
               {view.about.sanitizedStatusItems.length > 0 && (
                 <dl className="arkme-about-diag-grid">
@@ -535,10 +543,12 @@ export function CloudCaseDetail({
                     className="arkme-rec-button arkme-case-mini-btn"
                     aria-label={tr('导出诊断')}
                     disabled={Boolean(busyAction)}
-                    onClick={onExportDiagnostics}
+                    onClick={() => void handleExportDiagnostics()}
                   >
-                    <DownloadSimple size={13} aria-hidden="true" />
-                    <span>{tr(busyAction === 'case-diag' ? '正在导出…' : '导出诊断')}</span>
+                    {exportedDiag
+                      ? <Check size={13} aria-hidden="true" />
+                      : <DownloadSimple size={13} aria-hidden="true" />}
+                    <span>{tr(busyAction === 'case-diag' ? '正在导出…' : exportedDiag ? '已导出诊断文件' : '导出诊断')}</span>
                   </button>
                 </div>
               )}
@@ -591,9 +601,8 @@ export function CloudCaseDetail({
         <CaseModalDialog
           ariaLabel={tr('确认移除这套设备')}
           title={`${tr('确认移除这套设备')} · ${pendingRemoval.displayName}`}
-          icon={<ShieldCheck size={18} aria-hidden="true" />}
+          icon={<Warning size={18} className="arkme-modal-icon-danger" aria-hidden="true" />}
           busy={Boolean(busyAction)}
-          showCloseButton={false}
           onClose={() => setPendingRemoval(null)}
           footer={
             <>

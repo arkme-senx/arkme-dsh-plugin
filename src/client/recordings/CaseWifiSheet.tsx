@@ -1,6 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：充电盒 USB Wi-Fi 配网弹窗、2.4GHz 引导、4-AP 淘汰提示与零密码泄露)
 import { useState } from 'react'
-import { ArrowsClockwise, Lock, Trash, Warning, WifiHigh } from './DeviceIcons.js'
+import { ArrowsClockwise, Eye, EyeSlash, Lock, Trash, Warning, WifiHigh } from './DeviceIcons.js'
 import { callArkme } from '../api.js'
 import { tr } from '../locale.js'
 import { CaseModalDialog } from './CaseModalDialog.js'
@@ -40,6 +40,7 @@ export function CaseWifiSheet({
   const [scanned, setScanned] = useState<CaseWifiScannedNetwork[]>([])
   const [ssid, setSsid] = useState('')
   const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [loadingList, setLoadingList] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -180,7 +181,7 @@ export function CaseWifiSheet({
           {notice && <p role="status" className="arkme-case-banner is-info"><span>{notice}</span></p>}
 
           {/* Saved Networks */}
-          <div className="arkme-wifi-section">
+          <div className="arkme-wifi-section arkme-wifi-card">
             <div className="arkme-wifi-section-head">
               <strong>{tr('已保存的网络')}</strong>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
@@ -200,8 +201,8 @@ export function CaseWifiSheet({
             {!savedLoaded ? (
               <p className="arkme-case-muted">
                 {connectedSsid
-                  ? `${tr('当前已连接')}「${connectedSsid}」；${tr('点击右侧“读取已保存网络”可查看或删除已保存的 Wi-Fi。')}`
-                  : tr('点击右侧“读取已保存网络”可查看或管理充电盒已保存的 Wi-Fi，或直接扫描并添加新网络。')}
+                  ? `${tr('当前已连接')}「${connectedSsid}」；${tr('点击右侧「读取已保存网络」可查看或删除已保存的 Wi-Fi。')}`
+                  : tr('点击右侧「读取已保存网络」可查看已保存的 Wi-Fi，或直接扫描附近网络。')}
               </p>
             ) : saved.length === 0 ? (
               <p className="arkme-case-muted">{tr('尚未保存 Wi-Fi 网络')}</p>
@@ -231,7 +232,7 @@ export function CaseWifiSheet({
           </div>
 
           {/* Scan Nearby */}
-          <div className="arkme-wifi-section">
+          <div className="arkme-wifi-section arkme-wifi-card">
             <div className="arkme-wifi-section-head">
               <strong>{tr('附近的 2.4GHz 网络')}</strong>
               <button
@@ -267,7 +268,7 @@ export function CaseWifiSheet({
           </div>
 
           {/* Add / Update Credentials Form */}
-          <div className="arkme-wifi-form">
+          <div className="arkme-wifi-form arkme-wifi-card">
             <label className="arkme-wifi-field">
               <span>{tr('Wi-Fi 名称')}</span>
               <input
@@ -278,16 +279,28 @@ export function CaseWifiSheet({
                 onChange={event => setSsid(event.target.value)}
               />
             </label>
-            <label className="arkme-wifi-field">
+            <div className="arkme-wifi-field">
               <span>{tr('Wi-Fi 密码（开放网络可留空）')}</span>
-              <input
-                type="password"
-                value={password}
-                placeholder={tr('输入 Wi-Fi 密码')}
-                disabled={saving}
-                onChange={event => setPassword(event.target.value)}
-              />
-            </label>
+              <div className="arkme-wifi-password-wrap">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  value={password}
+                  aria-label={tr('Wi-Fi 密码（开放网络可留空）')}
+                  placeholder={tr('输入 Wi-Fi 密码')}
+                  disabled={saving}
+                  onChange={event => setPassword(event.target.value)}
+                />
+                <button
+                  type="button"
+                  className="arkme-rec-icon-button arkme-wifi-eye-btn"
+                  aria-label={tr(showPassword ? '隐藏密码' : '显示密码')}
+                  disabled={saving}
+                  onClick={() => setShowPassword(prev => !prev)}
+                >
+                  {showPassword ? <EyeSlash size={15} aria-hidden="true" /> : <Eye size={15} aria-hidden="true" />}
+                </button>
+              </div>
+            </div>
             {willEvictOldest && (
               <p className="arkme-case-banner is-warn" role="status">
                 <Warning size={14} aria-hidden="true" />

@@ -2,7 +2,9 @@
 import {
   ArrowsClockwise,
   CaretDown,
+  Check,
   Cloud,
+  Copy,
   DownloadSimple,
   GearSix,
   HardDrives,
@@ -229,9 +231,11 @@ export function LocalRecorderPanel({
   const [playing, setPlaying] = useState(false)
   const [position, setPosition] = useState(0)
   const [sidebarWidth, setSidebarWidth] = useState(320)
+  const [copiedDirectTail, setCopiedDirectTail] = useState(false)
   const lifetime = useRef<AbortController | undefined>(undefined)
   const audio = useRef<HTMLAudioElement>(null)
   const panel = useRef<HTMLElement>(null)
+  const detailRef = useRef<HTMLElement>(null)
   const selected = useRef('')
   const startDirty = useRef(false)
   const drag = useRef<{ x: number; width: number } | undefined>(undefined)
@@ -489,8 +493,8 @@ export function LocalRecorderPanel({
     }
   }
 
-  const refreshCloudOverview = async (bypassInFlight = false) => {
-    if (!cloudModeEnabled) return
+  const refreshCloudOverview = async (bypassInFlight = false): Promise<DeviceCenterOverview | undefined> => {
+    if (!cloudModeEnabled) return undefined
     const next = await callArkme<DeviceCenterOverview>(
       'devices.hardware.overview',
       { refresh: true, bypassInFlight },
@@ -498,7 +502,9 @@ export function LocalRecorderPanel({
     )
     if (!lifetime.current?.signal.aborted) {
       acceptOverview(next)
+      return next
     }
+    return undefined
   }
 
   const activeCaseId = activeProjectedCase?.id ?? activeCase?.id ?? ''
@@ -511,11 +517,16 @@ export function LocalRecorderPanel({
 
   const selectTarget = (value: string) => { setSelectedTarget(value); setRecordingId(''); setBatchSelectedIds([]); setPrepared(undefined) }
 
+  // Reset detail scroll position cleanly whenever switching between devices / sections.
+  useEffect(() => {
+    detailRef.current?.scrollTo?.({ top: 0 })
+  }, [activeTargetValue])
+
   // A running or doNotUnplug case upgrade stays visible in header & blocks concurrent USB discovery.
   const upgradingCase = cases.find(row => row.upgradeJob?.state === 'running' || row.upgradeJob?.doNotUnplug)
   const discoverDisabled = discovering || Boolean(upgradingCase) || !desktopUsbSupported
 
-  const discover = () => {
+  const discover = (requestedCase?: { id: string; name: string }) => {
     if (discoverDisabled) return
     setDiscovering(true)
     setError('')
@@ -525,8 +536,35 @@ export function LocalRecorderPanel({
         const snap = await callArkme<LocalRecorderSnapshot>('recorders.local.discover', {}, lifetime.current?.signal)
         if (!lifetime.current?.signal.aborted) {
           acceptSnapshot(snap)
+          let nextOverview: DeviceCenterOverview | undefined
           if (cloudModeEnabled) {
-            await refreshCloudOverview(false).catch(() => undefined)
+            nextOverview = await refreshCloudOverview(false).catch(() => undefined)
+          }
+          if (lifetime.current?.signal.aborted) return
+          const connectedCases = (snap.cases ?? []).filter(c => c.connected && !c.telemetryRedacted)
+          const connectedDevices = (snap.devices ?? []).filter(d => d.connected)
+          if (requestedCase) {
+            const matched = connectedCases.find(c => c.id === requestedCase.id)
+            if (matched) {
+              const ovCase = nextOverview?.cases.find(c => c.id === matched.id && !c.localCase?.telemetryRedacted)
+              selectTarget(ovCase ? ovCase.viewKey : `case:${matched.id}`)
+            } else if (connectedCases.length > 0) {
+              setNotice({
+                kind: 'warning',
+                text: `未检测到「${requestedCase.name}」的 USB 连接；当前已通过 USB 识别到「${connectedCases[0]!.name}」。`,
+              })
+            } else {
+              setNotice({
+                kind: 'warning',
+                text: `未检测到「${requestedCase.name}」的 USB 连接，请确认 USB 数据线已插牢后重试。`,
+              })
+            }
+          } else if (connectedCases.length > 0) {
+            const firstCase = connectedCases[0]!
+            const ovCase = nextOverview?.cases.find(c => c.id === firstCase.id && !c.localCase?.telemetryRedacted)
+            selectTarget(ovCase ? ovCase.viewKey : `case:${firstCase.id}`)
+          } else if (connectedDevices.length > 0 && !selectedTarget) {
+            selectTarget(`recorder:${connectedDevices[0]!.id}`)
           }
         }
       } catch (cause) {
@@ -567,12 +605,14 @@ export function LocalRecorderPanel({
     if (view.localCase) {
       refreshCaseUsb(view.id)
     } else {
-      discover()
+      discover({ id: view.id, name: view.name })
     }
   }
 
   const upgradeCase = (caseId: string, confirmedTargets?: CaseUpgradeConfirmConstraints) => {
     if (!caseId) return
+    // Smoothly bring the top 4-step upgrade progress card into view right when user confirms upgrade.
+    detailRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' })
     void runTargetAction(`case:${caseId}`, 'case-upgrade', async () => {
       const snap = await callArkme<LocalRecorderSnapshot>(
         'recorders.local.case.upgrade',
@@ -584,9 +624,10 @@ export function LocalRecorderPanel({
     })
   }
 
-  const exportCaseDiagnostics = (caseId: string, shortId: string) => {
-    if (!caseId) return
-    void runTargetAction(`case:${caseId}`, 'case-diag', async () => {
+  const exportCaseDiagnostics = async (caseId: string, shortId: string, silentNotice = false): Promise<boolean> => {
+    if (!caseId) return false
+    let exported = false
+    await runTargetAction(`case:${caseId}`, 'case-diag', async () => {
       const payload = await callArkme<LocalCaseDiagnosticExport>('recorders.local.case.diagnostics', { caseId }, lifetime.current?.signal)
       if (lifetime.current?.signal.aborted) return
       const json = JSON.stringify(payload, null, 2)
@@ -601,8 +642,10 @@ export function LocalRecorderPanel({
         link.remove()
         URL.revokeObjectURL(href)
       }
-      setNotice({ kind: 'info', text: '已导出充电盒脱敏诊断文件' })
+      exported = true
+      if (!silentNotice) setNotice({ kind: 'info', text: '已导出充电盒脱敏诊断文件' })
     })
+    return exported
   }
 
   const adoptPendant = (adoption: ProjectedPendingAdoption) => {
@@ -884,7 +927,7 @@ export function LocalRecorderPanel({
     <style>{recorderCss}</style>
     <section ref={panel} role="dialog" aria-modal="true" aria-label={tr('本地设备')} tabIndex={-1} className="arkme-rec-panel" style={{ '--rec-sidebar': `${sidebarWidth}px` } as CSSProperties}>
       <header className="arkme-rec-header">
-        <span className="arkme-rec-brand-badge" aria-hidden="true"><Glyph name={activeProjectedCase || activeCase ? 'case' : 'wave'} size={16} /></span>
+        <span className="arkme-rec-brand-badge" aria-hidden="true"><Glyph name={showDeviceCenterRail || activeProjectedCase || activeCase ? 'case' : 'wave'} size={16} /></span>
         <strong className="arkme-rec-title">{tr('本地设备')}</strong>
         {overview && showDeviceCenterRail && (
           <span className={`arkme-case-pill is-${overview.summaryBadge.tone}`} role="status">
@@ -913,7 +956,7 @@ export function LocalRecorderPanel({
           )}
         </span>
         {desktopUsbSupported && (
-          <button type="button" className="arkme-rec-button arkme-rec-ghost" aria-label={discoverLabel} disabled={discoverDisabled} onClick={discover}>
+          <button type="button" className="arkme-rec-button arkme-rec-ghost" aria-label={discoverLabel} disabled={discoverDisabled} onClick={() => discover()}>
             <Glyph name="search" size={15} /><span>{discoverLabel}</span>
           </button>
         )}
@@ -932,13 +975,15 @@ export function LocalRecorderPanel({
           </p>
         )}
         {notice && (
-          <p role="status">
-            {tr(notice.text)}{' '}
-            {notice.kind === 'import_accepted' && (
-              <button type="button" className="arkme-rec-link" onClick={() => { onClose(); onShowImports() }}>
-                {tr('查看导入任务')}
-              </button>
-            )}
+          <p role="status" className={`arkme-case-banner ${notice.kind === 'warning' ? 'is-warn' : 'is-info'}`} style={{ margin: 0 }}>
+            <span>
+              {tr(notice.text)}{' '}
+              {notice.kind === 'import_accepted' && (
+                <button type="button" className="arkme-rec-link" onClick={() => { onClose(); onShowImports() }}>
+                  {tr('查看导入任务')}
+                </button>
+              )}
+            </span>
           </p>
         )}
         {!cloudModeEnabled && snapshot?.supported === false && <p>{tr(snapshot.reason ?? '当前环境不支持本地设备')}</p>}
@@ -958,7 +1003,7 @@ export function LocalRecorderPanel({
                         className="arkme-rec-icon-button"
                         aria-label={tr('刷新列表')}
                         disabled={Boolean(busyActions['rail:refresh'])}
-                        onClick={() => void runTargetAction('rail:refresh', 'refresh', () => refreshCloudOverview(true))}
+                        onClick={() => void runTargetAction('rail:refresh', 'refresh', async () => { await refreshCloudOverview(true) })}
                       >
                         <ArrowsClockwise size={13} className={busyActions['rail:refresh'] ? 'arkme-case-spin' : undefined} aria-hidden="true" />
                       </button>
@@ -979,7 +1024,7 @@ export function LocalRecorderPanel({
                               <small>{tr(caseItem.headerSummary)}</small>
                             </span>
                             {caseItem.localCase?.connected ? (
-                              <Plug size={13} className="arkme-rail-origin-icon" aria-hidden="true" />
+                              <Plug size={13} className="arkme-rail-origin-icon is-usb" aria-hidden="true" />
                             ) : caseItem.observation.channel === 'cloud_live' ? (
                               <Cloud size={13} className="arkme-rail-origin-icon" aria-hidden="true" />
                             ) : null}
@@ -1058,6 +1103,9 @@ export function LocalRecorderPanel({
                             <strong>{rec.name}</strong>
                             <small>{tr(rec.connected ? 'USB 已连接' : '离线缓存')}</small>
                           </span>
+                          {rec.connected && (
+                            <Plug size={13} className="arkme-rail-origin-icon is-usb" aria-hidden="true" />
+                          )}
                         </button>
                       )
                     })}
@@ -1096,38 +1144,54 @@ export function LocalRecorderPanel({
           </>
         )}
 
-        <main className="arkme-rec-detail" aria-label={tr(activeProjectedCase || activeCase ? '充电盒与吊坠详情' : activePendant || isCurrentReadonlyPendant || isBusyDirectRecorder ? '吊坠详情' : explicitSettings ? '自动整理与同步提醒' : '录音详情')}>
+        <main ref={detailRef} className="arkme-rec-detail" aria-label={tr(activeProjectedCase || activeCase ? '充电盒与吊坠详情' : activePendant || isCurrentReadonlyPendant || isBusyDirectRecorder ? '吊坠详情' : explicitSettings ? '自动整理与同步提醒' : '录音详情')}>
           {explicitSettings && overview?.syncSettings ? (
             <div className="arkme-case-workspace">
               <section className="arkme-case-section" aria-label={tr('自动整理与同步提醒')}>
                 <div className="arkme-case-section-head">
                   <h3>{tr('自动整理与同步提醒')}</h3>
+                  {Boolean(busyActions['settings']) && (
+                    <span className="arkme-inline-saving" role="status">
+                      <ArrowsClockwise size={12} className="arkme-case-spin" aria-hidden="true" />
+                      <span>{tr('正在保存…')}</span>
+                    </span>
+                  )}
                 </div>
                 <div className="arkme-case-card arkme-entity-list">
-                  <label className="arkme-settings-toggle-row">
+                  <div className="arkme-settings-toggle-row">
                     <div className="arkme-entity-row-copy">
                       <strong>{tr('同步完成后自动整理')}</strong>
                       <p className="arkme-case-muted">{tr('充电盒上传完成一组录音后，自动生成当日整理与总结')}</p>
                     </div>
-                    <input
-                      type="checkbox"
-                      checked={overview.syncSettings.autoSummaryEnabled}
+                    <button
+                      type="button"
+                      role="switch"
+                      className="arkme-device-switch"
+                      aria-label={tr('同步完成后自动整理')}
+                      aria-checked={overview.syncSettings.autoSummaryEnabled}
                       disabled={Boolean(busyActions['settings'])}
-                      onChange={event => updateSyncSettings({ autoSummaryEnabled: event.target.checked })}
-                    />
-                  </label>
-                  <label className="arkme-settings-toggle-row">
+                      onClick={() => updateSyncSettings({ autoSummaryEnabled: !overview.syncSettings!.autoSummaryEnabled })}
+                    >
+                      <span aria-hidden="true" />
+                    </button>
+                  </div>
+                  <div className="arkme-settings-toggle-row">
                     <div className="arkme-entity-row-copy">
                       <strong>{tr('同步完成通知')}</strong>
                       <p className="arkme-case-muted">{tr('录音同步与整理完成后发送一条轻量通知提醒')}</p>
                     </div>
-                    <input
-                      type="checkbox"
-                      checked={overview.syncSettings.pushEnabled}
+                    <button
+                      type="button"
+                      role="switch"
+                      className="arkme-device-switch"
+                      aria-label={tr('同步完成通知')}
+                      aria-checked={overview.syncSettings.pushEnabled}
                       disabled={Boolean(busyActions['settings'])}
-                      onChange={event => updateSyncSettings({ pushEnabled: event.target.checked })}
-                    />
-                  </label>
+                      onClick={() => updateSyncSettings({ pushEnabled: !overview.syncSettings!.pushEnabled })}
+                    >
+                      <span aria-hidden="true" />
+                    </button>
+                  </div>
                 </div>
               </section>
             </div>
@@ -1138,10 +1202,10 @@ export function LocalRecorderPanel({
               view={activeProjectedCase}
               busyAction={activeCaseBusy || (discovering ? 'discover' : '')}
               desktopUsbSupported={desktopUsbSupported}
-              onRefreshCloud={() => void runTargetAction(`case:${activeProjectedCase.id}`, 'refresh', () => refreshCloudOverview(true))}
+              onRefreshCloud={() => void runTargetAction(`case:${activeProjectedCase.id}`, 'refresh', async () => { await refreshCloudOverview(true) })}
               onConnectOrRefreshUsb={() => connectOrRefreshCaseUsb(activeProjectedCase)}
               onStartUpgrade={constraints => upgradeCase(activeProjectedCase.id, constraints)}
-              onExportDiagnostics={() => exportCaseDiagnostics(activeProjectedCase.id, activeProjectedCase.shortId)}
+              onExportDiagnostics={() => exportCaseDiagnostics(activeProjectedCase.id, activeProjectedCase.shortId, true)}
               onSelectPendant={pendantId => selectTarget(`pendant:${pendantId}`)}
               onAdoptPendant={adoptPendant}
               onRemoveSet={removeCaseSet}
@@ -1166,7 +1230,7 @@ export function LocalRecorderPanel({
               pending={activeCaseBusy || (discovering ? 'discover' : '')}
               onRefresh={() => refreshCaseUsb(activeCase.id)}
               onStartUpgrade={constraints => upgradeCase(activeCase.id, constraints)}
-              onExportDiagnostics={() => exportCaseDiagnostics(activeCase.id, activeCase.shortId)}
+              onExportDiagnostics={() => { void exportCaseDiagnostics(activeCase.id, activeCase.shortId) }}
             />
           ) : initialLoading ? (
             <div className="arkme-rec-empty" role="status">
@@ -1203,7 +1267,7 @@ export function LocalRecorderPanel({
                       )}
                     </div>
                     <p className="arkme-case-muted">
-                      {tr('连接电脑 USB 会暂停当前录音；请将吊坠放回充电盒自动上传录音，或使用手机即我 App 同步。')}
+                      {tr('录音文件在设备端加密保护，电脑端不直接导出音频；连接电脑 USB 会暂停录音，请放回充电盒自动上传或使用手机即我 App 同步。')}
                     </p>
                   </div>
                 </div>
@@ -1223,6 +1287,49 @@ export function LocalRecorderPanel({
                     </small>
                   </div>
                 )}
+              </section>
+
+              <section className="arkme-case-section" aria-label={tr('关于')}>
+                <div className="arkme-case-section-head">
+                  <h3>{tr('关于')}</h3>
+                </div>
+                <div className="arkme-case-card arkme-entity-list">
+                  {device.serialNumber && (
+                    <div className="arkme-about-row">
+                      <span className="arkme-entity-row-label">{tr('设备尾号')}</span>
+                      <div className="arkme-about-value">
+                        <code>{device.serialNumber.slice(-4).toUpperCase()}</code>
+                        <button
+                          type="button"
+                          className="arkme-rec-button arkme-case-mini-btn"
+                          onClick={() => {
+                            const tail = device.serialNumber!.slice(-4).toUpperCase()
+                            if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                              void navigator.clipboard.writeText(tail).catch(() => undefined)
+                            }
+                            setCopiedDirectTail(true)
+                            setTimeout(() => setCopiedDirectTail(false), 1800)
+                          }}
+                        >
+                          {copiedDirectTail ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                          <span>{tr(copiedDirectTail ? '已复制' : '复制')}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  <div className="arkme-about-row">
+                    <span className="arkme-entity-row-label">{tr('固件版本')}</span>
+                    <div className="arkme-about-value">
+                      <strong>{device.firmwareVersion ? `v${device.firmwareVersion}` : tr('暂未读取')}</strong>
+                    </div>
+                  </div>
+                  <div className="arkme-about-row">
+                    <span className="arkme-entity-row-label">{tr('录音同步方式')}</span>
+                    <div className="arkme-about-value">
+                      <span className="arkme-case-muted">{tr('放回充电盒自动上传，或使用手机即我 App 蓝牙同步')}</span>
+                    </div>
+                  </div>
+                </div>
               </section>
             </div>
           ) : device && isBusyDirectRecorder ? (
@@ -1246,7 +1353,7 @@ export function LocalRecorderPanel({
                       type="button"
                       className="arkme-rec-button arkme-rec-primary"
                       disabled={discoverDisabled}
-                      onClick={discover}
+                      onClick={() => discover()}
                     >
                       {tr('重新检测')}
                     </button>
@@ -1286,7 +1393,7 @@ export function LocalRecorderPanel({
               {!device && desktopUsbSupported && (
                 <>
                   {!anyPortsDetected && <small style={{ fontSize: 12, opacity: 0.8 }}>{tr('连接录音吊坠至电脑会暂停当前录音。')}</small>}
-                  <button type="button" className="arkme-rec-button arkme-rec-primary" disabled={discoverDisabled} onClick={discover}>
+                  <button type="button" className="arkme-rec-button arkme-rec-primary" disabled={discoverDisabled} onClick={() => discover()}>
                     {tr('查找设备')}
                   </button>
                 </>

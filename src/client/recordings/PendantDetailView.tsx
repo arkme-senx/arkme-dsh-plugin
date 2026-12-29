@@ -5,7 +5,6 @@ import {
   Check,
   Copy,
   Microphone,
-  ShieldCheck,
   Trash,
   Warning,
 } from './DeviceIcons.js'
@@ -233,9 +232,8 @@ export function PendantDetailView({
         <CaseModalDialog
           ariaLabel={tr('确认移除这颗吊坠')}
           title={`${tr('确认移除')} · ${pendingRemoval.displayName}`}
-          icon={<ShieldCheck size={18} aria-hidden="true" />}
+          icon={<Warning size={18} className="arkme-modal-icon-danger" aria-hidden="true" />}
           busy={Boolean(busyAction)}
-          showCloseButton={false}
           onClose={() => setPendingRemoval(null)}
           footer={
             <>

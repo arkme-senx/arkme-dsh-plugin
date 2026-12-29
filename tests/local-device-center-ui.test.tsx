@@ -188,8 +188,8 @@ describe('Stage 1 Cloud Device Center & iOS v3.2 Entity-Proximity UI', () => {
     // Navigate to Sync Settings & toggle auto-summary (zero time_zone sent)
     const settingsBtn = renderer!.root.findAllByType('button').find(b => nodeText(b).includes('自动整理与同步提醒'))!
     await act(async () => { settingsBtn.props.onClick() })
-    const checkbox = renderer!.root.findAllByType('input').find(i => i.props.type === 'checkbox')!
-    await act(async () => { checkbox.props.onChange({ target: { checked: false } }) })
+    const toggleSwitch = renderer!.root.findAllByType('button').find(b => b.props.role === 'switch')!
+    await act(async () => { toggleSwitch.props.onClick() })
     expect(mocks.call).toHaveBeenCalledWith(
       'devices.sync-settings.set',
       { autoSummaryEnabled: false },

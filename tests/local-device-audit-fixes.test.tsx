@@ -21,6 +21,7 @@ import type { CaseSerialPortInfo, CaseSerialProvider, CaseSerialTransport } from
 import type { LocalCaseDevice } from '../src/local-case/contract.js'
 import { CloudCaseDetail } from '../src/client/recordings/CloudCaseDetail.js'
 import { CaseModalDialog } from '../src/client/recordings/CaseModalDialog.js'
+import { CaseStorageSheet } from '../src/client/recordings/CaseStorageSheet.js'
 import { buildFrozenUpgradeConfirmation } from '../src/client/recordings/UpgradeConfirmDialog.js'
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
@@ -678,6 +679,99 @@ describe('Audit P0/P1/P2 fixes (jotmo-reviewer + live test-server E2E)', () => {
     } finally {
       act(() => modalRoot.unmount())
       window.removeEventListener('keydown', onParentKey)
+    }
+
+    // 4-persona UX polish invariants:
+    // (a) Active USB upgrade locks telemetry to usb_live (no cloud flicker mid-upgrade)
+    const upgradingCase = mkLocalCase({
+      state: 'running',
+      stage: 'flashing_pendant',
+      doNotUnplug: true,
+      progressPct: 45,
+      currentStepLabel: '正在升级吊坠',
+      detail: '写入中',
+      targetCaseDisplayVersion: '1.3.7',
+      caseDone: true,
+      pendantResults: [],
+      startedAtMillis: nowWallMs - 10_000,
+      updatedAtMillis: nowWallMs,
+      errorCode: null,
+    })
+    const usbStatus = parseCaseStatusJson({
+      case_id: upgradingCase.id,
+      boot_id: 'boot-usb',
+      seq: 5,
+      firmware: '1.3.7',
+      wifi_connected: true,
+      wifi_ssid: 'Studio_2G',
+      recorders: [],
+    })!
+    const cloudStatus = parseCaseStatusJson({
+      case_id: upgradingCase.id,
+      boot_id: 'boot-cloud-other',
+      seq: 99,
+      firmware: '1.3.7',
+      wifi_connected: true,
+      wifi_ssid: 'OldAP',
+      recorders: [],
+    })!
+    const lockedEff = selectEffectiveCaseTelemetry(
+      upgradingCase,
+      { parsed: usbStatus, sampledAtMillis: nowWallMs - 20_000 },
+      {
+        parsed: cloudStatus,
+        reportedAtMs: nowWallMs - 2_000,
+        serverAgeAtReceiveS: 2,
+        conservativeAgeAtReceiveS: 2,
+        receivedMonotonicMs: 1000,
+        clockJumpPendingRevalidation: false,
+      },
+      nowWallMs,
+      1000,
+    )
+    expect(lockedEff.channel).toBe('usb_live')
+    expect(lockedEff.parsed?.wifiSsid).toBe('Studio_2G')
+
+    // (b) CaseStorageSheet uses accessible role="switch" (no native square checkbox) and neutral clean button
+    const storageHost = document.createElement('div')
+    document.body.appendChild(storageHost)
+    const storageRoot = createRoot(storageHost)
+    try {
+      act(() => {
+        storageRoot.render(
+          createElement(CaseStorageSheet, {
+            caseId: upgradingCase.id,
+            caseName: '充电盒 96BC',
+            storage: {
+              label: '已用 230.0 MB / 15.9 GB',
+              detail: '已开启上传后自动清理',
+              tone: 'ok',
+              ratio: 0.02,
+              mounted: true,
+              health: 'ok',
+              writeBlocked: false,
+              autoClean: true,
+              usedBytes: 230_000_000,
+              totalBytes: 15_900_000_000,
+              freeBytes: 15_670_000_000,
+              canManageUsb: true,
+              canToggleAutoClean: true,
+              canCleanUploaded: true,
+              hint: null,
+            },
+            pendingSdCleanOpId: null,
+            onChanged: () => {},
+            onClose: () => {},
+          }),
+        )
+      })
+      expect(storageHost.querySelector('input[type="checkbox"]')).toBeNull()
+      const sw = storageHost.querySelector('button[role="switch"]')
+      expect(sw?.getAttribute('aria-checked')).toBe('true')
+      const cleanBtn = storageHost.querySelector('button[aria-label="清理已上传录音"]')
+      expect(cleanBtn?.className).not.toContain('arkme-rec-primary')
+    } finally {
+      act(() => storageRoot.unmount())
     }
   })
 })

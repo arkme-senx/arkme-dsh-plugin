@@ -173,30 +173,47 @@ export function CaseStorageSheet({
           )}
 
           {storage.canToggleAutoClean && autoClean !== null && (
-            <label className="arkme-settings-toggle-row arkme-storage-toggle-card">
+            <div className="arkme-settings-toggle-row arkme-storage-toggle-card">
               <div className="arkme-entity-row-copy">
-                <strong>{tr('上传后自动清理')}</strong>
+                <div className="arkme-settings-toggle-title-row">
+                  <strong>{tr('上传后自动清理')}</strong>
+                  {togglingAuto && (
+                    <span className="arkme-inline-saving" role="status">
+                      <ArrowsClockwise size={12} className="arkme-case-spin" aria-hidden="true" />
+                      <span>{tr('正在保存…')}</span>
+                    </span>
+                  )}
+                </div>
                 <p className="arkme-case-muted">
                   {tr('录音确认上传至即我后自动释放空间；关闭后若空间极低仍会自动清理已上传的旧录音。')}
                 </p>
               </div>
-              <input
-                type="checkbox"
-                checked={autoClean}
+              <button
+                type="button"
+                role="switch"
+                className="arkme-device-switch"
+                aria-label={tr('上传后自动清理')}
+                aria-checked={autoClean}
+                aria-busy={togglingAuto || undefined}
                 disabled={togglingAuto || cleaning}
-                onChange={event => void handleToggleAutoClean(event.target.checked)}
-              />
-            </label>
+                onClick={() => void handleToggleAutoClean(!autoClean)}
+              >
+                <span aria-hidden="true" />
+              </button>
+            </div>
           )}
 
           {storage.canCleanUploaded && (
-            <div className="arkme-storage-clean-box">
-              <p className="arkme-case-muted">
-                {tr('仅清理已确认安全上传至云端的录音副本，不会删除尚未上传的录音。')}
-              </p>
+            <div className="arkme-storage-clean-card">
+              <div className="arkme-entity-row-copy">
+                <strong>{tr('手动释放空间')}</strong>
+                <p className="arkme-case-muted">
+                  {tr('仅清理已确认安全上传至云端的录音副本，不会删除尚未上传的录音。')}
+                </p>
+              </div>
               <button
                 type="button"
-                className="arkme-rec-button arkme-rec-primary"
+                className="arkme-rec-button arkme-storage-clean-btn"
                 aria-label={tr('清理已上传录音')}
                 disabled={cleaning || togglingAuto}
                 onClick={() => void handleStartClean()}

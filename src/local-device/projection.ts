@@ -184,10 +184,14 @@ export function selectEffectiveCaseTelemetry(
   }
 
   // Unified recency/freshness arbitration between USB and cloud telemetry:
+  // - During an active local USB upgrade (running/doNotUnplug), prefer live USB telemetry to prevent cloud snapshot flicker.
   // - A stale (>150s) USB sample MUST NEVER suppress a fresh cloud frame.
-  // - When both are fresh: same boot_id compares seq strictly; cross-boot (e.g. post-upgrade reboot) compares observation time.
+  // - When both are fresh: same boot_id compares seq strictly; cross-boot (e.g. post-upgrade reboot) compares observation age.
   // - Control permission remains strictly orthogonal (cloud NEVER grants USB control).
   if (usbCandidate && cloudCandidate) {
+    if (localCase?.upgradeJob?.state === 'running' || localCase?.upgradeJob?.doNotUnplug) {
+      return usbCandidate
+    }
     if (!usbCandidate.freshForDisplay && cloudCandidate.freshForDisplay) {
       return cloudCandidate
     }
@@ -1120,59 +1124,35 @@ function buildSanitizedStatusItems(
   environment: CaseUsbEnvironment,
 ): Array<{ label: string; value: string }> {
   const items: Array<{ label: string; value: string }> = []
-  const envLabel = environment === 'production' ? '生产环境' : '测试环境'
-  items.push({ label: '当前环境', value: envLabel })
   const sourceLabel =
     eff.channel === 'usb_live'
       ? '电脑 USB 实时读取'
       : eff.channel === 'usb_cached'
         ? '电脑上次连接记录'
         : eff.channel === 'cloud_live'
-          ? '云端同步记录'
+          ? '云端自动同步'
           : eff.channel === 'cloud_cached'
             ? '云端历史记录'
             : '尚未读取'
-  items.push({ label: '数据来源', value: sourceLabel })
+  items.push({ label: '连接方式', value: sourceLabel })
   const rel = formatRelativeAge(eff.displayAgeS)
-  if (rel) items.push({ label: '更新时间', value: rel })
+  if (rel) items.push({ label: '最近更新', value: rel })
 
   const parsed = eff.parsed
   if (parsed) {
-    items.push({
-      label: '供电状态',
-      value:
-        parsed.externalPower === true
-          ? parsed.charging === true
-            ? '外接电源 · 充电中'
-            : '外接电源'
-          : parsed.batteryPct !== null
-            ? `电池供电 · ${Math.round(parsed.batteryPct)}%`
-            : '电池供电',
-    })
     if (parsed.rail) {
-      items.push({ label: '仓位供电', value: parsed.rail === 'off' ? '已暂停供电' : '正常供电' })
+      items.push({ label: '仓内供电', value: parsed.rail === 'off' ? '已暂停供电' : '正常' })
     }
-    items.push({
-      label: 'Wi-Fi 状态',
-      value:
-        parsed.wifiConnected === true
-          ? parsed.wifiSsid ?? '已连接'
-          : parsed.wifiInhibited === true
-            ? '低电休眠'
-            : parsed.wifiConfigured === true
-              ? '已保存网络（未连接）'
-              : '未配置',
-    })
     if (parsed.sdMounted !== null) {
       items.push({
-        label: '存储状态',
+        label: '剩余空间',
         value:
           parsed.sdMounted === false
-            ? '未就绪'
+            ? '存储未就绪'
             : parsed.sdHealth === 'replace'
               ? '已暂停写入（建议更换）'
               : parsed.sdFreeBytes !== null && parsed.sdTotalBytes !== null
-                ? `可用 ${formatBytesHuman(parsed.sdFreeBytes)} / ${formatBytesHuman(parsed.sdTotalBytes)}`
+                ? `${formatBytesHuman(parsed.sdFreeBytes)} / ${formatBytesHuman(parsed.sdTotalBytes)}`
                 : '正常',
       })
     }
@@ -1181,6 +1161,9 @@ function buildSanitizedStatusItems(
     }
   } else if (localCase?.mpIdentityOnly) {
     items.push({ label: '管理方式', value: '请在即我手机 App 查看详情与更新' })
+  }
+  if (environment === 'test' && localCase) {
+    items.push({ label: '连接环境', value: '测试环境' })
   }
   return items
 }
@@ -1793,8 +1776,10 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
       }
     }
     const usbCases = projectedCases.filter(c => c.localCase?.connected && !c.localCase.telemetryRedacted)
-    if (usbCases.length > 1) {
-      return { tone: 'ok' as const, label: `USB 已连接 ${usbCases.length} 台充电盒` }
+    const connectedRecCount = directRecorders.filter(r => r.connected).length
+    const totalUsbCount = usbCases.length + connectedRecCount
+    if (totalUsbCount > 1) {
+      return { tone: 'ok' as const, label: `USB 已连接 · ${totalUsbCount} 台设备` }
     }
     if (usbCases.length === 1) {
       return { tone: 'ok' as const, label: `USB 已连接 · ${usbCases[0]!.name}` }

@@ -14,6 +14,8 @@ import { CloudCheck } from '@phosphor-icons/react/dist/icons/CloudCheck'
 import { Copy } from '@phosphor-icons/react/dist/icons/Copy'
 import { DeviceMobile } from '@phosphor-icons/react/dist/icons/DeviceMobile'
 import { DownloadSimple } from '@phosphor-icons/react/dist/icons/DownloadSimple'
+import { Eye } from '@phosphor-icons/react/dist/icons/Eye'
+import { EyeSlash } from '@phosphor-icons/react/dist/icons/EyeSlash'
 import { GearSix } from '@phosphor-icons/react/dist/icons/GearSix'
 import { HardDrives } from '@phosphor-icons/react/dist/icons/HardDrives'
 import { Lightning } from '@phosphor-icons/react/dist/icons/Lightning'
@@ -47,6 +49,8 @@ export {
   Copy,
   DeviceMobile,
   DownloadSimple,
+  Eye,
+  EyeSlash,
   GearSix,
   HardDrives,
   Lightning,
