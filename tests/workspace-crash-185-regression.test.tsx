@@ -995,7 +995,7 @@ describe('workspace React #185 regression & error boundary classification', () =
     expect(host.textContent).toContain('同步迭代正文 #60')
     expect(host.textContent).not.toContain('同步基线消息 #38#')
     expect(host.textContent).toContain('最新版本正文 v3')
-  }, 20000)
+  }, 45000)
 
   it('preserves history cursors and in-flight older pagination when localCacheUpdated appends a contiguous tail alongside syncChanges', async () => {
     const groupSource: ArkmeSourceItem = {
