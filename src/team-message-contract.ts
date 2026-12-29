@@ -15,6 +15,8 @@ export interface TeamForwardInput {
  /** Keep these identities unchanged when a delivery result is unknown. */
  requestId:string;recordUid:string;sendAtMillis:number
  commentText?:string;commentRecordUid?:string
+ representation?:import('./team-group-contract.js').TeamGroupIdentity
+ speakAsPersonal?:boolean
 }
 export type {TeamRecordMetadata,TeamMessageSnapshot} from './team-snapshot-contract.js'
 export interface TeamRecallResult {message: import('./team-app-contract.js').TeamMessage; changed: boolean}

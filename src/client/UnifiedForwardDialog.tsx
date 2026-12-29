@@ -237,12 +237,15 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
           const chosenIdentity = identities[key]
           const ctxState = identityContexts[key]
           const fixedIdentity = ctxState?.value?.fixedIdentity
-          const effectiveIdentity = chosenIdentity === undefined ? fixedIdentity : chosenIdentity
-          const speakAsPersonal = chosen.kind === 'source'
-            && chosen.source.accessKind === 'team_delegation'
+          const effectiveIdentity = fixedIdentity ?? chosenIdentity
+          const isDelegatedGroup = chosen.kind === 'source' && chosen.source.kind === 'group_chat' && chosen.source.accessKind === 'team_delegation'
+          if (isDelegatedGroup && (effectiveIdentity === null || effectiveIdentity === undefined) && ctxState?.value?.canSpeakPersonal !== true) {
+            throw new Error(tr('团队发言身份核验中，请稍后重试'))
+          }
+          const speakAsPersonal = isDelegatedGroup
             && (effectiveIdentity === null || effectiveIdentity === undefined)
             && fixedIdentity === undefined
-            && ctxState?.value?.canSpeakPersonal !== false
+            && ctxState?.value?.canSpeakPersonal === true
           const receipt = await attempt.send(chosen, comment, controller.current.signal, effectiveIdentity ?? undefined, speakAsPersonal)
           if (!current()) return
           if (chosen.kind === 'team') refreshPublishedTeamMessages(accountKey, chosen.conversation.key)

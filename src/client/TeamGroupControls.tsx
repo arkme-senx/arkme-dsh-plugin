@@ -214,7 +214,13 @@ function ScopedIdentityPicker({ accountKey, sourceRef, selfAvatarRef, disabled =
   },[context.value, context.refreshing, context.error])
   useEffect(() => () => { contextChangeRef.current?.(undefined) }, [])
   useEffect(() => {
-    if (fixed && !value) selectRef.current?.(fixed)
+    if (!fixed) return
+    const same = value?.selection.teamRef === fixed.selection.teamRef
+      && value?.selection.membershipKind === fixed.selection.membershipKind
+      && value?.selection.membershipRevision === fixed.selection.membershipRevision
+      && value?.selection.groupMembershipUid === fixed.selection.groupMembershipUid
+      && value?.selection.groupMembershipRevision === fixed.selection.groupMembershipRevision
+    if (!same) selectRef.current?.(fixed)
   }, [fixed, value])
   if (!value && !fixed && !canChooseTeamGroupIdentity(context.value) && !context.error) return null
   const retry = context.error && <span role="status" style={styles.hint}>{tr('团队身份暂不可用')}
