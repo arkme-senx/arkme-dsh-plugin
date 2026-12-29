@@ -1474,7 +1474,7 @@ export async function messageReadReceiptDetail(host: MembershipAndReadsHost, sou
         return { member, memberRef, known: cached.get(memberRef) }
       }))
       const missingAvatarUserIds = prepared
-        .filter(entry => entry.known === undefined)
+        .filter(entry => entry.known?.avatarRef === undefined)
         .map(entry => entry.member.userId)
       const fallbackProfiles = missingAvatarUserIds.length === 0 || typeof host.profile?.publicProfileSummariesByUserIds !== 'function'
         ? new Map()
@@ -1492,7 +1492,7 @@ export async function messageReadReceiptDetail(host: MembershipAndReadsHost, sou
         const avatarRef = known?.avatarRef !== undefined
           ? known.avatarRef
           : profile?.avatarUrl !== undefined && typeof host.profile?.sealProfileImageRef === 'function'
-            ? await host.profile.sealProfileImageRef(session.userId, member.userId, profile.avatarUrl)
+            ? await host.profile.sealProfileImageRef(session.userId, member.userId)
             : undefined
         const avatarFallback = avatarRef === undefined ? profile?.avatarFallback : undefined
         items.push({ memberRef, displayName, displayNameIsCurrent: currentName,
@@ -1552,7 +1552,7 @@ export async function messageReadReceiptDetail(host: MembershipAndReadsHost, sou
       })
       const avatarRef = profile?.avatarUrl === undefined
         ? undefined
-        : await host.profile.sealProfileImageRef(session.userId, item.userId, profile.avatarUrl)
+        : await host.profile.sealProfileImageRef(session.userId, item.userId)
       const avatarFallback = avatarRef === undefined ? profile?.avatarFallback : undefined
       members.push({
         memberRef: await host.sealChatMemberRef(session.userId, source.ownerRef, item.userId),

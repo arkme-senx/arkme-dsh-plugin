@@ -3797,7 +3797,7 @@ describe('ChatService', () => {
     const sourceRef = await source.sealSourceRef(42, 'group_chat', 'group-1', '团队群')
     const detail = await chat.messageReadReceiptDetail(sourceRef, 'record-2', 10, { basicOnly: true })
     expect(detail.items[0]?.avatarRef).toMatch(/^arkme-profile-image-v1\./)
-    expect(sealSpy).toHaveBeenCalledWith(42, 7, 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/u7.png?x-oss-signature=sig')
+    expect(sealSpy).toHaveBeenCalledWith(42, 7)
     expect(detail.items[1]?.avatarRef).toBeUndefined()
     expect(detail.items[1]?.avatarFallback).toEqual({ kind: 'phone_default', label: '99', colorIndex: 4 })
   })

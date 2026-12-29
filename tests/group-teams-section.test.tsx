@@ -183,6 +183,50 @@ it('flattens the sole owned team in a pure team group without a redundant parent
   expect(document.body.textContent).toContain('李四')
   const waitCalls = call.mock.calls.filter(([op, params]) => op === 'team.app.members' && (params as Record<string, unknown>)?.avatarMode === 'wait')
   expect(waitCalls).toHaveLength(1)
+  // Flat pure-team drawer preserves the lightweight team public card entry.
+  await click('团队资料')
+  expect(publicCardProps.last?.jotmoId).toBe('senguoyun')
+})
+
+it('revokes roster immediately when wait hydration returns member_management_forbidden and rebuilds on snapshot_stale', async () => {
+  const counts: Array<[string, number | undefined]> = []
+  let waitCalls = 0
+  call.mockImplementation(async (operation, params: Record<string, unknown>) => {
+    if (operation === 'team.app.teams') {
+      return [{ key: 'k-sg', teamRef: 'app-team-sg', name: '森果云', jotmoId: 'senguoyun', currentUserRole: 'member' }]
+    }
+    if (operation === 'team.app.members') {
+      if (params.avatarMode === 'deferred') {
+        return {
+          totalCount: 2, membershipRevision: 1, canAddMembers: false, hasMore: false, avatarState: 'pending',
+          items: [{ key: 'm1', userRef: 'u1', displayName: '张三', jotmoId: 'zhangsan', role: 'member', canRemove: false }],
+        }
+      }
+      waitCalls += 1
+      if (waitCalls === 1) {
+        const stale = new Error('名单已更新') as Error & { status: number; body: { code: string } }
+        stale.status = 409
+        stale.body = { code: 'team-snapshot_stale' }
+        throw stale
+      }
+      const forbidden = new Error('无权查看成员') as Error & { status: number; body: { code: string } }
+      forbidden.status = 403
+      forbidden.body = { code: 'team-member_management_forbidden' }
+      throw forbidden
+    }
+    throw new Error(operation)
+  })
+  const ownTeam = { key: 'owner-row', mentionRef: 'm', teamRef: 'participant-ref', name: '森果云', jotmoId: 'senguoyun', revision: 1, isOwner: true, canLeave: false }
+  await render(false, [ownTeam], {
+    personalMemberCount: 0,
+    onTeamMemberCountChange: (key, count) => { counts.push([key, count]) },
+  })
+  // First wait hit snapshot_stale -> rebuilt -> second wait hit forbidden -> revoked & degraded to public card row.
+  expect(waitCalls).toBe(2)
+  expect(host.querySelector('[data-arkme-group-team-members]')).toBeNull()
+  expect(host.querySelector('[data-arkme-group-team-expandable="true"]')).toBeNull()
+  expect(host.querySelector('[data-arkme-group-team-row]')).not.toBeNull()
+  expect(counts.at(-1)).toEqual(['owner-row', undefined])
 })
 
 it('keeps external teams public-card-only and degrades owned team to public card on 403 revocation', async () => {

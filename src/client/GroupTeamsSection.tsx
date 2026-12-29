@@ -4,6 +4,7 @@ import type { TeamMembers } from '../team-app-contract.js'
 import type { TeamGroupParticipant, TeamGroupApproval, TeamGroupPage, TeamGroupCommandAction, TeamGroupCommandResult } from '../team-group-contract.js'
 import { callArkme } from './api.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
+import { teamAvatarImages } from './team-avatar-image-runtime.js'
 import { ArkmeTeamAvatar } from './ArkmeTeamAvatar.js'
 import { ArkmeDshRowActionsMenu } from './ArkmeDshMenu.js'
 import { ArkmeConfirmDialog } from './ArkmeConfirmDialog.js'
@@ -78,6 +79,7 @@ function ExpandableTeamMembers({
   const activeController = useRef<AbortController>()
   const avatarRequests = useRef<Map<string, AbortController>>(new Map())
   const seenCursors = useRef<Set<string>>(new Set())
+  const revisionRef = useRef<number>()
   const callbacksRef = useRef({ onCountChange, onAccessRevoked })
   callbacksRef.current = { onCountChange, onAccessRevoked }
 
@@ -85,6 +87,19 @@ function ExpandableTeamMembers({
     for (const request of avatarRequests.current.values()) request.abort()
     avatarRequests.current.clear()
   }, [])
+
+  const rebuildFromFirstPage = useCallback(() => {
+    abortAvatarRequests()
+    setItems([])
+    setTotalCount(undefined)
+    setHasMore(false)
+    setNextCursor(undefined)
+    setError(undefined)
+    seenCursors.current.clear()
+    revisionRef.current = undefined
+    callbacksRef.current.onCountChange(teamKey, undefined)
+    setAttempt(n => n + 1)
+  }, [abortAvatarRequests, teamKey])
 
   const hydrateAvatars = useCallback((pageCursor?: string) => {
     const parent = activeController.current
@@ -98,23 +113,40 @@ function ExpandableTeamMembers({
       ...(pageCursor === undefined ? {} : { pageCursor }),
     }, controller.signal).then(enriched => {
       if (controller.signal.aborted || activeController.current !== parent) return
+      if (
+        enriched.membershipRevision !== undefined
+        && revisionRef.current !== undefined
+        && enriched.membershipRevision !== revisionRef.current
+      ) {
+        rebuildFromFirstPage()
+        return
+      }
       const byKey = new Map(enriched.items.map(member => [member.key, member]))
       setItems(current => current.map(member => {
         const fresh = byKey.get(member.key)
-        if (!fresh || (enriched.avatarState !== 'ready' && !fresh.avatarRef && !fresh.avatarFallback)) return member
-        const { avatarRef: _oldRef, avatarFallback: _oldFallback, ...rest } = member
+        if (!fresh || (enriched.avatarState !== 'ready' && !fresh.avatarRef && !fresh.avatarFallback && !fresh.teamImage)) return member
+        const { avatarRef: _oldRef, avatarFallback: _oldFallback, teamImage: _oldTeamImage, ...rest } = member
         return {
           ...rest,
           ...(fresh.avatarRef === undefined ? {} : { avatarRef: fresh.avatarRef }),
           ...(fresh.avatarFallback === undefined ? {} : { avatarFallback: fresh.avatarFallback }),
+          ...(fresh.teamImage === undefined ? {} : { teamImage: fresh.teamImage }),
         }
       }))
-    }).catch(() => {
-      // Optional avatar enrichment must never disrupt already-rendered membership.
+    }).catch(caught => {
+      if (controller.signal.aborted || activeController.current !== parent) return
+      if (isTeamAccessDeniedError(caught)) {
+        callbacksRef.current.onAccessRevoked(teamKey)
+        return
+      }
+      if (isTeamSnapshotStaleError(caught)) {
+        rebuildFromFirstPage()
+      }
+      // Ordinary avatar lookup failures must never disrupt already-authorized membership.
     }).finally(() => {
       if (avatarRequests.current.get(key) === controller) avatarRequests.current.delete(key)
     })
-  }, [teamRef])
+  }, [rebuildFromFirstPage, teamKey, teamRef])
 
   useEffect(() => {
     abortAvatarRequests()
@@ -125,11 +157,13 @@ function ExpandableTeamMembers({
     setError(undefined)
     setLoadingMore(false)
     seenCursors.current.clear()
+    revisionRef.current = undefined
     const controller = new AbortController()
     activeController.current = controller
     setLoading(true)
     void callArkme<TeamMembers>('team.app.members', { teamRef, limit: 50, avatarMode: 'deferred' }, controller.signal).then(page => {
       if (controller.signal.aborted) return
+      revisionRef.current = page.membershipRevision
       setItems(page.items)
       setTotalCount(page.totalCount)
       setHasMore(page.hasMore && typeof page.nextPageCursor === 'string' && page.nextPageCursor !== '')
@@ -165,6 +199,7 @@ function ExpandableTeamMembers({
       if (page.hasMore && (!page.nextPageCursor || seenCursors.current.has(page.nextPageCursor))) {
         throw new Error(tr('团队成员分页未前进'))
       }
+      if (page.membershipRevision !== undefined) revisionRef.current = page.membershipRevision
       setItems(current => {
         const byKey = new Map(current.map(member => [member.key, member]))
         for (const member of page.items) byKey.set(member.key, member)
@@ -183,15 +218,7 @@ function ExpandableTeamMembers({
       }
       if (isTeamSnapshotStaleError(caught)) {
         // 名单快照代次变化后旧游标永久失效，清空旧列表与人数并从首屏重建。
-        abortAvatarRequests()
-        setItems([])
-        setTotalCount(undefined)
-        setHasMore(false)
-        setNextCursor(undefined)
-        setError(undefined)
-        seenCursors.current.clear()
-        callbacksRef.current.onCountChange(teamKey, undefined)
-        setAttempt(n => n + 1)
+        rebuildFromFirstPage()
         return
       }
       seenCursors.current.delete(cursor)
@@ -223,7 +250,12 @@ function ExpandableTeamMembers({
       return <div key={member.key} data-arkme-group-team-member-row style={flat
         ? { ...styles.memberRow, cursor: 'default' }
         : { ...styles.memberRow, padding: '7px 6px 7px 34px', cursor: 'default' }}>
-        <ArkmeUserAvatar size={flat ? 32 : 26} avatarRef={member.avatarRef} {...(member.avatarFallback === undefined ? {} : { fallback: member.avatarFallback })} label={member.displayName} lazy />
+        <ArkmeUserAvatar size={flat ? 32 : 26}
+          {...(member.teamImage !== undefined
+            ? { avatarRef: member.teamImage.ref, imageKey: member.teamImage.key, imagePort: teamAvatarImages }
+            : { avatarRef: member.avatarRef })}
+          {...(member.avatarFallback === undefined ? {} : { fallback: member.avatarFallback })}
+          label={member.displayName} lazy />
         <span style={{ minWidth: 0, ...styles.memberMain }}>
           <span style={styles.memberNameLine}>
             <span style={flat ? styles.memberName : { ...styles.memberName, fontSize: 13 }}>{member.displayName}{member.isMe ? tr('（我）') : ''}</span>
@@ -442,9 +474,17 @@ export function GroupTeamsSection({
     whiteSpace: 'nowrap',
   }
   return <>
-    {flatSingleOwnTeam ? (
+    {flatSingleOwnTeam ? <>
       <ExpandableTeamMembers accountKey={accountKey} teamKey={soleTeam.key} teamRef={soleMyTeam.teamRef} styles={styles} flat onCountChange={reportCount} onAccessRevoked={handleAccessRevoked} />
-    ) : teams.map(team => {
+      <button type="button" data-arkme-feedback="neutral" data-arkme-group-team-card-button aria-label={tr('查看{v0}的团队资料', { v0: soleTeam.name })}
+        style={{
+          display: 'block', width: '100%', border: 0, background: 'transparent', borderRadius: 6,
+          padding: '8px 6px', fontSize: 12, color: arkmeTheme.secondary, cursor: 'pointer', textAlign: 'center',
+        }}
+        onClick={() => setPublicTeam(soleTeam)}>
+        {tr('团队资料')}
+      </button>
+    </> : teams.map(team => {
       const myTeam = resolveMyTeam(team)
       const isExpanded = myTeam !== undefined && expandedKeys.has(team.key)
       const loadedCount = myTeam !== undefined ? memberCounts[team.key] : undefined
