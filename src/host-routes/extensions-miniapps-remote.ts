@@ -196,13 +196,18 @@ return await service.createExtensionReview({
     })
   },
   'extensions.my-list': async (ctx) => {
-const { service, requestSignal } = ctx
+const { service, params, requestSignal } = ctx
 const marketReader = () => resolveMarketReader(ctx)
 const reader = marketReader()
-      return await enrichExtensionPageAuthors(
-        service,
-        await (requestSignal === undefined ? reader.myList() : reader.myList(requestSignal)),
-      )
+      const cursor = stringParam(params, 'cursor').trim()
+      const hasExplicitLimit = params.limit !== undefined
+      const page = cursor !== '' || hasExplicitLimit
+        ? await reader.myList({
+          ...(cursor === '' ? {} : { cursor }),
+          limit: Math.min(50, Math.max(1, Math.trunc(numberParam(params, 'limit', 50)))),
+        }, requestSignal)
+        : await (requestSignal === undefined ? reader.myList() : reader.myList(requestSignal))
+      return await enrichExtensionPageAuthors(service, page)
   },
   'miniapps.team.list': async (ctx) => {
 const { service, params, requestSignal } = ctx
@@ -227,6 +232,61 @@ const reader = marketReader()
         include_public: params.includePublic === true,
         limit: Math.min(50, Math.max(1, Math.trunc(numberParam(params, 'limit', 50)))),
         ...(stringParam(params, 'cursor').trim() === '' ? {} : { cursor: stringParam(params, 'cursor').trim() }),
+      }, requestSignal)
+  },
+  'miniapps.team.publish': async (ctx) => {
+const { service, params, requestSignal } = ctx
+const marketReader = () => resolveMarketReader(ctx)
+const reader = marketReader()
+      const extensionId = stringParam(params, 'extensionId').trim()
+      if (extensionId === '') {
+        throw new ArkmePluginError('miniapp-team-publish-invalid', '小程序 ID 不能为空', false, 400)
+      }
+      const teamRef = stringParam(params, 'teamRef').trim()
+      const directTeamId = numberParam(params, 'teamId', 0)
+      let teamId = 0
+      if (Number.isSafeInteger(directTeamId) && directTeamId > 0) {
+        if (typeof service.resolveMiniAppDeepLinkTeamHint !== 'function') {
+          throw new ArkmePluginError('miniapp-deeplink-team-unavailable', '当前桌面服务暂不支持核验团队权限', true, 503)
+        }
+        const resolvedHint = await service.resolveMiniAppDeepLinkTeamHint({ teamId: directTeamId }, requestSignal)
+        teamId = resolvedHint.teamId
+      } else if (teamRef !== '' && typeof service.resolveMiniAppTeamGrantRefs === 'function') {
+        const resolved = await service.resolveMiniAppTeamGrantRefs([teamRef], requestSignal)
+        teamId = resolved.teamIds[0] ?? 0
+      }
+      if (teamId <= 0) {
+        throw new ArkmePluginError('miniapp-team-publish-team-invalid', '请选择有效的目标团队', false, 400)
+      }
+      const version = stringParam(params, 'version').trim()
+      const name = stringParam(params, 'name').trim()
+      const description = stringParam(params, 'description').trim()
+      const ageRating = stringParam(params, 'ageRating').trim()
+      const result = await reader.publishMiniAppTeam({
+        extension_id: extensionId,
+        team_id: teamId,
+        ...(version === '' ? {} : { version }),
+        ...(name === '' ? {} : { name }),
+        ...(description === '' ? {} : { description }),
+        ...(ageRating === '' ? {} : { age_rating: ageRating }),
+      }, requestSignal)
+      // Security (R2-F4): Strip raw numeric `team_id` before crossing Host -> Renderer boundary.
+      const { team_id: _omittedTeamId, ...safeResult } = result
+      return {
+        ...safeResult,
+        ...(teamRef === '' ? {} : { team_ref: teamRef }),
+      }
+  },
+  'miniapps.visibility.unpublish': async (ctx) => {
+const { params, requestSignal } = ctx
+const marketReader = () => resolveMarketReader(ctx)
+const reader = marketReader()
+      const extensionId = stringParam(params, 'extensionId').trim()
+      if (extensionId === '') {
+        throw new ArkmePluginError('miniapp-unpublish-invalid', '小程序 ID 不能为空', false, 400)
+      }
+      return await reader.unpublishMiniAppToPrivate({
+        extension_id: extensionId,
       }, requestSignal)
   },
   'miniapps.recent.list': async (ctx) => {

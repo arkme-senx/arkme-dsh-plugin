@@ -24,6 +24,10 @@ import type { ArkmeTeam } from '../../types.js'
 import { callArkme } from '../api.js'
 import { arkmeTheme as theme } from '../arkme-theme.js'
 import { openDocsTarget } from '../docs-open.js'
+import { ArkmeExternalAgentMiniAppModal } from '../ArkmeExternalAgentMiniAppModal.js'
+import { ArkmeTeamPublishMiniAppModal } from '../ArkmeTeamPublishMiniAppModal.js'
+import { isExternalAgentMiniAppGuideEnabled } from '../external-agent-miniapp-guide.js'
+import { useMiniAppCompliancePolicy } from '../miniapp-compliance-store.js'
 import { tr, useArkmeLocale } from '../locale.js'
 import { openTeamMessages } from '../team-messaging-events.js'
 import { arkmeUi } from '../ui-controller.js'
@@ -78,16 +82,21 @@ export function TeamSpacePanel({
     schemaVersion: 1, revision: 0, canManage: false, maxItems: MAX_TEAM_RECOMMENDED_ENTRIES, items: [],
   })
   const [miniapps, setMiniapps] = useState<TeamMiniAppCatalogItem[]>([])
+  const [miniappsLoadFailed, setMiniappsLoadFailed] = useState(false)
   const [recents, setRecents] = useState<RecentMiniAppItem[]>([])
   const [links, setLinks] = useState<TeamFeatureLink[]>([])
   const [loading, setLoading] = useState(true)
   const [editing, setEditing] = useState(false)
+  const [showDevModal, setShowDevModal] = useState(false)
+  const [showPublishExistingModal, setShowPublishExistingModal] = useState(false)
   const [draftKind, setDraftKind] = useState<TeamRecommendedEntryKind>('miniapp')
   const [draftTitle, setDraftTitle] = useState('')
   const [draftTarget, setDraftTarget] = useState('')
   const [draftPage, setDraftPage] = useState('')
   const [saveError, setSaveError] = useState('')
   const [saving, setSaving] = useState(false)
+  const complianceState = useMiniAppCompliancePolicy()
+  const teamMiniAppCreationEnabled = isExternalAgentMiniAppGuideEnabled(complianceState.policy, { kind: 'team' }, complianceState.enabled)
 
   const loadSpace = useCallback(async (signal?: AbortSignal) => {
     setLoading(true)
@@ -121,6 +130,9 @@ export function TeamSpacePanel({
     }
     if (appRes.status === 'fulfilled' && Array.isArray(appRes.value?.items)) {
       setMiniapps(appRes.value.items)
+      setMiniappsLoadFailed(false)
+    } else if (appRes.status === 'rejected') {
+      setMiniappsLoadFailed(true)
     }
     if (recentRes.status === 'fulfilled' && Array.isArray(recentRes.value?.items)) {
       setRecents(recentRes.value.items)
@@ -132,8 +144,11 @@ export function TeamSpacePanel({
     const controller = new AbortController()
     setRecommended({ schemaVersion: 1, revision: 0, canManage: false, maxItems: MAX_TEAM_RECOMMENDED_ENTRIES, items: [] })
     setMiniapps([])
+    setMiniappsLoadFailed(false)
     setLinks([])
     setEditing(false)
+    setShowDevModal(false)
+    setShowPublishExistingModal(false)
     setSaveError('')
     void loadSpace(controller.signal)
     return () => controller.abort()
@@ -493,14 +508,106 @@ export function TeamSpacePanel({
 
         {/* Team MiniApps */}
         <section aria-label={tr('团队小程序')} style={{ display: 'grid', gap: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <PuzzlePiece size={16} color={tokens.accentHex} aria-hidden />
-            <h2 style={{ margin: 0, fontSize: 15, fontWeight: 650 }}>{tr('团队小程序')}</h2>
-            <span style={{ fontSize: 12, color: theme.secondary }}>{loading ? tr('加载中…') : `${miniapps.length}`}</span>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <PuzzlePiece size={16} color={tokens.accentHex} aria-hidden />
+              <h2 style={{ margin: 0, fontSize: 15, fontWeight: 650 }}>{tr('团队小程序')}</h2>
+              <span style={{ fontSize: 12, color: theme.secondary }}>{loading ? tr('加载中…') : `${miniapps.length}`}</span>
+            </div>
+            {teamMiniAppCreationEnabled && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  data-team-space-publish-existing="true"
+                  onClick={() => setShowPublishExistingModal(true)}
+                  style={{
+                    height: 28, padding: '0 10px', borderRadius: 8,
+                    border: `1px solid ${theme.borderSoft}`, background: theme.layer1, color: theme.text,
+                    font: 'inherit', fontSize: 12, fontWeight: 550, cursor: 'pointer',
+                  }}
+                >
+                  {tr('发布已有作品')}
+                </button>
+                <button
+                  type="button"
+                  data-team-space-create-miniapp="true"
+                  onClick={() => setShowDevModal(true)}
+                  style={{
+                    height: 28, padding: '0 10px', borderRadius: 8, border: 0,
+                    background: tokens.accentHex, color: '#fff',
+                    display: 'inline-flex', alignItems: 'center', gap: 4,
+                    font: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                  }}
+                >
+                  <Plus size={13} weight="bold" aria-hidden />
+                  {tr('开发团队小程序')}
+                </button>
+              </div>
+            )}
           </div>
-          {miniapps.length === 0 ? (
-            <div style={{ padding: '14px 16px', borderRadius: 12, border: `1px dashed ${theme.borderSoft}`, color: theme.secondary, fontSize: 12.5 }}>
-              {tr('当前团队暂未上架团队小程序。')}
+          {miniappsLoadFailed ? (
+            <div
+              data-team-space-miniapps-error="true"
+              style={{
+                padding: '14px 16px', borderRadius: 12, border: `1px solid ${theme.borderSoft}`,
+                background: theme.layer1, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10,
+              }}
+            >
+              <span style={{ color: theme.secondary, fontSize: 12.5 }}>{tr('团队小程序加载失败，请重试。')}</span>
+              <button
+                type="button"
+                data-team-space-miniapps-retry="true"
+                onClick={() => { void loadSpace() }}
+                style={{
+                  height: 28, padding: '0 12px', borderRadius: 7,
+                  border: `1px solid ${theme.borderSoft}`, background: theme.base, color: tokens.accentHex,
+                  font: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                }}
+              >
+                {tr('重试')}
+              </button>
+            </div>
+          ) : miniapps.length === 0 ? (
+            <div
+              data-team-space-miniapps-empty="true"
+              style={{
+                padding: '16px 18px', borderRadius: 12, border: `1px dashed ${theme.borderSoft}`,
+                background: theme.layer1, display: 'grid', gap: 10,
+              }}
+            >
+              <div style={{ color: theme.secondary, fontSize: 12.5, lineHeight: '19px' }}>
+                {tr('当前团队暂未发布团队小程序。所有活跃成员均可用外部 AI Agent（Claude / Cursor / Codex / Antigravity）或 Arko 开发「{v0}」专属工具，并发布为仅本团队内部可见。', { v0: team.name })}
+              </div>
+              {teamMiniAppCreationEnabled && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    data-team-space-empty-create="true"
+                    onClick={() => setShowDevModal(true)}
+                    style={{
+                      height: 30, padding: '0 12px', borderRadius: 8, border: 0,
+                      background: tokens.accentHex, color: '#fff',
+                      display: 'inline-flex', alignItems: 'center', gap: 5,
+                      font: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                    }}
+                  >
+                    <Plus size={13} weight="bold" aria-hidden />
+                    {tr('用外部 Agent / Arko 开发')}
+                  </button>
+                  <button
+                    type="button"
+                    data-team-space-empty-publish="true"
+                    onClick={() => setShowPublishExistingModal(true)}
+                    style={{
+                      height: 30, padding: '0 12px', borderRadius: 8,
+                      border: `1px solid ${theme.borderSoft}`, background: theme.base, color: theme.text,
+                      font: 'inherit', fontSize: 12, fontWeight: 550, cursor: 'pointer',
+                    }}
+                  >
+                    {tr('发布已有私有作品到团队')}
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))', gap: 10 }}>
@@ -525,7 +632,17 @@ export function TeamSpacePanel({
                     }}
                   >
                     <div style={{ display: 'grid', gap: 3 }}>
-                      <strong style={{ fontSize: 14 }}>{app.name}</strong>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 14 }}>{app.name}</strong>
+                        {app.visibility === 'team' && (
+                          <span style={{
+                            fontSize: 10.5, fontWeight: 600, padding: '1px 6px', borderRadius: 999,
+                            background: tokens.badgeBg, color: tokens.badgeText,
+                          }}>
+                            {tr('团队内部')}
+                          </span>
+                        )}
+                      </div>
                       <span style={{ fontSize: 12, color: theme.secondary, lineHeight: '17px' }}>{app.description || tr('团队专属小程序')}</span>
                       <span style={{ fontSize: 10.5, color: theme.caption }}>v{app.latest_version}</span>
                     </div>
@@ -634,6 +751,31 @@ export function TeamSpacePanel({
           })}
         </section>
       </div>
+
+      {showDevModal && (
+        <ArkmeExternalAgentMiniAppModal
+          scenario={{ kind: 'team', ...(scene ? { scene } : {}) }}
+          teamContext={{
+            teamRef: team.teamRef,
+            teamName: team.name,
+            ...(team.jotmoId ? { teamJotmoId: team.jotmoId } : {}),
+          }}
+          initialMode="external"
+          onOpenPublishExisting={() => setShowPublishExistingModal(true)}
+          onClose={() => setShowDevModal(false)}
+        />
+      )}
+
+      {showPublishExistingModal && (
+        <ArkmeTeamPublishMiniAppModal
+          accountKey={accountKey}
+          teamRef={team.teamRef}
+          teamName={team.name}
+          teamJotmoId={team.jotmoId}
+          onPublished={() => { void loadSpace() }}
+          onClose={() => setShowPublishExistingModal(false)}
+        />
+      )}
     </section>
   )
 }

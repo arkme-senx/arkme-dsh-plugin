@@ -793,8 +793,18 @@ export class ArkmeExtensionManager {
     return await this.client.auditExtension(extensionId, input.trigger, input.signal)
   }
 
-  async myList(signal?: AbortSignal): Promise<ArkmeExtensionCatalogPage> {
-    return await this.client.myList({ limit: 50 }, signal)
+  async myList(
+    inputOrSignal?: AbortSignal | { cursor?: string; limit?: number },
+    maybeSignal?: AbortSignal,
+  ): Promise<ArkmeExtensionCatalogPage> {
+    if (inputOrSignal !== undefined && typeof (inputOrSignal as AbortSignal).aborted === 'boolean') {
+      return await this.client.myList({ limit: 50 }, inputOrSignal as AbortSignal)
+    }
+    const opts = (inputOrSignal && typeof inputOrSignal === 'object') ? inputOrSignal as { cursor?: string; limit?: number } : {}
+    return await this.client.myList({
+      limit: Math.min(50, Math.max(1, Math.trunc(opts.limit ?? 50))),
+      ...(opts.cursor ? { cursor: opts.cursor } : {}),
+    }, maybeSignal)
   }
 
   async listTeamMiniApps(input: {
@@ -804,6 +814,23 @@ export class ArkmeExtensionManager {
     cursor?: string
   }, signal?: AbortSignal): Promise<{ items?: unknown[]; total?: number; has_more?: boolean; next_cursor?: string }> {
     return await this.client.listTeamMiniApps(input, signal)
+  }
+
+  async publishMiniAppTeam(input: {
+    extension_id: string
+    team_id: number
+    version?: string
+    name?: string
+    description?: string
+    age_rating?: string
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppPublishTeamResult> {
+    return await this.client.publishMiniAppTeam(input, signal)
+  }
+
+  async unpublishMiniAppToPrivate(input: {
+    extension_id: string
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppUnpublishResult> {
+    return await this.client.unpublishMiniAppToPrivate(input, signal)
   }
 
   async listRecentMiniApps(input: {

@@ -6,8 +6,29 @@ export const ARKME_EXTENSION_ICON_MAX_BYTES = 2 * 1024 * 1024
 export const ARKME_EXTENSION_PREVIEW_MAX_BYTES = 5 * 1024 * 1024
 export const ARKME_EXTENSION_PREVIEW_MAX_ITEMS = 20
 
-export type ArkmeExtensionVisibility = 'private' | 'unlisted' | 'public'
+export type ArkmeExtensionVisibility = 'private' | 'unlisted' | 'public' | 'team'
 export type ArkmeExtensionEditableVisibility = 'private' | 'public'
+
+export interface ArkmeMiniAppPublishTeamResult {
+  extension_id: string
+  version: string
+  visibility: ArkmeExtensionVisibility
+  age_rating?: string
+  publisher_type: 'team' | 'person'
+  team_id?: number
+  team_ref?: string
+  latest_stable_version: string
+  latest_draft_version?: string
+  published: boolean
+  updated_at: number
+}
+
+export interface ArkmeMiniAppUnpublishResult {
+  extension_id: string
+  visibility: ArkmeExtensionVisibility
+  status: string
+  updated_at: number
+}
 export type ArkmeExtensionChannel = 'stable' | 'beta'
 export type ArkmeNativeCapability =
   | 'runtime_dependencies'

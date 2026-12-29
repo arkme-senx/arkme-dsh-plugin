@@ -284,12 +284,11 @@ describe('Desktop Unified Market UI', () => {
           warnings: [],
         }
       }
-      if (op === 'extensions.metadata.update') {
+      if (op === 'miniapps.visibility.unpublish') {
         return {
           extension_id: 'mp-ledger',
-          name: '每日账本',
-          description: '随手记账小程序',
           visibility: 'private',
+          updated_at: 1_760_000_999_000,
         }
       }
       if (op === 'music-works.mine.list') {
@@ -370,12 +369,12 @@ describe('Desktop Unified Market UI', () => {
     expect(el.textContent).toContain('每日账本')
     expect(el.textContent).toContain('星夜协奏曲')
 
-    // 1-click MiniApp 下架 calls extensions.metadata.update with visibility='private'
+    // 1-click MiniApp 下架 calls miniapps.visibility.unpublish (/api/v1/miniapps/visibility/unpublish)
     const unpubMiniAppBtn = el.querySelector<HTMLButtonElement>('[data-my-miniapp-unpublish="mp-ledger"]')!
     expect(unpubMiniAppBtn).not.toBeNull()
     await act(async () => { unpubMiniAppBtn.click() })
     await flushPromises()
-    expect(calls.some(c => c.op === 'extensions.metadata.update' && (c.params as { visibility: string }).visibility === 'private')).toBe(true)
+    expect(calls.some(c => c.op === 'miniapps.visibility.unpublish' && (c.params as { extensionId: string }).extensionId === 'mp-ledger')).toBe(true)
 
     // 1-click Music 上架 -> auto-jumps to 已上架 → 全部 with 刚刚上架 highlight + banner!
     const pubMusicBtn = el.querySelector<HTMLButtonElement>('[data-my-music-publish="mw-mine-1"]')!

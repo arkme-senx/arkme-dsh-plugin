@@ -52,6 +52,7 @@ import type {
   ArkmeAppearanceThemeMarketItem,
   ArkmeAppearanceThemeMarketPage,
   ArkmeSourceItem,
+  ArkmeTeam,
 } from '../types.js'
 import { createArkmeSdk } from '../sdk/index.js'
 import { callArkme } from './api.js'
@@ -62,7 +63,12 @@ import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-d
 import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
 import { ArkmeExtensionAvatar } from './ArkmeExtensionAvatar.js'
 import { useDesktopDshEngine } from './desktop-engine-store.js'
-import { ArkmeExtensionPublishDialog, type ArkmeExtensionPublishFormValue } from './ArkmeExtensionPublishDialog.js'
+import {
+  ArkmeExtensionPublishDialog,
+  type ArkmeExtensionPublishFormValue,
+} from './ArkmeExtensionPublishDialog.js'
+import { ArkmeExternalAgentMiniAppModal } from './ArkmeExternalAgentMiniAppModal.js'
+import { isExternalAgentMiniAppGuideEnabled } from './external-agent-miniapp-guide.js'
 import { ArkmeExtensionDetailModal } from './ArkmeExtensionDetailModal.js'
 import { ArkmeMiniAppPeopleModal, type ArkmeMiniAppPeopleTarget } from './ArkmeMiniAppPeopleModal.js'
 import {
@@ -730,6 +736,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
   const complianceState = useMiniAppCompliancePolicy()
   const marketMiniAppEntryEnabled = complianceState.policy.marketMiniAppEntryEnabled
   const miniAppGameEntryEnabled = complianceState.policy.gameEntryEnabled && marketMiniAppEntryEnabled
+  const externalAgentMiniAppGuideEnabled = isExternalAgentMiniAppGuideEnabled(complianceState.policy, { kind: 'market', isGame: false }, complianceState.enabled)
   const [highlightTarget, setHighlightTarget] = useState<UnifiedMarketHighlightTarget | undefined>(initialResolved.highlight)
   const [upgradeOnly, setUpgradeOnly] = useState(initialResolved.upgradeOnly)
   const [upgradeCapabilityFilter, setUpgradeCapabilityFilter] = useState<string | undefined>(initialResolved.capabilityId)
@@ -814,6 +821,10 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
   const [publishMiniAppItem, setPublishMiniAppItem] = useState<ArkmeMyExtensionItem>()
   const [publishMiniAppBusy, setPublishMiniAppBusy] = useState(false)
   const [publishMiniAppError, setPublishMiniAppError] = useState('')
+  const [myTeamsForPublish, setMyTeamsForPublish] = useState<ArkmeTeam[]>([])
+  const [myTeamsLoadError, setMyTeamsLoadError] = useState('')
+  const [myTeamsRetryTick, setMyTeamsRetryTick] = useState(0)
+  const [externalAgentModal, setExternalAgentModal] = useState<{ isGame: boolean }>()
   const publishMutationRef = useRef<ExtensionPublishMutation>()
 
   const [busyStickerIds, setBusyStickerIds] = useState<ReadonlySet<string>>(() => new Set())
@@ -1559,21 +1570,57 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     }
   }
 
+  useEffect(() => {
+    if (!accountKey) {
+      setMyTeamsForPublish([])
+      setMyTeamsLoadError('')
+      return
+    }
+    if (publishMiniAppItem === undefined) return
+    let cancelled = false
+    setMyTeamsForPublish([])
+    setMyTeamsLoadError('')
+    void callArkme<ArkmeTeam[]>('team.app.teams', { expectedAccountKey: accountKey })
+      .then(teams => {
+        if (!cancelled) {
+          setMyTeamsForPublish(Array.isArray(teams) ? teams : [])
+          setMyTeamsLoadError('')
+        }
+      })
+      .catch(caught => {
+        if (!cancelled) {
+          setMyTeamsForPublish([])
+          setMyTeamsLoadError(caught instanceof Error ? caught.message : tr('加载团队列表失败'))
+        }
+      })
+    return () => { cancelled = true }
+  }, [accountKey, publishMiniAppItem, myTeamsRetryTick])
+
   const unpublishMyMiniApp = async (item: ArkmeMyExtensionItem) => {
     const extensionId = item.published?.extensionId
     if (!extensionId) return
     setBusyMiniAppId(extensionId)
     setActionError('')
     try {
-      const updated = await callArkme<ArkmeExtensionCatalogItem>('extensions.metadata.update', {
-        extensionId,
-        name: item.name,
-        description: item.description,
-        visibility: 'private',
-        clientMutationId: crypto.randomUUID(),
-      })
+      const isMiniAppArtifact = item.published?.artifactKind === 'arkme-miniapp'
+      let nextVisibility: 'private' | 'public' | 'unlisted' | 'team' = 'private'
+      if (isMiniAppArtifact) {
+        const res = await callArkme<{ visibility?: 'private' | 'public' | 'unlisted' | 'team' }>('miniapps.visibility.unpublish', {
+          extensionId,
+        })
+        nextVisibility = res?.visibility ?? 'private'
+      } else {
+        const updated = await callArkme<ArkmeExtensionCatalogItem>('extensions.metadata.update', {
+          extensionId,
+          name: item.name,
+          description: item.description,
+          visibility: 'private',
+          clientMutationId: crypto.randomUUID(),
+        })
+        nextVisibility = updated.visibility ?? 'private'
+      }
       setMyMiniApps(curr => curr.map(row => row.ownedRef === item.ownedRef && row.published
-        ? { ...row, published: { ...row.published, visibility: updated.visibility ?? 'private' } }
+        ? { ...row, published: { ...row.published, visibility: nextVisibility } }
         : row))
       setAllMiniApps(curr => curr.filter(row => row.extension_id !== extensionId))
       setPublishedGamesStrip(curr => curr.filter(row => row.extension_id !== extensionId))
@@ -1591,6 +1638,43 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     setPublishMiniAppError('')
     const wasPublic = item.published?.visibility === 'public'
     try {
+      // Team-internal publish (`POST /api/v1/miniapps/visibility/publish-team`) — strictly isolated from public market (F8: zero fallback).
+      if (value.publishAudience === 'team_internal') {
+        const targetExtId = item.published?.extensionId
+        if (!targetExtId) {
+          throw new Error(tr('请先将小程序推送为私有版本，再发布到团队内部'))
+        }
+        if (!value.teamRef) {
+          throw new Error(tr('请选择目标团队'))
+        }
+        const res = await callArkme<{ published?: boolean; visibility?: 'team' | 'private' | 'public' }>('miniapps.team.publish', {
+          extensionId: targetExtId,
+          teamRef: value.teamRef,
+          name: value.name || item.name,
+          description: value.description || item.description,
+          ...(value.ageRating ? { ageRating: value.ageRating } : {}),
+        })
+        if (!res?.published) {
+          throw new Error(tr('发布到团队内部尚未完成，请刷新确认后重试'))
+        }
+        let iconUploadFailed = false
+        if (value.iconFile !== undefined) {
+          try {
+            await extensionSdk.setExtensionIcon(targetExtId, value.iconFile)
+          } catch {
+            iconUploadFailed = true
+          }
+        }
+        setMyMiniApps(curr => curr.map(row => row.ownedRef === item.ownedRef && row.published
+          ? { ...row, name: value.name || row.name, description: value.description || row.description, published: { ...row.published, visibility: 'team' } }
+          : row))
+        setPublishMiniAppItem(undefined)
+        void loadMine({ silent: true })
+        setNotice(iconUploadFailed
+          ? tr('已将「{v0}」发布到团队内部，但图标上传失败，请稍后重试更换图标', { v0: value.name || item.name })
+          : tr('已将「{v0}」发布到团队内部（仅团队成员可见，不上架公开市集）', { v0: value.name || item.name }))
+        return
+      }
       // If already published privately and user simply wants to flip to public without new build,
       // extensions.mine.publish handles versioned release when allowed; if not allowed, use metadata update.
       if (!item.publish.allowed && item.published?.extensionId && value.visibility === 'public') {
@@ -1601,6 +1685,13 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
           visibility: 'public',
           clientMutationId: crypto.randomUUID(),
         })
+        if (value.iconFile !== undefined) {
+          try {
+            await extensionSdk.setExtensionIcon(item.published.extensionId, value.iconFile)
+          } catch {
+            // Non-fatal icon upload failure
+          }
+        }
         setPublishMiniAppItem(undefined)
         if (!wasPublic && updated.visibility === 'public') {
           jumpToJustPublished({ category: 'miniapp', id: updated.extension_id, title: updated.name || item.name })
@@ -1617,7 +1708,13 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
         () => crypto.randomUUID(),
       )
       publishMutationRef.current = mutation
-      const { iconFile, ...publishValue } = value
+      const {
+        iconFile,
+        publishAudience: _publishAudience,
+        teamRef: _teamRef,
+        ageRating: _ageRating,
+        ...publishValue
+      } = value
       const result = await callArkme<ArkmeExtensionPublishResult>('extensions.mine.publish', {
         ownedRef: item.ownedRef,
         ...publishValue,
@@ -2115,6 +2212,38 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
                 </span>
               </button>
             ))}
+            {externalAgentMiniAppGuideEnabled && (
+              <>
+                <div style={{ height: 1, background: arkmeTheme.borderSoft, margin: '4px 6px' }} />
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-unified-market-create-item="external-miniapp"
+                  style={styles.createMenuItem}
+                  onClick={() => {
+                    setCreateMenuOpen(false)
+                    setExternalAgentModal({ isGame: miniAppKind === 'game' && miniAppGameEntryEnabled })
+                  }}
+                >
+                  <span style={{
+                    width: 28,
+                    height: 28,
+                    borderRadius: 8,
+                    background: arkmeTheme.accentSoft,
+                    color: arkmeTheme.accent,
+                    display: 'grid',
+                    placeItems: 'center',
+                    flex: 'none',
+                  }}>
+                    <PuzzlePiece size={15} weight="bold" aria-hidden />
+                  </span>
+                  <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: arkmeTheme.accent }}>{tr('用外部 Agent 开发小程序')}</span>
+                    <span style={{ fontSize: 11, color: arkmeTheme.secondary }}>{tr('Claude / Cursor / Codex / Antigravity · CLI & MCP')}</span>
+                  </span>
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -2887,6 +3016,28 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
             </div>
           )}
 
+          {externalAgentMiniAppGuideEnabled && (
+            <div
+              data-unified-market-external-agent-banner="true"
+              style={{ ...styles.banner, ...styles.statusBanner }}
+            >
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontSize: 13, fontWeight: 650, color: arkmeTheme.text }}>
+                  {tr('支持用外部 AI Agent 快捷开发即我小程序')}
+                </div>
+                <div style={{ fontSize: 12, color: arkmeTheme.secondary, marginTop: 2 }}>
+                  {tr('复制开发提示词或一键安装 Agent Skill（Claude Code / Cursor / Codex / Antigravity），本地校验并私有发布后在此上架')}
+                </div>
+              </div>
+              <button
+                type="button"
+                data-unified-market-open-external-guide="true"
+                style={styles.subtleBtn}
+                onClick={() => setExternalAgentModal({ isGame: miniAppKind === 'game' && miniAppGameEntryEnabled })}
+              >{tr('外部 Agent 指南')}</button>
+            </div>
+          )}
+
           {pendingUpgradeCount > 0 && (
             <div
               data-miniapp-upgrade-summary="true"
@@ -2936,9 +3087,21 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
                   onClick={() => { setUpgradeOnly(false); setUpgradeCapabilityFilter(undefined) }}
                 >{tr('查看全部')}</button>
               ) : (
-                <button type="button" style={styles.createBtn} onClick={() => triggerCreate('miniapp')}>
-                  <span>{tr('让 Arko 创作小程序')}</span>
-                </button>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                  <button type="button" style={styles.createBtn} onClick={() => triggerCreate('miniapp')}>
+                    <span>{tr('让 Arko 创作小程序')}</span>
+                  </button>
+                  {externalAgentMiniAppGuideEnabled && (
+                    <button
+                      type="button"
+                      data-unified-market-empty-external-guide="true"
+                      style={styles.subtleBtn}
+                      onClick={() => setExternalAgentModal({ isGame: false })}
+                    >
+                      <span>{tr('用外部 Agent 开发')}</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           ) : (
@@ -3150,6 +3313,8 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
         item={publishMiniAppItem}
         busy={publishMiniAppBusy}
         error={publishMiniAppError}
+        teams={myTeamsForPublish}
+        {...(myTeamsLoadError !== '' ? { teamsLoadError: myTeamsLoadError, onRetryTeams: () => setMyTeamsRetryTick(t => t + 1) } : {})}
         onCancel={() => {
           if (!publishMiniAppBusy) {
             publishMutationRef.current = undefined
@@ -3157,6 +3322,14 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
           }
         }}
         onSubmit={value => { void submitPublishMiniApp(publishMiniAppItem, value) }}
+      />
+    )}
+
+    {externalAgentModal !== undefined && (
+      <ArkmeExternalAgentMiniAppModal
+        scenario={{ kind: 'market', isGame: externalAgentModal.isGame }}
+        initialMode="external"
+        onClose={() => setExternalAgentModal(undefined)}
       />
     )}
   </section>
