@@ -217,7 +217,7 @@ export interface DesktopProxyTrustOptions {
   readonly expectedPort: number
   readonly allowNonLoopback: boolean
   readonly allowedOrigins?: readonly string[]
-  /** Optional listen host used only when allowNonLoopback=true and allowedOrigins is empty. */
+  /** Optional non-wildcard listen host trusted together with expectedPort when allowNonLoopback=true. */
   readonly boundHost?: string
   /** When true (WebSocket upgrade), a missing Origin header is rejected with origin-required. */
   readonly requireOrigin?: boolean
@@ -277,8 +277,24 @@ function parseNormalizedRequestHost(rawHost: string): {
 
 function normalizeBoundHostname(boundHost: string | undefined): string | undefined {
   const trimmed = (boundHost ?? '').trim().toLowerCase()
-  if (WILDCARD_BIND_HOSTS.has(trimmed)) return undefined
-  return trimmed.includes(':') && !trimmed.startsWith('[') ? `[${trimmed}]` : trimmed
+  if (WILDCARD_BIND_HOSTS.has(trimmed) || /[\s,@/\\?#]/.test(trimmed)) return undefined
+  const bracketed = trimmed.includes(':') && !trimmed.startsWith('[') ? `[${trimmed}]` : trimmed
+  try {
+    const parsed = new URL(`http://${bracketed}`)
+    if (
+      parsed.username !== ''
+      || parsed.password !== ''
+      || parsed.port !== ''
+      || parsed.pathname !== '/'
+      || parsed.search !== ''
+      || parsed.hash !== ''
+    ) {
+      return undefined
+    }
+    return parsed.hostname.toLowerCase()
+  } catch {
+    return undefined
+  }
 }
 
 function isExplicitlyAllowedOrigin(originHeader: string, allowedOriginSet: ReadonlySet<string>): boolean {
@@ -358,15 +374,19 @@ function createDesktopProxyTrustPolicy(
     const isLoopbackHost = expectedPort > 0
       && isLoopbackHostname(parsedHost.hostname)
       && parsedHost.port === expectedPort
+    const isBoundHost = boundHostname !== undefined
+      && expectedPort > 0
+      && parsedHost.hostname === boundHostname
+      && parsedHost.port === expectedPort
     if (!allowNonLoopback) {
       if (!isLoopbackHost) {
         return rejectDesktopProxy('host-rejected', '请求 Host 不受信任')
       }
     } else if (allowedOriginSet.size > 0) {
-      if (!isLoopbackHost && !matchesAllowedHost(parsedHost)) {
+      if (!isLoopbackHost && !isBoundHost && !matchesAllowedHost(parsedHost)) {
         return rejectDesktopProxy('host-rejected', '请求 Host 不受信任')
       }
-    } else if (boundHostname !== undefined && !isLoopbackHostname(parsedHost.hostname) && parsedHost.hostname !== boundHostname) {
+    } else if (boundHostname !== undefined && !isLoopbackHost && !isBoundHost) {
       return rejectDesktopProxy('host-rejected', '请求 Host 不受信任')
     }
 

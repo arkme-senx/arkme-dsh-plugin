@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import { createConnection } from 'node:net'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { networkInterfaces, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocket, WebSocketServer } from 'ws'
 import type { ArkmeSessionCredentials, ArkmeSessionStore } from '../src/keychain-store.js'
@@ -36,9 +36,9 @@ function makeFakeReq(input: {
   } as unknown as IncomingMessage
 }
 
-async function rawHttpExchange(port: number, payload: string): Promise<string> {
+async function rawHttpExchange(port: number, payload: string, host = '127.0.0.1'): Promise<string> {
   return await new Promise((resolve, reject) => {
-    const socket = createConnection({ host: '127.0.0.1', port })
+    const socket = createConnection({ host, port })
     let response = ''
     socket.once('error', reject)
     socket.once('connect', () => {
@@ -308,15 +308,50 @@ describe('Desktop standalone-core proxy trust policy', () => {
       headers: { host: '127.0.0.1:4173', 'sec-fetch-site': 'same-site' },
     }), withLocalDevPortAllowlist)).toMatchObject({ ok: false, code: 'origin-rejected' })
 
+    // Explicit non-wildcard boundHost must remain trusted as server target Host even when
+    // allowedOrigins only lists caller origins (static or dynamic port), while wrong ports / rebinding stay rejected.
+    const lanBoundWithCallerOnlyAllowlist = {
+      expectedPort: 4173,
+      allowNonLoopback: true,
+      allowedOrigins: ['http://192.168.1.5:3000'],
+      boundHost: '192.168.1.5',
+    }
     expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
       remoteAddress: '192.168.1.20',
       headers: { host: '192.168.1.5:4173', origin: 'http://192.168.1.5:3000', 'sec-fetch-site': 'same-site' },
-    }), {
-      expectedPort: 4173,
-      allowNonLoopback: true,
-      allowedOrigins: ['http://192.168.1.5:4173', 'http://192.168.1.5:3000'],
-      boundHost: '192.168.1.5',
-    })).toEqual({ ok: true })
+    }), lanBoundWithCallerOnlyAllowlist)).toEqual({ ok: true })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '192.168.1.20',
+      headers: { host: '192.168.1.5:4173', origin: 'http://192.168.1.5:3000', 'sec-fetch-site': 'same-site' },
+    }), { ...lanBoundWithCallerOnlyAllowlist, requireOrigin: true })).toEqual({ ok: true })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '192.168.1.20',
+      headers: { host: '192.168.1.5:54321', origin: 'http://192.168.1.5:3000', 'sec-fetch-site': 'same-site' },
+    }), { ...lanBoundWithCallerOnlyAllowlist, expectedPort: 54321 })).toEqual({ ok: true })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '192.168.1.20',
+      headers: { host: '192.168.1.5:54321', origin: 'http://192.168.1.5:3000', 'sec-fetch-site': 'same-site' },
+    }), { ...lanBoundWithCallerOnlyAllowlist, expectedPort: 54321, requireOrigin: true })).toEqual({ ok: true })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '192.168.1.20',
+      headers: { host: '192.168.1.5:9999', origin: 'http://192.168.1.5:3000', 'sec-fetch-site': 'same-site' },
+    }), lanBoundWithCallerOnlyAllowlist)).toMatchObject({ ok: false, code: 'host-rejected' })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '192.168.1.20',
+      headers: { host: 'evil.example:4173', origin: 'http://192.168.1.5:3000', 'sec-fetch-site': 'cross-site' },
+    }), lanBoundWithCallerOnlyAllowlist)).toMatchObject({ ok: false, code: 'host-rejected' })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '192.168.1.20',
+      headers: { host: '192.168.1.5:4173', origin: 'http://192.168.1.5:8888', 'sec-fetch-site': 'same-site' },
+    }), lanBoundWithCallerOnlyAllowlist)).toMatchObject({ ok: false, code: 'origin-rejected' })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '192.168.1.20',
+      headers: { host: '192.168.1.5:4173', origin: 'http://192.168.1.5:8888' },
+    }), lanBoundWithCallerOnlyAllowlist)).toMatchObject({ ok: false, code: 'origin-rejected' })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '192.168.1.20',
+      headers: { host: '192.168.1.5:4173' },
+    }), { ...lanBoundWithCallerOnlyAllowlist, requireOrigin: true })).toMatchObject({ ok: false, code: 'origin-required' })
 
     const lanBound = {
       expectedPort: 4173,
@@ -327,6 +362,10 @@ describe('Desktop standalone-core proxy trust policy', () => {
       remoteAddress: '192.168.1.20',
       headers: { host: '192.168.1.5:4173', origin: 'http://192.168.1.5:4173', 'sec-fetch-site': 'same-origin' },
     }), lanBound)).toEqual({ ok: true })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '192.168.1.20',
+      headers: { host: '192.168.1.5:9999', origin: 'http://192.168.1.5:9999', 'sec-fetch-site': 'same-origin' },
+    }), lanBound)).toMatchObject({ ok: false, code: 'host-rejected' })
     expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
       remoteAddress: '192.168.1.20',
       headers: { host: '192.168.1.5:4173', origin: 'http://192.168.1.5:3000', 'sec-fetch-site': 'same-site' },
@@ -726,6 +765,123 @@ describe('Desktop standalone-core HTTP/WS fallback proxy enforcement', () => {
     expect(fallbackAllowed.status).toBe(200)
 
     const wsAllowed = await attemptWs(wsUrl, { origin: trustedDevOrigin, 'sec-fetch-site': 'same-site' })
+    expect(wsAllowed.opened).toBe(true)
+    expect(JSON.parse(wsAllowed.message!)).toMatchObject({ ok: true, cookie: 'dsh_session=secret-cookie' })
+
+    expect(dshHttpHits).toEqual(['POST /arkme-self/api', 'GET /dsh-page'])
+    expect(dshUpgradeHits).toEqual(['/dsh-ws'])
+  })
+
+  it('trusts explicit non-wildcard boundHost with dynamic port when allowedOrigins only lists caller origins', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-sec-bound-host-'))
+    const dshHttpHits: string[] = []
+    const dshUpgradeHits: string[] = []
+
+    mockDshServer = createServer((req, res) => {
+      dshHttpHits.push(`${req.method ?? ''} ${req.url ?? ''}`)
+      if (req.url === '/arkme-self/api' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, value: { proxied: true } }))
+        return
+      }
+      if (req.url === '/dsh-page') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end('<html><body>DSH_PAGE</body></html>')
+        return
+      }
+      res.writeHead(404).end('not found')
+    })
+    mockWss = new WebSocketServer({ noServer: true })
+    mockDshServer.on('upgrade', (req, socket, head) => {
+      dshUpgradeHits.push(req.url ?? '')
+      mockWss!.handleUpgrade(req, socket, head, ws => {
+        ws.on('message', () => {
+          ws.send(JSON.stringify({ ok: true, cookie: req.headers.cookie ?? '' }))
+        })
+      })
+    })
+    await new Promise<void>(resolve => { mockDshServer!.listen(0, '127.0.0.1', () => { resolve() }) })
+    const dshPort = (mockDshServer.address() as { port: number }).port
+    const dshOrigin = `http://127.0.0.1:${String(dshPort)}`
+
+    const pickNonLoopbackHost = (): string => {
+      const ifaces = networkInterfaces()
+      for (const addrs of Object.values(ifaces)) {
+        for (const addr of addrs ?? []) {
+          if (addr.family === 'IPv4' && !addr.internal && !addr.address.startsWith('169.254.')) {
+            return addr.address
+          }
+        }
+      }
+      return '::1'
+    }
+    const bindHost = pickNonLoopbackHost()
+    const hostLiteral = bindHost.includes(':') ? `[${bindHost}]` : bindHost
+    const callerOrigin = `http://${hostLiteral}:3000`
+    const unlistedOrigin = `http://${hostLiteral}:8888`
+
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      host: bindHost,
+      port: 0,
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state'),
+      allowNonLoopback: true,
+      allowedOrigins: [callerOrigin],
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+    })
+    core.setDshEngineTarget({ origin: dshOrigin, cookieHeader: 'dsh_session=secret-cookie' })
+    const targetAuthority = `${hostLiteral}:${String(core.port)}`
+    const baseUrl = `http://${targetAuthority}`
+    const wsUrl = `ws://${targetAuthority}/dsh-ws`
+
+    // Wrong port Host, DNS Rebinding Host, and unlisted Origin must all be rejected before reaching DSH.
+    const wrongPortRes = await rawHttpExchange(
+      core.port,
+      `GET /dsh-page HTTP/1.1\r\nHost: ${hostLiteral}:9999\r\nOrigin: ${callerOrigin}\r\nSec-Fetch-Site: same-site\r\nConnection: close\r\n\r\n`,
+      bindHost,
+    )
+    expect(wrongPortRes).toMatch(/^HTTP\/1\.1 403 /)
+    expect(wrongPortRes).toContain('host-rejected')
+
+    const rebindingRes = await rawHttpExchange(
+      core.port,
+      `GET /dsh-page HTTP/1.1\r\nHost: evil.example:${String(core.port)}\r\nOrigin: ${callerOrigin}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n`,
+      bindHost,
+    )
+    expect(rebindingRes).toMatch(/^HTTP\/1\.1 403 /)
+    expect(rebindingRes).toContain('host-rejected')
+
+    const unlistedApiRes = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: unlistedOrigin, 'sec-fetch-site': 'same-site' },
+      body: JSON.stringify({ operation: 'remote.status' }),
+    })
+    expect(unlistedApiRes.status).toBe(403)
+    expect(await unlistedApiRes.json()).toMatchObject({ ok: false, error: { code: 'origin-rejected' } })
+
+    const unlistedWs = await attemptWs(wsUrl, { origin: unlistedOrigin, 'sec-fetch-site': 'same-site' })
+    expect(unlistedWs.opened).toBe(false)
+    expect(unlistedWs.errorMessage).toContain('403')
+
+    expect(dshHttpHits).toHaveLength(0)
+    expect(dshUpgradeHits).toHaveLength(0)
+
+    // Requests to the server's boundHost:dynamicPort from the allowlisted caller Origin must pass all 3 proxy paths.
+    const apiAllowed = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: callerOrigin, 'sec-fetch-site': 'same-site' },
+      body: JSON.stringify({ operation: 'remote.status' }),
+    })
+    expect(apiAllowed.status).toBe(200)
+
+    const fallbackAllowed = await fetch(`${baseUrl}/dsh-page`, {
+      headers: { origin: callerOrigin, 'sec-fetch-site': 'same-site' },
+    })
+    expect(fallbackAllowed.status).toBe(200)
+
+    const wsAllowed = await attemptWs(wsUrl, { origin: callerOrigin, 'sec-fetch-site': 'same-site' })
     expect(wsAllowed.opened).toBe(true)
     expect(JSON.parse(wsAllowed.message!)).toMatchObject({ ok: true, cookie: 'dsh_session=secret-cookie' })
 
