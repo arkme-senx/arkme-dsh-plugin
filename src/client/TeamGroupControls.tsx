@@ -213,7 +213,10 @@ function ScopedIdentityPicker({ accountKey, sourceRef, selfAvatarRef, disabled =
     })
   },[context.value, context.refreshing, context.error])
   useEffect(() => () => { contextChangeRef.current?.(undefined) }, [])
-  if (!value && !canChooseTeamGroupIdentity(context.value) && !context.error) return null
+  useEffect(() => {
+    if (fixed && !value) selectRef.current?.(fixed)
+  }, [fixed, value])
+  if (!value && !fixed && !canChooseTeamGroupIdentity(context.value) && !context.error) return null
   const retry = context.error && <span role="status" style={styles.hint}>{tr('团队身份暂不可用')}
     <button type="button" style={styles.link} title={context.error} onClick={context.retry}>{tr('重试')}</button></span>
   if (!value && context.error) return retry

@@ -1497,9 +1497,12 @@ export async function messageReadReceiptDetail(host: MembershipAndReadsHost, sou
       }
       const readCount = items.filter(member => member.readStatus === 'read').length
       const unreadCount = items.length - readCount
-      if (host.runtime.stateStore.readReceipts) {
+      if (!options.signal?.aborted && host.runtime.stateStore.readReceipts) {
         try {
           const scopeKey = await memberCacheScope(host, source)
+          if (options.signal?.aborted) {
+            throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
+          }
           host.runtime.stateStore.readReceipts.writeChatSummaries(host.runtime.config.environment, session.userId, {
             conversationKind: source.kind,
             chatSessionUid: source.ownerRef,

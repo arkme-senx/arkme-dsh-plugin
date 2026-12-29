@@ -11,7 +11,7 @@ import { ArkmeTeamChannelAvatar } from './ArkmeTeamAvatar.js'
 import { teamAvatarImages } from './team-avatar-image-runtime.js'
 import { ArkmePinnedCorner } from './ArkmePinnedCorner.js'
 import { ArkmeRichText } from './ArkmeRichText.js'
-import { TeamGroupIdentityPicker } from './TeamGroupControls.js'
+import { TeamGroupIdentityPicker, type TeamGroupIdentityContextState } from './TeamGroupControls.js'
 import { requireDirectMessageSendAllowed } from './direct-message-admission.js'
 import { useUnifiedForwardDirectory } from './unified-forward-directory.js'
 import { forwardTargetKey, forwardTargetName, forwardTargetSubtitle, forwardTeamChildren, searchForwardRows, type ForwardTarget, type ForwardTargetRow } from './unified-forward-targets.js'
@@ -52,6 +52,7 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
   const [selected, setSelected] = useState(new Map<string, ForwardTarget>()), [keyword, setKeyword] = useState(''), [comment, setComment] = useState(attempt.commentText ?? '')
   const [error, setError] = useState(''), [sending, setSending] = useState(false), [results, setResults] = useState(new Map<string, string>())
   const [identities, setIdentities] = useState<Record<string, TeamGroupIdentity | null | undefined>>({})
+  const [identityContexts, setIdentityContexts] = useState<Record<string, TeamGroupIdentityContextState | undefined>>({})
   const alive = useRef(false), busy = useRef(false), controller = useRef(new AbortController()), topicRequest = useRef<AbortController>()
   const folderRef = useRef(folder)
   folderRef.current = folder
@@ -234,8 +235,15 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
           if (chosen.kind === 'source' && !attempt.hasAttempt(key)) await requireDirectMessageSendAllowed(chosen.source, controller.current.signal)
           if (chosen.kind === 'team' && (chosen.conversation.blocked || !chosen.conversation.channel.enabled) && !attempt.hasAttempt(key)) throw new Error(tr('该团队对话暂时不能发送'))
           const chosenIdentity = identities[key]
-          const speakAsPersonal = chosen.kind === 'source' && chosen.source.accessKind === 'team_delegation' && (chosenIdentity === null || chosenIdentity === undefined)
-          const receipt = await attempt.send(chosen, comment, controller.current.signal, chosenIdentity ?? undefined, speakAsPersonal)
+          const ctxState = identityContexts[key]
+          const fixedIdentity = ctxState?.value?.fixedIdentity
+          const effectiveIdentity = chosenIdentity === undefined ? fixedIdentity : chosenIdentity
+          const speakAsPersonal = chosen.kind === 'source'
+            && chosen.source.accessKind === 'team_delegation'
+            && (effectiveIdentity === null || effectiveIdentity === undefined)
+            && fixedIdentity === undefined
+            && ctxState?.value?.canSpeakPersonal !== false
+          const receipt = await attempt.send(chosen, comment, controller.current.signal, effectiveIdentity ?? undefined, speakAsPersonal)
           if (!current()) return
           if (chosen.kind === 'team') refreshPublishedTeamMessages(accountKey, chosen.conversation.key)
           setResults(value => new Map(value).set(key, receipt.warningText || tr('已转发')))
@@ -256,7 +264,7 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
     previewTitle={previewTitle} previewSubtitle={previewSubtitle} selectedAvatars={avatars} comment={attempt.commentText ?? comment} commentFrozen={attempt.commentText !== undefined}
     onCommentChange={setComment} error={error} onSubmit={() => { void send() }}
     navigation={folder ? <button data-arkme-feedback="neutral" type="button" style={styles.forwardTargetBack} disabled={sending} aria-label={tr('返回转发对象')} onClick={() => { topicRequest.current?.abort(); setFolder(undefined); setKeyword('') }}><span aria-hidden>←</span>{tr('返回转发对象')}</button> : undefined}
-    identityControls={[...selected].flatMap(([key, target]) => target.kind === 'source' && target.source.kind === 'group_chat' && (groupIdentity || target.source.accessKind === 'team_delegation') ? [<div key={key} style={{ display: 'flex', alignItems: 'center', gap: 8 }}><span>{target.source.displayName}</span><TeamGroupIdentityPicker accountKey={accountKey} sourceRef={target.source.sourceRef} value={identities[key] ?? undefined} disabled={sending || attempt.hasAttempt(key)} onSelect={value => setIdentities(previous => ({ ...previous, [key]: value ?? null }))}/></div>] : [])}>
+    identityControls={[...selected].flatMap(([key, target]) => target.kind === 'source' && target.source.kind === 'group_chat' && (groupIdentity || target.source.accessKind === 'team_delegation') ? [<div key={key} style={{ display: 'flex', alignItems: 'center', gap: 8 }}><span>{target.source.displayName}</span><TeamGroupIdentityPicker accountKey={accountKey} sourceRef={target.source.sourceRef} value={identities[key] ?? undefined} disabled={sending || attempt.hasAttempt(key)} onContextChange={state => setIdentityContexts(previous => ({ ...previous, [key]: state }))} onSelect={value => setIdentities(previous => ({ ...previous, [key]: value ?? null }))}/></div>] : [])}>
     <ul style={styles.forwardTargetList} aria-label={tr('转发对象列表')}>
 
       {renderedRows}
