@@ -235,6 +235,9 @@ export interface DesktopMiniAppSessionSummary {
   privacyTier?: MiniAppPrivacyTier
   firstPartyOfficial?: boolean
   isPublic?: boolean
+  visibility?: string
+  miniAppKind?: string
+  hasRoomCapability?: boolean
   openPolicy?: DesktopMiniAppOpenPolicy
   openPlanMode?: DesktopMiniAppOpenPlanMode
   singleCardSummary?: string

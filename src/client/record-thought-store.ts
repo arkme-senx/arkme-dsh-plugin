@@ -29,16 +29,30 @@ export class RecordThoughtStore {
   subscribe(uid: string, sentAt: number, version: number, listener: () => void, actionRef?: string, timelineItemKey?: string): () => void {
     const notify = () => listener()
     const watch = this.watchers.get(uid) ?? { listeners: new Set(), sentAt, version }
-    const changed = this.versions.get(uid) !== version
-    if (changed && this.versions.has(uid)) {
+    const previousVersion = this.versions.get(uid)
+    const changed = previousVersion === undefined || version > previousVersion
+    const acceptsMetadata = previousVersion === undefined || version >= previousVersion
+    if (changed && previousVersion !== undefined) {
+      const previous = this.get(uid)
       const signatures = this.outdatedLegacy.get(uid) ?? new Set<string>()
-      for (const item of this.get(uid).items) if (item.scene === undefined) signatures.add(JSON.stringify([item.id, item.biz, item.content]))
+      for (const item of previous.items) if (item.scene === undefined) signatures.add(JSON.stringify([item.id, item.biz, item.content]))
       this.outdatedLegacy.set(uid, signatures)
-      this.publish(uid, { items: [], loading: false, error: '', ...(this.get(uid).rejected ? { rejected: true } : {}) }); this.ephemeral.delete(uid)
+      this.ephemeral.delete(uid)
+      if (previous.items.length > 0 || previous.loading || previous.error !== '' || previous.focusRevision !== undefined) {
+        this.publish(uid, previous.rejected ? { items: [], loading: false, error: '', rejected: true } : EMPTY)
+      }
     }
-    this.versions.set(uid, version)
-    watch.actionRef = actionRef; watch.timelineItemKey = timelineItemKey
-    watch.version = version; watch.sentAt = sentAt; watch.listeners.add(notify); this.watchers.set(uid, watch)
+    if (changed) this.versions.set(uid, version)
+    if (acceptsMetadata) {
+      if (actionRef !== undefined) watch.actionRef = actionRef
+      if (timelineItemKey !== undefined) watch.timelineItemKey = timelineItemKey
+      watch.version = Math.max(watch.version, version)
+      watch.sentAt = sentAt
+    } else {
+      if (watch.actionRef === undefined && actionRef !== undefined) watch.actionRef = actionRef
+      if (watch.timelineItemKey === undefined && timelineItemKey !== undefined) watch.timelineItemKey = timelineItemKey
+    }
+    watch.listeners.add(notify); this.watchers.set(uid, watch)
     if (changed && this.inFlightUids.has(uid)) this.pending.add(uid)
     if (changed || Date.now() - (this.readAt.get(uid) ?? 0) > 30_000) this.queue([uid])
     this.schedulePoll()

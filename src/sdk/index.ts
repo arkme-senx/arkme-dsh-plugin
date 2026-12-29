@@ -156,6 +156,8 @@ export type {
 } from '../archive-contract.js'
 export type { ArkmeDirectMessageAdmission, ArkmeDirectMessageAdmissionPort } from '../direct-message-admission.js'
 export type { ArkmeFileBackgroundSoundInput, ArkmeFileOpenResult, ArkmeFilePolicy, ArkmeLocalFile, ArkmeFileProgress, ArkmeFileSendInput, ArkmeFileSendTask, ArkmeFileReception } from '../file-transfer-contract.js'
+export { parseArkmeAssetLink } from '../arkme-asset-link.js'
+export type { ArkmeAssetLinkReference, ArkmeAssetLinkResolveInput, ArkmeResolvedAssetLink } from '../arkme-asset-link.js'
 export type { ArkmeLinkMetadata } from '../link-metadata.js'
 export type {
   ArkmeAiLetterItem,

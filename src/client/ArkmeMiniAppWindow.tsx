@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-window.md
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { ArkmeAssetLinkHost } from './ArkmeAssetLinkHost.js'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
@@ -545,7 +546,8 @@ export function ArkmeMiniAppWindow() {
     )
   }
 
-  return (
+  return <>
+    <ArkmeAssetLinkHost />
     <ArkmeMiniAppPlayerModal
       presentation="window"
       windowChrome={target.resolvedChrome}
@@ -564,5 +566,5 @@ export function ArkmeMiniAppWindow() {
       onPrefillArko={handlePrefillArko}
       onOpenConversationSource={handleOpenConversationSource}
     />
-  )
+  </>
 }

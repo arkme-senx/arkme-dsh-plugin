@@ -373,6 +373,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'miniapps.recent.touch'
   | 'miniapps.desktop.open'
   | 'miniapps.desktop.open-system'
+  | 'miniapps.compliance.get'
   | 'miniapps.desktop.destroy-session'
   | 'miniapps.desktop.resolve-conversation-locate'
   | 'miniapps.desktop.resolve-contacts-target'

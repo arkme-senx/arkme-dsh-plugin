@@ -71,8 +71,22 @@ export class ArkmeChatTimelineDeltaStore {
   private readonly persistedAccessBySource = new Map<string, 'restricted' | 'recheck'>()
   private readonly syncBodySizes = new WeakMap<object, number>()
   private readonly changeCursorsBySource = new Map<string, Map<string, ArkmeChatTimelineChangeCursor>>()
+  private readonly pinnedSources = new Map<string, number>()
   private accountScopeKey: string | undefined
   private readonly listeners = new Set<() => void>()
+  pinSource(sourceKey: string): () => void {
+    const normalized = sourceKey.trim()
+    if (!normalized) return () => undefined
+    this.pinnedSources.set(normalized, (this.pinnedSources.get(normalized) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = (this.pinnedSources.get(normalized) ?? 0) - 1
+      if (next > 0) this.pinnedSources.set(normalized, next)
+      else this.pinnedSources.delete(normalized)
+    }
+  }
   readonly getSnapshot = (): ArkmeChatTimelineDeltaSnapshot => this.snapshot
   readonly getSnapshotForSource = (sourceKey: string): ArkmeChatTimelineSourceDeltaSnapshot => {
     const persisted = this.persistedAccessBySource.get(sourceKey)
@@ -121,7 +135,7 @@ export class ArkmeChatTimelineDeltaStore {
         windowMutationRevision: previous.windowMutationRevision + 1,
       })
     }
-    retainNewestMapEntries(this.sourceSnapshots)
+    retainNewestMapEntries(this.sourceSnapshots, this.pinnedSources)
     this.snapshot = { ...this.snapshot, revision: this.snapshot.revision + 1 }
     for (const listener of this.listeners) listener()
   }
@@ -193,21 +207,26 @@ export class ArkmeChatTimelineDeltaStore {
       })
       if (reset) this.changeCursorsBySource.delete(sourceKey)
     }
-    retainNewestMapEntries(this.sourceSnapshots)
+    retainNewestMapEntries(this.sourceSnapshots, this.pinnedSources)
     let bytes = [...this.sourceSnapshots.values()].reduce((sum, source) => sum + (source.syncChangeBytes ?? 0), 0)
-    for (const [key, source] of this.sourceSnapshots) {
-      if (bytes <= MAX_COMMITTED_SYNC_BYTES) break
-      if (!source.syncChangeBytes || !source.syncChanges) continue
-      const tombstones = new Map([...source.syncChanges].filter(([, change]) => !change.item))
-      this.sourceSnapshots.set(key, {
-        ...source,
-        syncChanges: tombstones,
-        syncChangeBytes: 0,
-        revision: source.revision + 1,
-        invalidationRevision: source.invalidationRevision + 1,
-        windowMutationRevision: source.windowMutationRevision + 1,
-      })
-      bytes -= source.syncChangeBytes
+    // Strip unpinned background sources first so a mounted conversation does not lose
+    // unrendered body projections to unrelated traffic; fall back to pinned only if still over budget.
+    for (const allowPinned of [false, true]) {
+      for (const [key, source] of this.sourceSnapshots) {
+        if (bytes <= MAX_COMMITTED_SYNC_BYTES) break
+        if (!allowPinned && this.pinnedSources.has(key)) continue
+        if (!source.syncChangeBytes || !source.syncChanges) continue
+        const tombstones = new Map([...source.syncChanges].filter(([, change]) => !change.item))
+        this.sourceSnapshots.set(key, {
+          ...source,
+          syncChanges: tombstones,
+          syncChangeBytes: 0,
+          revision: source.revision + 1,
+          invalidationRevision: source.invalidationRevision + 1,
+          windowMutationRevision: source.windowMutationRevision + 1,
+        })
+        bytes -= source.syncChangeBytes
+      }
     }
     this.retainChangeCursorsForKnownSources()
     this.snapshot = { ...this.snapshot, revision: this.snapshot.revision + 1 }
@@ -220,7 +239,7 @@ export class ArkmeChatTimelineDeltaStore {
       this.sourceSnapshots.delete(sourceKey)
       this.sourceSnapshots.set(sourceKey, { ...previous, localCacheRevision: (previous.localCacheRevision ?? 0) + 1 })
     }
-    retainNewestMapEntries(this.sourceSnapshots)
+    retainNewestMapEntries(this.sourceSnapshots, this.pinnedSources)
     this.retainChangeCursorsForKnownSources()
     this.snapshot = { ...this.snapshot, revision: this.snapshot.revision + 1 }
     for (const listener of this.listeners) listener()
@@ -258,7 +277,7 @@ export class ArkmeChatTimelineDeltaStore {
         ...(update.source.latestSequence === undefined ? {} : { latestSequence: update.source.latestSequence }),
       })
     }
-    retainNewestMapEntries(this.sourceSnapshots)
+    retainNewestMapEntries(this.sourceSnapshots, this.pinnedSources)
     this.retainChangeCursorsForKnownSources()
     this.snapshot = {
       revision: this.snapshot.revision + 1,
@@ -329,7 +348,7 @@ export class ArkmeChatTimelineDeltaStore {
       windowMutationRevision: previous.windowMutationRevision + 1,
       latestSequence: Math.max(previous.latestSequence ?? 0, change.throughSequence),
     })
-    retainNewestMapEntries(this.sourceSnapshots)
+    retainNewestMapEntries(this.sourceSnapshots, this.pinnedSources)
     this.retainChangeCursorsForKnownSources()
     this.snapshot = { revision: this.snapshot.revision + 1, itemsBySourceKey: {} }
     for (const listener of this.listeners) listener()

@@ -24,12 +24,15 @@ import {
   type CompanionSemanticDOMProbeSnapshot,
 } from '../miniapp-companion-perception.js'
 import { ArkmeMiniAppWindowHeader } from './ArkmeMiniAppWindowHeader.js'
+import { arkmeTheme } from './arkme-theme.js'
 import { withArkmeReadDeadline } from './read-deadline.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-draft-store.js'
 import type { LocationDateFilter } from './day-location-cache.js'
 import { tr } from './locale.js'
+import { evaluateDesktopMiniAppLaunchCompliance } from '../miniapps/compliance-policy.js'
+import { useMiniAppCompliancePolicy } from './miniapp-compliance-store.js'
 import { arkmeUi } from './ui-controller.js'
 import {
   buildMiniAppWindowKey,
@@ -1057,6 +1060,27 @@ export function ArkmeMiniAppPlayerModal({
     openEvidenceRecordDetail(recordUid, { source: 'bridge_event' })
   }
 
+  const complianceState = useMiniAppCompliancePolicy()
+  const complianceBlockedNotice = useMemo(() => {
+    if (activeSession.sourceKind !== 'cloud') return null
+    const decision = evaluateDesktopMiniAppLaunchCompliance({
+      policy: complianceState.policy,
+      extensionId: activeSession.extensionId,
+      trustTier: activeSession.trustTier,
+      declaredMiniAppKind: activeSession.miniAppKind,
+      hasRoomCapability: activeSession.hasRoomCapability || activeSession.permissions.some((p) => p.scope.startsWith('room:')),
+      isTeamCapableApp: activeSession.permissions.some(
+        (p) =>
+          p.scope.startsWith('team_agent:') ||
+          p.scope.startsWith('team_intake:') ||
+          p.scope.startsWith('storage:team') ||
+          p.scope.startsWith('hardware:'),
+      ),
+      visibility: activeSession.visibility,
+    })
+    return decision.kind === 'blocked' ? decision.notice : null
+  }, [activeSession, complianceState.policy])
+
   const hasSublayerOpen = Boolean(evidenceDrawer || evidenceLocationDate || pendingAskArko || pendingConfirm || settingsOpen || diagOpen)
   const strictIsolated = activeSession.privacyTier === 'strict_isolated'
   const playerSurfaceBg = previewTheme === 'dark' ? MINIAPP_DARK_PAGE_BG : MINIAPP_LIGHT_PAGE_BG
@@ -1164,7 +1188,46 @@ export function ArkmeMiniAppPlayerModal({
         />
       )}
 
-      {needsConsent ? (
+      {complianceBlockedNotice ? (
+        <div
+          role="alert"
+          data-miniapp-compliance-delisted="true"
+          style={{
+            flex: 1,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 12,
+            padding: '28px 24px',
+            textAlign: 'center',
+            background: arkmeTheme.base,
+            color: arkmeTheme.text,
+          }}
+        >
+          <div style={{ fontSize: 16, fontWeight: 650 }}>{tr('该小程序已下架')}</div>
+          <div style={{ fontSize: 13, color: arkmeTheme.secondary, maxWidth: 340, lineHeight: '20px' }}>
+            {complianceBlockedNotice}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            style={{
+              height: 34,
+              padding: '0 18px',
+              borderRadius: 9,
+              border: `1px solid ${arkmeTheme.borderSoft}`,
+              background: arkmeTheme.layer1,
+              color: arkmeTheme.text,
+              fontSize: 13,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            {tr('我知道了')}
+          </button>
+        </div>
+      ) : needsConsent ? (
         <ArkmeMiniAppConsentPane
           activeSession={activeSession}
           useOneTimeSocialUI={useOneTimeSocialUI}

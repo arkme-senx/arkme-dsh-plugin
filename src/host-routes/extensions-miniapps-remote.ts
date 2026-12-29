@@ -840,6 +840,31 @@ const extensionId = stringParam(params, 'extensionId').trim()
       )
       return { hidden: true }
   },
+  'miniapps.compliance.get': async (ctx) => {
+const { params, requestSignal, miniAppDesktopRuntime } = ctx
+if (!miniAppDesktopRuntime) {
+        return {
+          enabled: true,
+          policy: {
+            version: 0,
+            mode: 'normal',
+            effectiveForUser: false,
+            marketMiniAppEntryEnabled: true,
+            gameEntryEnabled: true,
+            includeTeamMiniApps: false,
+            takedownNotice: '该小程序已下架，暂无法使用',
+            offlineGraceSeconds: 86_400,
+            exemptExtensionIds: [],
+            serverTimeMs: 0,
+            fetchedAtMs: 0,
+          },
+        }
+      }
+      return await miniAppDesktopRuntime.refreshCompliancePolicy({
+        force: params.force === true,
+        ...(requestSignal ? { signal: requestSignal } : {}),
+      })
+  },
   'miniapps.desktop.destroy-session': (ctx) => {
 const { params, miniAppDesktopRuntime } = ctx
 if (!miniAppDesktopRuntime) {

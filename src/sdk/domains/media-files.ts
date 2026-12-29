@@ -1,7 +1,7 @@
 import { ArkmeSdkArkoAi } from './arko-ai.js'
 import { ArkmeClientError, ArkmeSdkCore, expectedUserIdHeaders, getSdkInternals } from '../core.js'
 import type { ArkmeSubscribeOptions } from '../core.js'
-import type { ArkmeImagePayload, ArkmeRecordSearchResult, ArkmePluginResponse, ArkmeUploadedAsset } from '../../types.js'
+import type { ArkmeAssetLinkResolveInput, ArkmeImagePayload, ArkmePluginResponse, ArkmeRecordSearchResult, ArkmeResolvedAssetLink, ArkmeUploadedAsset } from '../../types.js'
 import type { ArkmeFilePolicy, ArkmeLocalFile, ArkmeFileSendInput, ArkmeFileSendTask, ArkmeFileReception } from '../../file-transfer-contract.js'
 
 export class ArkmeSdkMediaFiles extends ArkmeSdkArkoAi {
@@ -78,6 +78,25 @@ export class ArkmeSdkMediaFiles extends ArkmeSdkArkoAi {
   async stageFileBytes(contentBase64: string, metadata: Pick<ArkmeLocalFile, 'fileName' | 'mimeType'>): Promise<ArkmeLocalFile> { return this.call('files.stage-bytes', { contentBase64, ...metadata }) }
 
   async receiveFile(mediaRef: string, start = false, signal?: AbortSignal): Promise<ArkmeFileReception> { return this.call('files.receive', { mediaRef, start }, signal) }
+
+  /** Resolve an `#arkme_asset=<uid>` or `/asset/v1.<token>` link into opaque local media/original refs without exposing signed OSS URLs. */
+  async resolveAssetLink(input: string | ArkmeAssetLinkResolveInput, signal?: AbortSignal): Promise<ArkmeResolvedAssetLink> {
+    const normalized: ArkmeAssetLinkResolveInput = typeof input === 'string' ? { url: input } : input
+    if (normalized === null || typeof normalized !== 'object') {
+      throw new TypeError('Arkme asset link input must be a URL string or descriptor object')
+    }
+    if ((await this.capabilities(signal)).features.assetLinkResolve !== true) {
+      throw new Error('当前 Arkme Provider 不支持文件资产链接解析，请升级')
+    }
+    return await this.call<ArkmeResolvedAssetLink>('files.asset.resolve', {
+      ...(normalized.url === undefined ? {} : { url: normalized.url }),
+      ...(normalized.fileAssetUid === undefined ? {} : { fileAssetUid: normalized.fileAssetUid }),
+      ...(normalized.grantToken === undefined ? {} : { grantToken: normalized.grantToken }),
+      ...(normalized.forwardContextRef === undefined ? {} : { forwardContextRef: normalized.forwardContextRef }),
+      ...(normalized.fileNameHint === undefined ? {} : { fileNameHint: normalized.fileNameHint }),
+      ...(normalized.mimeHint === undefined ? {} : { mimeHint: normalized.mimeHint }),
+    }, signal)
+  }
 
   subscribeFileSends(sourceRef: string, listener: (tasks: ArkmeFileSendTask[]) => void, options: ArkmeSubscribeOptions = {}): () => void {
     const controller = new AbortController()

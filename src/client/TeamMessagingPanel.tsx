@@ -1,6 +1,8 @@
 // PARITY_SPEC: docs/feature-parity/chat-world-update-card.md
 // PARITY_SPEC: docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：桌面端团队通道私聊双层秒开、防闪骨架屏与撤权失效契约)
 import { GlobeHemisphereEast } from '@phosphor-icons/react/dist/icons/GlobeHemisphereEast'
+import { EnvelopeSimple } from '@phosphor-icons/react/dist/icons/EnvelopeSimple'
+import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
 import { ArkmeTimelinePublicNote } from './ArkmeTimelinePublicNote.js'
 import { ArkmeRecallDetail, ArkmeRecallPolicyPanel } from './ArkmeConversationRecall.js'
 import { RECALL_UNAVAILABLE_CODE, type RecallSnapshotTarget } from '../conversation-recall.js'
@@ -202,6 +204,21 @@ export function TeamAvatar({ identity, size, lazy = false }: { identity: TeamIde
     imagePort={teamAvatarImages} size={size ?? 32} label={identity.nickname} lazy={lazy} />
 }
 
+export function TeamExternalEmailAvatar({ size = 32 }: { size?: number }) {
+  const iconSize = Math.max(14, Math.round(size * 0.52))
+  return <span aria-hidden="true" data-team-external-email-avatar="true" style={{
+    width: size,
+    height: size,
+    borderRadius: '50%',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    background: 'var(--arkme-accent, #2563eb)',
+    color: 'var(--arkme-on-accent, #ffffff)',
+    flexShrink: 0,
+  }}><EnvelopeSimple size={iconSize} weight="fill" /></span>
+}
+
 function peerTeamAvatarChannel(conversation: TeamConversation): TeamChannel {
   const peer = conversation.peerTeam!
   const { avatar: _ignoredAvatar, imageRef: _ignoredRef, imageKey: _ignoredKey, ...base } = conversation.channel
@@ -228,15 +245,17 @@ export function TeamConversationRow({ conversation: c, accountKey, selected = fa
       {c.side === 'team'
         ? (c.channelKind === 'team_subscription' && c.peerTeam
           ? <ArkmeTeamChannelAvatar size={directoryStyles.sourceAvatarWrap.width} channel={peerTeamAvatarChannel(c)} lazy />
-          : <TeamAvatar size={directoryStyles.sourceAvatarWrap.width} identity={c.visitor ?? { nickname: tr('用户') }} lazy />)
+          : c.isExternalEmail
+            ? <TeamExternalEmailAvatar size={directoryStyles.sourceAvatarWrap.width} />
+            : <TeamAvatar size={directoryStyles.sourceAvatarWrap.width} identity={c.visitor ?? { nickname: tr('用户') }} lazy />)
         : <ArkmeTeamChannelAvatar size={directoryStyles.sourceAvatarWrap.width} channel={c.channel} lazy />}
       {c.unread > 0 && <span style={directoryStyles.mentionUnread}>{c.unread > 99 ? '99+' : c.unread}</span>}
     </span>
     <span data-arkme-conversation-content style={directoryStyles.chatContent}>
       <span style={directoryStyles.chatTop}>
-        <span style={directoryStyles.entryName}>{c.side === 'team' ? (c.channelKind === 'team_subscription' ? c.peerTeam?.name ?? c.visitor?.nickname ?? tr('即我团队') : c.visitor?.nickname ?? tr('用户')) : c.channel.name}</span>
-        {c.channelKind !== 'team_subscription' && <TeamVisitorMembership conversation={c} />}
-        <ArkmeTopicTagBadge label={c.side === 'team' ? `${showTeamName ? `${c.channel.name} · ` : ''}${tr(c.channelKind === 'team_subscription' ? '订阅团队' : '外部用户')}` : c.channel.name} selected={selected} truncate />
+        <span style={directoryStyles.entryName}>{c.side === 'team' ? (c.channelKind === 'team_subscription' ? c.peerTeam?.name ?? c.visitor?.nickname ?? tr('即我团队') : c.isExternalEmail ? (c.visitor?.nickname || c.externalName || c.externalEmail || tr('外部邮箱')) : c.visitor?.nickname ?? tr('用户')) : c.channel.name}</span>
+        {c.channelKind !== 'team_subscription' && !c.isExternalEmail && <TeamVisitorMembership conversation={c} />}
+        <ArkmeTopicTagBadge label={c.side === 'team' ? `${showTeamName ? `${c.channel.name} · ` : ''}${tr(c.channelKind === 'team_subscription' ? '订阅团队' : c.isExternalEmail ? '外部邮箱' : '外部用户')}` : c.channel.name} selected={selected} truncate />
         <span style={{ ...directoryStyles.chatTime, marginLeft: 'auto' }}>{conversationTimeLabel(c.updatedAt)}</span>
       </span>
       <span style={directoryStyles.chatBottom}>
@@ -341,7 +360,14 @@ export function teamDraftContent(draft: Pick<Draft, 'text' | 'assets' | 'mention
       media_refs: draft.assets.map((f, index) => ({ file_asset_uid: f.fileAssetUid, render_role: 1, sort_order: index, file_name: f.fileName })) } } : {}) }
 }
 function withFreshConversationState(cached: TeamTimeline, current: TeamConversation): TeamTimeline {
-  const { sourceOnly: _cachedSourceOnly, ...rest } = cached.conversation
+  const {
+    sourceOnly: _cachedSourceOnly,
+    externalEmail: _cachedExternalEmail,
+    externalName: _cachedExternalName,
+    isExternalEmail: _cachedIsExternalEmail,
+    canSendTeamMail: _cachedCanSendTeamMail,
+    ...rest
+  } = cached.conversation
   return {
     ...cached,
     conversation: {
@@ -349,6 +375,10 @@ function withFreshConversationState(cached: TeamTimeline, current: TeamConversat
       ref: current.ref,
       blocked: current.blocked,
       ...(current.sourceOnly === undefined ? {} : { sourceOnly: current.sourceOnly }),
+      ...(current.externalEmail !== undefined ? { externalEmail: current.externalEmail } : {}),
+      ...(current.externalName !== undefined ? { externalName: current.externalName } : {}),
+      ...(current.isExternalEmail !== undefined ? { isExternalEmail: current.isExternalEmail } : {}),
+      ...(current.canSendTeamMail !== undefined ? { canSendTeamMail: current.canSendTeamMail } : {}),
       channel: current.channel,
     },
   }
@@ -1384,15 +1414,20 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
     current.side === 'team' && timelinePresenceTargets.length > 0,
     { priority: 2, debounceMs: 150 },
   )
+  const isExternalEmailConversation = current.isExternalEmail === true
+  const teamMailContext = {
+    ...(current.side === 'team' ? { teamRef: current.channel.teamRef } : {}),
+    canReply: current.side !== 'team' || (current.canSendTeamMail === true && current.channel.enabled && !current.blocked),
+  }
   const isReadOnlyChannel = timeline?.readOnly === true || current.channelKind === 'team_subscription'
   useEffect(() => {
-    if (isReadOnlyChannel || current.blocked) setSidebarMiniApp(undefined)
-  }, [isReadOnlyChannel, current.blocked])
+    if (isReadOnlyChannel || isExternalEmailConversation || current.blocked) setSidebarMiniApp(undefined)
+  }, [isReadOnlyChannel, isExternalEmailConversation, current.blocked])
   useEffect(() => {
     if (detailKey || recallPolicyOpen || recallDetail) setSidebarMiniApp(undefined)
   }, [detailKey, recallPolicyOpen, recallDetail])
-  const canOpenCounterpartWorld = current.side === 'external'
-    || (current.channelKind === 'team_subscription' ? Boolean(current.peerTeam?.jotmoId) : true)
+  const canOpenCounterpartWorld = !isExternalEmailConversation && (current.side === 'external'
+    || (current.channelKind === 'team_subscription' ? Boolean(current.peerTeam?.jotmoId) : true))
   const worldActionLabel = current.side === 'team' && current.channelKind !== 'team_subscription' ? tr('TA的世界') : tr('团队的世界')
   const [worldBusy, setWorldBusy] = useState(false)
   const openCounterpartWorld = useCallback(async () => {
@@ -1525,6 +1560,55 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
         {canOpenCounterpartWorld && <button type="button" disabled={worldBusy} onClick={() => { void openCounterpartWorld() }} style={{ border: `1px solid ${arkmeTheme.borderSoft}`, borderRadius: 8, padding: '6px 12px', background: arkmeTheme.base, color: arkmeTheme.accent, font: 'inherit', fontSize: 13, cursor: 'pointer', whiteSpace: 'nowrap' }}>{tr('进入团队的世界')}</button>}
       </div>
     }
+    if (isExternalEmailConversation) {
+      const latestInboundMailUid = [...displayedMessages].reverse().find(
+        m => m.state === 'published' && m.contentStatus === 'available' && (m.version > 0 || m.mailCard !== undefined) && m.mailCard?.mailUid && m.mailCard.direction === 'inbound',
+      )?.mailCard?.mailUid
+      if (current.canSendTeamMail !== true) {
+        return <div className="arkme-conversation-composer" data-team-external-email-readonly="true" style={{ ...composerLayout.composer, alignItems: 'center', justifyContent: 'center', padding: '12px 16px' }}>
+          <span style={{ color: arkmeTheme.secondary, fontSize: 13 }}>{tr('仅管理员或授权成员可代表团队回复邮件')}</span>
+        </div>
+      }
+      if (!current.channel.enabled || current.blocked) {
+        return <div className="arkme-conversation-composer" data-team-external-email-readonly="true" style={{ ...composerLayout.composer, alignItems: 'center', justifyContent: 'center', padding: '12px 16px' }}>
+          <span style={{ color: arkmeTheme.secondary, fontSize: 13 }}>{tr(current.blocked ? '此对话已被屏蔽，暂时无法回复邮件' : '团队已暂停接收新消息')}</span>
+        </div>
+      }
+      const replyBarDisabled = !timeline
+      return <div className="arkme-conversation-composer" style={{ ...composerLayout.composer, padding: '10px 16px' }}>
+        <button
+          type="button"
+          data-team-external-email-reply-bar="true"
+          disabled={replyBarDisabled}
+          onClick={() => {
+            if (!timeline) return
+            if (latestInboundMailUid) {
+              arkmeMailMiniApp.open({ route: 'reply', mail_uid: latestInboundMailUid, team_ref: current.channel.teamRef })
+            } else {
+              arkmeMailMiniApp.open({ route: 'compose', ...(current.externalEmail ? { to: current.externalEmail } : {}), team_ref: current.channel.teamRef })
+            }
+          }}
+          style={{
+            width: '100%',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 8,
+            padding: '12px 16px',
+            borderRadius: 12,
+            border: `1px solid ${arkmeTheme.border}`,
+            background: 'var(--arkme-surface, #f9fafb)',
+            color: 'var(--arkme-accent, #2563eb)',
+            fontSize: 14,
+            fontWeight: 500,
+            cursor: replyBarDisabled ? 'default' : 'pointer',
+            opacity: replyBarDisabled ? 0.6 : 1,
+          }}
+        >
+          ✉️ {tr('点击通过即我邮箱回复')}{current.externalEmail ? ` (${current.externalEmail})` : ''}…
+        </button>
+      </div>
+    }
     return sourceOnly
     ?<div className="arkme-conversation-composer" style={composerLayout.composer}><p>{tr('此客户来自群聊互动，回复请使用上方来源群卡片。')}</p><button type="button" disabled={busy} onClick={()=>{void openPrivateComposer()}}>{tr('改为私信此用户')}</button></div>
     :<div className="arkme-conversation-composer" data-arkme-width-composer onClick={event => { focusArkmeComposerFromClick(editor.current, event) }} onDragOver={event => { if (!editing && !busy && !draft.attempt && current.channel.enabled && !current.blocked && event.dataTransfer.types.includes('Files')) event.preventDefault() }}
@@ -1578,6 +1662,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
           !editing && {id:'cloud',label:tr('云端文件'),icon:<Cloud />,onSelect:()=>{setAddOpen(false);setContentPicker('file')}},
           !editing && {id:'document',label:tr('即我文档'),icon:<Article />,disabled:!!draft.document?.sending,onSelect:()=>{setAddOpen(false);setContentPicker('document')}},
           !editing && {id:'gallery',label:tr('视图库'),icon:<Images />,onSelect:()=>{setAddOpen(false);setContentPicker('gallery')}},
+          !editing && current.side === 'team' && current.canSendTeamMail === true && {id:'write-email',label:tr('邮件'),icon:<EnvelopeSimple />,onSelect:()=>{setAddOpen(false);arkmeMailMiniApp.open({route:'compose',...(current.externalEmail?{to:current.externalEmail}:{}),team_ref:current.channel.teamRef})}},
         ]} />}
         {contentPicker === 'document' && createPortal(<ArkmeArticlePicker userId={Number(accountKey.split(':').at(-1))} draftScope={`composer:team:${conversation.key}`}
           onClose={() => { setContentPicker(undefined); editor.current?.focus() }} onSelect={article => {
@@ -1733,8 +1818,8 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
     <header style={messageLayout.header}>
       <div style={messageLayout.titleGroup}><div style={messageLayout.titleBlock}>
         <div style={messageLayout.titleLine}>
-          <strong style={messageLayout.title}>{current.side === 'team' ? (current.channelKind === 'team_subscription' ? current.peerTeam?.name ?? current.visitor?.nickname : current.visitor?.nickname) : current.channel.name}</strong>
-          {current.channelKind !== 'team_subscription' && <TeamVisitorMembership conversation={current} />}
+          <strong style={messageLayout.title}>{current.side === 'team' ? (current.channelKind === 'team_subscription' ? current.peerTeam?.name ?? current.visitor?.nickname : isExternalEmailConversation ? (current.visitor?.nickname || current.externalName || current.externalEmail || tr('外部邮箱')) : current.visitor?.nickname) : current.channel.name}</strong>
+          {current.channelKind !== 'team_subscription' && !isExternalEmailConversation && <TeamVisitorMembership conversation={current} />}
           {current.side === 'external' && <button type="button" aria-label={tr('查看团队资料与功能介绍')} aria-haspopup="dialog" aria-expanded={teamCardOpen}
             style={{ border: 0, padding: 0, background: 'transparent', cursor: 'pointer', flexShrink: 0 }} onClick={() => {
               setDetailKey(undefined); closeSnapshot(); setVisitorRecords(false); receiptRef.current = undefined; setReceiptMessage(undefined); setTeamCardOpen(true)
@@ -1746,7 +1831,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
             <span>{worldActionLabel}</span>
           </button>}
         </div>
-        <small style={messageLayout.headerSubtitle}>{current.side === 'team' ? `${current.channel.name} · ${tr(current.channelKind === 'team_subscription' ? '订阅团队' : '外部用户')}` : tr('团队对话')}</small>
+        <small style={messageLayout.headerSubtitle}>{current.side === 'team' ? `${current.channel.name} · ${isExternalEmailConversation ? (current.externalEmail || tr('外部邮箱')) : tr(current.channelKind === 'team_subscription' ? '订阅团队' : '外部用户')}` : tr('团队对话')}</small>
       </div></div>
       <TeamConversationTools onRecallPolicy={current.side === 'team' && current.channel.canManage
         ? () => setRecallPolicyOpen(true) : undefined}
@@ -1765,7 +1850,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
         onLocate={locateVisitorRecord}/>
 
     </header>
-    {conversation.side==='team'&&(workspace.workspaceSupported===true||conversation.sourceOnly||conversation.hasGroupSources)&&<TeamGroupSourceCards key={`group-sources:${accountKey}:${conversation.key}`} accountKey={accountKey} conversation={conversation} defer={!timeline && !sourceOnly}/>}
+    {conversation.side==='team'&&!isExternalEmailConversation&&(workspace.workspaceSupported===true||conversation.sourceOnly||conversation.hasGroupSources)&&<TeamGroupSourceCards key={`group-sources:${accountKey}:${conversation.key}`} accountKey={accountKey} conversation={conversation} defer={!timeline && !sourceOnly}/>}
     {Boolean(quoteNavigation.notice || replyBack.current) && <div role="status">{quoteNavigation.notice}
       {replyBack.current && <button type="button" onClick={()=>{const back=replyBack.current!;replyBack.current=undefined;quoteNavigation.clear();void locateMessage(back.ref,back.key)}}>{tr('返回回复位置')}</button>}
     </div>}
@@ -1839,8 +1924,10 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
         }
         const m = entry.message
         const showTeamSenderPresence = current.side === 'team' && m.side === 'team' && !m.own && !m.sender.isMe && m.state !== 'recalled' && Boolean(m.sender.personKey)
-        const baseTeamAvatar = <TeamAvatar identity={m.sender} size={messageLayout.messageAvatar.width as number} />
-        const interactiveTeamAvatar = current.side === 'team' && !selection.ids
+        const baseTeamAvatar = isExternalEmailConversation && m.side === 'external'
+          ? <TeamExternalEmailAvatar size={messageLayout.messageAvatar.width as number} />
+          : <TeamAvatar identity={m.sender} size={messageLayout.messageAvatar.width as number} />
+        const interactiveTeamAvatar = current.side === 'team' && !selection.ids && !(isExternalEmailConversation && m.side === 'external')
           ? visitorActions.avatar(baseTeamAvatar, m.side === 'external' ? undefined : m.sender)
           : baseTeamAvatar
         const teamMessageAvatar = showTeamSenderPresence
@@ -1859,14 +1946,14 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
           : interactiveTeamAvatar
         return <li key={entry.renderKey} style={{ listStyle: 'none' }}>
         {startsDay && <div style={{ ...messageLayout.date, textAlign: 'center' }}><ArkmeConversationDate at={m.createdAt} /></div>}
-        <TeamConversationMessage onOpenPerson={openMentionPerson} attachmentNavigationKey={m.key} reactionSelfName={reactionActors.selfName} reactionSelfAvatarRef={reactionActors.selfAvatarRef} resolveReactionActor={reactionActors.resolveActor} accountKey={accountKey} conversationKey={conversation.key} message={m} conversationRef={conversation.ref} located={locatedKey === m.key}
-          avatar={teamMessageAvatar} writable={current.channel.enabled && !current.blocked}
+        <TeamConversationMessage conversationSide={current.side} mailContext={teamMailContext} onOpenPerson={openMentionPerson} attachmentNavigationKey={m.key} reactionSelfName={reactionActors.selfName} reactionSelfAvatarRef={reactionActors.selfAvatarRef} resolveReactionActor={reactionActors.resolveActor} accountKey={accountKey} conversationKey={conversation.key} message={m} conversationRef={conversation.ref} located={locatedKey === m.key}
+          avatar={teamMessageAvatar} writable={current.channel.enabled && !current.blocked && !isExternalEmailConversation}
           showReceipts={current.side === 'team'} receiptStore={receiptStore} busy={busy || selection.busy || copyLinkBusy || askDsh.busy}
           selecting={selection.ids !== undefined} selected={selection.ids?.has(m.key) ?? false}
           onSelect={() => { setDetailKey(undefined); selection.enter(new Set([m.key])) }} onToggle={() => selection.toggle(m.key)} onDetail={() => openMessageDetail(m)} onSnapshot={() => { setDetailKey(undefined); openSnapshot(m.key) }}
           onCopyLink={()=>{void copyTeamLink([m])}} onForward={()=>openTeamForward([m])}
           onAsk={canAskDshTeamMessage(m)?()=>{void askMessages([m])}:undefined} askBusy={askDsh.busy}
-          onReply={()=>chooseReply(m)} onOpenReply={()=>{void locateReply(m)}}
+          {...(isExternalEmailConversation ? {} : { onReply: () => chooseReply(m) })} onOpenReply={()=>{void locateReply(m)}}
           onRecall={()=>setRecallTarget(m)}
           onRecallDetail={() => setRecallDetail({ scope: recallScope, target: { conversationRef: conversation.ref, messageRef: m.ref } })}
           onEdit={() => {
@@ -1951,8 +2038,8 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       sourceBadge={<ArkmeDetailConversationBadge name={current.side === 'team' ? current.visitor?.nickname ?? current.channel.name : current.channel.name}
         avatar={current.side === 'team' && current.visitor ? <TeamAvatar identity={current.visitor} size={16} /> : <ArkmeTeamChannelAvatar channel={current.channel} size={16} />}
         onClick={() => setDetailKey(undefined)} />}
-      onPrivateChatOpened={source => arkmeUi.selectSource(source)} onClose={() => setDetailKey(undefined)} /> : <TeamMessageDetail key={`${accountKey}:${detail.key}`} accountKey={accountKey} message={detail} conversation={current} onOpenPerson={openMentionPerson} displayIdentity={personName}
-      footer={(target, readable) => target.state === 'published' && target.version > 0 && !sourceOnly ? <TeamDetailReplyComposer key={target.key} accountKey={accountKey}
+      onPrivateChatOpened={source => arkmeUi.selectSource(source)} onClose={() => setDetailKey(undefined)} /> : <TeamMessageDetail key={`${accountKey}:${detail.key}`} accountKey={accountKey} message={detail} conversation={current} mailContext={teamMailContext} onOpenPerson={openMentionPerson} displayIdentity={personName}
+      footer={(target, readable) => !isExternalEmailConversation && target.state === 'published' && target.version > 0 && !sourceOnly ? <TeamDetailReplyComposer key={target.key} accountKey={accountKey}
         conversationKey={conversation.key} messageKey={target.key} version={target.version} expectedReplySeq={current.latestTeamReplySeq} disabled={!readable || !current.channel.enabled || current.blocked}
         onAttach={busy || editing || capturePreparing || draft.attempt ? undefined : files => attachToExtension(target, files)}
         onSend={async (text, { uid: clientUid, expectedReplySeq }) => {
@@ -1960,7 +2047,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
           await requirePhoneForSocialAction('发送消息', signal)
           signal.throwIfAborted()
           const active = latest.current?.conversation
-          if (!active || !active.channel.enabled || active.blocked) throw new Error(tr('当前会话不可发送'))
+          if (!active || active.isExternalEmail || !active.channel.enabled || active.blocked) throw new Error(tr('当前会话不可发送'))
           const task = await callArkme<TeamSendTask>('team.app.send.enqueue', {
             conversationRef: conversation.ref, clientUid, content: teamDraftContent({ text, assets: [] }),
             expectedReplySeq, fileRefs: [],

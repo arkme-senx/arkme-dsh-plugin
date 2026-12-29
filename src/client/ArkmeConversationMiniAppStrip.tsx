@@ -33,6 +33,7 @@ import {
   isOfficialConversationStatisticsMiniAppId,
 } from './conversation-statistics-miniapp-config.js'
 import { tr } from './locale.js'
+import { useMiniAppCompliancePolicy } from './miniapp-compliance-store.js'
 import {
   cancelStaleMiniAppWindowSession,
   openMiniAppInWindowOrFallback,
@@ -242,7 +243,8 @@ export function ArkmeConversationMiniAppStrip({
   const playMenuRef = useRef<HTMLDivElement>(null)
   const playAbortRef = useRef<AbortController | null>(null)
   const playReqGenRef = useRef(0)
-  const supportsPlayGames = kind === 'direct' || kind === 'group'
+  const compliance = useMiniAppCompliancePolicy()
+  const supportsPlayGames = (kind === 'direct' || kind === 'group') && compliance.policy.gameEntryEnabled
   const containerRef = useRef<HTMLDivElement>(null)
   const measureRowRef = useRef<HTMLDivElement>(null)
   const measureMoreRef = useRef<HTMLSpanElement>(null)

@@ -6,18 +6,34 @@ import { objectValue, stringValue } from './services/service.js'
 import { arkmeRecordTextFormat } from './markdown.js'
 import { remapLongArticleAssets } from './long-article-content.js'
 import { projectForwardRecordingSegment } from './recording-forward-presentation.js'
+import { recordOwnerId, type RecordOwnerId } from './record-owner-id.js'
 
 function numberValue(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+function firstPositiveOwnerId(...candidates: unknown[]): RecordOwnerId {
+  for (const candidate of candidates) {
+    const resolved = recordOwnerId(candidate)
+    if (resolved !== 0) return resolved
+  }
+  return 0
 }
 
 function listValue(value: unknown): unknown[] {
   return Array.isArray(value) ? value : []
 }
 
+export interface ForwardChatContext {
+  readonly chatSessionUid: string
+  readonly relationUid: string
+  readonly recordOwnerUserId?: RecordOwnerId
+}
+
 export async function projectForwardRecordsWithAvatars(
   contentPayload: Record<string, unknown>, viewerUserId: number, fallbackCreatedAtMillis: number,
-  media: Pick<MediaService, 'forwardContentBlocks'>, profile: Pick<ProfileService, 'sealProfileImageRef'>, source?: ArkmeChatMediaSource,
+  media: Pick<MediaService, 'forwardContentBlocks'> & Partial<Pick<MediaService, 'issueForwardContextRef'>>, profile: Pick<ProfileService, 'sealProfileImageRef'>, source?: ArkmeChatMediaSource,
+  forwardChatContext?: ForwardChatContext,
 ): Promise<ArkmeForwardRecordsPreview | undefined> {
   const senders = new Map<number, ArkmeForwardRecordPreviewItem[]>()
   const preview = projectForwardRecordsPreview(contentPayload, viewerUserId, fallbackCreatedAtMillis, media,
@@ -25,7 +41,7 @@ export async function projectForwardRecordsWithAvatars(
       const items = senders.get(userId) ?? []
       items.push(item)
       senders.set(userId, items)
-    }, source)
+    }, source, forwardChatContext)
   for (const [userId, items] of senders) {
     const avatarRef = await profile.sealProfileImageRef(viewerUserId, userId)
     for (const item of items) item.avatarRef = avatarRef
@@ -38,9 +54,10 @@ export function projectForwardRecordsPreview(
   contentPayload: Record<string, unknown>,
   viewerUserId: number,
   fallbackCreatedAtMillis: number,
-  media: Pick<MediaService, 'forwardContentBlocks'>,
+  media: Pick<MediaService, 'forwardContentBlocks'> & Partial<Pick<MediaService, 'issueForwardContextRef'>>,
   onSender?: (item: ArkmeForwardRecordPreviewItem, userId: number) => void,
   source?: ArkmeChatMediaSource,
+  forwardChatContext?: ForwardChatContext,
 ): ArkmeForwardRecordsPreview | undefined {
   const nested = objectValue(contentPayload.forward_records ?? contentPayload.forwardRecords)
   const payload = Object.keys(nested).length > 0 ? nested : contentPayload
@@ -49,6 +66,7 @@ export function projectForwardRecordsPreview(
       (files, longArticle) => media.forwardContentBlocks(files, viewerUserId, { longArticle, source }))
   }
   if (stringValue(payload.render_kind ?? payload.renderKind).trim() !== 'forward_records') return undefined
+  const topForwardId = stringValue(payload.forward_id ?? payload.forwardId).trim()
 
   let remainingItems = 100
   let remainingSegments = 2_000
@@ -148,6 +166,33 @@ export function projectForwardRecordsPreview(
           : fileCount > 0 ? fileName === undefined ? '[文件]' : `[文件] ${fileName}`
             : stringValue(item.availability).trim() !== '' ? '原快记暂不可查看' : undefined
       const sourceTeam=objectValue(item.source_representation),originTeam=objectValue(item.origin_representation)
+      // Align exact owner fallback precedence with jotmo-chat/internal/chat/forward_media.go:379
+      // (item.owner_id > item.source_sender_user_id > outer relation record_owner_user_id), skipping explicit 0
+      // and preserving stringified int64 IDs.
+      const resolvedOwnerUserId = firstPositiveOwnerId(
+        item.owner_id,
+        item.ownerId,
+        sourceSender,
+        source?.recordOwnerUserId,
+        forwardChatContext?.recordOwnerUserId,
+      )
+      const containsAssetLink = textContent.includes('#arkme_asset=') || textContent.includes('/asset/v1.')
+        || title.includes('#arkme_asset=') || title.includes('/asset/v1.')
+      const chatCtx = source ?? forwardChatContext
+      const assetForwardContextRef = containsAssetLink
+        && !ownerBlind
+        && chatCtx !== undefined
+        && chatCtx.chatSessionUid !== ''
+        && chatCtx.relationUid !== ''
+        && topForwardId !== ''
+        && resolvedOwnerUserId !== 0
+        ? media.issueForwardContextRef?.(viewerUserId, {
+            chatSessionUid: chatCtx.chatSessionUid,
+            relationUid: chatCtx.relationUid,
+            forwardId: topForwardId,
+            ownerUserId: resolvedOwnerUserId,
+          })
+        : undefined
       projectedItems.push({
         senderName,
         ...(stringValue(sourceTeam.name)&&stringValue(sourceTeam.jotmo_id)?{sourceTeam:{name:stringValue(sourceTeam.name),jotmoId:stringValue(sourceTeam.jotmo_id)}}:{}),
@@ -156,6 +201,7 @@ export function projectForwardRecordsPreview(
         // Only a resolved other account gets an actionable identity; the
         // viewer's own id and unresolved senders stay off the wire.
         ...(senderUserId > 0 && senderUserId !== viewerUserId ? { senderUserId } : {}),
+        ...(assetForwardContextRef === undefined ? {} : { assetForwardContextRef }),
         sendAtMillis: recordingSegments.length > 0 ? numberValue(item.send_at ?? item.sendAt) : sendAtMillis,
         title,
         textContent,

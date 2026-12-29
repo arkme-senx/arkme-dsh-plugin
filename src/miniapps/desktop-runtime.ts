@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-compliance-killswitch.md (跨端对齐必读：桌面端小程序监管应急关停策略、离线拦截与运行中会话关闭)
 // PARITY_SPEC: docs/feature-parity/miniapp-unified-cache.md (跨端对齐必读：桌面端 Local-First 0ms 秒开、mp.cache 隔离与双入口缓存管理)
 // PARITY_SPEC: docs/feature-parity/miniapp-entity-platform.md
 // PARITY_SPEC: docs/feature-parity/common-groups-miniapp.md (跨端对齐必读：桌面端侧边栏对话上下文、mp.conversation.listCommonGroups 与 open_common_group 不透明令牌)
@@ -18,6 +19,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { buildDesktopAppShellBaselineCSS } from './audit-probe.js'
 import { auditMiniAppDirectory, type MiniAppAuditIssue } from './audit.js'
+import {
+  createDefaultMiniAppCompliancePolicy,
+  evaluateDesktopMiniAppLaunchCompliance,
+  parseMiniAppFeatureStateResponse,
+  type MiniAppCompliancePolicy,
+  type MiniAppFeatureStateResponse,
+} from './compliance-policy.js'
 import {
   mergeFreshCapabilityCompat,
   normalizePendingCapabilityUpgrades,
@@ -242,6 +250,9 @@ export class ArkmeDesktopMiniAppRuntime {
   private readonly bundleCacheDir: string
   private readonly localStorageManager: DesktopMiniAppLocalStorageManager
   private readonly backgroundRefreshInFlight = new Set<string>()
+  private readonly compliancePolicyCache = new Map<string, MiniAppFeatureStateResponse>()
+  private readonly compliancePolicyRefreshAt = new Map<string, number>()
+  private readonly compliancePolicyInFlight = new Map<string, Promise<MiniAppFeatureStateResponse>>()
   private readonly cacheMaxEntries: number
   private readonly cacheMaxBytes: number
   private readonly activeExtractDirs = new Map<string, number>()
@@ -1565,6 +1576,132 @@ export class ArkmeDesktopMiniAppRuntime {
     })
   }
 
+  private complianceScopeKey(userId: number): string {
+    return `${this.options.environment ?? 'prod'}:${userId}`
+  }
+
+  getCachedComplianceState(userId: number): MiniAppFeatureStateResponse {
+    if (userId <= 0) {
+      return { enabled: true, policy: createDefaultMiniAppCompliancePolicy() }
+    }
+    const key = this.complianceScopeKey(userId)
+    const mem = this.compliancePolicyCache.get(key)
+    if (mem) return mem
+    const persisted = this.localStorageManager.readCompliancePolicy(this.options.environment ?? 'prod', userId)
+    if (persisted) {
+      const state: MiniAppFeatureStateResponse = { enabled: true, policy: persisted }
+      this.compliancePolicyCache.set(key, state)
+      return state
+    }
+    return { enabled: true, policy: createDefaultMiniAppCompliancePolicy() }
+  }
+
+  private evictComplianceBlockedSessions(userId: number, policy: MiniAppCompliancePolicy): void {
+    const effectiveMarketBlocked = (policy.effectiveForUser && policy.mode === 'market_off') || !policy.marketMiniAppEntryEnabled
+    const effectiveGamesBlocked = (policy.effectiveForUser && policy.mode !== 'normal') || !policy.gameEntryEnabled || effectiveMarketBlocked
+    if (!effectiveGamesBlocked && !effectiveMarketBlocked) return
+    for (const [sid, session] of [...this.sessions.entries()]) {
+      if (session.sourceKind !== 'cloud') continue
+      if (session.userId !== undefined && session.userId !== userId) continue
+      const cachedMeta = this.localStorageManager.readResolvedCloudMeta(
+        this.options.environment ?? 'prod',
+        userId,
+        session.extensionId,
+      )
+      const declaredMiniAppKind = session.miniAppKind ?? cachedMeta?.miniAppKind
+      const hasRoomCapability = session.hasRoomCapability === true
+        || cachedMeta?.hasRoomCapability === true
+        || session.permissions.some((p) => p.scope.startsWith('room:'))
+      const isTeamCapableApp = cachedMeta?.hasTeamScopes === true
+        || session.permissions.some((p) => isDesktopTeamRangeGrantScope(p.scope) || p.scope.startsWith('hardware:'))
+      const decision = evaluateDesktopMiniAppLaunchCompliance({
+        policy,
+        extensionId: session.extensionId,
+        trustTier: session.trustTier,
+        declaredMiniAppKind,
+        hasRoomCapability,
+        isTeamCapableApp,
+        visibility: session.visibility ?? cachedMeta?.visibility,
+      })
+      if (decision.kind === 'blocked') {
+        this.destroySession(sid)
+      }
+    }
+  }
+
+  async refreshCompliancePolicy(options: { force?: boolean; signal?: AbortSignal } = {}): Promise<MiniAppFeatureStateResponse> {
+    const userId = (await this.options.currentUserId()) ?? 0
+    if (userId <= 0) {
+      return { enabled: true, policy: createDefaultMiniAppCompliancePolicy() }
+    }
+    const key = this.complianceScopeKey(userId)
+    const now = Date.now()
+    const lastAt = this.compliancePolicyRefreshAt.get(key) ?? 0
+    if (!options.force && now - lastAt < 30_000 && this.compliancePolicyCache.has(key)) {
+      return this.compliancePolicyCache.get(key)!
+    }
+    const waitWithSignal = async <T>(promise: Promise<T>): Promise<T> => {
+      if (!options.signal) return await promise
+      if (options.signal.aborted) return this.getCachedComplianceState(userId) as unknown as T
+      return await new Promise<T>((resolve, reject) => {
+        const onAbort = () => resolve(this.getCachedComplianceState(userId) as unknown as T)
+        options.signal!.addEventListener('abort', onAbort, { once: true })
+        promise.then(
+          (val) => {
+            options.signal!.removeEventListener('abort', onAbort)
+            resolve(val)
+          },
+          (err) => {
+            options.signal!.removeEventListener('abort', onAbort)
+            reject(err)
+          },
+        )
+      })
+    }
+    const existingFlight = this.compliancePolicyInFlight.get(key)
+    if (existingFlight) {
+      if (!options.force) {
+        return await waitWithSignal(existingFlight)
+      }
+      // Honor force=true by letting the prior non-force fetch settle, then issuing a fresh forced fetch.
+      await waitWithSignal(existingFlight).catch(() => undefined)
+      if (options.signal?.aborted) {
+        return this.getCachedComplianceState(userId)
+      }
+    }
+
+    // Never tie the shared leader request to an individual caller's AbortSignal.
+    let run: Promise<MiniAppFeatureStateResponse> | null = null
+    const pending = (async (): Promise<MiniAppFeatureStateResponse> => {
+      try {
+        const existingState = this.getCachedComplianceState(userId)
+        const raw = await this.options.extensionPost<unknown>(
+          '/api/v1/miniapps/feature',
+          { policy_v: 2 },
+        )
+        const parsed = parseMiniAppFeatureStateResponse(raw, Date.now(), existingState.policy)
+        this.compliancePolicyCache.set(key, parsed)
+        this.compliancePolicyRefreshAt.set(key, Date.now())
+        try {
+          this.localStorageManager.writeCompliancePolicy(this.options.environment ?? 'prod', userId, parsed.policy)
+        } catch {
+          // Non-fatal: keep authoritative in-memory policy even if disk write fails.
+        }
+        this.evictComplianceBlockedSessions(userId, parsed.policy)
+        return parsed
+      } catch {
+        return this.getCachedComplianceState(userId)
+      } finally {
+        if (run && this.compliancePolicyInFlight.get(key) === run) {
+          this.compliancePolicyInFlight.delete(key)
+        }
+      }
+    })()
+    run = pending
+    this.compliancePolicyInFlight.set(key, pending)
+    return await waitWithSignal(pending)
+  }
+
   async openCloud(input: {
     extensionId?: string
     systemSlug?: string
@@ -1599,7 +1736,34 @@ export class ArkmeDesktopMiniAppRuntime {
       !input.version?.trim() &&
       !input.shareRef?.trim()
 
-    if (canUseLocalFirstCache) {
+    // Synchronous 0ms regulatory compliance gate BEFORE Local-First cache & offline fallback.
+    let allowOfflineFallback = canUseLocalFirstCache
+    const activeUserId = (await this.options.currentUserId()) ?? 0
+    if (activeUserId > 0 && requestedExtensionId !== '') {
+      const complianceState = this.getCachedComplianceState(activeUserId)
+      const cachedMeta = this.localStorageManager.readResolvedCloudMeta(
+        this.options.environment ?? 'prod',
+        activeUserId,
+        requestedExtensionId,
+      )
+      const decision = evaluateDesktopMiniAppLaunchCompliance({
+        policy: complianceState.policy,
+        extensionId: requestedExtensionId,
+        trustTier: cachedMeta?.trustTier,
+        declaredMiniAppKind: cachedMeta?.miniAppKind,
+        hasRoomCapability: cachedMeta?.hasRoomCapability,
+        isTeamCapableApp: cachedMeta?.hasTeamScopes,
+        visibility: cachedMeta?.visibility,
+      })
+      if (decision.kind === 'blocked') {
+        throw new Error(decision.notice)
+      }
+      if (decision.kind === 'requires_online_check') {
+        allowOfflineFallback = false
+      }
+    }
+
+    if (canUseLocalFirstCache && allowOfflineFallback) {
       const fast = await this.tryOpenCloudFromLocalCache({
         extensionId: requestedExtensionId,
         expectedAccountEpoch,
@@ -1648,9 +1812,9 @@ export class ArkmeDesktopMiniAppRuntime {
       )
     } catch (resolveErr) {
       // Bounded offline fallback: when live resolve-install fails strictly due to a transport/network
-      // outage (never 4xx/revoked/AbortError), allow reopening an already-verified, already-granted,
-      // non-strict-isolated, non-team-scoped bundle within the bounded offline grace window.
-      if (canUseLocalFirstCache && !input.signal?.aborted && isOfflineTransportError(resolveErr)) {
+      // outage (never 4xx/revoked/AbortError/policy-blocked/grace-expired), allow reopening an already-verified,
+      // already-granted, non-strict-isolated, non-team-scoped bundle within the bounded offline grace window.
+      if (allowOfflineFallback && !input.signal?.aborted && isOfflineTransportError(resolveErr)) {
         const offlineFast = await this.tryOpenCloudFromLocalCache({
           extensionId: requestedExtensionId,
           expectedAccountEpoch,
@@ -2082,6 +2246,28 @@ export class ArkmeDesktopMiniAppRuntime {
     if (this.accountEpoch !== expectedAccountEpoch) {
       throw new Error('账号已切换，已取消打开小程序')
     }
+    const resolvedMiniAppKind = typeof (manifest as Record<string, unknown>).miniapp_kind === 'string' &&
+      String((manifest as Record<string, unknown>).miniapp_kind).trim() !== ''
+      ? String((manifest as Record<string, unknown>).miniapp_kind).trim().toLowerCase()
+      : undefined
+    const resolvedHasRoomCapability = Boolean((manifest as Record<string, unknown>).room)
+      || normalizedPermissions.some((p) => p.scope.startsWith('room:'))
+    const resolvedHasTeamScopes = normalizedPermissions.some((p) => isDesktopTeamRangeGrantScope(p.scope) || p.scope.startsWith('hardware:'))
+    // Post-resolve defense-in-depth compliance gate using verified signature trustTier + parsed manifest kind.
+    if (userId > 0) {
+      const postDecision = evaluateDesktopMiniAppLaunchCompliance({
+        policy: this.getCachedComplianceState(userId).policy,
+        extensionId,
+        trustTier: verifiedIdentity.trustTier,
+        declaredMiniAppKind: resolvedMiniAppKind,
+        hasRoomCapability: resolvedHasRoomCapability,
+        isTeamCapableApp: resolvedHasTeamScopes,
+        visibility: resolved.visibility,
+      })
+      if (postDecision.kind === 'blocked') {
+        throw new Error(postDecision.notice)
+      }
+    }
     const summary = this.registerSession(port, {
       sourceKind: 'cloud',
       extensionId,
@@ -2099,6 +2285,9 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(manifestPrivacyTier ? { privacyTier: manifestPrivacyTier } : {}),
       ...(resolvedFirstPartyOfficial ? { firstPartyOfficial: true } : {}),
       ...(resolvedIsPublic ? { isPublic: true } : {}),
+      ...(resolved.visibility ? { visibility: resolved.visibility } : {}),
+      ...(resolvedMiniAppKind ? { miniAppKind: resolvedMiniAppKind } : {}),
+      ...(resolvedHasRoomCapability ? { hasRoomCapability: true } : {}),
       ...(resolvedOpenPolicy ? { openPolicy: resolvedOpenPolicy } : {}),
       ...(evaluatedOpenPlan ? {
         openPlanMode: evaluatedOpenPlan.planMode,
@@ -2146,6 +2335,12 @@ export class ArkmeDesktopMiniAppRuntime {
         ...(manifestPrivacyTier ? { privacyTier: manifestPrivacyTier } : {}),
         ...(resolvedOpenPolicy?.mode ? { openPolicyMode: resolvedOpenPolicy.mode } : {}),
         hasTeamScopes,
+        ...(typeof (manifest as Record<string, unknown>).miniapp_kind === 'string' &&
+          String((manifest as Record<string, unknown>).miniapp_kind).trim() !== ''
+          ? { miniAppKind: String((manifest as Record<string, unknown>).miniapp_kind).trim().toLowerCase() }
+          : {}),
+        hasRoomCapability: Boolean((manifest as Record<string, unknown>).room) ||
+          normalizedPermissions.some((p) => p.scope.startsWith('room:')),
         savedAt: nowMs,
         lastOpenedAt: nowMs,
       }
@@ -2309,6 +2504,13 @@ export class ArkmeDesktopMiniAppRuntime {
       // best-effort touch
     }
 
+    const cachedMiniAppKind = typeof (manifest as Record<string, unknown>).miniapp_kind === 'string' &&
+      String((manifest as Record<string, unknown>).miniapp_kind).trim() !== ''
+      ? String((manifest as Record<string, unknown>).miniapp_kind).trim().toLowerCase()
+      : cached.miniAppKind
+    const cachedHasRoomCapability = Boolean((manifest as Record<string, unknown>).room)
+      || normalizedPermissions.some((p) => p.scope.startsWith('room:'))
+      || cached.hasRoomCapability === true
     const summary = this.registerSession(port, {
       sourceKind: 'cloud',
       extensionId: cached.extensionId,
@@ -2324,6 +2526,9 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(cached.privacyTier ? { privacyTier: cached.privacyTier } : {}),
       ...(cached.firstPartyOfficial ? { firstPartyOfficial: true } : {}),
       ...(cached.visibility === 'public' ? { isPublic: true } : {}),
+      ...(cached.visibility ? { visibility: cached.visibility } : {}),
+      ...(cachedMiniAppKind ? { miniAppKind: cachedMiniAppKind } : {}),
+      ...(cachedHasRoomCapability ? { hasRoomCapability: true } : {}),
       ...(manifest.display && typeof manifest.display === 'object' ? { display: manifest.display as MiniAppDisplayDeclaration } : {}),
       storageSchemaVersion,
       grantsConfirmed: true,
@@ -2520,6 +2725,12 @@ export class ArkmeDesktopMiniAppRuntime {
           }
           const perms = Array.isArray(manifest.permissions) ? manifest.permissions : []
           const hasTeamScopes = perms.some((p) => isDesktopTeamRangeGrantScope(String(p.scope ?? '')) || String(p.scope ?? '').startsWith('hardware:'))
+          const nextMiniAppKind = typeof (manifest as Record<string, unknown>).miniapp_kind === 'string' &&
+            String((manifest as Record<string, unknown>).miniapp_kind).trim() !== ''
+            ? String((manifest as Record<string, unknown>).miniapp_kind).trim().toLowerCase()
+            : cached.miniAppKind
+          const nextHasRoomCapability = Boolean((manifest as Record<string, unknown>).room)
+            || perms.some((p) => String(p.scope ?? '').startsWith('room:'))
           this.localStorageManager.writeResolvedCloudMeta(env, userId, {
             extensionId: cached.extensionId,
             version: nextVersion,
@@ -2534,6 +2745,8 @@ export class ArkmeDesktopMiniAppRuntime {
             ...(effectivePrivacyTier ? { privacyTier: effectivePrivacyTier } : {}),
             ...(nextPolicyMode ? { openPolicyMode: nextPolicyMode } : {}),
             hasTeamScopes,
+            ...(nextMiniAppKind ? { miniAppKind: nextMiniAppKind } : {}),
+            hasRoomCapability: nextHasRoomCapability,
             savedAt: Date.now(),
             lastOpenedAt: cached.lastOpenedAt,
           })
@@ -3461,6 +3674,9 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(s.privacyTier ? { privacyTier: s.privacyTier } : {}),
       ...(s.firstPartyOfficial ? { firstPartyOfficial: true } : {}),
       ...(s.isPublic ? { isPublic: true } : {}),
+      ...(s.visibility ? { visibility: s.visibility } : {}),
+      ...(s.miniAppKind ? { miniAppKind: s.miniAppKind } : {}),
+      ...(s.hasRoomCapability ? { hasRoomCapability: true } : {}),
       ...(s.openPolicy ? { openPolicy: s.openPolicy } : {}),
       ...(s.openPlanMode ? { openPlanMode: s.openPlanMode } : {}),
       ...(s.singleCardSummary ? { singleCardSummary: s.singleCardSummary } : {}),

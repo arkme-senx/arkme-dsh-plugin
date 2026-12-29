@@ -257,7 +257,7 @@ export function createArkmeMediaHandler(service: ArkmeService, options: ArkmeRic
         || (descriptor.sourceBound && !/^(image|audio|video)\//i.test(contentType))
       const headers: Record<string, string> = {
         'Content-Type': contentType,
-        'Cache-Control': response.headers.get('cache-control')?.includes('no-store')
+        'Cache-Control': descriptor.controlledGrant || response.headers.get('cache-control')?.includes('no-store')
           ? 'private, no-store' : cacheableImage ? 'private, max-age=86400, immutable' : 'private, max-age=3600',
         'Content-Disposition': `${forceAttachment ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(descriptor.fileName)}`,
         'X-Content-Type-Options': 'nosniff',

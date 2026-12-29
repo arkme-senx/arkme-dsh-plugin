@@ -8,10 +8,11 @@ export function clientAccountScopeKey(scope: ArkmeClientAccountScope): string | 
 
 export const MAX_SCOPED_REALTIME_SOURCES = 256
 
-export function retainNewestMapEntries<Value>(map: Map<string, Value>): void {
-  while (map.size > MAX_SCOPED_REALTIME_SOURCES) {
-    const oldest = map.keys().next().value as string | undefined
-    if (oldest === undefined) return
-    map.delete(oldest)
+export function retainNewestMapEntries<Value>(map: Map<string, Value>, pinned?: ReadonlyMap<string, unknown> | ReadonlySet<string>): void {
+  if (map.size <= MAX_SCOPED_REALTIME_SOURCES) return
+  for (const key of map.keys()) {
+    if (map.size <= MAX_SCOPED_REALTIME_SOURCES) return
+    if (pinned?.has(key)) continue
+    map.delete(key)
   }
 }

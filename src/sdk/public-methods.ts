@@ -260,6 +260,7 @@ export const ARKME_SDK_PUBLIC_METHODS = [
   'reconcileFileSend',
   'stageFileBytes',
   'receiveFile',
+  'resolveAssetLink',
   'subscribeFileSends',
   'localFileUrl',
   'stageLongArticleImage',
@@ -523,6 +524,7 @@ export const ARKME_SDK_UNPUBLISHED_METHODS: ReadonlySet<ArkmeSdkPublicMethod> = 
   'manageBotProfile',
   'updateManagedBot',
   'deleteManagedBot',
+  'resolveAssetLink',
 ])
 
 /**
@@ -709,6 +711,7 @@ export const ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS: Partial<
   relationRecords: ['relationPages'],
   remoteStatus: ['dshAccountSessions'],
   renameRemoteDesktop: ['dshAccountSessions'],
+  resolveAssetLink: ['assetLinkResolve'],
   reportTeamMessage: ['teamMessageInteractions'],
   resumeDayReview: ['calendarDayReviewHumanConfirmation'],
   resumeExtensionPublish: ['extensionPublishRecovery'],

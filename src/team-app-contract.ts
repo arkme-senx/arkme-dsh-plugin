@@ -87,6 +87,10 @@ export interface TeamConversation {
 	memberInitiated?: boolean
   channelKind?: string
   peerTeam?: TeamPeerTeam
+  externalEmail?: string
+  externalName?: string
+  isExternalEmail?: boolean
+  canSendTeamMail?: boolean
   entryKey?: string
   ref: string; key: string; channel: TeamChannel; visitor?: TeamIdentity; side: TeamSide
   lastSeq: number; latestTeamReplySeq: number; myReadSeq: number; unread: number; needsReply: boolean
@@ -120,6 +124,7 @@ export interface TeamMessage {
   canRecall?: boolean; recalledAt?: number
   own: boolean; state: string; createdAt: number; canEdit: boolean; canDelete: boolean
   content?: TeamContent; version: number; contentStatus: string; media: TeamMedia[]
+  mailCard?: import('./types.js').ArkmeMailCardMetadata
   reply?: TeamReplyPreview | undefined
   mediaComplete?: boolean
   recipientRead?: boolean

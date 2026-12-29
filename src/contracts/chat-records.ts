@@ -760,6 +760,8 @@ export interface ArkmeForwardRecordPreviewItem {
    * populate this field.
    */
   senderUserId?: number
+  /** Opaque Host-issued forward context reference for re-signing legacy `#arkme_asset` links inside forwarded cards. */
+  assetForwardContextRef?: string
   sendAtMillis: number
   title: string
   textContent: string

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { projectChatRecall, projectCommittedChatMessage, projectCommittedChatWindow, removeUnifiedTimelineItems,
+import { projectChatRecall, projectCommittedChatItems, projectCommittedChatMessage, projectCommittedChatWindow, removeUnifiedTimelineItems,
   UnifiedTimelineLiveTail, type ChatRecallNotice } from '../src/client/unified-timeline-live-tail.js'
 import { ArkmeChatTimelineDeltaStore } from '../src/client/chat-directory-store.js'
 import { ConversationReadAckQueue } from '../src/client/conversation-read-ack-queue.js'
@@ -280,4 +280,103 @@ it('retires a pending live-tail message when an authoritative recall notice arri
   expect(owner.hasPending).toBe(false)
   expect(afterRecall.events.some(e => e.eventId === 'event-3')).toBe(false)
   expect(afterRecall.events.some(e => e.eventId === 'recall-3')).toBe(true)
+})
+
+it('prevents zero-version synced bodies from overwriting newer items while keeping tombstones unconditional', () => {
+  const newer = { ...item(5), recordVersion: 3, textContent: '最新正文', messageActionsV2: true }
+  const staleBody = { ...item(5), recordVersion: 1, textContent: '旧正文' }
+  const staleChange = new Map([['relation-5', { itemKey: 'relation-5', revision: 12, version: 0, item: staleBody }]])
+  expect(projectCommittedChatMessage(newer, staleChange)).toBe(newer)
+
+  const sameOrNewerBody = { ...item(5), recordVersion: 3, textContent: '同版本同步正文' }
+  const matchingChange = new Map([['relation-5', { itemKey: 'relation-5', revision: 13, version: 0, item: sameOrNewerBody }]])
+  expect(projectCommittedChatMessage(newer, matchingChange)).toMatchObject({
+    textContent: '同版本同步正文',
+    messageActionsV2: true,
+  })
+
+  const tombstone = new Map([['relation-5', { itemKey: 'relation-5', revision: 14, version: 0 }]])
+  expect(projectCommittedChatMessage(newer, tombstone)).toBeUndefined()
+})
+
+it('preserves array and window identity when committed sync changes do not affect mounted rows', () => {
+  const baseItems = [item(1), item(2)]
+  const baseWindow = window([1, 2])
+  const unrelatedChanges = new Map([
+    ['relation-999', { itemKey: 'relation-999', revision: 1, version: 2, item: item(999) }],
+  ])
+  expect(projectCommittedChatItems(baseItems, unrelatedChanges)).toBe(baseItems)
+  expect(projectCommittedChatItems(baseItems, undefined, new Set(['relation-999']))).toBe(baseItems)
+  expect(projectCommittedChatWindow(baseWindow, unrelatedChanges)).toBe(baseWindow)
+  expect(projectCommittedChatWindow(baseWindow, undefined, new Set(['relation-999']))).toBe(baseWindow)
+})
+
+it('prunes pending live tail rows with versioned tombstone rules instead of clearing newer versions', () => {
+  const owner = new UnifiedTimelineLiveTail()
+  const v3 = { ...item(21), recordVersion: 3, version: 3, textContent: '新版正文 v3' }
+  owner.receive(window([20]), [v3])
+  expect(owner.hasPending).toBe(true)
+
+  // Stale v2 tombstone must NOT evict v3 pending item.
+  const staleTombstone = new Map([['relation-21', { itemKey: 'relation-21', revision: 10, version: 2 }]])
+  owner.pruneCommitted(staleTombstone)
+  expect(owner.hasPending).toBe(true)
+  const partialWindow: ArkmeUnifiedTimelineWindow = {
+    ...window([20]),
+    sources: [{ source: 'messages', status: 'ready' }, { source: 'interwoven', status: 'gap' }],
+  }
+  expect(owner.reconcile(partialWindow, owner.readRevision).events.map(event => event.eventId)).toEqual(['event-20', 'event-21'])
+
+  // Zero-version personal deletion tombstone MUST evict v3 pending item.
+  const personalDelete = new Map([['relation-21', { itemKey: 'relation-21', revision: 11, version: 0 }]])
+  owner.pruneCommitted(personalDelete)
+  expect(owner.hasPending).toBe(false)
+})
+
+it('suppresses unkeyed local receipts when merged against raw canonical rows prior to tombstone projection', async () => {
+  const { ArkmeConversationMessageMergeOwner } = await import('../src/client/conversation-message-merge.js')
+  const mergeOwner = new ArkmeConversationMessageMergeOwner()
+  const sourceKey = 'chat:r1-002-receipt'
+  const optimistic = {
+    ...item(10),
+    itemUid: 'local-1',
+    timelineEventId: undefined,
+    timelineItemKey: undefined,
+    timelineOrderTie: undefined,
+    textContent: '待删除的本地回执',
+    status: 0,
+  }
+  const started = mergeOwner.begin(sourceKey, optimistic, '00000010')
+  // Confirmed receipt without timelineItemKey (matching real send receipt shape).
+  mergeOwner.confirm(sourceKey, 'local-1', {
+    itemUid: 'shared-uid-1',
+    sequence: 10,
+    sendAtMillis: 10_000,
+    status: 1,
+  }, started, [started])
+
+  const rawDeleted = {
+    ...item(10),
+    itemUid: 'shared-uid-1',
+    timelineItemKey: 'rel-deleted-10',
+    timelineOrderTie: '00000010',
+    textContent: '已被他端个人删除',
+  }
+  const rawForwarded = {
+    ...item(11),
+    itemUid: 'shared-uid-1',
+    timelineItemKey: 'rel-forwarded-11',
+    timelineOrderTie: '00000011',
+    textContent: '同 UID 另一条转发关系',
+  }
+  const changes = new Map([['rel-deleted-10', { itemKey: 'rel-deleted-10', revision: 20, version: 0 }]])
+  const merged = mergeOwner.merge(sourceKey, [rawDeleted, rawForwarded], 10_001)
+  const projected = projectCommittedChatItems(merged, changes)
+  expect(projected.map(row => row.timelineItemKey)).toEqual(['rel-forwarded-11'])
+  expect(projected.some(row => row.textContent === '待删除的本地回执')).toBe(false)
+
+  // Subsequent refresh omitting rawDeleted must still suppress the now-keyed receipt.
+  const nextMerged = mergeOwner.merge(sourceKey, [rawForwarded], 10_002)
+  const nextProjected = projectCommittedChatItems(nextMerged, changes)
+  expect(nextProjected.map(row => row.timelineItemKey)).toEqual(['rel-forwarded-11'])
 })

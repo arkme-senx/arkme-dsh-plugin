@@ -826,9 +826,16 @@ async function projectTimelineItemsCore(
         audienceKey: audienceKey!,
       }
       : undefined
+    const forwardChatContext = input.ownerRef !== '' && relationUid !== ''
+      ? {
+          chatSessionUid: input.ownerRef,
+          relationUid,
+          ...(recordOwnerUserId !== 0 ? { recordOwnerUserId } : {}),
+        }
+      : undefined
     const forwardRecords = input.basicPresentation
-      ? projectForwardRecordsPreview(host.media.recordContentPayload(item), input.session.userId, sendAtMillis, host.media, undefined, mediaSource)
-      : await chatForwardRecordsPreview(host, item, input.session.userId, sendAtMillis, mediaSource)
+      ? projectForwardRecordsPreview(host.media.recordContentPayload(item), input.session.userId, sendAtMillis, host.media, undefined, mediaSource, forwardChatContext)
+      : await chatForwardRecordsPreview(host, item, input.session.userId, sendAtMillis, mediaSource, forwardChatContext)
     const sharedRecording = withSharedRecordingDetailRef(host, chatSharedRecordingPreview(host, item), {
       viewerUserId: input.session.userId,
       ...(audienceKey ? { audienceKey } : {}),
@@ -1090,9 +1097,16 @@ export async function relatedQuickNoteLocator(host: TimelineReaderHost, sourceRe
       }
     }
 
-export async function chatForwardRecordsPreview(host: TimelineReaderHost, raw: unknown, viewerUserId: number, fallbackCreatedAtMillis: number, source?: ArkmeChatMediaSource): Promise<ArkmeTimelineItem['forwardRecords'] | undefined> {
+export async function chatForwardRecordsPreview(
+  host: TimelineReaderHost,
+  raw: unknown,
+  viewerUserId: number,
+  fallbackCreatedAtMillis: number,
+  source?: ArkmeChatMediaSource,
+  forwardChatContext?: { readonly chatSessionUid: string; readonly relationUid: string },
+): Promise<ArkmeTimelineItem['forwardRecords'] | undefined> {
     return await projectForwardRecordsWithAvatars(host.media.recordContentPayload(raw), viewerUserId,
-      fallbackCreatedAtMillis, host.media, host.profile, source)
+      fallbackCreatedAtMillis, host.media, host.profile, source, forwardChatContext)
   }
 
 export function chatSharedRecordingPreview(host: TimelineReaderHost, raw: unknown): ArkmeTimelineItem['sharedRecording'] | undefined {

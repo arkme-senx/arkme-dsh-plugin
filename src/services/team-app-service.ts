@@ -61,6 +61,7 @@ import {
 import { chatUnreadMentionKind, chatUnreadMentionState, type SourceService, type ArkmeGroupAvatarSnapshotProjection } from './source-service.js'
 import type { TeamMemberCandidatePort, TeamMemberCandidatePage, TeamMemberCandidateSource, TeamMemberAddResult } from '../team-member-add-contract.js'
 import { remapLongArticleAssets } from '../long-article-content.js'
+import { parseArkmeMailCardMetadata } from '../mail-card-metadata.js'
 import { sharedAttachments, sharedAttachmentAt, sharedContentBlock, sharedForwardPreview } from '../team-external-chat-presentation.js'
 
 const obj = objectValue
@@ -720,10 +721,20 @@ export class TeamAppService {
       }
       : undefined
     const channelTeamId = recordOwnerId(obj(v.channel).team_id)
+    const externalEmail = str(v.external_email ?? v.externalEmail).trim().toLowerCase()
+    const externalName = str(v.external_name ?? v.externalName).trim()
+    const isExternalEmail = side === 'team' && externalEmail !== '' && !recordOwnerId(v.external_user_id)
+    const rawCanSendTeamMail = v.can_send_team_mail ?? v.canSendTeamMail
+    const canSendTeamMail = typeof rawCanSendTeamMail === 'boolean' ? rawCanSendTeamMail : undefined
+    const visitorFallbackNickname = str(visitor.nickname).trim() || externalName || externalEmail
     return { ...(v.source_only===true?{sourceOnly:true}:{}),entryKey: teamEntryCloudKey(actor,'conversation',uid,side), ref: await this.ref('conversation', { conversation_uid: uid, side, ...(channelTeamId ? { team_id: channelTeamId } : {}) }, actor), key: legacyKey,
       ...(channelKind ? { channelKind } : {}),
       ...(peerTeam ? { peerTeam } : {}),
-      channel: await this.channel(v.channel, actor), ...(v.visitor ? { visitor: await this.identity({ ...visitor, member_type: availablePerson ? visitor.member_type : 'unknown' }, actor, availablePerson ? { id: v.external_user_id, context: { conversation_uid: uid, side } } : undefined) } : {}), side,
+      ...(externalEmail ? { externalEmail } : {}),
+      ...(externalName ? { externalName } : {}),
+      ...(isExternalEmail ? { isExternalEmail: true } : {}),
+      ...(canSendTeamMail !== undefined ? { canSendTeamMail } : {}),
+      channel: await this.channel(v.channel, actor), ...(v.visitor || isExternalEmail ? { visitor: await this.identity({ ...visitor, ...(visitorFallbackNickname ? { nickname: visitorFallbackNickname } : {}), member_type: availablePerson ? visitor.member_type : 'unknown' }, actor, availablePerson ? { id: v.external_user_id, context: { conversation_uid: uid, side } } : undefined) } : {}), side,
       lastSeq: num(v.last_seq), latestTeamReplySeq: num(v.latest_team_reply_seq), myReadSeq: num(v.my_read_seq), unread: num(v.unread),
       ...(side === 'team' && v.member_initiated === true ? { memberInitiated: true } : {}),
       notificationPolicy: this.policy(v.notification_policy,actor,uid), attentionUnread: this.policy(v.notification_policy,actor,uid).muted ? 0 : num(v.unread),
@@ -792,18 +803,36 @@ export class TeamAppService {
         }))
       } : undefined)
     if (avatarTasks.length) await Promise.all(avatarTasks)
+    const topMailCard = v.mail_card && typeof v.mail_card === 'object' ? obj(v.mail_card) : undefined
+    const hasRecord = v.record != null && typeof v.record === 'object'
+    const mailCard = v.state === 'recalled' ? undefined
+      : parseArkmeMailCardMetadata(payload)
+        ?? parseArkmeMailCardMetadata(content)
+        ?? (topMailCard ? parseArkmeMailCardMetadata({ mail_card: topMailCard }) : undefined)
+    const isEmailMessage = v.state !== 'recalled' && (
+      mailCard !== undefined || num(content.display_kind) === 2 || num(v.display_kind) === 2
+    )
+    const isRecordlessTopMail = !hasRecord && topMailCard !== undefined && v.state === 'published'
+    const effectiveContentStatus = hasRecord ? str(content.status) : (isRecordlessTopMail ? 'available' : '')
+    const effectiveVersion = num(content.version)
+    const projectedContent = v.state !== 'recalled' && (hasRecord || isRecordlessTopMail) ? {
+      ...(mentions.length ? { mentions } : {}),
+      text_content: str(content.text_content) || (isRecordlessTopMail ? str(v.mail_snippet) : ''),
+      title: str(content.title) || (isRecordlessTopMail ? str(v.mail_subject) : ''),
+      template_kind: num(content.template_kind) || 1,
+      display_kind: num(content.display_kind) || (isRecordlessTopMail ? 2 : 0),
+      ...(content.content_payload ? { content_payload: payload } : {}),
+    } : undefined
     return teamMessageProjection({ ...(v.own===true&&typeof v.metadata_saved==='boolean'?{metadataSaved:v.metadata_saved}:{}), ref: await this.ref('message', locator, actor), key: await this.key(uid, actor), seq: num(v.seq), revision: num(v.revision),
-      ...(markable ? { localMarkRef: await this.ref('local-mark', { ...locator, record_version: num(content.version),
+      ...(markable && !isEmailMessage ? { localMarkRef: await this.ref('local-mark', { ...locator, record_version: effectiveVersion,
         digest: createHash('sha256').update(quoteSourceContent(markContent)).digest('hex'), canonicalDigest: createHash('sha256').update(quoteCanonicalText(markContent)).digest('hex') }, actor) } : {}),
       side: v.side === 'team' ? 'team' : 'external', sender: await this.identity(v.sender, actor, { id: v.actor_user_id, context, ...(context.side === 'team' && v.side === 'team' && messageTeamId ? { presenceTeamId: messageTeamId } : {}) }), own: v.own === true,
-      canRecall: v.can_recall === true, ...(v.state === 'recalled' ? {recalledAt:num(v.recalled_at)} : {}),
-      state: str(v.state), createdAt: num(v.created_at), canEdit: v.can_edit === true, canDelete: v.can_delete === true,
+      canRecall: !isEmailMessage && v.can_recall === true, ...(v.state === 'recalled' ? {recalledAt:num(v.recalled_at)} : {}),
+      state: str(v.state), createdAt: num(v.created_at), canEdit: !isEmailMessage && v.can_edit === true, canDelete: !isEmailMessage && v.can_delete === true,
       ...(typeof v.recipient_read === 'boolean' ? { recipientRead: v.recipient_read } : {}),
       ...(replyPreview ? {reply:replyPreview} : {}),
-      version: num(content.version), contentStatus: str(content.status), ...(v.record && v.state !== 'recalled' ? { content: {
-        ...(mentions.length ? {mentions} : {}), text_content: str(content.text_content), title: str(content.title), template_kind: num(content.template_kind) || 1, display_kind: num(content.display_kind),
-        ...(content.content_payload ? { content_payload: payload } : {}),
-      } } : {}),
+      version: effectiveVersion, contentStatus: effectiveContentStatus, ...(projectedContent ? { content: projectedContent } : {}),
+      ...(mailCard ? { mailCard } : {}),
       mediaComplete: (()=>{const payload=obj(content.content_payload),assets=new Set(list(content.media).map(media=>str(media.file_asset_uid)));return [...list(payload.media_refs).map(media=>str(media.file_asset_uid)),str(obj(payload.voice).file_asset_uid)].filter(Boolean).every(id=>assets.has(id))})(),
       media: projectedMedia,
       ...(forwardRecords?{forwardRecords}:{}),
