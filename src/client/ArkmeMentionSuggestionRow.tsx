@@ -72,7 +72,7 @@ function ArkmeMentionSuggestionAvatar({ candidate, styles }: {
       ? <span style={styles.botAvatar}><RobotIcon size={14} weight="fill" /></span>
       : <ArkmeUserAvatar avatarRef={candidate.avatarRef} size={28} label={candidate.displayName} />
   }
-  return <ArkmeUserAvatar {...(candidate.teamImage ? {avatarRef: candidate.teamImage.ref, imageKey: candidate.teamImage.key, imagePort: teamAvatarImages} : {avatarRef: candidate.avatarRef})} size={28} label={candidate.displayName} />
+  return <ArkmeUserAvatar {...(candidate.teamImage ? {avatarRef: candidate.teamImage.ref, imageKey: candidate.teamImage.key, imagePort: teamAvatarImages} : {avatarRef: candidate.avatarRef})} {...(candidate.avatarFallback === undefined ? {} : { fallback: candidate.avatarFallback })} size={28} label={candidate.displayName} />
 }
 
 export function ArkmeMentionSuggestionRow({ candidate, active, disabled = false, styles, onActive, onSelect }: {

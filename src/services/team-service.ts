@@ -42,6 +42,11 @@ export interface TeamMemberAvatarPort {
     arkmeIds: readonly string[],
     signal?: AbortSignal,
   ): Promise<ReadonlyMap<string, { avatarRef?: string; avatarFallback?: ArkmeGroupAvatarFallback }>>
+  sealMemberAvatarFromUrl?(
+    viewerUserId: number,
+    targetUserId: number,
+    rawAvatarUrl: string,
+  ): Promise<{ avatarRef?: string; avatarFallback?: ArkmeGroupAvatarFallback } | undefined>
 }
 
 export class TeamService implements TeamServicePort {

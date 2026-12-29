@@ -772,6 +772,24 @@ describe('Team App owner adapter', () => {
     f.changeAccount()
     await expect(f.service.execute('team.app.members', { teamRef: c.teamRef, avatarMode: 'deferred' })).rejects.toMatchObject({ code: 'team-reference-invalid' })
   })
+  it('reuses snapshot avatar_url and phone_avatar fallback in deferred team.app.members without waiting for auth lookup', async () => {
+    const f = fixture(path => path.endsWith('official-feedback-target') ? channel : path.endsWith('members/snapshot') ? {
+      items: [
+        { user_id: 11, display_name: '林', jotmo_id: 'member_lin', avatar_url: 'https://jotmo-useraudio-test.oss-cn-hangzhou.aliyuncs.com/a.png', identity_state: 'ready', role: 1 },
+        { user_id: 12, display_name: '陈', jotmo_id: 'member_chen', avatar_url: 'phone_avatar://v1/2/88', identity_state: 'ready', role: 3 },
+      ],
+      member_count: 2, membership_revision: 2, can_add_members: true, has_more: false,
+    } : { teams: [{ ...channel, role: 1 }] })
+    ;(f.avatars as unknown as { sealMemberAvatarFromUrl: ReturnType<typeof vi.fn> }).sealMemberAvatarFromUrl = vi.fn(
+      async (_viewer: number, target: number, url: string) => ({ avatarRef: `arkme-profile-image-v1.sealed-${target}-${url.length}` }),
+    )
+    const c = await f.service.execute('team.app.official', {}) as TeamChannel
+    const page = await f.service.execute('team.app.members', { teamRef: c.teamRef, avatarMode: 'deferred' }) as TeamMembers
+    expect(page.avatarState).toBe('ready')
+    expect(f.avatars.publicAvatarPresentationsByArkmeIds).not.toHaveBeenCalled()
+    expect(page.items[0]?.avatarRef).toMatch(/^arkme-profile-image-v1\.sealed-11-/)
+    expect(page.items[1]?.avatarFallback).toEqual({ kind: 'phone_default', label: '88', colorIndex: 2 })
+  })
   it('rechecks membership on every byte request and never forwards provider credentials or URLs', async () => {
     let denied = false
     const f = fixture(path => path.endsWith('/open') ? { channel, conversation } : path.endsWith('/media') ? denied ? new Response(JSON.stringify({ code: 1004, data: { reason: 'not_accessible' } }), { headers: { 'content-type': 'application/json' } }) : new Response('bytes', { headers: { 'content-type': 'application/octet-stream' } }) : { conversation, messages: [message] })

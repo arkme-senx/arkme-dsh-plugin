@@ -54,6 +54,7 @@ function ExpandableTeamMembers({
   teamKey,
   teamRef,
   styles,
+  flat = false,
   onCountChange,
   onAccessRevoked,
 }: {
@@ -61,6 +62,7 @@ function ExpandableTeamMembers({
   teamKey: string
   teamRef: string
   styles: TeamStyles
+  flat?: boolean
   onCountChange: (teamKey: string, count: number | undefined) => void
   onAccessRevoked: (teamKey: string) => void
 }) {
@@ -74,11 +76,48 @@ function ExpandableTeamMembers({
   const [error, setError] = useState<string>()
   const [attempt, setAttempt] = useState(0)
   const activeController = useRef<AbortController>()
+  const avatarRequests = useRef<Map<string, AbortController>>(new Map())
   const seenCursors = useRef<Set<string>>(new Set())
   const callbacksRef = useRef({ onCountChange, onAccessRevoked })
   callbacksRef.current = { onCountChange, onAccessRevoked }
 
+  const abortAvatarRequests = useCallback(() => {
+    for (const request of avatarRequests.current.values()) request.abort()
+    avatarRequests.current.clear()
+  }, [])
+
+  const hydrateAvatars = useCallback((pageCursor?: string) => {
+    const parent = activeController.current
+    if (!parent || parent.signal.aborted) return
+    const key = pageCursor ?? 'first'
+    avatarRequests.current.get(key)?.abort()
+    const controller = new AbortController()
+    avatarRequests.current.set(key, controller)
+    void callArkme<TeamMembers>('team.app.members', {
+      teamRef, limit: 50, avatarMode: 'wait',
+      ...(pageCursor === undefined ? {} : { pageCursor }),
+    }, controller.signal).then(enriched => {
+      if (controller.signal.aborted || activeController.current !== parent) return
+      const byKey = new Map(enriched.items.map(member => [member.key, member]))
+      setItems(current => current.map(member => {
+        const fresh = byKey.get(member.key)
+        if (!fresh || (enriched.avatarState !== 'ready' && !fresh.avatarRef && !fresh.avatarFallback)) return member
+        const { avatarRef: _oldRef, avatarFallback: _oldFallback, ...rest } = member
+        return {
+          ...rest,
+          ...(fresh.avatarRef === undefined ? {} : { avatarRef: fresh.avatarRef }),
+          ...(fresh.avatarFallback === undefined ? {} : { avatarFallback: fresh.avatarFallback }),
+        }
+      }))
+    }).catch(() => {
+      // Optional avatar enrichment must never disrupt already-rendered membership.
+    }).finally(() => {
+      if (avatarRequests.current.get(key) === controller) avatarRequests.current.delete(key)
+    })
+  }, [teamRef])
+
   useEffect(() => {
+    abortAvatarRequests()
     setItems([])
     setTotalCount(undefined)
     setHasMore(false)
@@ -96,6 +135,7 @@ function ExpandableTeamMembers({
       setHasMore(page.hasMore && typeof page.nextPageCursor === 'string' && page.nextPageCursor !== '')
       setNextCursor(page.nextPageCursor)
       callbacksRef.current.onCountChange(teamKey, page.totalCount)
+      if (page.avatarState === 'pending' || page.avatarState === 'unavailable') hydrateAvatars()
     }).catch(caught => {
       if (controller.signal.aborted) return
       if (isTeamAccessDeniedError(caught)) {
@@ -108,9 +148,10 @@ function ExpandableTeamMembers({
     })
     return () => {
       controller.abort()
+      abortAvatarRequests()
       if (activeController.current === controller) activeController.current = undefined
     }
-  }, [accountKey, teamKey, teamRef, attempt])
+  }, [accountKey, teamKey, teamRef, attempt, abortAvatarRequests, hydrateAvatars])
 
   const loadMore = () => {
     const controller = activeController.current
@@ -133,6 +174,7 @@ function ExpandableTeamMembers({
       setHasMore(page.hasMore && typeof page.nextPageCursor === 'string' && page.nextPageCursor !== '')
       setNextCursor(page.nextPageCursor)
       callbacksRef.current.onCountChange(teamKey, page.totalCount)
+      if (page.avatarState === 'pending' || page.avatarState === 'unavailable') hydrateAvatars(cursor)
     }).catch(caught => {
       if (controller.signal.aborted || activeController.current !== controller) return
       if (isTeamAccessDeniedError(caught)) {
@@ -141,6 +183,7 @@ function ExpandableTeamMembers({
       }
       if (isTeamSnapshotStaleError(caught)) {
         // 名单快照代次变化后旧游标永久失效，清空旧列表与人数并从首屏重建。
+        abortAvatarRequests()
         setItems([])
         setTotalCount(undefined)
         setHasMore(false)
@@ -158,28 +201,42 @@ function ExpandableTeamMembers({
     })
   }
 
-  return <div data-arkme-group-team-members={teamKey} style={{ paddingBottom: 4 }}>
-    {loading && items.length === 0 && <div style={{ ...styles.loading, padding: '6px 12px 6px 42px', textAlign: 'left' }}>{tr('正在读取团队成员…')}</div>}
-    {error !== undefined && <button type="button" role="alert" style={{ ...styles.restrictionRetry, paddingLeft: 42, textAlign: 'left' }}
+  const subtitleStyle: CSSProperties = {
+    display: 'block',
+    minHeight: flat ? 16 : 15,
+    fontSize: flat ? 12 : 11,
+    lineHeight: flat ? '16px' : '15px',
+    color: arkmeTheme.secondary,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  }
+
+  return <div data-arkme-group-team-members={teamKey} data-arkme-group-team-members-flat={flat ? 'true' : undefined} style={flat ? undefined : { paddingBottom: 4 }}>
+    {loading && items.length === 0 && <div style={flat ? styles.loading : { ...styles.loading, padding: '6px 12px 6px 42px', textAlign: 'left' }}>{tr('正在读取团队成员…')}</div>}
+    {error !== undefined && <button type="button" role="alert" style={flat ? styles.restrictionRetry : { ...styles.restrictionRetry, paddingLeft: 42, textAlign: 'left' }}
       onClick={() => { if (nextCursor && items.length > 0) loadMore(); else setAttempt(n => n + 1) }}>
       {error}{tr('，点击重试')}
     </button>}
     {items.map(member => {
       const badge = teamRoleBadge(member.role)
-      return <div key={member.key} data-arkme-group-team-member-row style={{ ...styles.memberRow, padding: '7px 6px 7px 34px', cursor: 'default' }}>
-        <ArkmeUserAvatar size={26} avatarRef={member.avatarRef} {...(member.avatarFallback === undefined ? {} : { fallback: member.avatarFallback })} label={member.displayName} lazy />
-        <span style={styles.memberMain}>
+      return <div key={member.key} data-arkme-group-team-member-row style={flat
+        ? { ...styles.memberRow, cursor: 'default' }
+        : { ...styles.memberRow, padding: '7px 6px 7px 34px', cursor: 'default' }}>
+        <ArkmeUserAvatar size={flat ? 32 : 26} avatarRef={member.avatarRef} {...(member.avatarFallback === undefined ? {} : { fallback: member.avatarFallback })} label={member.displayName} lazy />
+        <span style={{ minWidth: 0, ...styles.memberMain }}>
           <span style={styles.memberNameLine}>
-            <span style={{ ...styles.memberName, fontSize: 13 }}>{member.displayName}{member.isMe ? tr('（我）') : ''}</span>
+            <span style={flat ? styles.memberName : { ...styles.memberName, fontSize: 13 }}>{member.displayName}{member.isMe ? tr('（我）') : ''}</span>
             {badge !== '' && <span style={styles.badge}>{badge}</span>}
           </span>
-          {member.jotmoId && <span style={{ display: 'block', minHeight: 15, fontSize: 11, lineHeight: '15px', color: arkmeTheme.secondary }}>@{member.jotmoId}</span>}
+          {member.jotmoId && <span style={subtitleStyle} title={`@${member.jotmoId}`}>@{member.jotmoId}</span>}
         </span>
       </div>
     })}
     {hasMore && !loading && <button type="button" disabled={loadingMore} style={{
       display: 'block', width: '100%', border: 0, background: 'transparent',
-      padding: '6px 12px 6px 42px', textAlign: 'left', fontSize: 12, color: arkmeTheme.accent, cursor: loadingMore ? 'default' : 'pointer',
+      padding: flat ? '8px 6px' : '6px 12px 6px 42px', textAlign: flat ? 'center' : 'left',
+      fontSize: 12, color: arkmeTheme.accent, cursor: loadingMore ? 'default' : 'pointer',
     }} onClick={loadMore}>
       {loadingMore ? tr('正在加载…') : totalCount !== undefined ? tr('加载更多（已显示 {v0}/{v1}）', { v0: items.length, v1: totalCount }) : tr('加载更多')}
     </button>}
@@ -369,8 +426,25 @@ export function GroupTeamsSection({
     finally { if (!signal.aborted) setBusy(false) }
   }
   const label = target?.action === 'leave' ? tr('退出群聊') : target?.action === 'remove' ? tr('移出群聊') : target?.action === 'approve' ? tr('同意入群') : tr('拒绝入群')
+  const soleTeam = ready && personalMemberCount === 0 && teams.length === 1 ? teams[0] : undefined
+  const soleMyTeam = soleTeam ? resolveMyTeam(soleTeam) : undefined
+  const flatSingleOwnTeam = soleTeam !== undefined && soleMyTeam !== undefined
+    && !(leaveAvailable && !soleTeam.isOwner && soleTeam.canLeave)
+    && !(canManage && !soleTeam.isOwner)
+  const teamSubtitleStyle: CSSProperties = {
+    display: 'block',
+    minHeight: 16,
+    fontSize: 12,
+    lineHeight: '16px',
+    color: arkmeTheme.secondary,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  }
   return <>
-    {teams.map(team => {
+    {flatSingleOwnTeam ? (
+      <ExpandableTeamMembers accountKey={accountKey} teamKey={soleTeam.key} teamRef={soleMyTeam.teamRef} styles={styles} flat onCountChange={reportCount} onAccessRevoked={handleAccessRevoked} />
+    ) : teams.map(team => {
       const myTeam = resolveMyTeam(team)
       const isExpanded = myTeam !== undefined && expandedKeys.has(team.key)
       const loadedCount = myTeam !== undefined ? memberCounts[team.key] : undefined
@@ -380,13 +454,13 @@ export function GroupTeamsSection({
             <button type="button" data-arkme-feedback="neutral" data-arkme-group-team-row data-arkme-group-team-expandable="true" aria-expanded={isExpanded}
               style={{ ...styles.memberRow, flex: 1, minWidth: 0 }} onClick={() => toggleExpand(team.key)}>
               <ArkmeTeamAvatar name={team.name} size={32} />
-              <span style={styles.memberMain}>
+              <span style={{ minWidth: 0, ...styles.memberMain }}>
                 <span style={styles.memberNameLine}>
                   <span style={styles.memberName}>{team.name}</span>
                   <span style={styles.badge}>{tr(team.isOwner ? '团队群主' : '团队')}</span>
                   <ChevronIcon expanded={isExpanded} />
                 </span>
-                <span style={{ display: 'block', minHeight: 16, fontSize: 12, lineHeight: '16px', color: arkmeTheme.secondary }}>
+                <span style={teamSubtitleStyle} title={`@${team.jotmoId}`}>
                   @{team.jotmoId}{loadedCount !== undefined ? ` · ${tr('{v0}人', { v0: loadedCount })}` : ''}
                 </span>
               </span>
@@ -398,12 +472,12 @@ export function GroupTeamsSection({
             </button>
           </> : <button type="button" data-arkme-feedback="neutral" data-arkme-group-team-row style={{ ...styles.memberRow, flex: 1, minWidth: 0 }} onClick={() => setPublicTeam(team)}>
             <ArkmeTeamAvatar name={team.name} size={32} />
-            <span style={styles.memberMain}>
+            <span style={{ minWidth: 0, ...styles.memberMain }}>
               <span style={styles.memberNameLine}>
                 <span style={styles.memberName}>{team.name}</span>
                 <span style={styles.badge}>{tr(team.isOwner ? '团队群主' : '团队')}</span>
               </span>
-              <span style={{ display: 'block', minHeight: 16, fontSize: 12, lineHeight: '16px', color: arkmeTheme.secondary }}>@{team.jotmoId}</span>
+              <span style={teamSubtitleStyle} title={`@${team.jotmoId}`}>@{team.jotmoId}</span>
             </span>
           </button>}
           {!team.isOwner && (canManage || leaveAvailable && team.canLeave) && <ArkmeDshRowActionsMenu open={menu === team.key} label={tr('{v0}的团队操作', { v0: team.name })} onToggle={() => setMenu(menu === team.key ? '' : team.key)} onClose={() => setMenu('')}

@@ -3743,6 +3743,64 @@ describe('ChatService', () => {
     })
     expect(remarkLookup).toHaveBeenCalledWith([7], {})
   })
+
+  it('forwards phone_avatar fallback and seals versioned profile avatars in basicOnly read receipt detail', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    const runtime = new ServiceRuntime(
+      config,
+      sessions,
+      { async uniqueCode() { return 'device-secret' } } as StateStore,
+      async input => {
+        const path = new URL(String(input)).pathname
+        if (path === '/api/v1/chats/read-receipts/detail') {
+          return new Response(JSON.stringify({ code: 200, data: {
+            chat_session_uid: 'group-1', record_uid: 'record-2', seq: 10,
+            items: [
+              { user_id: 7, display_name: '有图成员', read_status: 'read', read_at: 1000 },
+              { user_id: 8, display_name: '手机兜底成员', read_status: 'unread', read_at: 0 },
+            ],
+          } }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        }
+        if (path === '/api/v1/auth/get-public-users-by-ids') {
+          return new Response(JSON.stringify({ code: 200, data: {
+            items: [
+              { user_id: 7, nick_name: '有图成员', head_img: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/u7.png?x-oss-signature=sig' },
+              { user_id: 8, nick_name: '手机兜底成员', head_img: 'phone_avatar://v1/4/99' },
+            ],
+          } }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        }
+        throw new Error(`unexpected path: ${path}`)
+      },
+    )
+    const profile = new ProfileService(runtime)
+    const sealSpy = vi.spyOn(profile, 'sealProfileImageRef')
+    const source = new SourceService(runtime, profile, {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+    const media = new MediaService(runtime, profile, { async openWorldImageRef() { throw new Error('unused') } }, {
+      recordUid() { return '' },
+    })
+    const record = new RecordService(runtime, media, source)
+    const bot = new BotService(runtime, source)
+    const arko = new ArkoService(runtime, profile)
+    let chat!: ChatService
+    const polish = new GroupAiPolishService(runtime, source, {
+      async sendChatSourceTextRaw(...args) { return await chat.sendChatSourceTextRaw(...args) },
+    })
+    chat = new ChatService(runtime, source, profile, media, record, bot, arko, polish, {
+      emitChatClientEvent() {}, nextChatClientRevision() { return 1 }, scheduleChatSessionProjection() {},
+    })
+    const sourceRef = await source.sealSourceRef(42, 'group_chat', 'group-1', '团队群')
+    const detail = await chat.messageReadReceiptDetail(sourceRef, 'record-2', 10, { basicOnly: true })
+    expect(detail.items[0]?.avatarRef).toMatch(/^arkme-profile-image-v1\./)
+    expect(sealSpy).toHaveBeenCalledWith(42, 7, 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/u7.png?x-oss-signature=sig')
+    expect(detail.items[1]?.avatarRef).toBeUndefined()
+    expect(detail.items[1]?.avatarFallback).toEqual({ kind: 'phone_default', label: '99', colorIndex: 4 })
+  })
 })
 
 it('preserves long article identity and remaps all forwarded image nodes to snapshot-local aliases', async () => {

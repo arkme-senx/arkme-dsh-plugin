@@ -484,10 +484,27 @@ export class ProfileService {
     }
     try {
       const trustedAvatarUrl = trustedSignedImageUrl(this.runtime.config.environment, avatarUrl).toString()
-      const avatarRef = await this.sealProfileImageRef(viewerUserId, userId)
+      const avatarRef = await this.sealProfileImageRef(viewerUserId, userId, trustedAvatarUrl)
       this.cachePublicProfileAvatar(`${viewerUserId}:${userId}`, trustedAvatarUrl)
       return { avatarRef }
     } catch { return {} }
+  }
+
+  async sealMemberAvatarFromUrl(
+    viewerUserId: number,
+    targetUserId: number,
+    rawAvatarUrl: string,
+  ): Promise<ArkmePublicAvatarPresentation | undefined> {
+    const avatarUrl = rawAvatarUrl.trim()
+    if (avatarUrl === '' || !Number.isSafeInteger(targetUserId) || targetUserId <= 0) return undefined
+    const avatarFallback = phoneDefaultAvatarFallback(avatarUrl)
+    if (avatarFallback !== undefined) return { avatarFallback }
+    try {
+      const trustedAvatarUrl = trustedSignedImageUrl(this.runtime.config.environment, avatarUrl).toString()
+      const avatarRef = await this.sealProfileImageRef(viewerUserId, targetUserId, trustedAvatarUrl)
+      this.cachePublicProfileAvatar(`${viewerUserId}:${targetUserId}`, trustedAvatarUrl)
+      return { avatarRef }
+    } catch { return undefined }
   }
 
   async profileForSession(session: ArkmeSessionCredentials): Promise<ArkmeUserProfileSnapshot> {

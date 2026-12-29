@@ -116,10 +116,10 @@ it('appends all installed Bots to the human list and distinguishes people and Bo
   expect(host.textContent).not.toContain('0条快记')
 })
 
-it('formats pure team group header counts naturally without showing 0人 · 1团队', () => {
+it('formats pure team group header counts naturally without nested parentheses or 0人 · 1团队', () => {
   expect(formatGroupMembersDrawerCount({ memberCount: 0, botReady: false, botCount: 0, teamReady: true, teamCount: 1 })).toBe('1团队')
-  expect(formatGroupMembersDrawerCount({ memberCount: 0, botReady: true, botCount: 0, teamReady: true, teamCount: 1, singleOwnTeamMemberCount: 12 })).toBe('1团队（12人）')
-  expect(formatGroupMembersDrawerCount({ memberCount: 0, botReady: true, botCount: 2, teamReady: true, teamCount: 1, singleOwnTeamMemberCount: 12 })).toBe('1团队（12人） · 2 Bot')
+  expect(formatGroupMembersDrawerCount({ memberCount: 0, botReady: true, botCount: 0, teamReady: true, teamCount: 1, singleOwnTeamMemberCount: 12 })).toBe('12人')
+  expect(formatGroupMembersDrawerCount({ memberCount: 0, botReady: true, botCount: 2, teamReady: true, teamCount: 1, singleOwnTeamMemberCount: 12 })).toBe('12人 · 2 Bot')
   expect(formatGroupMembersDrawerCount({ memberCount: 0, botReady: true, botCount: 1, teamReady: true, teamCount: 2, singleOwnTeamMemberCount: 12 })).toBe('2团队 · 1 Bot')
   expect(formatGroupMembersDrawerCount({ memberCount: 3, botReady: true, botCount: 1, teamReady: true, teamCount: 1 })).toBe('3人 · 1 Bot · 1团队')
 })

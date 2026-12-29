@@ -1783,12 +1783,33 @@ export class TeamAppService {
         // still obtained above on every request, never from this cache.
         const ids = [...new Set(members.flatMap(v => v.jotmo_id ? [str(v.jotmo_id)] : []))]
         const presentations = new Map<string, { avatarRef?: string; avatarFallback?: import('../types.js').ArkmeGroupAvatarFallback }>()
+        const snapshotPresentations = new Map<unknown, { avatarRef?: string; avatarFallback?: import('../types.js').ArkmeGroupAvatarFallback }>()
         for (const [key, cached] of this.memberAvatars) if (cached.expires <= Date.now()) this.memberAvatars.delete(key)
         for (const id of ids) {
           const cached = this.memberAvatars.get(`${actor}:${id}`)
           if (cached) presentations.set(id, cached.value)
         }
-        let avatarState: TeamMembers['avatarState'] = ids.length ? 'pending' : 'ready'
+        // Reuse trusted avatar_url already returned by members/snapshot so deferred first paint
+        // renders real avatars immediately without waiting for a second auth lookup.
+        await Promise.all(members.map(async v => {
+          const rawUrl = str(v.avatar_url).trim()
+          if (rawUrl === '') return
+          const jotmoId = v.jotmo_id ? str(v.jotmo_id) : ''
+          if (jotmoId !== '' && presentations.has(jotmoId)) return
+          const memberOwnerId = recordOwnerId(v.user_id)
+          let sealed: { avatarRef?: string; avatarFallback?: import('../types.js').ArkmeGroupAvatarFallback } | undefined
+          if (rawUrl.startsWith('phone_avatar://')) {
+            const avatarFallback = parseTeamPhoneAvatarFallback(rawUrl)
+            if (avatarFallback !== undefined) sealed = { avatarFallback }
+          } else if (typeof memberOwnerId === 'number' && typeof this.avatars.sealMemberAvatarFromUrl === 'function') {
+            sealed = await this.avatars.sealMemberAvatarFromUrl(actor, memberOwnerId, rawUrl)
+          }
+          if (!sealed || (sealed.avatarRef === undefined && sealed.avatarFallback === undefined)) return
+          if (jotmoId !== '') presentations.set(jotmoId, sealed)
+          if (memberOwnerId !== undefined) snapshotPresentations.set(memberOwnerId, sealed)
+        }))
+        const missingIds = ids.filter(id => !presentations.has(id))
+        let avatarState: TeamMembers['avatarState'] = missingIds.length ? 'pending' : 'ready'
         if (ids.length && p.avatarMode !== 'deferred') {
           const avatarSignal = AbortSignal.any([AbortSignal.timeout(p.avatarMode === 'wait' ? 8_000 : 1_500), ...(signal ? [signal] : [])])
           try {
@@ -1812,6 +1833,9 @@ export class TeamAppService {
           ...(data.next_cursor ? { nextPageCursor: await this.ref('member-cursor', { cursor: data.next_cursor, ...(context ? {team_id: id, conversation_uid: context.conversation_uid} : {}) }, actor) } : {}),
           items: await Promise.all(members.map(async v => {
             const memberOwnerId = recordOwnerId(v.user_id)
+            const jotmoId = v.jotmo_id ? str(v.jotmo_id) : ''
+            const avatarPresentation = (jotmoId !== '' ? presentations.get(jotmoId) : undefined)
+              ?? (memberOwnerId !== undefined ? snapshotPresentations.get(memberOwnerId) : undefined)
             return {
               ...(memberOwnerId ? {
                 personKey: await this.key(`person:${memberOwnerId}`, actor),
@@ -1822,7 +1846,8 @@ export class TeamAppService {
               } : {}),
               key: await this.key(`member:${String(id)}:${memberOwnerId}`, actor),
               userRef: await this.ref('member', { team_id: id, user_id: memberOwnerId }, actor), displayName: str(v.display_name) || '用户',
-              ...(v.jotmo_id ? { jotmoId: str(v.jotmo_id), ...presentations.get(str(v.jotmo_id)) } : {}),
+              ...(jotmoId !== '' ? { jotmoId } : {}),
+              ...(avatarPresentation ?? {}),
               identityState: v.identity_state === 'ready' ? 'ready' as const : v.identity_state === 'unavailable' ? 'unavailable' as const : 'incomplete' as const,
               role: role(v.role), joinedAtMillis: num(v.joined_at), canRemove: v.can_remove === true, canSetRole: v.can_set_role === true,
             }

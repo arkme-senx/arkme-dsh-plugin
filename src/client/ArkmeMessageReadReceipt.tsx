@@ -114,7 +114,9 @@ function MemberReceiptPanelContent(props: MemberReceiptPanelProps & { account: s
           const member = {
             ...receipt,
             displayName: knownMember?.displayName ?? receipt.displayName,
-            avatarRef: knownMember === undefined ? receipt.avatarRef : knownMember.avatarRef,
+            avatarRef: knownMember === undefined
+              ? receipt.avatarRef
+              : (knownMember.avatarRef ?? (members.complete ? undefined : receipt.avatarRef)),
           }
           const showPresence = props.source.kind === 'group_chat'
             && props.source.accessKind !== 'team_delegation'
@@ -133,7 +135,8 @@ function MemberReceiptPanelContent(props: MemberReceiptPanelProps & { account: s
             name={member.displayName}
             read={member.readStatus === 'read'}
             readAt={member.readAtMillis}
-            avatar={<ArkmeUserAvatar lazy {...(member.avatarRef === undefined ? {} : { avatarRef: member.avatarRef })}
+            avatar={<ArkmeUserAvatar {...(member.avatarRef === undefined ? {} : { avatarRef: member.avatarRef })}
+              {...(member.avatarFallback === undefined ? {} : { fallback: member.avatarFallback })}
               size={24} label={tr('{v0} 的头像', { v0: member.displayName })} />}
             presenceDot={showPresence
               ? <ArkmeGroupMemberPresenceDot

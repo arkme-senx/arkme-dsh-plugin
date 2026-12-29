@@ -702,6 +702,7 @@ export interface ArkmeMessageReadReceiptMember {
   memberRef: string
   displayName: string
   avatarRef?: string
+  avatarFallback?: ArkmeGroupAvatarFallback
   readStatus: 'read' | 'unread'
   /** Present only when this member has read the message. */
   readAtMillis?: number

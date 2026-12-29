@@ -1474,25 +1474,30 @@ export async function messageReadReceiptDetail(host: MembershipAndReadsHost, sou
         return { member, memberRef, known: cached.get(memberRef) }
       }))
       const missingAvatarUserIds = prepared
-        .filter(entry => entry.known?.avatarRef === undefined)
+        .filter(entry => entry.known === undefined)
         .map(entry => entry.member.userId)
       const fallbackProfiles = missingAvatarUserIds.length === 0 || typeof host.profile?.publicProfileSummariesByUserIds !== 'function'
         ? new Map()
-        : await host.profile.publicProfileSummariesByUserIds(missingAvatarUserIds, session, options.signal).catch(() => new Map())
+        : await host.profile.publicProfileSummariesByUserIds(missingAvatarUserIds, session, options.signal, undefined, 'interactive-read').catch(() => new Map())
       const items: ArkmeMessageReadReceiptDetail['items'] = []
       for (const { member, memberRef, known } of prepared) {
         const profile = fallbackProfiles.get(member.userId)
         const names = resolveChatMemberDisplayNames({ userId: member.userId,
           remarkCandidates: [member.remarkName], memberNameCandidates: [member.memberName],
-          userNameCandidates: [member.userName, profile?.displayName] })
+          userNameCandidates: [member.userName] })
         const currentName = names.displayName !== '群成员'
+        const displayName = currentName
+          ? names.displayName
+          : known?.displayName ?? (profile?.displayName?.trim() || names.displayName)
         const avatarRef = known?.avatarRef !== undefined
           ? known.avatarRef
           : profile?.avatarUrl !== undefined && typeof host.profile?.sealProfileImageRef === 'function'
-            ? await host.profile.sealProfileImageRef(session.userId, member.userId)
+            ? await host.profile.sealProfileImageRef(session.userId, member.userId, profile.avatarUrl)
             : undefined
-        items.push({ memberRef, displayName: currentName ? names.displayName : known?.displayName ?? names.displayName, displayNameIsCurrent: currentName,
-          ...(avatarRef === undefined ? {} : { avatarRef }), readStatus: member.readStatus,
+        const avatarFallback = avatarRef === undefined ? profile?.avatarFallback : undefined
+        items.push({ memberRef, displayName, displayNameIsCurrent: currentName,
+          ...(avatarRef === undefined ? {} : { avatarRef }),
+          ...(avatarFallback === undefined ? {} : { avatarFallback }), readStatus: member.readStatus,
           ...(member.readStatus === 'read' && member.readAtMillis > 0 ? { readAtMillis: member.readAtMillis } : {}) })
       }
       const readCount = items.filter(member => member.readStatus === 'read').length
@@ -1527,7 +1532,7 @@ export async function messageReadReceiptDetail(host: MembershipAndReadsHost, sou
       .map(item => item.userId)
     const [profiles, privateRemarks] = await Promise.all([
       host.profile.publicProfileSummariesByUserIds(
-        userIds, session, options.signal,
+        userIds, session, options.signal, undefined, 'interactive-read',
       ).catch(() => new Map()),
       missingRemarkUserIds.length === 0
         ? Promise.resolve(new Map<number, string>())
@@ -1545,12 +1550,15 @@ export async function messageReadReceiptDetail(host: MembershipAndReadsHost, sou
         memberNameCandidates: [item.memberName],
         userNameCandidates: [item.userName, profile?.displayName],
       })
+      const avatarRef = profile?.avatarUrl === undefined
+        ? undefined
+        : await host.profile.sealProfileImageRef(session.userId, item.userId, profile.avatarUrl)
+      const avatarFallback = avatarRef === undefined ? profile?.avatarFallback : undefined
       members.push({
         memberRef: await host.sealChatMemberRef(session.userId, source.ownerRef, item.userId),
         displayName,
-        ...(profile?.avatarUrl === undefined ? {} : {
-          avatarRef: await host.profile.sealProfileImageRef(session.userId, item.userId),
-        }),
+        ...(avatarRef === undefined ? {} : { avatarRef }),
+        ...(avatarFallback === undefined ? {} : { avatarFallback }),
         readStatus: item.readStatus,
         ...(item.readStatus === 'read' && item.readAtMillis > 0 ? { readAtMillis: item.readAtMillis } : {}),
       })
