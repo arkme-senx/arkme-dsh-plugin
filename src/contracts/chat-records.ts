@@ -1676,6 +1676,10 @@ export interface ArkmeGroupSettingsSnapshot {
   actingAs?: import('../team-group-contract.js').GroupGovernanceActingAs
   capabilities?: import('../team-group-contract.js').GroupGovernanceCapabilities
   teamCount?: number
+  internalTeam?: import('../team-group-contract.js').InternalGroupTeamSummary
+  isInternalGroup?: boolean
+  isDepartedSelfOnly?: boolean
+  hasDepartedSelfArchive?: boolean
   messageDnd: boolean
   chatNotificationPolicyUpdatedAtMillis: number
 }

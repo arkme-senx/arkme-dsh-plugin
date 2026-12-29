@@ -3819,9 +3819,21 @@ recordingAnalysisV1: true,
   async createGroup(
     title: string,
     clientMutationId: string,
-    options: { signal?: AbortSignal; isPublic?: boolean; introduction?: string; accountScope?: string; ownerTeamRef?: string } = {},
+    options: { signal?: AbortSignal; isPublic?: boolean; introduction?: string; accountScope?: string; ownerTeamRef?: string; internalTeamRef?: string } = {},
   ): Promise<ArkmeSourceItem> {
     return await this.group.createGroup(title, clientMutationId, options)
+  }
+
+  async listInternalGroupCandidates(sourceRef: string, signal?: AbortSignal, options?: { accountScope?: string }): Promise<import('./team-group-contract.js').InternalGroupConvertCandidatesResult> {
+    return await this.group.listInternalGroupCandidates(sourceRef, signal, options)
+  }
+
+  async bindInternalGroup(sourceRef: string, teamId: string, signal?: AbortSignal, options?: { accountScope?: string }): Promise<import('./team-group-contract.js').InternalGroupConvertResult> {
+    return await this.group.bindInternalGroup(sourceRef, teamId, signal, options)
+  }
+
+  async unbindInternalGroup(sourceRef: string, signal?: AbortSignal, options?: { accountScope?: string }): Promise<import('./team-group-contract.js').InternalGroupConvertResult> {
+    return await this.group.unbindInternalGroup(sourceRef, signal, options)
   }
 
   async transferGroupOwner(

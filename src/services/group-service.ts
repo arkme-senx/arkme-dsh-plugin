@@ -1,6 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：团队建群、能力驱动群设置与同归属转让默认转全历史)
 import { patchChatPolicy } from './chat-policy.js'
-import type { GroupGovernanceActingAs, GroupGovernanceCapabilities, GroupOwnerDisplay, GroupOwnerTransferInput, GroupOwnerTransferResult } from '../team-group-contract.js'
+import type { GroupGovernanceActingAs, GroupGovernanceCapabilities, GroupOwnerDisplay, GroupOwnerTransferInput, GroupOwnerTransferResult, InternalGroupConvertCandidatesResult, InternalGroupConvertResult, InternalGroupTeamSummary } from '../team-group-contract.js'
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
@@ -135,6 +135,26 @@ function parseGroupCapabilities(raw: unknown): GroupGovernanceCapabilities | und
     canTransferOwner: obj.can_transfer_owner === true,
     canDissolve: obj.can_dissolve === true,
     hasGovernanceAccess: obj.has_governance_access === true,
+  }
+}
+
+function idStringValue(value: unknown): string {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value)
+  return stringValue(value).trim()
+}
+
+function parseInternalGroupTeamSummary(session: Record<string, unknown>): InternalGroupTeamSummary | undefined {
+  const raw = session.internal_team && typeof session.internal_team === 'object' ? objectValue(session.internal_team) : undefined
+  const teamId = idStringValue(raw?.team_id ?? session.internal_team_id)
+  if (teamId === '') return undefined
+  const name = stringValue(raw?.name ?? session.internal_team_name_snapshot).trim()
+  const jotmoId = stringValue(raw?.jotmo_id ?? session.internal_team_jotmo_id_snapshot).trim()
+  const avatarUrl = stringValue(raw?.avatar_url ?? session.internal_team_avatar_snapshot).trim()
+  return {
+    teamId,
+    name,
+    ...(jotmoId !== '' ? { jotmoId } : {}),
+    ...(avatarUrl !== '' ? { avatarUrl } : {}),
   }
 }
 
@@ -461,7 +481,7 @@ export class GroupService {
   async createGroup(
     title: string,
     clientMutationId: string,
-    options: { signal?: AbortSignal; isPublic?: boolean; introduction?: string; accountScope?: string; memberUserIds?: readonly number[]; ownerTeamRef?: string } = {},
+    options: { signal?: AbortSignal; isPublic?: boolean; introduction?: string; accountScope?: string; memberUserIds?: readonly number[]; ownerTeamRef?: string; internalTeamRef?: string } = {},
   ): Promise<ArkmeSourceItem> {
     const normalizedTitle = title.trim()
     if (normalizedTitle === '' || Array.from(normalizedTitle).length > 80) {
@@ -475,10 +495,20 @@ export class GroupService {
     if (memberUserIds.length > 99 || memberUserIds.some(id => !Number.isSafeInteger(id) || id <= 0 || id === session.userId)) throw new ArkmePluginError('group-members-invalid', '群成员无效，请重新选择', false, 400)
     if (options.accountScope !== undefined && options.accountScope !== `${this.runtime.config.environment}:${session.userId}`) throw new ArkmePluginError('group-create-account-changed', '账号已切换，请重新打开创建群聊', false, 409)
     if (Array.from(options.introduction ?? '').length > 500) throw new ArkmePluginError('group-introduction-invalid', '群介绍最多 500 个字符', false, 400)
+    const hasOwnerTeam = options.ownerTeamRef !== undefined && options.ownerTeamRef.trim() !== ''
+    const hasInternalTeam = options.internalTeamRef !== undefined && options.internalTeamRef.trim() !== ''
+    if (hasOwnerTeam && hasInternalTeam) {
+      throw new ArkmePluginError('group-create-conflict', '团队内部群与团队对外群不可同时指定', false, 400)
+    }
     let ownerTeamId: string | undefined
-    if (options.ownerTeamRef !== undefined && options.ownerTeamRef.trim() !== '') {
+    let internalTeamId: string | undefined
+    if (hasOwnerTeam) {
       if (!this.resolveTeamId) throw new ArkmePluginError('group-owner-team-unavailable', '当前环境不支持以团队身份建群', false, 501)
-      ownerTeamId = await this.resolveTeamId(options.ownerTeamRef.trim(), session.userId)
+      ownerTeamId = await this.resolveTeamId(options.ownerTeamRef!.trim(), session.userId)
+    }
+    if (hasInternalTeam) {
+      if (!this.resolveTeamId) throw new ArkmePluginError('group-internal-team-unavailable', '当前环境不支持创建团队内部群', false, 501)
+      internalTeamId = await this.resolveTeamId(options.internalTeamRef!.trim(), session.userId)
     }
     let data: Record<string, unknown>
     try {
@@ -487,8 +517,9 @@ export class GroupService {
         {
           chat_session_uid: clientMutationId,
           title: normalizedTitle,
+          ...(internalTeamId ? { internal_team_id: internalTeamId, is_public: false } : {}),
           ...(ownerTeamId ? { owner_kind: 'team', owner_team_id: ownerTeamId } : {}),
-          ...(options.isPublic === undefined ? {} : { is_public: options.isPublic }),
+          ...(!internalTeamId && options.isPublic !== undefined ? { is_public: options.isPublic } : {}),
           ...(options.introduction === undefined ? {} : { introduction: options.introduction.trim() }),
           member_user_ids: memberUserIds,
           create_at: Date.now(),
@@ -649,11 +680,15 @@ export class GroupService {
     const ownerDisplay = parseGroupOwnerDisplay(data.owner_display)
     const actingAs = parseGroupActingAs(data.acting_as)
     const capabilities = parseGroupCapabilities(data.capabilities)
+    const internalTeam = parseInternalGroupTeamSummary(chatSession)
+    const isInternalGroup = internalTeam !== undefined
+    const isDepartedSelfOnly = data.access_kind === 'departed_self_only'
+    const hasDepartedSelfArchive = currentMember.has_departed_self_archive === true || isDepartedSelfOnly
     const teamCount = Math.max(0, Math.trunc(numberValue(data.team_count)))
-    const canRename = capabilities ? capabilities.canRename : (active && selfRole === 'owner')
-    const canDissolve = capabilities ? capabilities.canDissolve : (active && selfRole === 'owner')
-    const canTransferOwner = capabilities ? capabilities.canTransferOwner : (active && selfRole === 'owner')
-    const canLeave = active && (ownerDisplay?.kind === 'team' ? true : selfRole !== 'owner')
+    const canRename = isDepartedSelfOnly ? false : (capabilities ? capabilities.canRename : (active && selfRole === 'owner'))
+    const canDissolve = isDepartedSelfOnly ? false : (capabilities ? capabilities.canDissolve : (active && selfRole === 'owner'))
+    const canTransferOwner = isDepartedSelfOnly || isInternalGroup ? false : (capabilities ? capabilities.canTransferOwner : (active && selfRole === 'owner'))
+    const canLeave = !isDepartedSelfOnly && active && (ownerDisplay?.kind === 'team' ? true : selfRole !== 'owner')
     return {
       target,
       selfRole,
@@ -661,13 +696,124 @@ export class GroupService {
       canRename,
       canDissolve,
       canLeave,
-      ...(capabilities || ownerDisplay?.kind === 'team' || canTransferOwner ? { canTransferOwner } : {}),
+      ...(capabilities || ownerDisplay?.kind === 'team' || canTransferOwner || isInternalGroup || isDepartedSelfOnly ? { canTransferOwner } : {}),
       ...(ownerDisplay ? { ownerDisplay } : {}),
       ...(actingAs ? { actingAs } : {}),
       ...(capabilities ? { capabilities } : {}),
       ...(teamCount > 0 ? { teamCount } : {}),
+      ...(internalTeam ? { internalTeam, isInternalGroup: true } : {}),
+      ...(isDepartedSelfOnly ? { isDepartedSelfOnly: true } : {}),
+      ...(hasDepartedSelfArchive ? { hasDepartedSelfArchive: true } : {}),
       messageDnd,
       chatNotificationPolicyUpdatedAtMillis: numberValue(objectValue(data.current_policy).update_at),
+    }
+  }
+
+  private assertAccountScope(session: ArkmeSessionCredentials, accountScope?: string): void {
+    if (accountScope !== undefined && accountScope !== `${this.runtime.config.environment}:${session.userId}`) {
+      throw new ArkmePluginError('group-internal-account-changed', '账号已切换，请刷新后重试', false, 409)
+    }
+  }
+
+  async listInternalGroupCandidates(
+    sourceRef: string,
+    signal?: AbortSignal,
+    options: { accountScope?: string } = {},
+  ): Promise<InternalGroupConvertCandidatesResult> {
+    const session = await this.runtime.requireSession()
+    this.assertAccountScope(session, options.accountScope)
+    const source = await this.openGroupSource(sourceRef, session)
+    if (source.kind !== 'group_chat') {
+      throw new ArkmePluginError('group-source-invalid', '仅支持对群聊执行内部群转换检查', false)
+    }
+    if (source.groupDelegation) {
+      throw new ArkmePluginError('group-internal-delegation-forbidden', '团队代理视图下不支持内部群双向转换，请切换为个人身份操作', false, 403)
+    }
+    const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+      '/api/v1/chats/groups/internal/candidates',
+      { chat_session_uid: source.ownerRef },
+      session,
+      signal,
+    )
+    const candidates = listValue(data.candidates).map(raw => {
+      const item = objectValue(raw)
+      return {
+        teamId: idStringValue(item.team_id),
+        name: stringValue(item.name).trim(),
+        jotmoId: stringValue(item.jotmo_id).trim(),
+        ...(stringValue(item.avatar_url).trim() !== '' ? { avatarUrl: stringValue(item.avatar_url).trim() } : {}),
+        groupMemberCount: numberValue(item.group_member_count),
+      }
+    }).filter(item => item.teamId !== '')
+    const reason = stringValue(data.reason).trim()
+    return {
+      chatSessionUid: stringValue(data.chat_session_uid).trim() || source.ownerRef,
+      eligible: data.eligible === true,
+      ...(reason !== '' ? { reason } : {}),
+      groupMemberCount: numberValue(data.group_member_count),
+      candidates,
+    }
+  }
+
+  async bindInternalGroup(
+    sourceRef: string,
+    teamId: string,
+    signal?: AbortSignal,
+    options: { accountScope?: string } = {},
+  ): Promise<InternalGroupConvertResult> {
+    const session = await this.runtime.requireSession()
+    this.assertAccountScope(session, options.accountScope)
+    const source = await this.openGroupSource(sourceRef, session)
+    if (source.kind !== 'group_chat') {
+      throw new ArkmePluginError('group-source-invalid', '仅支持将群聊转为团队内部群', false)
+    }
+    if (source.groupDelegation) {
+      throw new ArkmePluginError('group-internal-delegation-forbidden', '团队代理视图下不支持内部群双向转换，请切换为个人身份操作', false, 403)
+    }
+    const cleanTeamId = teamId.trim()
+    if (!/^[1-9]\d*$/.test(cleanTeamId)) {
+      throw new ArkmePluginError('group-internal-team-invalid', '目标团队无效', false, 400)
+    }
+    const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+      '/api/v1/chats/groups/internal/bind',
+      { chat_session_uid: source.ownerRef, team_id: cleanTeamId },
+      session,
+      signal,
+    )
+    this.source.invalidateSourceListCache(session.userId, 'root')
+    const internalTeam = parseInternalGroupTeamSummary({ internal_team: data.internal_team, ...objectValue(data.session) })
+    return {
+      action: 'bind',
+      ...(internalTeam ? { internalTeam } : {}),
+      ...(numberValue(data.bound_at) > 0 ? { boundAt: numberValue(data.bound_at) } : {}),
+      activeMemberCount: numberValue(data.active_member_count),
+    }
+  }
+
+  async unbindInternalGroup(
+    sourceRef: string,
+    signal?: AbortSignal,
+    options: { accountScope?: string } = {},
+  ): Promise<InternalGroupConvertResult> {
+    const session = await this.runtime.requireSession()
+    this.assertAccountScope(session, options.accountScope)
+    const source = await this.openGroupSource(sourceRef, session)
+    if (source.kind !== 'group_chat') {
+      throw new ArkmePluginError('group-source-invalid', '仅支持将团队内部群转为普通群', false)
+    }
+    if (source.groupDelegation) {
+      throw new ArkmePluginError('group-internal-delegation-forbidden', '团队代理视图下不支持内部群双向转换，请切换为个人身份操作', false, 403)
+    }
+    const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+      '/api/v1/chats/groups/internal/unbind',
+      { chat_session_uid: source.ownerRef },
+      session,
+      signal,
+    )
+    this.source.invalidateSourceListCache(session.userId, 'root')
+    return {
+      action: 'unbind',
+      activeMemberCount: numberValue(data.active_member_count),
     }
   }
 

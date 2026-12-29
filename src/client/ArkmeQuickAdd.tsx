@@ -301,8 +301,12 @@ export function ArkmeGroupCreateDialog({ onClose, onSourceCreated, onBusyChange,
   useArkmeLocale()
   const [name, setName] = useState('')
   const [isPublic, setPublic] = useState(true), [introduction, setIntroduction] = useState(''), [browsing, setBrowsing] = useState(false)
+  const nonInternalPublicRef = useRef(true)
+  const [memberTeams, setMemberTeams] = useState<ArkmeTeam[]>([])
   const [manageableTeams, setManageableTeams] = useState<ArkmeTeam[]>([])
-  const [ownerTeamRef, setOwnerTeamRef] = useState('')
+  const [groupOwnershipChoice, setGroupOwnershipChoice] = useState('') // "" | "internal:<teamRef>" | "owner:<teamRef>"
+  const internalTeamRef = groupOwnershipChoice.startsWith('internal:') ? groupOwnershipChoice.slice('internal:'.length) : ''
+  const ownerTeamRef = groupOwnershipChoice.startsWith('owner:') ? groupOwnershipChoice.slice('owner:'.length) : ''
   const requestUid = useRef(crypto.randomUUID()), submitting = useRef(false), active = useRef(true)
   useEffect(() => { active.current = true; return () => { active.current = false } }, [])
   useEffect(() => {
@@ -310,7 +314,9 @@ export function ArkmeGroupCreateDialog({ onClose, onSourceCreated, onBusyChange,
     void Promise.resolve(callArkme<ArkmeTeam[]>('team.app.teams', {}, controller.signal))
       .then(teams => {
         if (!controller.signal.aborted && Array.isArray(teams)) {
-          setManageableTeams(teams.filter(t => t.currentUserRole === 'owner' || t.currentUserRole === 'admin'))
+          const nonPersonal = teams.filter(t => !t.jotmoId.toLowerCase().startsWith('agyp_'))
+          setMemberTeams(nonPersonal)
+          setManageableTeams(nonPersonal.filter(t => t.currentUserRole === 'owner' || t.currentUserRole === 'admin'))
         }
       })
       .catch(() => {})
@@ -347,8 +353,9 @@ export function ArkmeGroupCreateDialog({ onClose, onSourceCreated, onBusyChange,
       const source = await callArkme<ArkmeSourceItem>('group.create', {
         title: normalizedName,
         clientMutationId: requestUid.current,
-        isPublic, introduction,
-        ...(ownerTeamRef ? { ownerTeamRef } : {}),
+        isPublic: internalTeamRef ? false : isPublic,
+        introduction,
+        ...(internalTeamRef ? { internalTeamRef } : ownerTeamRef ? { ownerTeamRef } : {}),
         ...(accountScope ? { accountScope } : {}),
       })
       if (!active.current) return
@@ -388,15 +395,34 @@ export function ArkmeGroupCreateDialog({ onClose, onSourceCreated, onBusyChange,
           onKeyDown={event => { if (event.key === 'Enter') void submit() }}
         />
       </label>
-      {manageableTeams.length > 0 && <label style={style.label}>{tr('群主身份')}
-        <select aria-label={tr('群主身份')} value={ownerTeamRef} disabled={busy} style={style.input} onChange={event => setOwnerTeamRef(event.target.value)}>
-          <option value="">{tr('我（个人）')}</option>
-          {manageableTeams.map(team => <option key={team.teamRef} value={team.teamRef}>{tr('团队：{v0}', { v0: team.name })}</option>)}
+      {(memberTeams.length > 0 || manageableTeams.length > 0) && <label style={style.label}>{tr('群聊归属')}
+        <select aria-label={tr('群聊归属')} value={groupOwnershipChoice} disabled={busy} style={style.input} onChange={event => {
+          const next = event.target.value
+          const wasInternal = groupOwnershipChoice.startsWith('internal:')
+          const isNextInternal = next.startsWith('internal:')
+          if (!wasInternal && isNextInternal) {
+            nonInternalPublicRef.current = isPublic
+            setPublic(false)
+          } else if (wasInternal && !isNextInternal) {
+            setPublic(nonInternalPublicRef.current)
+          }
+          setGroupOwnershipChoice(next)
+        }}>
+          <option value="">{tr('我（个人普通群）')}</option>
+          {memberTeams.length > 0 && <optgroup label={tr('团队内部群（全员为同团队成员）')}>
+            {memberTeams.map(team => <option key={`internal:${team.teamRef}`} value={`internal:${team.teamRef}`}>{tr('内部群：{v0}', { v0: team.name })}</option>)}
+          </optgroup>}
+          {manageableTeams.length > 0 && <optgroup label={tr('团队对外群（团队为群主）')}>
+            {manageableTeams.map(team => <option key={`owner:${team.teamRef}`} value={`owner:${team.teamRef}`}>{tr('团队对外群：{v0}', { v0: team.name })}</option>)}
+          </optgroup>}
         </select>
+        {internalTeamRef !== '' && <span style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('仅该团队成员可加入；成员离开团队后自动退出，群主仍由你本人担任，群聊固定为私密群。')}</span>}
         {ownerTeamRef !== '' && <span style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('以团队名义建群后，团队成员均可在团队工作区参与，创建者与管理员共同管理群聊。')}</span>}
       </label>}
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '12px 0', fontSize: 14 }}><input type="checkbox" checked={isPublic} disabled={busy} onChange={event => setPublic(event.currentTarget.checked)} />{tr('公开群聊')}</label>
-      <p style={{ ...style.label, marginBottom: 12 }}>{tr(ownerTeamRef ? '公开群可被发现，并展示在所属团队主页的公开群聊中。' : '公开群可以被其他用户发现，并显示在你创建的公开群中。')}</p>
+      {internalTeamRef === '' && <>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '12px 0', fontSize: 14 }}><input type="checkbox" checked={isPublic} disabled={busy} onChange={event => setPublic(event.currentTarget.checked)} />{tr('公开群聊')}</label>
+        <p style={{ ...style.label, marginBottom: 12 }}>{tr(ownerTeamRef ? '公开群可被发现，并展示在所属团队主页的公开群聊中。' : '公开群可以被其他用户发现，并显示在你创建的公开群中。')}</p>
+      </>}
       <label style={style.label}>{tr('群介绍（选填）')}<textarea aria-label={tr('群介绍')} value={introduction} disabled={busy} maxLength={1000} style={{ ...style.input, height: 84, padding: '9px 12px', resize: 'vertical' }} onChange={event => setIntroduction(event.currentTarget.value)} /></label>
       <p style={{ ...style.label, textAlign: 'right' }}>{Array.from(introduction).length}/500</p>
       {accountScope && <button type="button" data-arkme-feedback="neutral" style={{ ...style.button, marginTop: 4 }} disabled={busy} onClick={() => setBrowsing(true)}>{tr('浏览公开群聊')}</button>}

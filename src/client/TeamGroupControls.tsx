@@ -16,10 +16,24 @@ import {invalidateTeamWorkspace} from './team-messaging-events.js'
 const errorText = (error: unknown) => error instanceof Error ? error.message : tr('加载失败，请重试')
 type ContextState<T> = { scope: string; value?: T; error?: string; refreshing?: boolean }
 
+const teamGroupContextListeners = new Set<(accountKey: string, sourceRef: string) => void>()
+export function invalidateTeamGroupContext(accountKey: string, sourceRef: string): void {
+  for (const listener of teamGroupContextListeners) listener(accountKey, sourceRef)
+}
+
 function useTeamGroupContext<T extends TeamGroupContext|TeamGroupJoinContext=TeamGroupContext>(accountKey: string, sourceRef: string, active = true, mode:'identity'|'join'='identity') {
   const scope = JSON.stringify([accountKey, sourceRef])
   const [state, setState] = useState<ContextState<T>>({ scope: '' })
   const [revision, setRevision] = useState(0)
+  useEffect(() => {
+    const onInvalidate = (targetAccount: string, targetSourceRef: string) => {
+      if (targetAccount === accountKey && targetSourceRef === sourceRef) {
+        setRevision(value => value + 1)
+      }
+    }
+    teamGroupContextListeners.add(onInvalidate)
+    return () => { teamGroupContextListeners.delete(onInvalidate) }
+  }, [accountKey, sourceRef])
   useEffect(() => {
     if (!active) return
     const controller = new AbortController()
@@ -203,6 +217,9 @@ function ScopedIdentityPicker({ accountKey, sourceRef, selfAvatarRef, disabled =
   useEffect(() => { if (disabled) close() }, [disabled, close])
   const fixed=context.value?.fixedIdentity
   const canSpeakPersonal=context.value?.canSpeakPersonal===true
+  const isInternalLocked = context.value?.isInternalGroup === true
+    || context.value?.canSelectIdentity === false
+    || context.value?.membershipPolicy === 'team_internal'
   const selectRef=useRef(onSelect);selectRef.current=onSelect
   const contextChangeRef=useRef(onContextChange);contextChangeRef.current=onContextChange
   useEffect(()=>{
@@ -214,6 +231,11 @@ function ScopedIdentityPicker({ accountKey, sourceRef, selfAvatarRef, disabled =
   },[context.value, context.refreshing, context.error])
   useEffect(() => () => { contextChangeRef.current?.(undefined) }, [])
   useEffect(() => {
+    if (isInternalLocked && value !== undefined) {
+      selectRef.current?.(undefined)
+    }
+  }, [isInternalLocked, value])
+  useEffect(() => {
     if (!fixed) return
     const same = value?.selection.teamRef === fixed.selection.teamRef
       && value?.selection.membershipKind === fixed.selection.membershipKind
@@ -222,6 +244,7 @@ function ScopedIdentityPicker({ accountKey, sourceRef, selfAvatarRef, disabled =
       && value?.selection.groupMembershipRevision === fixed.selection.groupMembershipRevision
     if (!same) selectRef.current?.(fixed)
   }, [fixed, value])
+  if (isInternalLocked) return null
   if (!value && !fixed && !canChooseTeamGroupIdentity(context.value) && !context.error) return null
   const retry = context.error && <span role="status" style={styles.hint}>{tr('团队身份暂不可用')}
     <button type="button" style={styles.link} title={context.error} onClick={context.retry}>{tr('重试')}</button></span>
