@@ -32,6 +32,15 @@ import {
 } from './arko/DesktopScreenshotConfirmCard.js'
 import { abortableSleep } from './arko/arko-polling.js'
 import {
+  evaluateArkoViewportScroll,
+  hasArkoOriginLocator,
+  readArkoScrollMetrics,
+  shouldAllowArkoEarlierSentinel,
+  shouldStartArkoEntryAtBottom,
+  snapArkoViewportToBottom,
+  type ArkoScrollSnapRecord,
+} from './arko/arko-viewport-scroll.js'
+import {
   arkoHistoryHasTerminalRun,
   arkoRunActivityLabel,
   arkoSurfaceColors as colors,
@@ -260,9 +269,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const recordsRef = useRef<HTMLUListElement>(null)
   const pendingHistoryViewport = useRef<ArkmeConversationViewportSnapshot>()
   const returningToLatest = useRef(false)
+  const pendingSnapToBottomRef = useRef(true)
+  const lastProgrammaticSnapRef = useRef<ArkoScrollSnapRecord | undefined>(undefined)
   const followTailRef = useRef(true)
   const historyViewRef = useRef(false)
   const historySentinelRef = useRef<HTMLDivElement>(null)
+  const historySentinelIntersectingRef = useRef(false)
   const historyLoadInFlightRef = useRef(false)
   const composerInputBoundaryRef = useRef<HTMLDivElement>(null)
   const composerRef = useRef<HTMLElement>(null)
@@ -467,13 +479,24 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     const state = lifecycle.get(`${item.sessionId}:${item.messageId}`)
     return !state || state.state === 'active' || (item.lifecycleVersion ?? 0) > state.version
   }), [messages, lifecycle])
-  const [locationTarget, setLocationTarget] = useState<number>()
+  const hasPendingMainOriginAnchor = uiView.arkoOriginAnchor?.origin.surface === 'arko_main'
+    && hasArkoOriginLocator(uiView.arkoOriginAnchor.origin)
+  const hasPendingMainOriginAnchorRef = useRef(hasPendingMainOriginAnchor)
   useLayoutEffect(() => {
-    if (locationTarget === undefined) return
-    const element = bodyRef.current?.querySelector<HTMLElement>(`[data-arko-selection-key="history:${locationTarget}"]`)
-    element?.scrollIntoView?.({ block: 'center' })
-  }, [locationTarget, historyWindow])
-  useEffect(() => { setHistoryWindow(undefined); setWindowError(undefined); setWindowLoading(false); setLocationTarget(undefined); followTailRef.current = arkoTimelineMemory.get(accountKey)?.viewport?.followTail ?? true }, [accountKey])
+    hasPendingMainOriginAnchorRef.current = hasPendingMainOriginAnchor
+  }, [hasPendingMainOriginAnchor])
+  const [locationTarget, setLocationTarget] = useState<number>()
+  const locationTargetRef = useRef<number | undefined>(locationTarget)
+  useLayoutEffect(() => {
+    locationTargetRef.current = locationTarget
+  }, [locationTarget])
+  useEffect(() => {
+    setHistoryWindow(undefined)
+    setWindowError(undefined)
+    setWindowLoading(false)
+    locationTargetRef.current = undefined
+    setLocationTarget(undefined)
+  }, [accountKey])
   const [historyCursor, setHistoryCursor] = useState<string | undefined>(initialTimeline.current?.historyCursor)
   const [historyBeforeMillis, setHistoryBeforeMillis] = useState<number | undefined>(initialTimeline.current?.historyBeforeMillis)
   const [historyError, setHistoryError] = useState('')
@@ -485,8 +508,17 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     ...(session ? { session } : {}), ...(historyCursor ? { historyCursor } : {}),
     ...(historyBeforeMillis ? { historyBeforeMillis } : {}) }
   const restoredTimelineScope = useRef<string>()
-  const [viewportAnchor, setViewportAnchor] = useState<string | undefined>(initialTimeline.current?.viewport?.anchorId)
-  const restoreTimelineViewport = useRef(initialTimeline.current?.viewport)
+  const homeModeRef = useRef(homeMode)
+  useLayoutEffect(() => {
+    homeModeRef.current = homeMode
+  }, [homeMode])
+  // Persist committed timeline content without viewport scroll coordinates so
+  // entry always starts at the latest message and legacy poisoned caches self-heal.
+  const captureCacheSnapshot = useCallback((): ArkmeArkoTimelineCache | undefined => {
+    const value = timelineSnapshot.current
+    if (!value) return undefined
+    return { ...value, savedAtMillis: Date.now() }
+  }, [])
   useLayoutEffect(() => {
     if (restoredTimelineScope.current === accountKey) return
     restoredTimelineScope.current = accountKey
@@ -494,71 +526,47 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     setMessages(cached?.messages ?? []); setSession(cached?.session)
     setHistoryCursor(cached?.historyCursor)
     setHistoryBeforeMillis(cached?.historyBeforeMillis)
-    setViewportAnchor(cached?.viewport?.anchorId)
-    restoreTimelineViewport.current = cached?.viewport
-    followTailRef.current = cached?.viewport?.followTail ?? true
+    locationTargetRef.current = undefined
+    const startAtBottom = shouldStartArkoEntryAtBottom({
+      hasPendingOriginAnchor: hasPendingMainOriginAnchorRef.current,
+    })
+    pendingSnapToBottomRef.current = startAtBottom
+    followTailRef.current = startAtBottom
+    lastProgrammaticSnapRef.current = undefined
+    pendingHistoryViewport.current = undefined
     setLoading(!cached)
   }, [accountKey])
   useLayoutEffect(() => {
-    const viewport = restoreTimelineViewport.current, body = bodyRef.current
-    if (!viewport || !body || !messages.length) return
-    const offset = arkmeConversationAnchorOffset(body,viewport.anchorId)
-    body.scrollTop = viewport.followTail ? body.scrollHeight : offset === undefined || viewport.anchorOffset === undefined
-      ? viewport.scrollTop : Math.max(0,body.scrollTop+offset-viewport.anchorOffset)
-    restoreTimelineViewport.current = undefined
-  }, [messages])
-  useLayoutEffect(() => {
     if (!accountKey) return
-    const body = bodyRef.current
     return () => {
-      const value = timelineSnapshot.current
-      if (!value) return
-      const snapshot = { ...value, savedAtMillis: Date.now(), ...(body ? { viewport: { ...arkmeConversationViewport(body, 'latest-anchor'), followTail: followTailRef.current } } : {}) }
+      const snapshot = captureCacheSnapshot()
+      if (!snapshot) return
       arkoTimelineMemory.set(accountKey, snapshot)
       void callArkme('arko.timeline.cache', { accountScope: accountKey, value: snapshot }).catch(() => undefined)
     }
-  }, [accountKey])
+  }, [accountKey, captureCacheSnapshot])
   useLayoutEffect(() => { timelineSnapshot.current = committedTimeline })
   useEffect(() => {
     if (!accountKey) return
     // Coalesce committed page changes. Streaming and keystrokes never write snapshots.
     if (messages.some(item => item.status === 'sending')) return
     const timer = setTimeout(() => {
-      const value = timelineSnapshot.current, body = bodyRef.current
-      if (!value) return
-      const snapshot = { ...value, savedAtMillis: Date.now(), ...(body ? { viewport: { ...arkmeConversationViewport(body, 'latest-anchor'), followTail: followTailRef.current } } : {}) }
+      const snapshot = captureCacheSnapshot()
+      if (!snapshot) return
       arkoTimelineMemory.set(accountKey, snapshot)
       void callArkme('arko.timeline.cache', { accountScope: accountKey, value: snapshot }).catch(() => undefined)
     }, 700)
     return () => clearTimeout(timer)
-  }, [accountKey, messages, historyCursor, historyBeforeMillis, session])
+  }, [accountKey, captureCacheSnapshot, messages, historyCursor, historyBeforeMillis, session])
   const bottomVisibility = useScrollBottomVisibility(bodyRef, recordsRef, !loading, visibleMessages)
   const measureBottom = useRef(bottomVisibility.measure)
   useLayoutEffect(() => {
     measureBottom.current = bottomVisibility.measure
   }, [bottomVisibility.measure])
-  // Capture at response time, then restore before paint. Request-time positions
-  // must never overwrite scrolling performed while the older page was loading.
-  useLayoutEffect(() => {
-    const snapshot = pendingHistoryViewport.current
-    pendingHistoryViewport.current = undefined
-    const body = bodyRef.current
-    if (!body || historyViewRef.current) return
-    if (returningToLatest.current) {
-      returningToLatest.current = false
-      followTailRef.current = true
-      body.scrollTop = body.scrollHeight
-      bottomVisibility.measure()
-      return
-    }
-    if (!snapshot) return
-    const anchorOffset = arkmeConversationAnchorOffset(body, snapshot.anchorId)
-    body.scrollTop = arkmeConversationRestoredScrollTop(snapshot, {
-      currentScrollTop: body.scrollTop, scrollHeight: body.scrollHeight,
-      ...(anchorOffset === undefined ? {} : { anchorOffset }),
-    })
-    bottomVisibility.measure()
-  }, [messages, historyWindow, bottomVisibility.measure])
+  const snapBodyToBottom = useCallback((body: HTMLDivElement) => {
+    lastProgrammaticSnapRef.current = snapArkoViewportToBottom(body)
+    measureBottom.current()
+  }, [])
   // Images and Markdown may grow after the initial commit, and both the home modal
   // viewport and the message list node can mount/swap after loading becomes false.
   // Share one ResizeObserver via stable callback refs so node swaps always rebind
@@ -575,13 +583,14 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         if (loadingRef.current) return
         const body = bodyRef.current
         if (body && followTailRef.current && !historyViewRef.current) {
-          body.scrollTop = body.scrollHeight
+          snapBodyToBottom(body)
+          return
         }
         measureBottom.current()
       })
     }
     return sizeObserverRef.current
-  }, [])
+  }, [snapBodyToBottom])
   useEffect(() => () => {
     sizeObserverRef.current?.disconnect()
     sizeObserverRef.current = null
@@ -689,6 +698,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   useEffect(() => { setDetailSelection(undefined) }, [detailScope])
   const openMessageDetail = (id: string, trigger: HTMLElement) => {
     cancelWindowRead()
+    pendingSnapToBottomRef.current = false
+    lastProgrammaticSnapRef.current = undefined
     followTailRef.current = false
     detailTriggerRef.current = trigger
     if (detailBodyRef.current !== null) detailBodyRef.current.scrollTop = 0
@@ -739,11 +750,15 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [messageActions.selecting])
 
   const scrollToBottom = useCallback(() => {
+    if (typeof requestAnimationFrame !== 'function') return
     requestAnimationFrame(() => {
-      if (!historyViewRef.current && followTailRef.current && bodyRef.current !== null) bodyRef.current.scrollTop = bodyRef.current.scrollHeight
+      if (!historyViewRef.current && followTailRef.current && bodyRef.current !== null) {
+        snapBodyToBottom(bodyRef.current)
+        return
+      }
       measureBottom.current()
     })
-  }, [])
+  }, [snapBodyToBottom])
 
   const selfProfileRevision = useProfileRevision()
   useEffect(() => {
@@ -826,7 +841,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           setMessages(current => mergeCachedMessages(current, cachedMessages)); setSession(cached.session)
           setHistoryCursor(cached.historyCursor)
           setHistoryBeforeMillis(cached.historyBeforeMillis)
-          setViewportAnchor(cached.viewport?.anchorId); restoreTimelineViewport.current = cached.viewport; followTailRef.current = cached.viewport?.followTail ?? true
           setLoading(false)
         }
       }
@@ -847,10 +861,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         const visited = new Set<string>()
         do {
           if (controller.signal.aborted) return
-          if (!followTailRef.current && bodyRef.current) pendingHistoryViewport.current = arkmeConversationViewport(bodyRef.current)
+          if (!followTailRef.current && !pendingSnapToBottomRef.current && bodyRef.current) {
+            pendingHistoryViewport.current = arkmeConversationViewport(bodyRef.current)
+          }
           setMessages(current => mergeHistory(current, page.items)); setLoading(false)
           if (!cached?.messages.length || fellBackToLatest) { setHistoryCursor(first.nextCursor); setHistoryBeforeMillis(undefined) }
-          else if (page.items.length) scrollToBottom()
+          if (page.items.length > 0 && followTailRef.current) scrollToBottom()
           cursor = latestAt > 0 && !fellBackToLatest && page.hasMore ? page.nextCursor : undefined
           if (cursor) { if (visited.has(cursor) || visited.size >= 100) throw new Error('Arko history cursor did not advance'); visited.add(cursor)
             page = await callArkme<ArkmeArkoMessagePage>('arko.messages', { cursor, startAtMillis: latestAt, direction: 'asc', limit: 50 }, controller.signal) }
@@ -860,7 +876,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         if (controller.signal.aborted) return
         const restoredRun = latestActiveRun(first.items, restoredSession.sessionId)
         if (restoredRun) { setActiveRun(restoredRun); setSending(true) }
-        if (!cached) scrollToBottom()
+        if (!cached && followTailRef.current) scrollToBottom()
       }).catch(caught => {
         if (!controller.signal.aborted) {
           setHistoryErrorKind('latest')
@@ -1188,17 +1204,52 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     }
   }, [canLoadEarlierMessages, historyCursor, historyBeforeMillis, messages])
 
+  const earlierSentinelActive = !homeMode
+    && historyWindow === undefined
+    && !loading
+    && !historyLoading
+    && historyError === ''
+    && canLoadEarlierMessages
+  const earlierLoadTriggerRef = useRef({
+    active: earlierSentinelActive,
+    load: () => { void loadEarlier() },
+  })
+  useLayoutEffect(() => {
+    earlierLoadTriggerRef.current = {
+      active: earlierSentinelActive,
+      load: () => { void loadEarlier() },
+    }
+  }, [earlierSentinelActive, loadEarlier])
+  const maybeTriggerEarlierLoad = useCallback((root: HTMLElement) => {
+    const trigger = earlierLoadTriggerRef.current
+    if (!trigger.active || historyLoadInFlightRef.current || !historySentinelIntersectingRef.current) return
+    if (!shouldAllowArkoEarlierSentinel({
+      metrics: readArkoScrollMetrics(root),
+      followTail: followTailRef.current,
+      pendingBottomSnap: pendingSnapToBottomRef.current,
+    })) {
+      return
+    }
+    trigger.load()
+  }, [])
+
   useEffect(() => {
     const root = bodyRef.current
     const sentinel = historySentinelRef.current
-    if (historyWindow !== undefined || loading || historyLoading || historyError !== '' || root === null || sentinel === null || !canLoadEarlierMessages) return
+    historySentinelIntersectingRef.current = false
+    if (!earlierSentinelActive || root === null || sentinel === null) return
     const observer = new IntersectionObserver(entries => {
-      if (entries[0]?.isIntersecting !== true || historyLoadInFlightRef.current) return
-      void loadEarlier()
+      const entry = entries[entries.length - 1]
+      const intersecting = entry?.isIntersecting === true
+      historySentinelIntersectingRef.current = intersecting
+      if (intersecting) maybeTriggerEarlierLoad(root)
     }, { root, rootMargin: '120px 0px 0px' })
     observer.observe(sentinel)
-    return () => { observer.disconnect() }
-  }, [historyError, historyLoading, canLoadEarlierMessages, loadEarlier, loading, historyWindow])
+    return () => {
+      historySentinelIntersectingRef.current = false
+      observer.disconnect()
+    }
+  }, [earlierSentinelActive, maybeTriggerEarlierLoad])
 
   const pageWindow = async (direction: 'asc' | 'desc') => {
     const current = historyWindow
@@ -1232,18 +1283,26 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       const controller = new AbortController(); windowController.current = controller
       const page = await readLatestArkoMessages(controller.signal)
       controller.signal.throwIfAborted()
-      if (page) { setMessages(current => mergeHistory(current, page.items)); setHistoryCursor(page.nextCursor); setHistoryBeforeMillis(undefined) }
+      if (page) {
+        followTailRef.current = true
+        pendingSnapToBottomRef.current = true
+        setMessages(current => mergeHistory(current, page.items))
+        setHistoryCursor(page.nextCursor)
+        setHistoryBeforeMillis(undefined)
+      }
 
       setHistoryError('')
       // The historical DOM is still mounted here. Own the next layout before
       // its scroll events can turn off latest-follow or paint the old position.
       returningToLatest.current = true
+      pendingSnapToBottomRef.current = true
       setHistoryWindow(undefined)
       setLocationTarget(undefined)
       historyViewRef.current = false
     } else if (bodyRef.current) {
-      bodyRef.current.scrollTop = bodyRef.current.scrollHeight
-      bottomVisibility.measure()
+      pendingSnapToBottomRef.current = false
+      followTailRef.current = true
+      snapBodyToBottom(bodyRef.current)
     }
     pendingHistoryViewport.current = undefined
     followTailRef.current = true
@@ -1257,9 +1316,16 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     try {
       const page = await readLatestArkoMessages(controller.signal)
       if (controller.signal.aborted) return
-      if (page) { setMessages(current => mergeHistory(current, page.items)); setHistoryCursor(page.nextCursor); setHistoryBeforeMillis(undefined) }
+      if (page) {
+        if (!followTailRef.current && !pendingSnapToBottomRef.current && bodyRef.current) {
+          pendingHistoryViewport.current = arkmeConversationViewport(bodyRef.current)
+        }
+        setMessages(current => mergeHistory(current, page.items))
+        setHistoryCursor(page.nextCursor)
+        setHistoryBeforeMillis(undefined)
+      }
 
-      scrollToBottom()
+      if (followTailRef.current) scrollToBottom()
       if (session !== undefined) {
         const restoredRun = latestActiveRun(page.items, session.sessionId)
         if (restoredRun !== undefined) {
@@ -1614,9 +1680,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     sendInFlightRef.current = true
     setPreparingTurn(true)
     cancelWindowRead()
-    restoreTimelineViewport.current = undefined
     pendingHistoryViewport.current = undefined
-    returningToLatest.current = true
     setHistoryWindow(undefined); setLocationTarget(undefined); historyViewRef.current = false; followTailRef.current = true
     const sendAccountKey = accountKey
     const targetSessionId = session.sessionId
@@ -1693,6 +1757,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         draftClearedForRollback = true
       }
       optimisticIdsForRollback = { user: localUserMessageId, assistant: localAssistantMessageId }
+      returningToLatest.current = true
+      pendingSnapToBottomRef.current = true
+      followTailRef.current = true
       setMessages(current => [...current, {
         id: localUserMessageId,
         sessionId: targetSessionId,
@@ -1914,6 +1981,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     try {
       const nextSession = await callArkme<ArkmeArkoSession>('arko.new-session')
       setSession(nextSession)
+      pendingSnapToBottomRef.current = true
+      followTailRef.current = true
       setMessages(current => [...current, {
         id: crypto.randomUUID(), role: 'divider', text: '新的对话', status: 'done', createdAtMillis: Date.now(),
       }])
@@ -2106,6 +2175,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
 
   const reopenHomeModalFromStrip = useCallback(() => {
     returningToLatest.current = true
+    pendingSnapToBottomRef.current = true
     followTailRef.current = true
     setHomeSheetState(current => ({
       phase: 'open',
@@ -2171,46 +2241,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
 
   const hasEarlierHistory = latestEarlierMessage !== undefined || historyCursor !== undefined
   const surfaceStage: 'home' | 'full' = homeMode ? 'home' : 'full'
-
-  useLayoutEffect(() => {
-    if ((!homeModalOpen && surfaceStage === 'home') || historyViewRef.current || !returningToLatest.current) return
-    const body = bodyRef.current
-    if (!body) return
-    returningToLatest.current = false
-    followTailRef.current = true
-    restoreTimelineViewport.current = undefined
-    pendingHistoryViewport.current = undefined
-    body.scrollTop = body.scrollHeight
-    bottomVisibility.measure()
-    let frame2 = 0
-    const frame1 = requestAnimationFrame(() => {
-      if (bodyRef.current && followTailRef.current && !historyViewRef.current) {
-        bodyRef.current.scrollTop = bodyRef.current.scrollHeight
-        measureBottom.current()
-      }
-      frame2 = requestAnimationFrame(() => {
-        if (bodyRef.current && followTailRef.current && !historyViewRef.current) {
-          bodyRef.current.scrollTop = bodyRef.current.scrollHeight
-          measureBottom.current()
-        }
-      })
-    })
-    return () => {
-      cancelAnimationFrame(frame1)
-      if (frame2) cancelAnimationFrame(frame2)
-    }
-  }, [homeModalOpen, surfaceStage, messages.length, bottomVisibility.measure])
-
-  useEffect(() => {
-    if (!homeModalOpen) return
-    const frame = requestAnimationFrame(() => {
-      if (bodyRef.current && followTailRef.current) {
-        bodyRef.current.scrollTop = bodyRef.current.scrollHeight
-      }
-      if (!inputDisabled) textareaRef.current?.focus()
-    })
-    return () => { cancelAnimationFrame(frame) }
-  }, [homeModalOpen, inputDisabled])
+  const activeViewportMode: 'none' | 'home-modal' | 'full' = surfaceStage === 'full'
+    ? 'full'
+    : homeModalOpen
+      ? 'home-modal'
+      : 'none'
+  const prevViewportModeRef = useRef(activeViewportMode)
 
   const timelineRows = useMemo(() => {
     const rows = visibleMessages.map(message => ({ kind: 'message' as const, message, at: message.orderAtMillis ?? message.createdAtMillis ?? Date.now(), key: message.id }))
@@ -2223,16 +2259,108 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       : timelineRows
   ), [activeHomeWindow, homeMode, timelineRows])
 
+  // Arm a deterministic bottom snap whenever entering a visible conversation
+  // viewport (initial full mount, home -> full via sidebar/button/prefill,
+  // home -> modal, or modal -> full), unless an explicit origin-anchor jump owns positioning.
+  useLayoutEffect(() => {
+    const previous = prevViewportModeRef.current
+    prevViewportModeRef.current = activeViewportMode
+    if (previous === activeViewportMode) return
+    lastProgrammaticSnapRef.current = undefined
+    pendingHistoryViewport.current = undefined
+    if (activeViewportMode === 'none') {
+      pendingSnapToBottomRef.current = false
+      return
+    }
+    const startAtBottom = shouldStartArkoEntryAtBottom({
+      hasPendingOriginAnchor: hasPendingMainOriginAnchorRef.current,
+      hasActiveLocationTarget: locationTargetRef.current !== undefined,
+    })
+    pendingSnapToBottomRef.current = startAtBottom
+    followTailRef.current = startAtBottom
+  }, [activeViewportMode])
+
+  useLayoutEffect(() => {
+    if (activeViewportMode === 'none' || locationTarget === undefined) return
+    const element = bodyRef.current?.querySelector<HTMLElement>(`[data-arko-selection-key="history:${locationTarget}"]`)
+    element?.scrollIntoView?.({ block: 'center' })
+  }, [activeViewportMode, locationTarget, historyWindow])
+
+  // Single authoritative layout-time viewport positioner:
+  // 1) Initial entry / explicit return-to-latest snaps synchronously before paint
+  //    and reinforces through two animation frames for late Markdown/chunk layout.
+  // 2) Pending earlier-history / non-tail background updates preserve the reading anchor.
+  useLayoutEffect(() => {
+    const snapshot = pendingHistoryViewport.current
+    const body = bodyRef.current
+    if (activeViewportMode === 'none' || !body || historyViewRef.current) {
+      pendingHistoryViewport.current = undefined
+      return
+    }
+    if (pendingSnapToBottomRef.current || returningToLatest.current) {
+      pendingHistoryViewport.current = undefined
+      if (displayedTimelineRows.length === 0) return
+      pendingSnapToBottomRef.current = false
+      returningToLatest.current = false
+      followTailRef.current = true
+      snapBodyToBottom(body)
+      if (typeof requestAnimationFrame !== 'function') return
+      let frame2 = 0
+      const frame1 = requestAnimationFrame(() => {
+        if (bodyRef.current && followTailRef.current && !historyViewRef.current) {
+          snapBodyToBottom(bodyRef.current)
+        }
+        frame2 = requestAnimationFrame(() => {
+          if (bodyRef.current && followTailRef.current && !historyViewRef.current) {
+            snapBodyToBottom(bodyRef.current)
+          }
+        })
+      })
+      return () => {
+        cancelAnimationFrame(frame1)
+        if (frame2) cancelAnimationFrame(frame2)
+      }
+    }
+    if (!snapshot) return
+    pendingHistoryViewport.current = undefined
+    if (snapshot.stickToBottom) {
+      followTailRef.current = true
+      snapBodyToBottom(body)
+      return
+    }
+    const anchorOffset = arkmeConversationAnchorOffset(body, snapshot.anchorId)
+    lastProgrammaticSnapRef.current = undefined
+    body.scrollTop = arkmeConversationRestoredScrollTop(snapshot, {
+      currentScrollTop: body.scrollTop, scrollHeight: body.scrollHeight,
+      ...(anchorOffset === undefined ? {} : { anchorOffset }),
+    })
+    measureBottom.current()
+  }, [activeViewportMode, displayedTimelineRows, historyWindow, loading, snapBodyToBottom])
+
+  useEffect(() => {
+    if (!homeModalOpen || inputDisabled) return
+    const frame = requestAnimationFrame(() => {
+      if (!inputDisabled) textareaRef.current?.focus()
+    })
+    return () => { cancelAnimationFrame(frame) }
+  }, [homeModalOpen, inputDisabled])
+
   const openFullMainFromHome = useCallback(() => {
     arkmeUi.setArkoHomeExecutionMode('cloud')
-    restoreTimelineViewport.current = undefined
     pendingHistoryViewport.current = undefined
-    returningToLatest.current = true
     followTailRef.current = true
     setHomeSheetState({ phase: 'closed' })
     setHomeLocalSetupPromptOpen(false)
+    if (!homeModeRef.current && !historyViewRef.current && bodyRef.current !== null) {
+      pendingSnapToBottomRef.current = false
+      returningToLatest.current = false
+      snapBodyToBottom(bodyRef.current)
+    } else {
+      returningToLatest.current = true
+      pendingSnapToBottomRef.current = true
+    }
     arkmeUi.showArko()
-  }, [])
+  }, [snapBodyToBottom])
 
   const openHomeReset = useCallback(() => {
     arkmeUi.setArkoHomeExecutionMode('cloud')
@@ -2328,10 +2456,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     if (visibleMessages.length === 0 && historyError === '') return
     const { revision, origin } = anchor
     if (origin.surface !== 'arko_main') return
-    arkmeUi.consumeArkoOriginAnchor(revision)
-    arkmeUi.setArkoHomeExecutionMode('cloud')
-    setDestination('cloud')
-    if (homeMode) arkmeUi.showArko()
     const targetMsgId = origin.messageId
     const targetRunUid = origin.runUid
     const matched = visibleMessages.find(m =>
@@ -2340,7 +2464,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     )
     if (matched?.messageId !== undefined) {
       setHistoryWindow(undefined)
+      historyViewRef.current = false
+      pendingSnapToBottomRef.current = false
+      returningToLatest.current = false
+      lastProgrammaticSnapRef.current = undefined
       followTailRef.current = false
+      locationTargetRef.current = matched.messageId
       setLocationTarget(matched.messageId)
       const matchedId = matched.messageId
       if (originLocateClearTimerRef.current !== undefined) {
@@ -2350,8 +2479,28 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         originLocateClearTimerRef.current = undefined
         setLocationTarget(current => (current === matchedId ? undefined : current))
       }, 2200)
+    } else {
+      hasPendingMainOriginAnchorRef.current = false
+      const wasHistoryView = historyViewRef.current
+      setHistoryWindow(undefined)
+      historyViewRef.current = false
+      followTailRef.current = true
+      lastProgrammaticSnapRef.current = undefined
+      if (!homeMode && !wasHistoryView && bodyRef.current !== null && visibleMessages.length > 0) {
+        pendingSnapToBottomRef.current = false
+        returningToLatest.current = false
+        snapBodyToBottom(bodyRef.current)
+        scrollToBottom()
+      } else {
+        pendingSnapToBottomRef.current = true
+        returningToLatest.current = true
+      }
     }
-  }, [loading, uiView.arkoOriginAnchor?.revision, visibleMessages])
+    arkmeUi.consumeArkoOriginAnchor(revision)
+    arkmeUi.setArkoHomeExecutionMode('cloud')
+    setDestination('cloud')
+    if (homeMode) arkmeUi.showArko()
+  }, [historyError, homeMode, loading, scrollToBottom, snapBodyToBottom, uiView.arkoOriginAnchor?.revision, visibleMessages])
 
   useEffect(() => {
     const prefill = uiView.arkoPrefillDraft
@@ -2641,7 +2790,28 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       {historyWindow.items.some(item => item.orderAtMillis && arkoHistoryDate(item.orderAtMillis) !== arkoHistoryDate(item.createdAtMillis)) && <span>{tr('日历按历史排序日期定位，消息保留原显示时间')}</span>}
     </div>}
     <div ref={setBodyNode} data-arkme-width-viewport data-arko-message-viewport style={styles.body}
-      onScroll={event => { const node = event.currentTarget; followTailRef.current = !historyViewRef.current && node.scrollHeight - node.clientHeight - node.scrollTop < 80; bottomVisibility.measure() }}>
+      onWheel={() => { lastProgrammaticSnapRef.current = undefined }}
+      onTouchStart={() => { lastProgrammaticSnapRef.current = undefined }}
+      onScroll={event => {
+        const node = event.currentTarget
+        const decision = evaluateArkoViewportScroll({
+          metrics: readArkoScrollMetrics(node),
+          inHistoryWindow: historyViewRef.current,
+          wasFollowingTail: followTailRef.current,
+          pendingBottomSnap: pendingSnapToBottomRef.current,
+          lastProgrammaticSnap: lastProgrammaticSnapRef.current,
+        })
+        followTailRef.current = decision.followTail
+        if (decision.clearProgrammaticSnap) lastProgrammaticSnapRef.current = undefined
+        if (decision.resnapToBottom) {
+          snapBodyToBottom(node)
+          return
+        }
+        if (!decision.followTail && historySentinelIntersectingRef.current) {
+          maybeTriggerEarlierLoad(node)
+        }
+        bottomVisibility.measure()
+      }}>
       {notice !== '' && <div style={styles.notice}>{notice}</div>}
       {error !== '' && <div style={styles.error}>{error}</div>}
       {showHomeLocalEnginePanel && <div style={{ width: 'min(780px, 100%)', margin: '0 auto 14px' }}>
@@ -2708,7 +2878,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         <div style={styles.empty}>{homeMode ? tr('在下方输入即可继续与 {v0} 对话', { v0: displayName }) : tr("暂无对话记录")}</div>
       )}
       {displayedTimelineRows.length > 0 && <ul ref={setRecordsNode} style={styles.records} data-arkme-message-selection-scope data-arkme-message-selecting={messageActions.selecting}>
-        <WindowedTimelineRows scrollport={bodyRef} rowIds={displayedTimelineRows.map(row=>({id:row.key}))} anchorId={locationTarget!==undefined ? `history:${locationTarget}` : viewportAnchor}>
+        <WindowedTimelineRows scrollport={bodyRef} rowIds={displayedTimelineRows.map(row=>({id:row.key}))} anchorId={locationTarget!==undefined ? `history:${locationTarget}` : undefined}>
         {displayedTimelineRows.map((row, index) => {
           const startsDay = row.message.role!=='divider' && (index===0 || dayKey(displayedTimelineRows[index-1]!.at)!==dayKey(row.at))
           const item = row.message
@@ -3191,7 +3361,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         detailOpen={detailMessage !== undefined || linkedRecord !== undefined}
         disabled={sendDisabled || messageActions.selecting} clearDisabled={messageActions.selecting || loading || interactionLocked || clearing || session === undefined}
         onClear={() => { cancelWindowRead(); setClearConfirmOpen(true) }} onCapabilities={trigger => { void send('你能帮我干什么', trigger) }}
-        onOpenPanel={() => { cancelWindowRead(); closeLinkedRecord(); setDetailSelection(undefined); followTailRef.current = false }}
+        onOpenPanel={() => { cancelWindowRead(); closeLinkedRecord(); setDetailSelection(undefined); pendingSnapToBottomRef.current = false; lastProgrammaticSnapRef.current = undefined; followTailRef.current = false }}
         getReadingDate={() => {
           const viewport = bodyRef.current, bounds = viewport?.getBoundingClientRect()
           const visible = bounds && Array.from(viewport!.querySelectorAll<HTMLElement>('[data-arko-at]')).find(node => node.getBoundingClientRect().bottom > bounds.top)
@@ -3199,7 +3369,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         }}
         onLocate={(window, item) => {
           cancelWindowRead()
-          setDetailSelection(undefined); followTailRef.current = false
+          setDetailSelection(undefined); pendingSnapToBottomRef.current = false; returningToLatest.current = false; lastProgrammaticSnapRef.current = undefined; followTailRef.current = false
           setHistoryWindow(window); setLocationTarget(item.messageId)
         }} />
       </>}>
