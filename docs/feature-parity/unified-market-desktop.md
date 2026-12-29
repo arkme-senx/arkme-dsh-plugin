@@ -1,6 +1,6 @@
-# 桌面端 Arko 统一市集与老 DSH 插件强隔离契约 v5
+# 桌面端 Arko 统一市集与老 DSH 插件强隔离契约 v6
 
-> 最新编辑时间：2026-12-29 01:22 (UTC-08:00)
+> 最新编辑时间：2026-12-29 05:00 (UTC-08:00)
 
 本契约记录桌面端（`arkme-dsh-plugin`）与 iOS 端对齐的「统一市集（已上架 | 我的作品）」产品口径、负向红线、老版 DSH 插件隔离边界与实测踩坑清单，供 Web / Android / HarmonyOS / 后续桌面端迭代先读后改。
 
@@ -38,6 +38,10 @@
 - **全量小程序在用人数与「正在使用的人」名单弹窗（v5 新增）**：
   - 统一市集公开小程序卡片、我的作品卡片与扩展详情指标均优先读取 `active_installer_count`（回退旧字段 `install_user_count`），并渲染 `top_installers` 叠放小头像 + 可点击 `N 人在用 ›` 胶囊（不触发整卡打开小程序）；
   - 点击胶囊弹出 `ArkmeMiniAppPeopleModal`，通过 `miniapps.installers.list`（`POST /api/v1/miniapps/installers/list`）分页展示真实在用成员头像、昵称、`@即我号` 与开始使用日期（全量 `community`/`official`/`system` 小程序统一标准）。
+- **市集外部 AI Agent 快捷开发引导与团队内部发布闭环（v6 新增）**：
+  - 顶栏 `✨ 创作` 菜单新增 `用外部 Agent 开发小程序`，`我的作品 → 小程序` 顶部与空态新增外部 Agent 引导条（`已上架` 消费流纯净无开发广告），统一受 `isExternalAgentMiniAppGuideEnabled` 与 `MiniAppCompliancePolicy` 门控；点击打开 `ArkmeExternalAgentMiniAppModal`（双 Tab：本机外部 Agent 一键复制 Skill 安装命令、零 PII 提示词与内嵌 `<ArkmeExternalAi>` MCP 配置 | 找 Arko 制作）；
+  - `ArkmeExtensionPublishDialog` 对云端私有小程序区分 `仅本团队内部可见`（`miniapps.team.publish` → `/api/v1/miniapps/visibility/publish-team`，确认钮显式展示所选团队名，附带 `iconFile` 上传，团队列表加载失败支持重试且零降级）与 `公开上架到市集`，并对 `visibility === 'team'` 强制团队锁定（不受 `publish.allowed` 影响）；
+  - `MyMiniAppCard` 支持 `团队内部` 徽标且与 `health.canExperience` 解耦保留 `下架` 入口；小程序下架统一走 `miniapps.visibility.unpublish`（`/api/v1/miniapps/visibility/unpublish`，修正旧 `extensions.metadata.update` 漂移）；Host 路由 `miniapps.team.publish` / `miniapps.visibility.unpublish` 均入 `EXPLICIT_ORIGIN_REQUIRED_OPERATIONS` 并剥离响应中原始数字 `team_id`（仅返不透明 `team_ref`）。
 
 ## 3. 接口契约与源码锚点（零后端改动，复用线上 PROD 接口）
 
@@ -67,3 +71,4 @@
 - [ ] `已上架 → 音乐` 可播放并在底部常驻轻播放栏，暂停续播不重头。
 - [ ] 主题 / 表情包 / 小程序 / 音乐首次公开上架后均自动跳回 `已上架 → 全部` 并置顶高亮 `刚刚上架`。
 - [ ] 点击右上角 `桌面插件`（带更新数角标）进入独立老 DSH 视图且仅显示老插件，点击 `← 返回市集` 顺畅切回。
+- [ ] `✨ 创作` 含 `用外部 Agent 开发小程序`、`我的作品 → 小程序` 含外部 Agent 引导条，弹窗提供 Skill 安装命令、零 PII 提示词与内嵌 `<ArkmeExternalAi>` MCP 入口；私有小程序发布弹窗支持选择「仅本团队内部可见」或「公开上架到市集」，发布/下架闭环不泄漏原始数字 `team_id`。

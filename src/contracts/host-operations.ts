@@ -1068,6 +1068,8 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'extensions.audit.check'
   | 'extensions.my-list'
   | 'miniapps.team.list'
+  | 'miniapps.team.publish'
+  | 'miniapps.visibility.unpublish'
   | 'miniapps.recent.list'
   | 'miniapps.installers.list'
   | 'miniapps.recent.touch'

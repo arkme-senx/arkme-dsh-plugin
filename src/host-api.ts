@@ -237,6 +237,8 @@ const EXPLICIT_ORIGIN_REQUIRED_OPERATIONS = new Set([
   'extensions.bundle.invoke',
   'extensions.mine.publish',
   'extensions.publish.resume',
+  'miniapps.team.publish',
+  'miniapps.visibility.unpublish',
   'extensions.quarantine.dismiss',
   'extensions.quarantine.reenable',
   'music-works.publish',

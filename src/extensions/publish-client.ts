@@ -460,6 +460,23 @@ export class ExtensionPublishClient {
     return await this.post('/api/v1/miniapps/team/list', input, signal)
   }
 
+  async publishMiniAppTeam(input: {
+    extension_id: string
+    team_id: number
+    version?: string
+    name?: string
+    description?: string
+    age_rating?: string
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppPublishTeamResult> {
+    return await this.post('/api/v1/miniapps/visibility/publish-team', input, signal)
+  }
+
+  async unpublishMiniAppToPrivate(input: {
+    extension_id: string
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppUnpublishResult> {
+    return await this.post('/api/v1/miniapps/visibility/unpublish', input, signal)
+  }
+
   async listRecentMiniApps(input: {
     limit?: number
     team_id?: number

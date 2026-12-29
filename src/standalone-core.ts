@@ -332,6 +332,8 @@ function canFallbackOperationToCloud(operation: unknown, error: NodeJS.ErrnoExce
   if (
     operation === 'remote.session.command'
     || operation === 'miniapps.conversation.hide'
+    || operation === 'miniapps.team.publish'
+    || operation === 'miniapps.visibility.unpublish'
     || operation.startsWith('external-ai.antigravity-remote.')
   ) {
     return typeof error.code === 'string' && PRE_DELIVERY_CONNECT_ERROR_CODES.has(error.code)
