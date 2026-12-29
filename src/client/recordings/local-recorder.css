@@ -134,11 +134,13 @@
 .arkme-rec-panel button.arkme-rec-button.arkme-case-upgrade-cta:disabled{opacity:.55}
 .arkme-case-live-dot{width:8px;height:8px;border-radius:50%;background:var(--rec-blue);animation:arkme-case-pulse 1.2s ease-in-out infinite}
 .arkme-case-verified-receipt{margin-top:16px;padding-top:14px;border-top:1px solid color-mix(in srgb,var(--rec-border) 70%,transparent);display:flex;flex-direction:column;gap:10px}
+.arkme-case-verified-receipt.is-standalone{margin-top:0;padding-top:0;border-top:none}
 .arkme-case-verified-receipt-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;color:var(--rec-secondary)}
 .arkme-case-verified-receipt-line strong{color:color-mix(in srgb,var(--case-ok) 82%,var(--rec-text));font-weight:600}
 .arkme-case-receipt-icon{width:18px;height:18px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;background:color-mix(in srgb,var(--case-ok) 14%,transparent);color:color-mix(in srgb,var(--case-ok) 84%,var(--rec-text))}
 .arkme-case-danger-banner{display:flex;align-items:center;gap:8px;padding:9px 12px;border-radius:10px;background:color-mix(in srgb,var(--case-err) 8%,var(--rec-base));border:1px solid color-mix(in srgb,var(--case-err) 24%,transparent);color:color-mix(in srgb,var(--case-err) 82%,var(--rec-text));font-weight:600;font-size:12.5px}
 .arkme-case-job{margin-top:16px;padding-top:16px;border-top:1px solid color-mix(in srgb,var(--rec-border) 70%,transparent);display:flex;flex-direction:column;gap:12px}
+.arkme-case-job.is-standalone{margin-top:0;padding-top:0;border-top:none}
 .arkme-case-stepper{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
 .arkme-case-stepper li{position:relative;display:flex;align-items:center;gap:7px;padding-top:10px;font-size:12px;color:var(--rec-secondary)}
 .arkme-case-stepper li::before{content:'';position:absolute;top:0;left:0;right:0;height:3px;border-radius:999px;background:color-mix(in srgb,var(--rec-text) 9%,transparent)}

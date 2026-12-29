@@ -704,6 +704,7 @@ export function buildBaseDeviceSnapshot(
             targetVersion: sanitizePublicVersion(pPlan.target_version),
             targetDisplayVersion: sanitizePublicVersion(pPlan.target_display_version ?? pPlan.target_version),
             sizeBytes: typeof pPlan.size === 'number' && pPlan.size > 0 ? pPlan.size : null,
+            releaseNotes: pPlan.release_notes ?? null,
             reasonCode: pPlan.reason_code ?? null,
           }
         : null,

@@ -17,6 +17,7 @@ export interface FrozenUpgradeConfirmation {
   caseId: string
   planCheckedAtMillis: number | null
   targets: FrozenUpgradeTargetItem[]
+  releaseNotes: string | null
   constraints: CaseUpgradeConfirmConstraints
 }
 
@@ -66,6 +67,13 @@ export function buildFrozenUpgradeConfirmation(device: LocalCaseDevice): FrozenU
   const plan = device.firmwarePlan
   const targets = collectFrozenUpgradeTargets(device)
   const pendants: CaseUpgradeConfirmConstraints['pendants'] = []
+  const notes: string[] = []
+  const caseUpgrading =
+    plan?.caseAction === 'upgrade_uart_runtime' ||
+    plan?.caseAction === 'upgrade_rom_inactive_slot' ||
+    plan?.caseAction === 'require_rom_probe'
+  const caseNotes = caseUpgrading ? plan?.caseReleaseNotes?.trim() : undefined
+  if (caseNotes) notes.push(caseNotes)
   for (const pendant of device.dockedPendants) {
     if (
       pendant.plan &&
@@ -77,12 +85,15 @@ export function buildFrozenUpgradeConfirmation(device: LocalCaseDevice): FrozenU
         shortId: pendant.shortId,
         targetVersion: pendant.plan.targetDisplayVersion ?? pendant.plan.targetVersion ?? null,
       })
+      const pNotes = pendant.plan.releaseNotes?.trim()
+      if (pNotes && !notes.includes(pNotes)) notes.push(pNotes)
     }
   }
   return {
     caseId: device.id,
     planCheckedAtMillis: plan?.checkedAtMillis ?? null,
     targets,
+    releaseNotes: notes.length > 0 ? notes.join('\n') : null,
     constraints: {
       caseAction: plan?.caseAction ?? null,
       caseTargetVersion: plan?.caseTargetDisplayVersion ?? plan?.caseTargetVersion ?? null,

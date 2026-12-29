@@ -292,7 +292,9 @@ export function CloudCaseDetail({
         <div className="arkme-case-section-head">
           <h3>{tr('吊坠')}</h3>
           <span className="arkme-case-count-pill">
-            {view.boundPendants.length > 0 ? `${view.boundPendants.length} ${tr('颗')}` : tr('暂未绑定')}
+            {view.boundPendants.length + view.extraDockedPendants.length > 0
+              ? `${view.boundPendants.length + view.extraDockedPendants.length} ${tr('颗')}`
+              : tr('暂未绑定')}
           </span>
         </div>
         <div className="arkme-case-card arkme-entity-list">
@@ -567,7 +569,7 @@ export function CloudCaseDetail({
         <UpgradeConfirmDialog
           device={localCase}
           targets={confirmUpgrade.targets}
-          releaseNotes={localCase.firmwarePlan?.caseReleaseNotes ?? null}
+          releaseNotes={confirmUpgrade.releaseNotes}
           submitting={busyAction === 'case-upgrade'}
           onCancel={() => setConfirmUpgrade(null)}
           onConfirm={() => {

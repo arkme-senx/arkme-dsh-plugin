@@ -21,6 +21,7 @@ import type { CaseSerialPortInfo, CaseSerialProvider, CaseSerialTransport } from
 import type { LocalCaseDevice } from '../src/local-case/contract.js'
 import { CloudCaseDetail } from '../src/client/recordings/CloudCaseDetail.js'
 import { CaseModalDialog } from '../src/client/recordings/CaseModalDialog.js'
+import { buildFrozenUpgradeConfirmation } from '../src/client/recordings/UpgradeConfirmDialog.js'
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -572,7 +573,42 @@ describe('Audit P0/P1/P2 fixes (jotmo-reviewer + live test-server E2E)', () => {
     expect(completedView.container.textContent).toContain('升级完成')
     expect(completedView.container.textContent).toContain('吊坠 1699')
     expect(completedView.container.textContent).toContain('已升级至 v2.5.4 并核验通过')
+    expect(completedView.container.querySelector('.arkme-case-verified-receipt.is-standalone')).not.toBeNull()
     completedView.unmount()
+
+    // 5c. Pendant-only upgrade confirmation surfaces pendant releaseNotes (and ignores stale case notes when case is up_to_date)
+    const baseCase = mkLocalCase(null)
+    const frozenPendantOnly = buildFrozenUpgradeConfirmation({
+      ...baseCase,
+      dockedPendants: [
+        {
+          ...baseCase.dockedPendants[0]!,
+          pendantRef: 'ref-1699',
+          shortId: '1699',
+          firmwareVersion: '2.5.3',
+          displayVersion: '2.5.3',
+          plan: {
+            action: 'upgrade_uart_runtime',
+            available: true,
+            targetVersion: '2.5.4',
+            targetDisplayVersion: '2.5.4',
+            sizeBytes: 16384,
+            releaseNotes: '吊坠 2.5.4：优化低功耗录音与蓝牙稳定性',
+            reasonCode: null,
+          },
+        },
+      ],
+      firmwarePlan: {
+        ...baseCase.firmwarePlan!,
+        caseAction: 'up_to_date',
+        caseAvailable: false,
+        caseReleaseNotes: '旧版充电盒说明不应在仅升级吊坠时显示',
+        hasUpgradeablePendant: true,
+        allPendantsUpToDate: false,
+      },
+    })
+    expect(frozenPendantOnly.targets).toHaveLength(1)
+    expect(frozenPendantOnly.releaseNotes).toBe('吊坠 2.5.4：优化低功耗录音与蓝牙稳定性')
 
     // 5b. Historical failed job MUST be suppressed once case + pendants are up_to_date!
     const staleFailedView = renderWithJob({

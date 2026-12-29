@@ -69,6 +69,7 @@ export interface CaseDockedPendantSnapshot {
     targetVersion: string | null
     targetDisplayVersion: string | null
     sizeBytes?: number | null
+    releaseNotes?: string | null
     reasonCode: string | null
   } | null
 }

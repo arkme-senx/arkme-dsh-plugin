@@ -145,7 +145,7 @@ export function CaseUpgradeJobCard({
 
   if (job.state === 'completed') {
     const receipt = (
-      <div className="arkme-case-verified-receipt" role="status">
+      <div className={`arkme-case-verified-receipt${standaloneCard ? ' is-standalone' : ''}`} role="status">
         <div className="arkme-case-verified-receipt-line">
           <span className="arkme-case-receipt-icon" aria-hidden="true">
             <Check size={12} weight="bold" />
@@ -166,7 +166,7 @@ export function CaseUpgradeJobCard({
   }
 
   const body = (
-    <div className={`arkme-case-job is-${job.state}`} role="status">
+    <div className={`arkme-case-job is-${job.state}${standaloneCard ? ' is-standalone' : ''}`} role="status">
       {job.doNotUnplug && (
         <p role="alert" className="arkme-case-danger-banner">
           <Plug size={15} aria-hidden="true" />

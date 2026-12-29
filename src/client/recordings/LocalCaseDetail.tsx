@@ -826,7 +826,7 @@ export function LocalCaseDetail({
         <UpgradeConfirmDialog
           device={device}
           targets={confirmUpgrade.targets}
-          releaseNotes={plan?.caseReleaseNotes ?? null}
+          releaseNotes={confirmUpgrade.releaseNotes}
           submitting={pending === 'case-upgrade'}
           onCancel={() => setConfirmUpgrade(null)}
           onConfirm={() => {

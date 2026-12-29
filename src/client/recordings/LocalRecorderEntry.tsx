@@ -868,6 +868,17 @@ export function LocalRecorderPanel({
   const showRecorderSidebar = Boolean(device && !showDeviceCenterRail && !isCurrentReadonlyPendant && !isBusyDirectRecorder)
   const showAnySidebar = showDeviceCenterRail || showRecorderSidebar
   const initialLoading = cloudModeEnabled ? overview === undefined && snapshot === undefined : snapshot === undefined
+  const showingEmptyRecoveryCard = Boolean(
+    recoveryPortDetected &&
+      !(explicitSettings && overview?.syncSettings) &&
+      !activeProjectedCase &&
+      !activePendant &&
+      !activeCase &&
+      !initialLoading &&
+      !discovering &&
+      !device,
+  )
+  const showTopRecoveryBanner = recoveryPortDetected && !showingEmptyRecoveryCard
 
   return <div role="presentation" className="arkme-rec-overlay">
     <style>{recorderCss}</style>
@@ -911,9 +922,15 @@ export function LocalRecorderPanel({
           <Glyph name="close" size={16} />
         </button>
       </header>
-      {(error || notice || overview?.cloudError || (!cloudModeEnabled && snapshot?.supported === false)) && <div className="arkme-rec-messages">
+      {(error || notice || overview?.cloudError || showTopRecoveryBanner || (!cloudModeEnabled && snapshot?.supported === false)) && <div className="arkme-rec-messages">
         {error && <p role="alert" className="arkme-rec-error">{error}</p>}
         {!error && overview?.cloudError && <p role="status" className="arkme-rec-error">{overview.cloudError}</p>}
+        {showTopRecoveryBanner && (
+          <p role="status" className="arkme-case-banner is-warn" style={{ margin: 0 }}>
+            <Warning size={14} aria-hidden="true" />
+            <span>{`${tr('检测到处于恢复模式的吊坠')}：${tr('当前设备处于恢复状态，请使用手机即我 App 查看处理指引或联系技术支持。')}`}</span>
+          </p>
+        )}
         {notice && (
           <p role="status">
             {tr(notice.text)}{' '}
@@ -1079,7 +1096,7 @@ export function LocalRecorderPanel({
           </>
         )}
 
-        <main className="arkme-rec-detail" aria-label={tr(activeProjectedCase || activeCase ? '充电盒与吊坠详情' : activePendant ? '吊坠详情' : explicitSettings ? '自动整理与同步提醒' : '录音详情')}>
+        <main className="arkme-rec-detail" aria-label={tr(activeProjectedCase || activeCase ? '充电盒与吊坠详情' : activePendant || isCurrentReadonlyPendant || isBusyDirectRecorder ? '吊坠详情' : explicitSettings ? '自动整理与同步提醒' : '录音详情')}>
           {explicitSettings && overview?.syncSettings ? (
             <div className="arkme-case-workspace">
               <section className="arkme-case-section" aria-label={tr('自动整理与同步提醒')}>
