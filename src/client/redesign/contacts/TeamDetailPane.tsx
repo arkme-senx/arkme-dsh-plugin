@@ -75,6 +75,7 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   const [messageChannelOpen, setMessageChannelOpen] = useState(false)
   const [teamMemoryOpen, setTeamMemoryOpen] = useState(false)
   const [internalGroupOpen, setInternalGroupOpen] = useState(false)
+  const [internalGroupPolicy, setInternalGroupPolicy] = useState<{ loaded: boolean; allow: boolean; busy: boolean; error: string }>({ loaded: false, allow: true, busy: false, error: '' })
   const [memberAdditionRef, setMemberAdditionRef] = useState<string>()
   const [externalChatsOpen,setExternalChatsOpen]=useState(false)
   const [teamFollowingOpen,setTeamFollowingOpen]=useState(false)
@@ -273,6 +274,64 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
     } finally { if (!controller?.signal.aborted) setRemoving('') }
   }
 
+  const policyUpdateControllerRef = useRef<AbortController | null>(null)
+  const isTeamOwnerNonPersonal = state.page?.team.currentUserRole === 'owner'
+    && !state.page.team.jotmoId.toLowerCase().startsWith('agyp_')
+  const currentTeamRef = state.page?.team.teamRef
+  useEffect(() => {
+    policyUpdateControllerRef.current?.abort()
+    policyUpdateControllerRef.current = null
+    if (!isTeamOwnerNonPersonal || !currentTeamRef) return
+    const controller = new AbortController()
+    setInternalGroupPolicy({ loaded: false, allow: true, busy: false, error: '' })
+    void callArkme<{ allowConvertInternalToNormal: boolean }>('team.app.internal-group-policy.get', {
+      expectedAccountKey: accountKey,
+      teamRef: currentTeamRef,
+    }, controller.signal)
+      .then(res => {
+        if (!controller.signal.aborted) {
+          setInternalGroupPolicy({ loaded: true, allow: res.allowConvertInternalToNormal !== false, busy: false, error: '' })
+        }
+      })
+      .catch(err => {
+        if (!controller.signal.aborted) {
+          setInternalGroupPolicy({ loaded: false, allow: true, busy: false, error: loadErrorMessage(err) })
+        }
+      })
+    return () => {
+      controller.abort()
+      policyUpdateControllerRef.current?.abort()
+      policyUpdateControllerRef.current = null
+    }
+  }, [accountKey, isTeamOwnerNonPersonal, currentTeamRef])
+
+  const toggleInternalGroupConvertPolicy = async (nextAllow: boolean) => {
+    if (!currentTeamRef || !internalGroupPolicy.loaded || internalGroupPolicy.busy) return
+    policyUpdateControllerRef.current?.abort()
+    const controller = new AbortController()
+    policyUpdateControllerRef.current = controller
+    const prev = internalGroupPolicy.allow
+    setInternalGroupPolicy(cur => ({ ...cur, allow: nextAllow, busy: true, error: '' }))
+    try {
+      const updated = await callArkme<{ allowConvertInternalToNormal: boolean }>('team.app.internal-group-policy.update', {
+        expectedAccountKey: accountKey,
+        teamRef: currentTeamRef,
+        allowConvertInternalToNormal: nextAllow,
+      }, controller.signal)
+      if (!controller.signal.aborted) {
+        setInternalGroupPolicy({ loaded: true, allow: updated.allowConvertInternalToNormal !== false, busy: false, error: '' })
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setInternalGroupPolicy({ loaded: true, allow: prev, busy: false, error: loadErrorMessage(err) })
+      }
+    } finally {
+      if (policyUpdateControllerRef.current === controller) {
+        policyUpdateControllerRef.current = null
+      }
+    }
+  }
+
   const leaveTeam = async () => {
     if (removing) return
     const controller = controllerRef.current
@@ -434,6 +493,20 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
           </p>
         </div>
       )}
+      {isTeamOwnerNonPersonal && (
+        <div className="arkme-team-features-container" style={{ marginTop: 8 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13, cursor: internalGroupPolicy.loaded && !internalGroupPolicy.busy ? 'pointer' : 'default' }}>
+            <input
+              type="checkbox"
+              checked={internalGroupPolicy.allow}
+              disabled={!internalGroupPolicy.loaded || internalGroupPolicy.busy}
+              onChange={event => { void toggleInternalGroupConvertPolicy(event.target.checked) }}
+            />
+            <span>{tr('允许团队内部群转为普通群')}</span>
+          </label>
+          {internalGroupPolicy.error && <p role="alert" style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--dsw-alias-label-danger, #d93025)' }}>{internalGroupPolicy.error}</p>}
+        </div>
+      )}
     </section>
     <section className="arkme-team-members" aria-label={tr("{v0}的成员", { v0: page.team.name })}>
       <div className="arkme-team-members-container">
@@ -441,7 +514,7 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
           {page.canAddMembers && <button type="button" className="arkme-team-action" aria-haspopup="dialog" onClick={() => setMemberAdditionRef(page.team.teamRef)}>{tr('＋ 添加成员')}</button>}
         </div>
         <div className="arkme-team-member-list" role="list">
-          {confirmRemoval && <div className="team-confirm" role="alert"><p>{tr('确认移除 {v0}？', { v0: confirmRemoval.name })}</p>
+          {confirmRemoval && <div className="team-confirm" role="alert"><p>{tr('确认移除 {v0}？移出后，该成员将立即退出本团队所有内部群（重新加入团队也不会自动恢复原群）。', { v0: confirmRemoval.name })}</p>
             <button disabled={!!removing} onClick={() => { void removeMember() }}>{tr('确认')}</button><button disabled={!!removing} onClick={() => { setConfirmRemoval(undefined) }}>{tr('取消')}</button></div>}
           {page.items.map(member => <div className="arkme-team-member-row" role="listitem" key={member.key}>
             <span className="arkme-team-member-avatar-wrap">
@@ -492,12 +565,21 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
     {teamMemoryOpen && <TeamMemoryDialog accountKey={accountKey} teamRef={page.team.teamRef} teamName={page.team.name}
       onClose={() => setTeamMemoryOpen(false)} />}
 
-    {internalGroupOpen && <TeamInternalGroupDialog accountKey={accountKey} target={{ mode: 'create', teamJotmoId: page.team.jotmoId }} onClose={() => setInternalGroupOpen(false)} />}
+    {internalGroupOpen && <TeamInternalGroupDialog
+      accountKey={accountKey}
+      target={{ mode: 'create', teamJotmoId: page.team.jotmoId }}
+      onCompleted={() => {
+        void load(undefined, true)
+        arkmeContactsTab.invalidateDirectoryCache()
+        invalidateTeamMessages(accountKey, false, { kind: 'team.directory.changed' })
+      }}
+      onClose={() => setInternalGroupOpen(false)}
+    />}
     {/* A fresh directory read may reseal the same team. Keep this open command scoped to its original reference. */}
     {memberAdditionRef && <TeamAddMembersDialog accountKey={accountKey} teamRef={memberAdditionRef} teamName={page.team.name} onChanged={() => { void load(undefined, true); arkmeContactsTab.invalidateDirectoryCache(); invalidateTeamMessages(accountKey, false, {kind:'team.directory.changed'}) }} onClose={() => setMemberAdditionRef(undefined)} />}
     {page.team.currentUserRole !== 'owner' && <div className="arkme-team-detail-footer">
       {confirmLeave ? <div className="team-confirm" role="alert">
-        <p>{tr('退出后将无法查看或回复团队对话。确认退出？')}</p>
+        <p>{tr('退出后将无法查看或回复团队对话，并立即退出本团队所有内部群（重入不自动恢复）。确认退出？')}</p>
         <button disabled={!!removing} onClick={() => { void leaveTeam() }}>{tr('确认退出')}</button>
         <button disabled={!!removing} onClick={() => { setConfirmLeave(false) }}>{tr('取消')}</button>
       </div> : <button disabled={!!removing} onClick={() => { setConfirmLeave(true) }}>{tr('退出团队')}</button>}

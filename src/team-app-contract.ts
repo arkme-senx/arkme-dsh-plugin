@@ -22,6 +22,8 @@ export type TeamAppOperation = `team.app.${
   | 'group.context' | 'group.join' | 'group.directory' | 'group.invites' | 'group.request' | 'group.join-context' | 'group.command' | 'group.status' | 'group.participants' | 'group.approvals'
   | 'workspace' | 'workspace.folders' | 'workspace.request' | 'sources.cards' | 'sources.occurrences' | 'sources.locate'
   | 'internal-group.prepare'
+  | 'internal-group-policy.get'
+  | 'internal-group-policy.update'
   | 'public-card' | 'member-candidates' | 'members.add' | 'members.add-recover' | 'members.add-retry' | 'members.add-ack'
   | 'world.view'
   | 'presence'

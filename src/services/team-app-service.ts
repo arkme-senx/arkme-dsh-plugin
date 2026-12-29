@@ -2119,7 +2119,33 @@ export class TeamAppService {
           return {state:'ready',membershipPolicy:'independent',teams:[...teamsByJotmo.values()],canSpeakPersonal:true} satisfies TeamGroupContext
         }
         const raw=await this.runtime.authenticatedChatPost<Record<string,unknown>>('/api/v1/chats/group-identity/context',{chat_session_uid:source.ownerRef},session,signal,{lane:'interactive-read',bypassCache:true})
-        if(raw.state!=='ready'||raw.membership_policy!=='independent'||!Number.isSafeInteger(raw.group_join_at)||!Array.isArray(raw.teams))throw invalid()
+        const policy=raw.membership_policy==='team_internal'?'team_internal' as const:raw.membership_policy==='independent'?'independent' as const:undefined
+        if(raw.state!=='ready'||!policy||!Number.isSafeInteger(raw.group_join_at)||!Array.isArray(raw.teams))throw invalid()
+        const isInternalGroup=policy==='team_internal'||raw.is_internal_group===true
+        const canSelectIdentity=raw.can_select_identity===false||isInternalGroup?false:true
+        const rawInternalTeam=raw.internal_team&&typeof raw.internal_team==='object'?obj(raw.internal_team):undefined
+        const rawInternalTeamId=rawInternalTeam
+          ? (typeof rawInternalTeam.team_id==='number'&&Number.isSafeInteger(rawInternalTeam.team_id)&&rawInternalTeam.team_id>0
+            ? String(rawInternalTeam.team_id)
+            : str(rawInternalTeam.team_id).trim())
+          : ''
+        const internalTeam=rawInternalTeam&&rawInternalTeamId?{
+          teamId:rawInternalTeamId,
+          name:str(rawInternalTeam.name).trim(),
+          ...(str(rawInternalTeam.jotmo_id).trim()?{jotmoId:str(rawInternalTeam.jotmo_id).trim()}:{}),
+          ...(str(rawInternalTeam.avatar_url).trim()?{avatarUrl:str(rawInternalTeam.avatar_url).trim()}:{}),
+        }:undefined
+        if(isInternalGroup) {
+          return {
+            state:'ready',
+            membershipPolicy:'team_internal',
+            isInternalGroup:true,
+            canSelectIdentity:false,
+            ...(internalTeam?{internalTeam}:{}),
+            groupJoinAt:num(raw.group_join_at),
+            teams:[],
+          } satisfies TeamGroupContext
+        }
         const codec=new GroupRepresentationCodec(this.runtime)
         const teams=await Promise.all(list(raw.teams).map(async candidate=>{
           const snapshot=await codec.snapshot({...candidate,group_join_at:raw.group_join_at},actor)
@@ -2127,7 +2153,7 @@ export class TeamAppService {
           if(!snapshot)throw invalid()
           return {...team,representation:{teamRef:snapshot.teamRef,membershipKind:snapshot.membershipKind,membershipRevision:snapshot.membershipRevision,groupJoinAt:snapshot.groupJoinAt}}
         }))
-        return {state:'ready',membershipPolicy:'independent',groupJoinAt:num(raw.group_join_at),teams} satisfies TeamGroupContext
+        return {state:'ready',membershipPolicy:policy,canSelectIdentity,groupJoinAt:num(raw.group_join_at),teams} satisfies TeamGroupContext
       }
       case 'team.app.group.join-context': case 'team.app.group.join': case 'team.app.group.directory': case 'team.app.group.invites':
       case 'team.app.group.command': case 'team.app.group.status': case 'team.app.group.participants': case 'team.app.group.approvals':
@@ -2186,6 +2212,32 @@ export class TeamAppService {
           ...(data.coverage ? { coverage: data.coverage } : {}),
           ...(data.hasMore ? { nextCursor: await this.ref('member-candidate-cursor', { team_id: id, source, source_ref: sourceRef, cursor: data.nextCursor }, actor) } : {}),
         } satisfies TeamMemberCandidatePage
+      }
+      case 'team.app.internal-group-policy.get': {
+        const id = await teamID()
+        const data = await post('internal-group-policy/get', { team_id: id }, true)
+        return {
+          teamId: String(data.team_id ?? id),
+          allowConvertInternalToNormal: data.allow_convert_internal_to_normal !== false,
+          ...(typeof data.updated_by_user_id === 'number' ? { updatedByUserId: data.updated_by_user_id } : {}),
+          ...(typeof data.updated_at === 'number' ? { updatedAt: data.updated_at } : {}),
+          canManage: data.can_manage === true,
+        } satisfies import('../team-group-contract.js').TeamInternalGroupPolicy
+      }
+      case 'team.app.internal-group-policy.update': {
+        const id = await teamID()
+        if (typeof p.allowConvertInternalToNormal !== 'boolean') throw invalid()
+        const data = await post('internal-group-policy/update', {
+          team_id: id,
+          allow_convert_internal_to_normal: p.allowConvertInternalToNormal,
+        })
+        return {
+          teamId: String(data.team_id ?? id),
+          allowConvertInternalToNormal: data.allow_convert_internal_to_normal !== false,
+          ...(typeof data.updated_by_user_id === 'number' ? { updatedByUserId: data.updated_by_user_id } : {}),
+          ...(typeof data.updated_at === 'number' ? { updatedAt: data.updated_at } : {}),
+          canManage: data.can_manage === true,
+        } satisfies import('../team-group-contract.js').TeamInternalGroupPolicy
       }
       case 'team.app.internal-group.prepare': {
         // Preparation only. Never use personal create/add/remove to emulate a

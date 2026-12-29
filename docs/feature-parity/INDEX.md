@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v137
+# 跨端功能契约与避坑索引 v138
 
-> 最新编辑时间：2026-12-29 08:45 (UTC-08:00)
+> 最新编辑时间：2026-12-29 12:20 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端团队内部群机制（单团队绑定 `internal_team_id`、普通↔内部双向转换替代 `backend_pending`、隐藏发言身份切换、建群三选一与离队移除强提醒）** | 🚀 2 轮跨模型评审 APPROVE + 37/37 单测与 `arkme-gh preflight` 全绿，合入 `dev` 发布（`feat/c20261229-team-internal-groups`） | v1 | [team-internal-groups.md](./team-internal-groups.md) | `src/{team-group-contract,team-app-contract,arkme-service}.ts`, `src/services/{team-app-service,group-service}.ts`, `src/host-routes/social-directory.ts`, `src/client/{ArkmeQuickAdd,TeamInternalGroupDialog,ArkmeGroupSettingsMenu,ArkmeGroupChatControls,redesign/contacts/TeamDetailPane}.tsx` | 2026-12-29 12:20 |
 | **退役对话中已失效的 `@阿森` 提及候选、自聊 `@` 面板与失败态重新提问引导（保留旧本地草稿静默剥离降级与历史只读展示）** | 🧪 单测验证与跨模型交叉评审中（`feat/retire-at-asen-mention-20261229`） | v1 | [retire-at-asen-mention.md](./retire-at-asen-mention.md) | `src/client/{mention-candidates.ts,ArkmeMentionSuggestionRow.tsx,ArkmeConversationComposer.tsx,RecordThoughts.tsx}`, `src/services/chat-service/message-writes.ts` | 2026-12-29 08:45 |
 | **桌面端市集与团队空间外部 AI Agent / Arko 快捷开发即我小程序与 `visibility="team"` 团队内部发布闭环（Skill 命令 + 零 PII 提示词 + 内嵌 MCP 配置 + `miniapps.team.publish` / `miniapps.visibility.unpublish` Host 路由与剥离 `team_id`）** | 🟠 8 套 74 项单测 + 双 `tsc`/`build`/`preflight` + 2 轮跨模型评审 APPROVE 全绿，待合入 `dev` 发版（`feat/c20261229-market-team-external-agent`） | v6 / v2 | [unified-market-desktop.md](./unified-market-desktop.md) / [team-scene-templates-and-shortcuts.md](./team-scene-templates-and-shortcuts.md) | `src/client/{external-agent-miniapp-guide.ts,ArkmeExternalAgentMiniAppModal.tsx,ArkmeTeamPublishMiniAppModal.tsx,ArkmeExtensionPublishDialog.tsx,ArkmeUnifiedMarketPage.tsx,ArkmeUnifiedMarketCards.tsx,team-phase1/TeamSpacePanel.tsx}`, `src/host-routes/extensions-miniapps-remote.ts`, `src/{host-api,standalone-core}.ts` | 2026-12-29 05:00 |
 | **统一多级标签管理小程序（「标签空间」v1.1.0：源头代码降噪、可逆手动消除/回收站、`tag:manage` 权限与桌面端三大入口）** | 🧪 开发自测与跨模型评审中（`feat/c20261228-tag-cleanup-desktop`） | v2 | [unified-tag-space-miniapp.md](./unified-tag-space-miniapp.md) | `src/miniapps/{types,validator,self-heal,desktop-runtime.ts,desktop-runtime/bridge-script.ts,desktop-runtime/open-policy.ts,desktop-runtime/bridge-dispatch.ts}`, `src/host-routes/extensions-miniapps-remote.ts`, `src/client/{tag-space-miniapp-config,ArkmeSelfTagSpaceChip,ArkmeConversationComposer,ArkmeProductNavigation,ArkmeRichText,ArkmeSidebar,ArkmeMiniAppSidebarPanel,ArkmeMiniAppPlayerHost,ArkmeMiniAppPlayerModal,conversation-miniapp-locate,ui-controller}.ts(x)` | 2026-12-28 18:45 |

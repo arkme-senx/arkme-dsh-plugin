@@ -1,94 +1,215 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { ArkmeSourceItem, ArkmeTeam } from '../types.js'
-import type { TeamGroupPending } from '../team-group-contract.js'
+import type { InternalGroupConvertCandidatesResult, InternalGroupConvertResult } from '../team-group-contract.js'
 import { callArkme } from './api.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { tr, useArkmeLocale } from './locale.js'
-import { TeamGroupPendingNotice } from './TeamGroupControls.js'
 import { TeamFeatureDialog } from './redesign/contacts/TeamFeatureDialog.js'
 
-type Target = { mode: 'create'; teamJotmoId: string } | { mode: 'link'; source: ArkmeSourceItem }
-type Props = { accountKey: string; target: Target; onClose(): void }
-const errorText = (error: unknown) => error instanceof Error ? error.message : tr('加载失败，请重试')
+type Target =
+  | { mode: 'create'; teamJotmoId: string }
+  | { mode: 'link'; source: ArkmeSourceItem }
+  | { mode: 'unbind'; source: ArkmeSourceItem; internalTeamName?: string }
 
-export function TeamInternalGroupDialog(props: Props) {
-  return <ScopedDialog key={JSON.stringify([props.accountKey, props.target.mode,
-    props.target.mode === 'create' ? props.target.teamJotmoId : props.target.source.sourceRef])} {...props} />
+type Props = {
+  accountKey: string
+  target: Target
+  onClose(): void
+  onCompleted?(source?: ArkmeSourceItem): void
 }
 
-function ScopedDialog({ accountKey, target, onClose }: Props) {
+const errorText = (error: unknown) => error instanceof Error ? error.message : tr('操作失败，请重试')
+
+function ineligibilityCopy(reason?: string): string {
+  switch (reason) {
+    case 'has_external_team_participants':
+      return tr('当前群聊存在外部参与团队，请先移出全部参与团队后再转为团队内部群。')
+    case 'team_owned_group_not_convertible':
+      return tr('团队对外群暂不支持直接转为团队内部群。')
+    case 'group_too_large_for_convert_check':
+      return tr('当前群成员数量超出一次性核验上限，暂不支持转换。')
+    default:
+      return tr('当前群聊存在非同一团队的成员，仅当 100% 活跃成员属于同一团队时才可转为团队内部群。')
+  }
+}
+
+export function TeamInternalGroupDialog(props: Props) {
+  const key = JSON.stringify([
+    props.accountKey,
+    props.target.mode,
+    props.target.mode === 'create' ? props.target.teamJotmoId : props.target.source.sourceRef,
+  ])
+  return <ScopedDialog key={key} {...props} />
+}
+
+function ScopedDialog({ accountKey, target, onClose, onCompleted }: Props) {
   useArkmeLocale()
-  const [teams, setTeams] = useState<ArkmeTeam[]>(), [teamId, setTeamId] = useState(''), [name, setName] = useState('')
-  const [loadError, setLoadError] = useState(''), [error, setError] = useState(''), [revision, setRevision] = useState(0)
-  const [busy, setBusy] = useState(false), [pending, setPending] = useState(false)
+  const [teams, setTeams] = useState<ArkmeTeam[]>()
+  const [candidatesResult, setCandidatesResult] = useState<InternalGroupConvertCandidatesResult>()
+  const [selectedTeamId, setSelectedTeamId] = useState('')
+  const [name, setName] = useState('')
+  const [loadError, setLoadError] = useState('')
+  const [error, setError] = useState('')
+  const [revision, setRevision] = useState(0)
+  const [busy, setBusy] = useState(false)
   const bodyRef = useRef<HTMLDivElement>(null)
-  const inFlight = useRef<AbortController>(), requestUid = useRef('')
+  const inFlight = useRef<AbortController>()
+  const requestUid = useRef(crypto.randomUUID())
+
   useEffect(() => () => inFlight.current?.abort(), [])
-  // Disabling the clicked footer button can send browser focus to <body>.
-  // Retain focus inside the dialog so Escape/Tab still work during the request.
-  useEffect(() => { if (busy || pending) bodyRef.current?.focus({ preventScroll: true }) }, [busy, pending])
+  useEffect(() => { if (busy) bodyRef.current?.focus({ preventScroll: true }) }, [busy])
+
   const requestedTeam = target.mode === 'create' ? target.teamJotmoId : undefined
+
+  // Load team list for create mode, or eligible candidates for link mode.
   useEffect(() => {
+    if (target.mode === 'unbind') return
     const controller = new AbortController()
     setLoadError('')
-    void callArkme<ArkmeTeam[]>('team.app.teams', { expectedAccountKey: accountKey }, controller.signal).then(result => {
-      if (controller.signal.aborted) return
-      if (!Array.isArray(result)) throw new Error(tr('团队状态返回异常，请重试'))
-      const selected = requestedTeam ? result.find(team => team.jotmoId === requestedTeam) : result.length === 1 ? result[0] : undefined
-      if (requestedTeam && !selected) throw new Error(tr('当前团队已不可访问'))
-      setTeams(result)
-      if (selected) { setTeamId(selected.jotmoId); if (requestedTeam) setName(current => current || tr('{v0}内部群', { v0: selected.name })) }
-    }).catch(caught => { if (!controller.signal.aborted) setLoadError(errorText(caught)) })
+    if (target.mode === 'create') {
+      void callArkme<ArkmeTeam[]>('team.app.teams', { expectedAccountKey: accountKey }, controller.signal).then(result => {
+        if (controller.signal.aborted) return
+        if (!Array.isArray(result)) throw new Error(tr('团队状态返回异常，请重试'))
+        const nonPersonal = result.filter(t => !t.jotmoId.toLowerCase().startsWith('agyp_'))
+        const selected = requestedTeam ? nonPersonal.find(team => team.jotmoId === requestedTeam) : nonPersonal[0]
+        if (requestedTeam && !selected) throw new Error(tr('当前团队已不可访问'))
+        setTeams(nonPersonal)
+        if (selected) {
+          setSelectedTeamId(selected.teamRef)
+          setName(current => current || tr('{v0}内部群', { v0: selected.name }))
+        }
+      }).catch(caught => { if (!controller.signal.aborted) setLoadError(errorText(caught)) })
+    } else if (target.mode === 'link') {
+      void callArkme<InternalGroupConvertCandidatesResult>('group.internal.candidates', {
+        sourceRef: target.source.sourceRef,
+        accountScope: accountKey,
+      }, controller.signal).then(result => {
+        if (controller.signal.aborted) return
+        setCandidatesResult(result)
+        if (result.eligible && result.candidates.length > 0) {
+          setSelectedTeamId(result.candidates[0]!.teamId)
+        }
+      }).catch(caught => { if (!controller.signal.aborted) setLoadError(errorText(caught)) })
+    }
     return () => controller.abort()
-  }, [accountKey, requestedTeam, revision])
-  const team = teams?.find(value => value.jotmoId === teamId)
-  const canManage = team?.currentUserRole === 'owner' || team?.currentUserRole === 'admin'
-  const disabled = !team || !canManage || !!loadError || busy || pending || (target.mode === 'create' && !name.trim())
-  const reset = () => { requestUid.current = ''; setPending(false); setError('') }
-  const prepare = async () => {
-    if (disabled || !team || inFlight.current) return
-    const controller = new AbortController(); inFlight.current = controller
-    requestUid.current ||= crypto.randomUUID()
-    setBusy(true); setError('')
+  }, [accountKey, target.mode, requestedTeam, revision, target.mode === 'link' ? target.source.sourceRef : ''])
+
+  const selectedCreateTeam = target.mode === 'create'
+    ? teams?.find(value => value.teamRef === selectedTeamId)
+    : undefined
+
+  const canSubmit = (() => {
+    if (busy || !!loadError) return false
+    if (target.mode === 'create') return !!selectedCreateTeam && name.trim().length > 0
+    if (target.mode === 'link') return candidatesResult?.eligible === true && selectedTeamId !== ''
+    return true
+  })()
+
+  const submit = async () => {
+    if (!canSubmit || inFlight.current) return
+    const controller = new AbortController()
+    inFlight.current = controller
+    setBusy(true)
+    setError('')
     try {
-      const result = await callArkme<TeamGroupPending>('team.app.internal-group.prepare', {
-        expectedAccountKey: accountKey, teamRef: team.teamRef, requestUid: requestUid.current, mode: target.mode,
-        ...(target.mode === 'create' ? { name: name.trim() } : { sourceRef: target.source.sourceRef }),
-      }, controller.signal)
-      if (controller.signal.aborted) return
-      if (result.state !== 'backend_pending') throw new Error(tr('内部群状态返回异常，请重试'))
-      setPending(true)
-    } catch (caught) { if (!controller.signal.aborted) setError(errorText(caught)) }
-    finally { if (inFlight.current === controller) inFlight.current = undefined; if (!controller.signal.aborted) setBusy(false) }
+      if (target.mode === 'create' && selectedCreateTeam) {
+        const created = await callArkme<ArkmeSourceItem>('group.create', {
+          title: name.trim(),
+          clientMutationId: requestUid.current,
+          isPublic: false,
+          internalTeamRef: selectedCreateTeam.teamRef,
+          accountScope: accountKey,
+        }, controller.signal)
+        if (controller.signal.aborted) return
+        onCompleted?.(created)
+        onClose()
+      } else if (target.mode === 'link') {
+        await callArkme<InternalGroupConvertResult>('group.internal.bind', {
+          sourceRef: target.source.sourceRef,
+          teamId: selectedTeamId,
+          accountScope: accountKey,
+        }, controller.signal)
+        if (controller.signal.aborted) return
+        onCompleted?.()
+        onClose()
+      } else if (target.mode === 'unbind') {
+        await callArkme<InternalGroupConvertResult>('group.internal.unbind', {
+          sourceRef: target.source.sourceRef,
+          accountScope: accountKey,
+        }, controller.signal)
+        if (controller.signal.aborted) return
+        onCompleted?.()
+        onClose()
+      }
+    } catch (caught) {
+      if (!controller.signal.aborted) {
+        const msg = errorText(caught)
+        setError(msg.includes('internal_group_convert_disabled')
+          ? tr('当前团队已关闭「允许内部群转为普通群」，请联系团队创建者调整团队设置。')
+          : msg)
+      }
+    } finally {
+      if (inFlight.current === controller) inFlight.current = undefined
+      if (!controller.signal.aborted) setBusy(false)
+    }
   }
-  return <TeamFeatureDialog title={tr(target.mode === 'create' ? '创建团队内部群' : '关联为团队内部群')}
-    teamName={target.mode === 'link' ? target.source.displayName : team?.name ?? tr('团队')} onClose={onClose}
-    footer={<button type="button" disabled={disabled} style={{ opacity: disabled ? .5 : 1, cursor: disabled ? 'default' : 'pointer' }} onClick={() => { void prepare() }}>
-      {tr(busy ? '正在检查…' : target.mode === 'create' ? '检查创建条件' : '查看关联影响')}
-    </button>}>
+
+  const dialogTitle = target.mode === 'create'
+    ? tr('创建团队内部群')
+    : target.mode === 'unbind'
+      ? tr('转为普通群')
+      : tr('转为团队内部群')
+
+  const confirmText = busy
+    ? tr('处理中…')
+    : target.mode === 'create'
+      ? tr('创建内部群')
+      : target.mode === 'unbind'
+        ? tr('确认转为普通群')
+        : tr('确认转为团队内部群')
+
+  return <TeamFeatureDialog
+    title={dialogTitle}
+    teamName={target.mode === 'create' ? selectedCreateTeam?.name ?? tr('团队') : target.source.displayName}
+    onClose={onClose}
+    footer={<button type="button" disabled={!canSubmit} style={{ opacity: !canSubmit ? .5 : 1, cursor: !canSubmit ? 'default' : 'pointer' }} onClick={() => { void submit() }}>
+      {confirmText}
+    </button>}
+  >
     <div ref={bodyRef} tabIndex={-1} style={styles.body}>
-      <p style={styles.copy}>{tr('成员随团队自动同步：加入团队后自动入群，离开团队后自动移出。')}</p>
-      <p style={styles.copy}>{tr('群内按本人身份发言，不需要选择个人或团队身份。')}</p>
-      {!teams && !loadError && <p role="status">{tr('正在加载我的团队…')}</p>}
-      {loadError && <p role="alert">{loadError} <button type="button" onClick={() => setRevision(value => value + 1)}>{tr('重试')}</button></p>}
-      {teams && target.mode === 'link' && <label style={styles.label}>{tr('关联团队')}
-        <select style={styles.input} value={teamId} disabled={busy} onChange={event => { setTeamId(event.target.value); reset() }}>
-          <option value="">{tr('请选择团队')}</option>
-          {teams.map(value => <option key={value.jotmoId} value={value.jotmoId}>{value.name}</option>)}
-        </select>
-      </label>}
-      {teams?.length === 0 && <p>{tr('你尚未加入团队')}</p>}
-      {team && target.mode === 'create' && <label style={styles.label}>{tr('群名称')}
-        <input style={styles.input} value={name} maxLength={120} disabled={busy} onChange={event => { setName(event.target.value); reset() }} />
-      </label>}
-      {team && !canManage && <p role="status">{tr('仅团队所有者或管理员可创建或关联内部群。')}</p>}
-      <p style={styles.copy}>{tr(target.mode === 'link'
-        ? '确认关联前，将先展示需新增、移出的成员和历史消息可见范围，再由你确认。'
-        : '创建前会核对团队成员范围与权限；创建成功后不需要再手动维护群成员。')}</p>
-      <TeamGroupPendingNotice>{tr(pending
-        ? target.mode === 'create' ? '尚未创建群聊，当前填写内容已保留。' : '尚未关联团队，原群成员和历史消息保持不变。'
-        : '目前无法取得成员变更预览，不能创建或关联内部群。')}</TeamGroupPendingNotice>
-      {error && <p role="alert" style={{ color: arkmeTheme.danger }}>{error}</p>}
+      {target.mode === 'create' && <>
+        <p style={styles.copy}>{tr('仅该团队成员可加入；成员离开团队后将自动退出本群，且群主仍由你本人担任。')}</p>
+        <p style={styles.copy}>{tr('群内按本人真实身份发言，不展示发言身份切换，也不公开对外展示。')}</p>
+        {!teams && !loadError && <p role="status">{tr('正在加载我的团队…')}</p>}
+        {loadError && <p role="alert">{loadError} <button type="button" onClick={() => setRevision(v => v + 1)}>{tr('重试')}</button></p>}
+        {selectedCreateTeam && <label style={styles.label}>{tr('群名称')}
+          <input style={styles.input} value={name} maxLength={80} disabled={busy} onChange={event => { setName(event.target.value); setError('') }} />
+        </label>}
+      </>}
+
+      {target.mode === 'link' && <>
+        <p style={styles.copy}>{tr('仅当群内 100% 活跃成员属于同一团队时，才可转为该团队的内部群。')}</p>
+        {!candidatesResult && !loadError && <p role="status">{tr('正在校验群成员所属团队…')}</p>}
+        {loadError && <p role="alert">{loadError} <button type="button" onClick={() => setRevision(v => v + 1)}>{tr('重试')}</button></p>}
+        {candidatesResult && !candidatesResult.eligible && <p role="status" style={styles.copy}>{ineligibilityCopy(candidatesResult.reason)}</p>}
+        {candidatesResult && candidatesResult.eligible && <>
+          <label style={styles.label}>{tr('选择绑定团队')}
+            <select style={styles.input} value={selectedTeamId} disabled={busy} onChange={event => { setSelectedTeamId(event.target.value); setError('') }}>
+              {candidatesResult.candidates.map(c => <option key={c.teamId} value={c.teamId}>
+                {c.name}{c.jotmoId ? ` (@${c.jotmoId})` : ''} · {tr('全员 {v0} 人均在该团队', { v0: String(c.groupMemberCount) })}
+              </option>)}
+            </select>
+          </label>
+          <p style={styles.copy}>{tr('转为内部群后：公开群配置将自动关闭；成员离开团队后自动退出，仅保留其离队前本人的历史发言。')}</p>
+        </>}
+      </>}
+
+      {target.mode === 'unbind' && <>
+        <p style={styles.copy}>{tr('将本群从「{v0}」团队内部群转为普通群。', { v0: target.internalTeamName || tr('当前团队') })}</p>
+        <p style={styles.copy}>{tr('转为普通群后，不再受成员离队自动退群约束；此前因离开团队已退出本群的历史成员不会被自动恢复。')}</p>
+      </>}
+
+      {error && <p role="alert" style={{ color: arkmeTheme.danger, margin: 0 }}>{error}</p>}
     </div>
   </TeamFeatureDialog>
 }

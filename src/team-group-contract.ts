@@ -48,13 +48,54 @@ export interface GroupOwnerTransferResult {
   source?: ArkmeSourceItem
 }
 
+export interface InternalGroupTeamSummary {
+  teamId: string
+  name: string
+  jotmoId?: string
+  avatarUrl?: string
+}
+
+export interface InternalGroupConvertCandidate {
+  teamId: string
+  name: string
+  jotmoId: string
+  avatarUrl?: string
+  groupMemberCount: number
+}
+
+export interface InternalGroupConvertCandidatesResult {
+  chatSessionUid: string
+  eligible: boolean
+  reason?: string
+  groupMemberCount: number
+  candidates: InternalGroupConvertCandidate[]
+}
+
+export interface InternalGroupConvertResult {
+  action: 'bind' | 'unbind'
+  internalTeam?: InternalGroupTeamSummary
+  boundAt?: number
+  activeMemberCount: number
+}
+
+export interface TeamInternalGroupPolicy {
+  teamId: string
+  allowConvertInternalToNormal: boolean
+  updatedByUserId?: number
+  updatedAt?: number
+  canManage?: boolean
+}
+
 /** Team membership supplies identity candidates. It does not grant teammates group access. */
 export interface TeamGroupContext {
   state: 'ready' | 'backend_pending'
   teams: Array<ArkmeTeam & { representation?: TeamRepresentationSelection }>
   /** Unknown on current backend; a future roster binding suppresses identity choice. */
   groupJoinAt?: number
-  membershipPolicy?: 'independent' | 'team_roster' | 'unknown'
+  membershipPolicy?: 'independent' | 'team_roster' | 'team_internal' | 'unknown'
+  isInternalGroup?: boolean
+  canSelectIdentity?: boolean
+  internalTeam?: InternalGroupTeamSummary
   fixedIdentity?: TeamGroupIdentity
   /** Default team identity when entering from a team channel with active personal membership (allows switching to personal). */
   defaultIdentity?: TeamGroupIdentity
@@ -65,7 +106,12 @@ export interface TeamGroupPending { state: 'backend_pending' }
 export const TEAM_GROUP_PENDING_TEXT = '后端接口开发中，开发完成后此功能完整可用。'
 
 export function canChooseTeamGroupIdentity(value?: TeamGroupContext): boolean {
-  return value !== undefined && value.state === 'ready' && value.membershipPolicy !== 'team_roster'
+  return value !== undefined
+    && value.state === 'ready'
+    && value.isInternalGroup !== true
+    && value.canSelectIdentity !== false
+    && value.membershipPolicy !== 'team_roster'
+    && value.membershipPolicy !== 'team_internal'
     && value.teams.some(team => !!team.jotmoId && !!team.teamRef)
 }
 
