@@ -310,16 +310,18 @@ describe('TeamDetailPane', () => {
     const current = page(teamRefA, '团队 A')
     current.team.currentUserRole = 'owner'
     mocks.callArkme.mockImplementation(async operation => operation === 'team.app.members' ? current
-      : operation === 'team.app.teams' ? [current.team] : { state: 'backend_pending' })
+      : operation === 'team.app.internal-group-policy.get' ? { teamId: '1', allowConvertInternalToNormal: true, revision: 1, canManage: true }
+      : operation === 'group.create' ? { sourceRef: 'new-internal-group', title: '团队 A内部群' }
+      : operation === 'team.app.teams' ? [current.team] : { state: 'ready' })
     await act(async () => { renderer = create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA} />); await tick() })
     expect(mocks.callArkme.mock.calls.some(([op]) => op === 'team.app.teams')).toBe(false)
     await act(async () => { button(renderer!, '团队内部群›').props.onClick(); await tick() })
     expect(text(renderer!.root)).toContain('创建团队内部群')
-    expect(renderer!.root.findByType('input').props.value).toBe('团队 A内部群')
-    await act(async () => { button(renderer!, '检查创建条件').props.onClick(); await tick() })
-    expect(text(renderer!.root)).toContain('尚未创建群聊')
-    expect(mocks.callArkme.mock.calls.find(([op]) => op === 'team.app.internal-group.prepare')?.[1])
-      .toMatchObject({ mode: 'create', teamRef: teamRefA, expectedAccountKey: 'account-a' })
+    const dialog = renderer!.root.findByProps({ role: 'dialog' })
+    expect(dialog.findByType('input').props.value).toBe('团队 A内部群')
+    await act(async () => { button(renderer!, '创建内部群').props.onClick(); await tick() })
+    expect(mocks.callArkme.mock.calls.find(([op]) => op === 'group.create')?.[1])
+      .toMatchObject({ title: '团队 A内部群', internalTeamRef: teamRefA, isPublic: false })
   })
 
   it('collects the channel actions under the feature list, loading only on demand', async () => {
