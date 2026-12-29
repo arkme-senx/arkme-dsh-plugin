@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/retire-at-asen-mention.md
 import {
   forwardRef,
   useCallback,
@@ -108,7 +109,6 @@ import {
   arkmeComposerMentionTrigger,
   arkmeGroupMentionCandidates,
   arkmePrivateMentionCandidates,
-  arkmeReservedAsenMentionCandidate,
   type ArkmeComposerMentionTrigger,
   type ArkmeMentionCandidate,
 } from './mention-candidates.js'
@@ -144,7 +144,7 @@ export interface ArkmeConversationComposerHandle {
   insertMemberMention(member: MemberActionTarget): void
   insertMemberMentionAt(member: MemberActionTarget, selectionStart: number, selectionEnd?: number): void
   insertBotMention(botRef: string, displayName: string): void
-  fillThoughtSuggestion(text: string, mentionAsen?: boolean): void
+  fillThoughtSuggestion(text: string): void
   rememberSentHashTags(accountKey: string, itemUid: string, textContent: string, sendAtMillis: number, textFormat?: 'plain' | 'markdown'): void
   markExtensionMentionTarget(target: ArkmeComposerDraftSnapshot['extensionTarget']): void
   stopMessagePreparing(): void
@@ -632,7 +632,7 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
       }
     }, [activeConversation, authenticatedAccountKey, authenticatedUserId, conversationKey, hashTagActive, hashTagQuery, hashTagSearchKey, hashTagRefreshRevision, itemsRef, source?.sourceRef])
 
-    const composerMentionsEnabled = source?.kind === 'group_chat' || source?.kind === 'private_chat' || isArkmeSelfWorkspaceSource(source)
+    const composerMentionsEnabled = source?.kind === 'group_chat' || source?.kind === 'private_chat'
     const mentionTeams = useGroupTeamMentions(authenticatedAccountKey ?? '', source?.kind === 'group_chat' ? source.sourceRef : undefined, mentionTrigger !== undefined)
     const mentionCandidates = useMemo(
       (): ArkmeMentionCandidate[] => {
@@ -647,7 +647,7 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
         } else if (source?.kind === 'private_chat') {
           return arkmePrivateMentionCandidates(mentionTrigger.query, mentionBots.private)
         }
-        return arkmeReservedAsenMentionCandidate(mentionTrigger.query)
+        return []
       },
       [composerMentionsEnabled, conversationMembers, mentionBots.group, mentionTrigger, mentionBots.private, source?.kind, mentionTeams.items],
     )
@@ -821,19 +821,15 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
       if (cursor !== undefined) focusEditedComposer(cursor)
     }, [activeRecordReeditComposer, composerDraftKey, composerMentionsEnabled, focusEditedComposer, insertReeditMentionAt, onCloseBotMenu, syncComposerUserInput, textareaRef])
 
-    const fillThoughtSuggestion = useCallback((text: string, mentionAsen?: boolean) => {
+    const fillThoughtSuggestion = useCallback((text: string) => {
       if (!composerDraftKey || directAdmission.blocked || activeRecordReeditComposer || archiveReadOnly) return
       const current = arkmeComposerDraftStore.get(composerDraftKey).text
       syncComposerUserInput(true)
-      let cursor: number | undefined
-      if (mentionAsen) cursor = arkmeComposerDraftStore.insertBotMention(composerDraftKey, 'asen', '阿森', current.length, current.length)
-      else {
-        const next = current.trim() ? `${current}\n${text}` : text
-        arkmeComposerDraftStore.setText(composerDraftKey, next)
-        cursor = next.length
-      }
+      const next = current.trim() ? `${current}\n${text}` : text
+      arkmeComposerDraftStore.setText(composerDraftKey, next)
+      const cursor = next.length
       onCloseDrawerForThoughtSuggestion()
-      if (cursor !== undefined) focusEditedComposer(cursor)
+      focusEditedComposer(cursor)
     }, [activeRecordReeditComposer, archiveReadOnly, composerDraftKey, directAdmission.blocked, focusEditedComposer, onCloseDrawerForThoughtSuggestion, syncComposerUserInput])
 
     const insertMentionCandidate = useCallback((member: ArkmeMentionCandidate) => {

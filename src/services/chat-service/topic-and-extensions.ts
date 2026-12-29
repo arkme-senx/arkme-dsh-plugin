@@ -1149,7 +1149,9 @@ export async function extendSourceMessage(host: TopicAndExtensionsHost, sourceRe
       if (contentPayload !== undefined && (options.humanMentions?.length || options.botMentions?.length || options.teamMentions?.length)) {
         try {
           const evidence = await host.mentionContentPayload(source, textContent, normalizedText, options.humanMentions ?? [], options.botMentions ?? [], session, options.signal, options.textFormat,options.teamMentions)
-          Object.assign(contentPayload, { mention_metadata: evidence.mention_metadata })
+          if (evidence.mention_metadata !== undefined) {
+            Object.assign(contentPayload, { mention_metadata: evidence.mention_metadata })
+          }
         } catch (error) {
           throw withNotWrittenOutcome(error)
         }
@@ -1295,7 +1297,9 @@ export async function extendSourceMessage(host: TopicAndExtensionsHost, sourceRe
       if (contentPayload !== undefined && (options.humanMentions?.length || options.botMentions?.length || options.teamMentions?.length)) {
         try {
           const evidence = await host.mentionContentPayload(source, textContent, normalizedText, options.humanMentions ?? [], options.botMentions ?? [], session, options.signal, options.textFormat,options.teamMentions)
-          Object.assign(contentPayload, { mention_metadata: evidence.mention_metadata })
+          if (evidence.mention_metadata !== undefined) {
+            Object.assign(contentPayload, { mention_metadata: evidence.mention_metadata })
+          }
         } catch (error) {
           throw withNotWrittenOutcome(error)
         }
@@ -1384,9 +1388,10 @@ export async function extendSourceMessage(host: TopicAndExtensionsHost, sourceRe
       }
       const create = host.record.createExtensionForConversation.bind(host.record)
       const args = [reference.recordUid, normalizedUid, normalizedText, assets, options.textFormat, options.quote] as const
+      const mentionMetadata = evidence?.mention_metadata === undefined ? undefined : objectValue(evidence.mention_metadata)
       const recordResult = options.thoughtReplyRef
-        ? await create(...args, evidence === undefined ? undefined : objectValue(evidence.mention_metadata), options.thoughtReplyRef)
-        : evidence === undefined ? await create(...args) : await create(...args, objectValue(evidence.mention_metadata))
+        ? await create(...args, mentionMetadata, options.thoughtReplyRef)
+        : mentionMetadata === undefined ? await create(...args) : await create(...args, mentionMetadata)
 
       host.source.invalidateSourceListCache(session.userId, 'send_to_self')
       host.realtime.emitChatClientEvent({

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/retire-at-asen-mention.md
 import type {
   ArkmeBotSummary,
   ArkmeConversationMemberItem,
@@ -11,8 +12,8 @@ export interface ArkmeComposerMentionTrigger {
   query: string
 }
 
-export const ARKME_RESERVED_ASEN_BOT_REF = 'asen'
-export const ARKME_RESERVED_ASEN_DISPLAY_NAME = '阿森'
+const RETIRED_RESERVED_ASEN_BOT_REF = 'asen'
+const RETIRED_RESERVED_ASEN_DISPLAY_NAME = '阿森'
 
 export function arkmeComposerMentionTrigger(
   text: string,
@@ -51,7 +52,7 @@ export function arkmeMentionCandidateMatches(
 export type ArkmeMentionCandidate =
   | {kind:'team';key:string;teamMentionRef:string;displayName:string;secondaryName?:string;avatarRef?:string}
   | { kind: 'all'; displayName: '所有人' }
-  | { kind: 'bot'; displayName: string; botRef: string; secondaryName?: string; avatarRef?: string; searchText?: string; reservedAgent?: 'asen' }
+  | { kind: 'bot'; displayName: string; botRef: string; secondaryName?: string; avatarRef?: string; searchText?: string }
   | ({ kind: 'member'; mentionRef: string; teamPersonKey?: string; teamImage?: {ref: string; key?: string}; avatarFallback?: import('../types.js').ArkmeGroupAvatarFallback } & ArkmeConversationMemberItem)
 
 export function arkmeMentionCandidateKey(candidate: ArkmeMentionCandidate): string {
@@ -60,11 +61,6 @@ export function arkmeMentionCandidateKey(candidate: ArkmeMentionCandidate): stri
   if (candidate.kind === 'bot') return `bot:${candidate.botRef}`
   if (candidate.teamPersonKey) return `team-member:${candidate.teamPersonKey}`
   return `member:${candidate.mentionRef}`
-}
-
-export function arkmeMentionCandidateIsReservedAsen(candidate: ArkmeMentionCandidate): boolean {
-  return candidate.kind === 'bot'
-    && (candidate.reservedAgent === 'asen' || candidate.botRef.trim().toLowerCase() === ARKME_RESERVED_ASEN_BOT_REF)
 }
 
 export function arkmeMentionCandidatePrimaryText(
@@ -88,28 +84,10 @@ function arkmeAllMentionMatches(query: string): boolean {
   return normalizedQuery === '' || '所有人'.toLowerCase().includes(normalizedQuery)
 }
 
-function arkmeReservedAsenMentionMatches(query: string): boolean {
-  const normalizedQuery = query.trim().toLowerCase()
-  return normalizedQuery === ''
-    || ARKME_RESERVED_ASEN_DISPLAY_NAME.toLowerCase().includes(normalizedQuery)
-    || ARKME_RESERVED_ASEN_BOT_REF.includes(normalizedQuery)
-}
-
 function arkmeLooksLikeReservedAsenBot(value: { botRef?: string; name?: string; displayName?: string }): boolean {
   const botRef = value.botRef?.trim().toLowerCase() ?? ''
   const displayName = (value.name ?? value.displayName ?? '').trim()
-  return botRef === ARKME_RESERVED_ASEN_BOT_REF || displayName === ARKME_RESERVED_ASEN_DISPLAY_NAME
-}
-
-export function arkmeReservedAsenMentionCandidate(query: string): ArkmeMentionCandidate[] {
-  if (!arkmeReservedAsenMentionMatches(query)) return []
-  return [{
-    kind: 'bot',
-    botRef: ARKME_RESERVED_ASEN_BOT_REF,
-    displayName: ARKME_RESERVED_ASEN_DISPLAY_NAME,
-    searchText: `${ARKME_RESERVED_ASEN_DISPLAY_NAME} ${ARKME_RESERVED_ASEN_BOT_REF}`,
-    reservedAgent: 'asen',
-  }]
+  return botRef === RETIRED_RESERVED_ASEN_BOT_REF || displayName === RETIRED_RESERVED_ASEN_DISPLAY_NAME
 }
 
 export function arkmeGroupMentionCandidates(
@@ -136,7 +114,6 @@ export function arkmeGroupMentionCandidates(
       ...(bot.avatarRef === undefined ? {} : { avatarRef: bot.avatarRef }),
     }))
   candidates.push(...botCandidates)
-  candidates.push(...arkmeReservedAsenMentionCandidate(query))
   candidates.push(...members
     .filter((member): member is ArkmeConversationMemberItem & { mentionRef: string; mentionDisplayName: string } =>
       !member.isSelf
@@ -151,7 +128,7 @@ export function arkmePrivateMentionCandidates(
   query: string,
   bots: readonly ArkmeBotSummary[],
 ): ArkmeMentionCandidate[] {
-  const botCandidates = bots
+  return bots
     .filter(bot => bot.provider === 'openclaw' && !arkmeLooksLikeReservedAsenBot(bot) && arkmeMentionCandidateMatches({
       displayName: bot.name,
       secondaryName: bot.description,
@@ -163,10 +140,6 @@ export function arkmePrivateMentionCandidates(
       displayName: bot.name,
       ...(bot.description.trim() === '' ? {} : { secondaryName: bot.description.trim() }),
     }))
-  return [
-    ...botCandidates,
-    ...arkmeReservedAsenMentionCandidate(query),
-  ]
 }
 
 function arkmeVisibleMentionLabel(mentionText: string): string {

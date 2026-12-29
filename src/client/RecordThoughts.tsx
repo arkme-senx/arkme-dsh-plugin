@@ -14,14 +14,14 @@ import { arkmeExtensionDetailListStyles as replyStyles } from './extension-detai
 import { activateDetailReplyKey, detailReplyClickAllowed } from './detail-reply-interaction.js'
 import { ArkoThoughtEntryButton } from './ArkoThoughtEntryButton.js'
 
-const Context = createContext<{ store: RecordThoughtStore; chat: boolean; accountScope: string; source?: ArkmeSourceItem | undefined; onFill?: ((text: string, mentionAsen?: boolean) => void) | undefined } | null>(null)
+const Context = createContext<{ store: RecordThoughtStore; chat: boolean; accountScope: string; source?: ArkmeSourceItem | undefined; onFill?: ((text: string) => void) | undefined } | null>(null)
 const empty: RecordThoughtState = Object.freeze({ items: [], loading: false, error: '' })
 const noSubscribe = () => () => {}
 type RecordItem = Pick<ArkmeTimelineItem, 'itemUid' | 'sendAtMillis' | 'isMe' | 'recordVersion' | 'version' | 'messageActionRef' | 'timelineItemKey'> & Partial<Pick<ArkmeTimelineItem, 'textContent' | 'recordOwnerUserId'>> & { localState?: 'synced' | 'pending' | 'failed' }
 
 export function RecordThoughtsProvider({ accountScope, enabled, sourceRef, sourceKey, source, chat = false, onFill, children }: {
   accountScope: string | undefined; enabled: boolean; sourceRef?: string | undefined; sourceKey?: string | undefined; source?: ArkmeSourceItem | undefined; chat?: boolean;
-  onFill?: ((text: string, mentionAsen?: boolean) => void) | undefined; children: ReactNode
+  onFill?: ((text: string) => void) | undefined; children: ReactNode
 }) {
   useEffect(() => arkoReplyHistory.activate(accountScope), [accountScope])
   const chatRef = chat ? sourceRef : undefined
@@ -84,7 +84,7 @@ export function useRecordThoughtReplySummary(item: RecordItem) {
   const state = useThought(item), thoughts = visibleThoughts(state.items, item.isMe, state.chat)
   return { count: thoughts.length, hasContent: thoughts.length > 0 || !!state.error }
 }
-function ThoughtState({ thought, onFill, onRetry, retrying, continuation, refreshError, onRefresh }: { thought: ArkmeRecordThought; onFill?: ((text: string, mentionAsen?: boolean) => void) | undefined; onRetry?: (() => void) | undefined; retrying?: boolean | undefined; continuation?: boolean; refreshError?: string | undefined; onRefresh?: (() => void) | undefined }) {
+function ThoughtState({ thought, onRetry, retrying, continuation, refreshError, onRefresh }: { thought: ArkmeRecordThought; onRetry?: (() => void) | undefined; retrying?: boolean | undefined; continuation?: boolean; refreshError?: string | undefined; onRefresh?: (() => void) | undefined }) {
   if (continuation && refreshError && thought.status !== 'ready') return <span role="status" title={refreshError}
     style={{ display: 'flex', alignItems: 'center', minHeight: 20, lineHeight: '20px', gap: 8, color: arkmeTheme.tertiary, fontSize: 12 }}>
     <span style={{ minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>{tr('连接暂时不畅，正在重试…')}</span>
@@ -92,7 +92,7 @@ function ThoughtState({ thought, onFill, onRetry, retrying, continuation, refres
   </span>
   if (thought.status === 'generating') return <span role="status" style={{ color: arkmeTheme.tertiary, fontSize: 12, ...(continuation ? { display: 'block', minHeight: 20, lineHeight: '20px' } : {}) }}>{tr(continuation ? 'Arko 正在回复…' : 'Arko 正在思考…')}</span>
   if (thought.status === 'failed') return <span role="status" style={{ color: arkmeTheme.tertiary, fontSize: 12 }}>{tr('failure' in thought && thought.failure === 'insufficient_balance' ? '积分不足，Arko 暂时无法回复' : 'Arko 暂时没能完成回应')}
-    {onRetry ? <button type="button" disabled={retrying} style={{ ...buttonStyle, marginLeft: 8 }} onClick={onRetry}>{tr('重试')}</button> : onFill && <button type="button" style={{ ...buttonStyle, marginLeft: 8 }} onClick={() => onFill('@阿森 ', true)}>{tr('重新提问')}</button>}
+    {onRetry ? <button type="button" disabled={retrying} style={{ ...buttonStyle, marginLeft: 8 }} onClick={onRetry}>{tr('重试')}</button> : null}
   </span>
   return null
 }
@@ -104,13 +104,13 @@ function RecordThoughtEntryView({ state, onOpen }: { state: ReturnType<typeof us
   const thoughts = visibleThoughts(state.items, state.isMe, state.chat)
   if (!thoughts.length) return null
   if (!state.chat) {
-    if (thoughts.every(item => item.status === 'generating' || item.status === 'failed')) return <div data-arkme-record-thought-entry style={{ padding: '5px 0' }}>{thoughts.map(thought => <ThoughtState key={thought.id} thought={thought} onFill={state.onFill}/>)}</div>
+    if (thoughts.every(item => item.status === 'generating' || item.status === 'failed')) return <div data-arkme-record-thought-entry style={{ padding: '5px 0' }}>{thoughts.map(thought => <ThoughtState key={thought.id} thought={thought}/>)}</div>
     const manual = thoughts.every(item => item.biz === 2)
     return <ArkoThoughtEntryButton record ariaLabel={manual ? '查看 Arko 的回应' : '查看 Arko 的想法'} onOpen={onOpen}/>
   }
   return <div data-arkme-record-thought-entry style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', gap: '0 12px', alignSelf: 'flex-start', minWidth: 0 }}>
     {thoughts.map(thought => <div key={`${thought.id}:${thought.generation}`}>
-      {thought.status === 'generating' || thought.status === 'failed' ? <ThoughtState thought={thought} onFill={state.onFill}/> : <>
+      {thought.status === 'generating' || thought.status === 'failed' ? <ThoughtState thought={thought}/> : <>
         <ArkoThoughtEntryButton ariaLabel={thought.biz === 2 ? '查看 Arko 的回应' : '查看 Arko 的想法'}
           privateOnly={thought.visibility === 'user'} onOpen={() => { state.focus(); onOpen() }}/>
       </>}
@@ -170,7 +170,7 @@ export function RecordThoughtContent({ item, embedded = false, onReply, selected
           </button>}
         </div>
         <ThoughtState thought={thought} continuation={items !== undefined} refreshError={refreshError} onRefresh={onRefresh}
-          onFill={items ? undefined : state.onFill} onRetry={onRetry ? () => onRetry(thought) : undefined} retrying={retryingId === thought.id}/>
+          onRetry={onRetry ? () => onRetry(thought) : undefined} retrying={retryingId === thought.id}/>
         {thought.status !== 'failed' && thought.content && <ArkmeMarkdownBody text={thought.content} highlightMentions={false} textStyle={{ fontSize: 14, lineHeight: 1.7 }}/>}
       </div>
     </div>})}</div>
