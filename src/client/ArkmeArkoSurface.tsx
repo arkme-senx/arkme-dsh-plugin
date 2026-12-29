@@ -750,6 +750,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [messageActions.selecting])
 
   const scrollToBottom = useCallback(() => {
+    if (typeof requestAnimationFrame !== 'function') return
     requestAnimationFrame(() => {
       if (!historyViewRef.current && followTailRef.current && bodyRef.current !== null) {
         snapBodyToBottom(bodyRef.current)
@@ -2303,6 +2304,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       returningToLatest.current = false
       followTailRef.current = true
       snapBodyToBottom(body)
+      if (typeof requestAnimationFrame !== 'function') return
       let frame2 = 0
       const frame1 = requestAnimationFrame(() => {
         if (bodyRef.current && followTailRef.current && !historyViewRef.current) {

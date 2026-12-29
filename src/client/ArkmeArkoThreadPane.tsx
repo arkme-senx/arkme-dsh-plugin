@@ -433,6 +433,7 @@ export function ArkmeArkoThreadPane({
       followTailRef.current = true
       pendingSnapToBottomRef.current = true
     }
+    if (bodyRef.current === null || typeof requestAnimationFrame !== 'function') return
     requestAnimationFrame(() => {
       const node = bodyRef.current
       if (!node || !followTailRef.current) return
@@ -552,6 +553,7 @@ export function ArkmeArkoThreadPane({
     pendingSnapToBottomRef.current = false
     followTailRef.current = true
     snapBodyToBottom(node)
+    if (typeof requestAnimationFrame !== 'function') return
     let frame2 = 0
     const frame1 = requestAnimationFrame(() => {
       if (bodyRef.current && followTailRef.current) {
