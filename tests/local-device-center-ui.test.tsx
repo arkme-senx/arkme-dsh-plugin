@@ -458,5 +458,143 @@ describe('Stage 1 Cloud Device Center & iOS v3.2 Entity-Proximity UI', () => {
     await act(async () => { findButton('同步新增录音').props.onClick() })
     expect(mocks.call).toHaveBeenCalledWith('recorders.local.sync', { deviceId: recDevId }, expect.any(AbortSignal))
     expect(JSON.stringify(renderer!.toJSON())).toContain('停止同步')
+
+    // Codex P1: Re-discovering the SAME connected V2 recorder MUST preserve batch selection & active recording!
+    const cbsAfter = renderer!.root.findAllByType('input').filter(i => i.props.type === 'checkbox')
+    await act(async () => { cbsAfter[0]!.props.onChange({ target: { checked: true } }) })
+    expect(renderer!.root.findAllByType('button').some(b => nodeText(b).includes('批量导入 (1)'))).toBe(true)
+    mocks.call.mockImplementation(async (operation: string) => {
+      if (operation === 'recorders.local.discover') {
+        return {
+          supported: true,
+          devices: overviewWithV2.directRecorders,
+          cases: [],
+          recorderPortsPresent: true,
+        }
+      }
+      return overviewWithV2
+    })
+    await act(async () => { findButton('查找设备').props.onClick() })
+    expect(renderer!.root.findAllByType('button').some(b => nodeText(b).includes('批量导入 (1)'))).toBe(true)
+  })
+
+  it('Codex P1: manual switch during async discover wins and connected restricted case is not misreported as unplugged', async () => {
+    const now = 1_750_000_000_000
+    const caseA = 'case_aaaaaaaa1111'
+    const caseB = 'case_bbbbbbbb2222'
+    const restrictedLocalCase = {
+      id: caseA,
+      shortId: '1111',
+      name: '充电盒 1111',
+      connected: true,
+      portLabel: '/dev/cu.usbserial-1',
+      environment: 'test' as const,
+      firmwareVersion: null,
+      displayVersion: null,
+      otaState: 'unknown' as const,
+      fwUartFrame: false,
+      bootId: null,
+      telemetryRedacted: true,
+      power: { externalPower: null, batteryPct: null, batteryMv: null, charging: null, rail: null },
+      wifi: { connected: null, configured: null, ssid: null },
+      sd: { mounted: null, state: null, health: null, totalBytes: null, freeBytes: null },
+      dockedPendants: [],
+      firmwarePlan: {
+        checkedAtMillis: now,
+        environment: 'test' as const,
+        caseAction: 'unavailable' as const,
+        caseAvailable: false,
+        caseCurrentDisplayVersion: null,
+        caseTargetVersion: null,
+        caseTargetDisplayVersion: null,
+        caseReleaseId: null,
+        caseReleaseNotes: null,
+        caseReasonCode: 'env_mismatch',
+        hasUpgradeablePendant: false,
+        hasRecoveryPendant: false,
+        allPendantsUpToDate: false,
+        errorMessage: '环境不匹配，请切换对应环境后重试',
+      },
+      upgradeJob: null,
+      updatedAtMillis: now,
+    }
+    const buildOverview = (withRestricted: boolean): DeviceCenterOverview =>
+      projectDeviceCenterOverview({
+        accountKey: 'prod:42',
+        environment: 'production',
+        nowWallMs: now,
+        nowMonotonicMs: 20_000,
+        desktopUsbSupported: true,
+        cloudInventory: {
+          accountKey: 'production:42',
+          environment: 'production',
+          atomic: true,
+          snapshotAtMs: now,
+          fetchedAtMs: now,
+          boundCases: [
+            { deviceId: caseA, status: 1, boundAt: 1, uploading: false, canUnbind: true, bindingRevision: '1' },
+            { deviceId: caseB, status: 1, boundAt: 2, uploading: false, canUnbind: true, bindingRevision: '2' },
+          ],
+          hardware: [
+            { deviceId: caseA, deviceType: 'case', status: 1, boundAt: 1, bindingRevision: '1', caseId: null, accessGeneration: '1', appliedGeneration: '1', firmwareVersion: '1.3.7' },
+            { deviceId: caseB, deviceType: 'case', status: 1, boundAt: 2, bindingRevision: '2', caseId: null, accessGeneration: '1', appliedGeneration: '1', firmwareVersion: '1.3.7' },
+          ],
+          adoptions: [],
+        },
+        cloudError: null,
+        serverTimeMs: now,
+        cloudTelemetryByCaseId: new Map(),
+        pendingRemovalIds: new Set(),
+        localSnapshot: { supported: true, devices: [], cases: withRestricted ? [restrictedLocalCase] : [], casePortsPresent: withRestricted },
+        localLiveParsedByCaseId: new Map(),
+        syncSettings: null,
+      })
+
+    let resolveDiscover!: (value: unknown) => void
+    let restrictedDiscovered = false
+    mocks.call.mockImplementation(async (operation: string) => {
+      if (operation === 'recorders.local.discover') {
+        return await new Promise(resolve => {
+          resolveDiscover = (v: unknown) => {
+            restrictedDiscovered = true
+            resolve(v)
+          }
+        })
+      }
+      return buildOverview(restrictedDiscovered)
+    })
+
+    await act(async () => {
+      renderer = create(
+        <LocalRecorderPanel
+          accountKey="prod:42"
+          mediaPath="/arkme-self/api/media"
+          onClose={() => {}}
+          onShowImports={() => {}}
+        />,
+      )
+    })
+
+    // 1) Click Connect USB on caseA, then user manually switches to caseB BEFORE discover finishes -> caseB MUST NOT be overwritten!
+    await act(async () => { findButton('连接 USB').props.onClick() })
+    const caseBBtn = renderer!.root.findAllByType('button').find(b => nodeText(b).includes('充电盒 2222') && b.props.className?.includes('arkme-rail-item'))!
+    await act(async () => { caseBBtn.props.onClick() })
+    await act(async () => {
+      resolveDiscover({ supported: true, devices: [], cases: [restrictedLocalCase], casePortsPresent: true })
+    })
+    const uiAfterManual = JSON.stringify(renderer!.toJSON())
+    expect(uiAfterManual).toContain('case_bbbbbbbb2222')
+    expect(uiAfterManual).not.toContain('请确认 USB 数据线已插牢')
+
+    // 2) Click Connect USB on caseA without manual switch -> routes to restricted card instead of falsely claiming cable unplugged!
+    const caseABtn = renderer!.root.findAllByType('button').find(b => nodeText(b).includes('充电盒 1111') && b.props.className?.includes('arkme-rail-item') && !b.props.className?.includes('is-selected'))!
+    await act(async () => { caseABtn.props.onClick() })
+    await act(async () => { findButton('连接 USB').props.onClick() })
+    await act(async () => {
+      resolveDiscover({ supported: true, devices: [], cases: [restrictedLocalCase], casePortsPresent: true })
+    })
+    const uiAfterRestricted = JSON.stringify(renderer!.toJSON())
+    expect(uiAfterRestricted).not.toContain('请确认 USB 数据线已插牢')
+    expect(uiAfterRestricted).toContain('环境不匹配')
   })
 })

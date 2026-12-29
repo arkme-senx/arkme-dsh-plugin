@@ -732,6 +732,24 @@ describe('Audit P0/P1/P2 fixes (jotmo-reviewer + live test-server E2E)', () => {
     expect(lockedEff.channel).toBe('usb_live')
     expect(lockedEff.parsed?.wifiSsid).toBe('Studio_2G')
 
+    // (a2) Codex P2: Stale (>150s) USB telemetry MUST NOT suppress fresh cloud even during an active upgrade!
+    const staleUsbEff = selectEffectiveCaseTelemetry(
+      upgradingCase,
+      { parsed: usbStatus, sampledAtMillis: nowWallMs - 200_000 },
+      {
+        parsed: cloudStatus,
+        reportedAtMs: nowWallMs - 5_000,
+        serverAgeAtReceiveS: 5,
+        conservativeAgeAtReceiveS: 5,
+        receivedMonotonicMs: 1000,
+        clockJumpPendingRevalidation: false,
+      },
+      nowWallMs,
+      1000,
+    )
+    expect(staleUsbEff.channel).toBe('cloud_live')
+    expect(staleUsbEff.parsed?.wifiSsid).toBe('OldAP')
+
     // (b) CaseStorageSheet uses accessible role="switch" (no native square checkbox) and neutral clean button
     const storageHost = document.createElement('div')
     document.body.appendChild(storageHost)

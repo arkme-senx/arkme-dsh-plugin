@@ -237,6 +237,8 @@ export function LocalRecorderPanel({
   const panel = useRef<HTMLElement>(null)
   const detailRef = useRef<HTMLElement>(null)
   const selected = useRef('')
+  const selectionEpochRef = useRef(0)
+  const activeTargetRef = useRef('')
   const startDirty = useRef(false)
   const drag = useRef<{ x: number; width: number } | undefined>(undefined)
 
@@ -515,7 +517,19 @@ export function LocalRecorderPanel({
   const activePendantBusy = activePendantScope ? (busyActions[activePendantScope] ?? '') : ''
   const activeRecorderBusy = activeRecorderScope ? (busyActions[activeRecorderScope] ?? '') : ''
 
-  const selectTarget = (value: string) => { setSelectedTarget(value); setRecordingId(''); setBatchSelectedIds([]); setPrepared(undefined) }
+  activeTargetRef.current = activeTargetValue
+
+  const selectTarget = (value: string, source: 'user' | 'auto' = 'user') => {
+    if (source === 'user') selectionEpochRef.current += 1
+    if (value === activeTargetRef.current) {
+      setSelectedTarget(prev => (prev === value ? prev : value))
+      return
+    }
+    setSelectedTarget(value)
+    setRecordingId('')
+    setBatchSelectedIds([])
+    setPrepared(undefined)
+  }
 
   // Reset detail scroll position cleanly whenever switching between devices / sections.
   useEffect(() => {
@@ -528,6 +542,7 @@ export function LocalRecorderPanel({
 
   const discover = (requestedCase?: { id: string; name: string }) => {
     if (discoverDisabled) return
+    const epochAtStart = selectionEpochRef.current
     setDiscovering(true)
     setError('')
     setNotice(null)
@@ -541,30 +556,57 @@ export function LocalRecorderPanel({
             nextOverview = await refreshCloudOverview(false).catch(() => undefined)
           }
           if (lifetime.current?.signal.aborted) return
-          const connectedCases = (snap.cases ?? []).filter(c => c.connected && !c.telemetryRedacted)
+          const allConnectedCases = (snap.cases ?? []).filter(c => c.connected)
+          const usableConnectedCases = allConnectedCases.filter(c => !c.telemetryRedacted)
           const connectedDevices = (snap.devices ?? []).filter(d => d.connected)
+          const userMovedDuringDiscover = selectionEpochRef.current !== epochAtStart
+
+          const resolveCaseViewKey = (item: { id: string; telemetryRedacted?: boolean }) => {
+            if (item.telemetryRedacted) {
+              const restricted = nextOverview?.cases.find(c => c.id === item.id && Boolean(c.localCase?.telemetryRedacted))
+              return restricted ? restricted.viewKey : `case:${item.id}`
+            }
+            const normal = nextOverview?.cases.find(c => c.id === item.id && !c.localCase?.telemetryRedacted)
+            return normal ? normal.viewKey : `case:${item.id}`
+          }
+
           if (requestedCase) {
-            const matched = connectedCases.find(c => c.id === requestedCase.id)
+            const matched = allConnectedCases.find(c => c.id === requestedCase.id)
             if (matched) {
-              const ovCase = nextOverview?.cases.find(c => c.id === matched.id && !c.localCase?.telemetryRedacted)
-              selectTarget(ovCase ? ovCase.viewKey : `case:${matched.id}`)
-            } else if (connectedCases.length > 0) {
+              if (!userMovedDuringDiscover) {
+                selectTarget(resolveCaseViewKey(matched), 'auto')
+              }
+            } else if (usableConnectedCases.length > 0) {
               setNotice({
                 kind: 'warning',
-                text: `未检测到「${requestedCase.name}」的 USB 连接；当前已通过 USB 识别到「${connectedCases[0]!.name}」。`,
+                text: `未检测到「${requestedCase.name}」的 USB 连接；当前已通过 USB 识别到「${usableConnectedCases[0]!.name}」。`,
               })
+            } else if (allConnectedCases.length > 0) {
+              if (!userMovedDuringDiscover) {
+                selectTarget(resolveCaseViewKey(allConnectedCases[0]!), 'auto')
+              }
             } else {
               setNotice({
                 kind: 'warning',
                 text: `未检测到「${requestedCase.name}」的 USB 连接，请确认 USB 数据线已插牢后重试。`,
               })
             }
-          } else if (connectedCases.length > 0) {
-            const firstCase = connectedCases[0]!
-            const ovCase = nextOverview?.cases.find(c => c.id === firstCase.id && !c.localCase?.telemetryRedacted)
-            selectTarget(ovCase ? ovCase.viewKey : `case:${firstCase.id}`)
-          } else if (connectedDevices.length > 0 && !selectedTarget) {
-            selectTarget(`recorder:${connectedDevices[0]!.id}`)
+          } else if (!userMovedDuringDiscover) {
+            if (usableConnectedCases.length > 0) {
+              const currentTarget = activeTargetRef.current
+              const currentAlreadyUsbCase = usableConnectedCases.some(c => resolveCaseViewKey(c) === currentTarget)
+              if (!currentAlreadyUsbCase) {
+                selectTarget(resolveCaseViewKey(usableConnectedCases[0]!), 'auto')
+              }
+            } else if (allConnectedCases.length > 0) {
+              selectTarget(resolveCaseViewKey(allConnectedCases[0]!), 'auto')
+            } else if (connectedDevices.length > 0) {
+              const currentTarget = activeTargetRef.current
+              const currentAlreadyConnectedRec = connectedDevices.some(d => `recorder:${d.id}` === currentTarget)
+              if (!currentAlreadyConnectedRec && !currentTarget) {
+                selectTarget(`recorder:${connectedDevices[0]!.id}`, 'auto')
+              }
+            }
           }
         }
       } catch (cause) {

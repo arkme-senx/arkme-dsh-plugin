@@ -184,18 +184,18 @@ export function selectEffectiveCaseTelemetry(
   }
 
   // Unified recency/freshness arbitration between USB and cloud telemetry:
-  // - During an active local USB upgrade (running/doNotUnplug), prefer live USB telemetry to prevent cloud snapshot flicker.
-  // - A stale (>150s) USB sample MUST NEVER suppress a fresh cloud frame.
-  // - When both are fresh: same boot_id compares seq strictly; cross-boot (e.g. post-upgrade reboot) compares observation age.
+  // - A stale (>150s) USB sample MUST NEVER suppress a fresh cloud frame (even during long upgrades).
+  // - When both are fresh: active local USB upgrade (running/doNotUnplug) holds USB telemetry to avoid cloud flicker;
+  //   otherwise same boot_id compares seq strictly and cross-boot compares clock-skew-invariant observation age.
   // - Control permission remains strictly orthogonal (cloud NEVER grants USB control).
   if (usbCandidate && cloudCandidate) {
-    if (localCase?.upgradeJob?.state === 'running' || localCase?.upgradeJob?.doNotUnplug) {
-      return usbCandidate
-    }
     if (!usbCandidate.freshForDisplay && cloudCandidate.freshForDisplay) {
       return cloudCandidate
     }
     if (usbCandidate.freshForDisplay && !cloudCandidate.freshForDisplay) {
+      return usbCandidate
+    }
+    if (localCase?.upgradeJob?.state === 'running' || localCase?.upgradeJob?.doNotUnplug) {
       return usbCandidate
     }
     const sameBoot =
