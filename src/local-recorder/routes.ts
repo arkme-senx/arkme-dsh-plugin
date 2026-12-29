@@ -31,9 +31,17 @@ export async function callLocalRecorder(
   try {
     switch (operation) {
       case 'recorders.local.snapshot': {
-        const rec = await owner.snapshot()
-        if (!caseOwner) return rec
-        return mergeCaseSnapshot(rec, await caseOwner.snapshot())
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const userBefore = typeof owner.currentAccountUserId === 'function' ? await owner.currentAccountUserId() : null
+          const rec = await owner.snapshot()
+          if (!caseOwner) return rec
+          const caseSnap = await caseOwner.snapshot()
+          const userAfter = typeof owner.currentAccountUserId === 'function' ? await owner.currentAccountUserId() : null
+          if (userBefore === null || userBefore === userAfter) {
+            return mergeCaseSnapshot(rec, caseSnap)
+          }
+        }
+        throw new ArkmePluginError('account-changed', '登录账号已切换，请重新刷新设备状态', true, 409)
       }
       case 'recorders.local.discover': {
         if (!caseOwner) return await owner.discover(signal)
@@ -73,6 +81,19 @@ export async function callLocalRecorder(
       case 'recorders.local.recordings': return await owner.recordings(id, Number(params.offset), Number(params.revision))
       case 'recorders.local.prepare': return await owner.prepare(id, recording)
       case 'recorders.local.import': return await owner.importAudio(id, recording, Number(params.startAtMillis), String(params.ownership), params.timeZone === undefined ? undefined : String(params.timeZone))
+      case 'recorders.local.import-batch': {
+        const rawItems = Array.isArray(params.items) ? params.items : []
+        const items = rawItems.map(entry => {
+          const item = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>
+          return {
+            recordingId: typeof item.recordingId === 'string' ? item.recordingId : '',
+            startAtMillis: Number(item.startAtMillis),
+            ownership: (item.ownership === 'other' ? 'other' : 'self') as 'self' | 'other',
+            ...(typeof item.timeZone === 'string' ? { timeZone: item.timeZone } : {}),
+          }
+        })
+        return await owner.importAudioBatch(id, items)
+      }
       case 'recorders.local.case.refresh': {
         if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
         const caseSnap = await caseOwner.refresh(caseId, signal)
@@ -88,6 +109,42 @@ export async function callLocalRecorder(
       case 'recorders.local.case.diagnostics': {
         if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
         return await caseOwner.exportDiagnostics(caseId)
+      }
+      case 'recorders.local.case.wifi.list': {
+        if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
+        return await caseOwner.wifiList(caseId, signal)
+      }
+      case 'recorders.local.case.wifi.scan': {
+        if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
+        return await caseOwner.wifiScan(caseId, signal)
+      }
+      case 'recorders.local.case.wifi.set': {
+        if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
+        const ssid = typeof params.ssid === 'string' ? params.ssid : ''
+        const password = typeof params.password === 'string' ? params.password : ''
+        return await caseOwner.wifiSet(caseId, ssid, password, signal)
+      }
+      case 'recorders.local.case.wifi.delete': {
+        if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
+        const ssid = typeof params.ssid === 'string' ? params.ssid : ''
+        const rawName = typeof params.rawName === 'string' ? params.rawName : undefined
+        return await caseOwner.wifiDelete(caseId, ssid, rawName, signal)
+      }
+      case 'recorders.local.case.sd.auto-clean': {
+        if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
+        if (typeof params.enabled !== 'boolean') {
+          throw new ArkmePluginError('invalid-params', '请指定上传后自动清理开关状态', false, 400)
+        }
+        return await caseOwner.setSdAutoClean(caseId, params.enabled, signal)
+      }
+      case 'recorders.local.case.sd.clean': {
+        if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
+        return await caseOwner.startSdClean(caseId, signal)
+      }
+      case 'recorders.local.case.sd.clean-status': {
+        if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
+        const opId = typeof params.opId === 'string' ? params.opId : undefined
+        return await caseOwner.sdCleanStatus(caseId, opId, signal)
       }
       default: throw new ArkmePluginError('invalid-operation', '未知本地设备操作', false, 400)
     }

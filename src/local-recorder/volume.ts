@@ -127,7 +127,7 @@ export async function syncRecorderVolume(protocol: RecorderProtocol, directory: 
     manifest = { ...manifest, blocks }
     await atomicWrite(join(volumeDirectory, 'index.json'), JSON.stringify(manifest))
     await progress?.({ phase: 'indexing', scannedBlocks: physical - start + 1, totalBlocks })
-    await checkpoint(manifest, `已同步 ${blocks.length} 个区块`)
+    await checkpoint(manifest, '正在整理录音列表')
   }
   await progress?.({ phase: 'indexing', scannedBlocks, totalBlocks: scannedBlocks })
   await checkpoint(manifest, manifest.blocks.length ? '同步完成' : '设备中暂无录音')

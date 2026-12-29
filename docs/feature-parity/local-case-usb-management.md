@@ -49,3 +49,26 @@ macOS 打开 CP2102N 串口会硬件复位 ESP32-S3，且 `CHARGE_V1_3` 为 2 �
 - **固件主按钮**：仅在存在可升级项且已连接时渲染；被 `pending`/解绑清理/`PENDANT_COMMIT_OUTCOME_UNKNOWN` 暂时占用时禁用；升级进行中由步骤条与进度条唯一表达，不再渲染禁用的「正在升级…」。`job.doNotUnplug` 独立驱动勿拔线警示（含 `blocked`），运行中的升级在标题栏全局可见（切换设备后仍可见并可跳回）；任意 `completed` 任务以完成回执呈现。
 - **槽位视图**：恒定 2 个物理槽位。`bay ∈ {1,2}` 的吊坠落对应槽并标号；`bay` 缺失/越界/冲突的吊坠按序填空槽且不标号，此时空槽也不标号；`> 2` 颗时追加渲染并显示真实数量。硬件插画只点亮已证明槽位。扫描中未知槽显示「扫描中…/待复核」；`power.rail === 'off'`（固件 `case_status.c` 此时上报 0 颗）显示「槽位未供电」，均不得显示「未放入吊坠」。
 
+
+
+## 6. v2 跨端对齐演进（零固件变更 · 云端设备中心 + 高频 USB 控制 + 业务体验隔离）
+
+> 更新时间：2026-12-29  
+> 新增关联代码：`src/local-device/{port-lease,cloud-contract,cloud-device-service,projection}.ts`、`src/local-case/{session,wifi-uart,sd-clean-uart}.ts`、`src/host-routes/devices.ts`、`src/client/recordings/{DeviceIcons,BoxUploadPill,UpgradeConfirmDialog,CloudCaseDetail,PendantDetailView,CaseWifiSheet,CaseStorageSheet}.tsx`、`src/client/locales/recorder-devices-en.ts`
+
+- **零自动打开串口与物理端口租约**：
+  - 打开「本地设备」弹窗绝不自动打开 CP210x 串口（防止 macOS 打开 CP2102N 触发 ESP32-S3 硬件复位，打断后台 Wi-Fi 上传或手机 BLE OTA）；
+  - 全局单一 `LocalUsbPortLease` 规范化 macOS `/dev/tty.*`↔`/dev/cu.*` 与 Windows `COMx`，并在充电盒自身 `FW_BLE_COMMIT` / ROM `otadata` 写前持久化 `pendingCaseVerification` 与跨账号非 PII 物理安全锁；
+  - `case.json` 遥测缓存与 `pending-verifications.json` 安全检查点物理分文件存储，账号/环境拒权立即吊销前者而不丢失后者；网络计划失败标记 `plan.stale=true` 且禁止触发升级。
+- **云端设备中心与 4 组正交事实投影（Desktop & Web 双端可用）**：
+  - 优先读取原子 `/api/v1/device/hardware/inventory`，仅在 HTTP 404/405 时降级 `/get-bound-ls` + `/hardware/list` 并标记 `atomic=false`（禁用整套移除）；`/api/v1/device/case/status` 自动 `<=16` 分批；不调用面向移动端的 `/api/v1/device/firmware/check`；
+  - 采用 `ownership` / `observation` / `authorization` / `operation` 四组正交事实 + 纯投影 `projectDeviceCenterOverview()`：跨盒借插吊坠在 Host 内部按完整 16 位序列号裁决唯一物理宿主，保留原属卡片位置并展示「在充电盒 XXXX 中」；`rail="off"` 与物理离盒隔离；受限 USB 卡片严禁与云端卡片合并或回填；
+  - 对标 iOS v3.2 实体亲密详情页：**连接/来源头卡（含云端在途上传/OTA 时连线前安全提醒）→「吊坠」实体卡（行内同步进度、待添加收养、借插/他人只充）→ 统一「充电盒」实体卡（头右 4 态自包含液态上传胶囊，严格仅 `queue_total_known===true && 0<=bytes<=total` 算百分比且封顶 99%「保存中…」；Wi-Fi / 存储 / 电量三行，外电隐藏 `%`、零 `mV`、`degraded` 零橙扰）→「关于」卡 → 危险区「移除这套设备」**；
+  - 升级前弹窗冻结目标版本、真实包体积（绝不伪造耗时）、版本说明与勿拔线警示；账号级同步设置 `/api/v1/audio/device-sync/settings/{get,set}` 严禁在读取或开关切换时覆盖用户时区。
+- **充电盒 USB Wi-Fi 配网与 SD 存储管理**：
+  - 全部 USB 写操作复用独占 `LocalUsbPortLease` + 单次 `SingleCaseSerialSession`，写前重验物理 `caseId`、环境、当前账号权限、`!ownershipWiping`、`!otaBusy`、`!pendingCaseVerification`；
+  - Wi-Fi 保留合法尾随空格、拒前导空格/逗号/控制符、提示仅支持 2.4GHz 与 4-AP 淘汰、消解 `" (open)"` 后缀歧义、两检确认目标连接且零密码落盘/日志；
+  - 存储管理支持 `SET sd_auto_clean on|off` 与 `SD_CLEAN <op_id>` / `STATUS` 单操作持久化对账（断连/重启/`idle` 诚实报「无法确认」绝不自动重提交，0 清理且 `usedBytes > 0` 展示 iOS 原口径说明），严禁暴露格式化 SD 卡或清空全部入口。
+- **吊坠 USB 直连分类与老款 V2 加固**：
+  - 识别并隔离 MCUboot 恢复端口 `2FE3:0003`（不探测，直接引导手机端处理）；为 `local-recorder/serial.ts` 增加 `open`/`flush`/`write`/`close` 超时保护；
+  - 基于 `0x02 INFO` 能力位 + `DEVICE_IDENTITY` 公开版本 + `0x03` 读能力正向实证区分新款加密 V4/LC3 吊坠（`0x08` 保活展示版本/容量与放回充电盒/手机同步引导，绝不视作断连）与老款 V2；老款新导出 WAV 脱敏去掉设备序列号同时保持已有 receipt 身份兼容，支持有界批量导入与日历刷新。

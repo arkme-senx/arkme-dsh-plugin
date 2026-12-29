@@ -14,6 +14,8 @@ import type {
 import { CasePortUnavailableError, redactCasePortLabel, type CaseSerialPortInfo } from './serial.js'
 import type { ParsedCaseStatus, ParsedDeviceIdentity } from './uart-client.js'
 
+import type { StoredPendingSdCleanOp } from './sd-clean-uart.js'
+
 export interface StoredPendingPendantVerification {
   pendantRef: string
   shortId: string
@@ -25,11 +27,36 @@ export interface StoredPendingPendantVerification {
   jobStartedAtMillis?: number | undefined
 }
 
+export interface StoredPendingCaseVerification {
+  expectedImageHash: string
+  expectedDisplayVersion: string | null
+  prevBootId: string | null
+  prevImageHash: string | null
+  mode: 'uart_commit' | 'rom_otadata'
+  recordedAtMillis: number
+  jobStartedAtMillis?: number | undefined
+}
+
+/**
+ * Minimal account-scoped safety checkpoint stored separately from revocable
+ * telemetry cache (`case.json`), so auth/environment revocation can immediately
+ * wipe displayable telemetry without erasing in-flight flash verification state.
+ */
+export interface StoredCaseSafetyState {
+  version: 1
+  caseId: string
+  pendingVerifications?: Record<string, StoredPendingPendantVerification>
+  pendingCaseVerification?: StoredPendingCaseVerification | null
+  pendingSdCleanOp?: StoredPendingSdCleanOp | null
+}
+
 export interface StoredCase {
   version: 1
   /** Base sanitized case telemetry, plan, and authoritative upgradeJob; derived fields are projected by projectCaseDevice(). */
   device: LocalCaseDevice
   pendingVerifications?: Record<string, StoredPendingPendantVerification>
+  pendingCaseVerification?: StoredPendingCaseVerification | null
+  pendingSdCleanOp?: StoredPendingSdCleanOp | null
 }
 
 /** Matches jotmo-device devicesign.ValidDeviceID & JW_Station bind_mgmt.c (preserves legacy case IDs & exact case). */
@@ -115,7 +142,8 @@ export function sanitizeUserText(raw: string | null | undefined, fallback: strin
   if (!trimmed || UNSAFE_ERROR_TOKEN_RE.test(trimmed)) {
     return fallback
   }
-  if (!/[\u4e00-\u9fff]/.test(trimmed)) {
+  // Reject bare low-level error tokens / stack traces / raw JSON dumps, while preserving valid localized messages.
+  if (/^[\[{]/.test(trimmed) || /\b(?:E[78]0\d{2}|FW_BLE_|GATT|UART0|SD_DIAG|JSC1|BINDREV)\b/i.test(trimmed)) {
     return fallback
   }
   return trimmed
@@ -303,9 +331,83 @@ export function clonePendingVerifications(
   return out
 }
 
-export function hasUnknownCommitOutcome(pending?: Record<string, StoredPendingPendantVerification>): boolean {
+export function hasUnknownCommitOutcome(
+  pending?: Record<string, StoredPendingPendantVerification>,
+  pendingCase?: StoredPendingCaseVerification | null,
+): boolean {
+  if (pendingCase) return true
   if (!pending) return false
   return Object.values(pending).some(v => v.reason === 'commit_unknown')
+}
+
+export function reconcilePendingCaseVerification(
+  pendingCase: StoredPendingCaseVerification | null | undefined,
+  status: ParsedCaseStatus,
+): {
+  outcome: 'none' | 'confirmed_new' | 'confirmed_rollback' | 'still_pending'
+  clear: boolean
+  detail: string | null
+} {
+  if (!pendingCase) return { outcome: 'none', clear: false, detail: null }
+  const currentHash = status.firmwareElfSha256?.toLowerCase() ?? null
+  const expectedHash = pendingCase.expectedImageHash.toLowerCase()
+  const prevHash = pendingCase.prevImageHash?.toLowerCase() ?? null
+  const bootChanged = pendingCase.prevBootId !== null && status.bootId !== null && status.bootId !== pendingCase.prevBootId
+
+  const legacyConfirmed =
+    !status.otaStateReported &&
+    !status.fwUartFrame &&
+    (bootChanged || pendingCase.prevBootId === null) &&
+    status.uptimeMs !== null &&
+    status.uptimeMs >= 35_000
+
+  if (currentHash && currentHash === expectedHash) {
+    if (status.otaState === 'valid' || legacyConfirmed) {
+      const safeVer = sanitizePublicVersion(status.firmware) ?? pendingCase.expectedDisplayVersion
+      return {
+        outcome: 'confirmed_new',
+        clear: true,
+        detail: `充电盒已确认运行 ${safeVer ?? '新固件'} 并完成稳定性校验。`,
+      }
+    }
+    return {
+      outcome: 'still_pending',
+      clear: false,
+      detail: '充电盒已启动新固件，仍在等待启动稳定性确认，请保持供电不要拔线，稍后再刷新核对。',
+    }
+  }
+
+  if (currentHash && prevHash && currentHash === prevHash && status.otaState === 'valid') {
+    if (bootChanged) {
+      return {
+        outcome: 'confirmed_rollback',
+        clear: true,
+        detail: '充电盒已安全保留或回滚至原固件，当前可重新尝试升级。',
+      }
+    }
+    // Same bootId and old image still valid: commit did not trigger reboot (e.g. disconnected before activation)
+    if (!status.otaBusy) {
+      return {
+        outcome: 'confirmed_rollback',
+        clear: true,
+        detail: '已核对充电盒仍运行原固件（未切换至新版本），当前可安全重新升级。',
+      }
+    }
+  }
+
+  if (status.otaState === 'valid' && bootChanged && currentHash && currentHash !== expectedHash) {
+    return {
+      outcome: 'confirmed_rollback',
+      clear: true,
+      detail: '充电盒已完成重启并运行原稳定固件，请检查状态后决定是否重新升级。',
+    }
+  }
+
+  return {
+    outcome: 'still_pending',
+    clear: false,
+    detail: '尚未确认充电盒新固件生效状态，请保持供电不要拔线，稍后再点击「刷新状态」核对。',
+  }
 }
 
 export function isLiveScanComplete(status: ParsedCaseStatus): boolean {
@@ -375,9 +477,28 @@ export function recoverInterruptedJob(
   job: CaseUpgradeJobSnapshot | null,
   pendingVerifications: Record<string, StoredPendingPendantVerification> | undefined,
   isJobActiveInMemory: boolean,
+  pendingCaseVerification?: StoredPendingCaseVerification | null,
 ): { job: CaseUpgradeJobSnapshot | null; recovered: boolean } {
   if (!job || job.state !== 'running' || isJobActiveInMemory) {
     return { job, recovered: false }
+  }
+  if (pendingCaseVerification) {
+    const caseUnknownDetail =
+      '上次升级在充电盒切换新固件阶段中断，充电盒可能正在完成重启与启动校验。请保持供电不要拔线，等待约 30 秒后再点击「刷新状态」核对。'
+    return {
+      recovered: true,
+      job: {
+        ...job,
+        state: 'blocked',
+        stage: 'waiting_case_confirm',
+        doNotUnplug: true,
+        currentStepLabel: '等待确认充电盒新固件生效',
+        detail: caseUnknownDetail,
+        errorCode: 'CASE_COMMIT_OUTCOME_UNKNOWN',
+        pendantResults: finalizeNonTerminalPendantResults(job.pendantResults, '充电盒升级结果待确认，未继续执行吊坠升级'),
+        updatedAtMillis: Date.now(),
+      },
+    }
   }
   if (hasUnknownCommitOutcome(pendingVerifications)) {
     const unknownDetail =
@@ -493,7 +614,7 @@ export function buildMpIdentitySnapshot(
     otaState: 'unknown',
     fwUartFrame: false,
     bootId: identity.bootId,
-    power: { externalPower: true, batteryPct: null, batteryMv: null, charging: null, rail: null },
+    power: { externalPower: null, batteryPct: null, batteryMv: null, charging: null, rail: null },
     wifi: { connected: null, configured: null, ssid: null },
     sd: { mounted: null, state: null, health: null, totalBytes: null, freeBytes: null },
     syncRunning: false,
@@ -501,6 +622,7 @@ export function buildMpIdentitySnapshot(
     uploadPaused: false,
     ownershipWiping: false,
     telemetryRedacted: false,
+    mpIdentityOnly: true,
     usbScanPending: false,
     dockedPendants: [],
     firmwarePlan: {
@@ -547,18 +669,22 @@ export function buildBaseDeviceSnapshot(
       pendantRef,
       shortId: shortDeviceSuffix(rec.serial),
       usbLive: rec.usbLive,
+      observedAgeS: rec.observedAgeS,
       bay: rec.bay,
       firmwareVersion: sanitizeStoredFirmwareVersion(rec.firmwareVersion ?? pPlan?.current_version),
       displayVersion: safeVer,
       recoveryMode: rec.recoveryMode || Boolean(pPlan?.recovery_required),
       readState: rec.readState,
       readReason: rec.readReason,
+      authState: rec.authState,
+      badBlocks: rec.badBlocks,
       plan: pPlan
         ? {
             action: pPlan.action,
             available: pPlan.available,
             targetVersion: sanitizePublicVersion(pPlan.target_version),
             targetDisplayVersion: sanitizePublicVersion(pPlan.target_display_version ?? pPlan.target_version),
+            sizeBytes: typeof pPlan.size === 'number' && pPlan.size > 0 ? pPlan.size : null,
             reasonCode: pPlan.reason_code ?? null,
           }
         : null,
@@ -581,12 +707,14 @@ export function buildBaseDeviceSnapshot(
         caseTargetDisplayVersion: sanitizePublicVersion(plan.case.target_display_version ?? plan.case.target_version),
         caseReleaseId: plan.case.release_id ?? null,
         caseReleaseNotes: plan.case.release_notes ?? null,
+        caseSizeBytes: typeof plan.case.size === 'number' && plan.case.size > 0 ? plan.case.size : null,
         caseReasonCode: plan.case.reason_code ?? null,
         hasUpgradeablePendant: plan.pendants.some(
           p => p.available && (p.action === 'upgrade_uart_runtime' || p.action === 'blocked_by_case'),
         ),
         hasRecoveryPendant: plan.pendants.some(p => p.action === 'recovery_required' || p.recovery_required),
         allPendantsUpToDate: baseAllPendantsUpToDate,
+        stale: false,
         errorMessage: null,
       }
     : planError
@@ -600,13 +728,35 @@ export function buildBaseDeviceSnapshot(
           caseTargetDisplayVersion: null,
           caseReleaseId: null,
           caseReleaseNotes: null,
+          caseSizeBytes: null,
           caseReasonCode: 'plan_error',
           hasUpgradeablePendant: false,
           hasRecoveryPendant: freshRecorders.some(r => r.recoveryMode),
           allPendantsUpToDate: false,
+          stale: true,
           errorMessage: sanitizeUserText(planError, '获取固件升级计划失败，请稍后重试'),
         }
       : null
+
+  const syncTask = status.syncTask
+    ? {
+        state: status.syncTask.state,
+        phase: status.syncTask.phase,
+        pendantRef: status.syncTask.serial ? computeLocalPendantRef(status.caseId, status.syncTask.serial) : null,
+        shortId: status.syncTask.serial ? shortDeviceSuffix(status.syncTask.serial) : null,
+        bytes: status.syncTask.bytes,
+        totalBytes: status.syncTask.totalBytes,
+        itemBytes: status.syncTask.itemBytes,
+        itemTotalBytes: status.syncTask.itemTotalBytes,
+        percent: status.syncTask.percent,
+        rateBps: status.syncTask.rateBps,
+        retryCount: status.syncTask.retryCount,
+        retryInS: status.syncTask.retryInS,
+        reason: status.syncTask.reason,
+        rechecking: status.syncTask.rechecking,
+        lowSpace: status.syncTask.lowSpace,
+      }
+    : null
 
   return {
     id: status.caseId,
@@ -620,30 +770,45 @@ export function buildBaseDeviceSnapshot(
     otaState: status.otaState,
     fwUartFrame: status.fwUartFrame,
     bootId: status.bootId,
+    seq: status.seq,
+    localBindRev: status.bindingRev,
+    sampledAtMillis: status.sampledAtMillis,
     power: {
       externalPower: status.externalPower,
       batteryPct: status.batteryPct,
       batteryMv: status.batteryMv,
       charging: status.charging,
       rail: status.rail,
+      railReason: status.railReason,
     },
     wifi: {
       connected: status.wifiConnected,
       configured: status.wifiConfigured,
       ssid: status.wifiSsid,
+      inhibited: status.wifiInhibited,
     },
     sd: {
       mounted: status.sdMounted,
       state: status.sdState,
+      sampleState: status.sdSampleState,
       health: status.sdHealth,
+      writeBlocked: status.sdWriteBlocked,
+      autoClean: status.sdAutoClean,
       totalBytes: status.sdTotalBytes,
       freeBytes: status.sdFreeBytes,
+      usedBytes: status.sdUsedBytes,
     },
+    syncAuto: status.syncAuto,
+    uploadAuto: status.uploadAuto,
+    pendantBadBlocks: status.pendantBadBlocks,
     syncRunning: status.syncRunning,
     uploadRunning: status.uploadRunning,
     uploadPaused: status.uploadPaused,
     ownershipWiping: status.ownershipWiping,
+    syncTask,
+    uploadTask: status.uploadTask,
     telemetryRedacted: false,
+    mpIdentityOnly: false,
     usbScanPending: !isLiveScanComplete(status),
     dockedPendants,
     firmwarePlan,
@@ -663,8 +828,14 @@ export function projectCaseDevice(
   options: { connected: boolean; isJobActiveInMemory: boolean },
 ): LocalCaseDevice {
   const pending = row.pendingVerifications
-  const hasAnyPending = Boolean(pending && Object.keys(pending).length > 0)
-  const upgradeJob = recoverInterruptedJob(row.device.upgradeJob, pending, options.isJobActiveInMemory).job
+  const pendingCase = row.pendingCaseVerification ?? null
+  const hasAnyPending = Boolean(pendingCase || (pending && Object.keys(pending).length > 0))
+  const upgradeJob = recoverInterruptedJob(
+    row.device.upgradeJob,
+    pending,
+    options.isJobActiveInMemory,
+    pendingCase,
+  ).job
 
   const dockedPendants: CaseDockedPendantSnapshot[] = row.device.dockedPendants.map(pendant => {
     const warn = pending?.[pendant.pendantRef]
@@ -677,6 +848,7 @@ export function projectCaseDevice(
         ...row.device.firmwarePlan,
         allPendantsUpToDate:
           row.device.firmwarePlan.allPendantsUpToDate &&
+          !row.device.firmwarePlan.stale &&
           !hasAnyPending &&
           dockedPendants.every(p => !p.healthWarning),
       }
@@ -686,7 +858,16 @@ export function projectCaseDevice(
     ...row.device,
     connected: options.connected,
     telemetryRedacted: Boolean(row.device.telemetryRedacted),
+    mpIdentityOnly: Boolean(row.device.mpIdentityOnly || row.device.firmwarePlan?.caseReasonCode === 'mp_mobile_ota_required'),
     usbScanPending: Boolean(row.device.usbScanPending),
+    pendingCaseVerification: pendingCase
+      ? {
+          mode: pendingCase.mode,
+          expectedDisplayVersion: pendingCase.expectedDisplayVersion,
+          recordedAtMillis: pendingCase.recordedAtMillis,
+        }
+      : null,
+    pendingSdCleanOpId: row.pendingSdCleanOp?.opId ?? null,
     dockedPendants,
     firmwarePlan,
     upgradeJob,
@@ -769,15 +950,23 @@ export function applyVerifyOutcome(params: {
         errorCode: 'E8017',
       })
     }
-  } else if (verifyCode === 'E8021' || recRecoveryMode) {
+  } else if (verifyCode === 'E8021') {
+    // Only clear pending verification on explicit read-only FW_VERIFY layout verification (E8021),
+    // never from a transient recRecoveryMode status flag alone.
     delete pendingMap[ref]
     if (isForJob && job) {
       upsertJobPendantResult(job, ref, pending.shortId, {
         status: 'recovery_required',
-        detail: '检测到该吊坠进入恢复模式，请将吊坠留在盒内并使用恢复流程处理。',
-        errorCode: verifyCode === 'E8021' ? 'E8021' : 'RECOVERY_REQUIRED',
+        detail: '检测到该吊坠进入恢复模式，请将吊坠留在盒内并使用手机即我 App 查看处理指引。',
+        errorCode: 'E8021',
       })
     }
+  } else if (recRecoveryMode && isForJob && job) {
+    upsertJobPendantResult(job, ref, pending.shortId, {
+      status: 'unconfirmed',
+      detail: '检测到吊坠暂处于恢复状态，仍在等待充电盒完成校验，请保持供电并稍后刷新核对。',
+      errorCode: pending.errorCode,
+    })
   } else if (verifyCode === 'E8016' || verifyCode === 'MISMATCH') {
     delete pendingMap[ref]
     if (isForJob && job) {
@@ -835,6 +1024,42 @@ export function convergeBlockedJobOnRefresh(params: {
     return job
   }
 
+  // If this job was specifically waiting for an incomplete scan to finish, re-evaluate those
+  // placeholder PENDANT_SCAN_INCOMPLETE rows against the now-complete live scan & plan so the
+  // job can converge cleanly instead of staying permanently blocked.
+  if (isLiveScanComplete(status) && job.pendantResults.some(r => r.errorCode === 'PENDANT_SCAN_INCOMPLETE')) {
+    const fresh = status.recorders.filter(r => r.fresh)
+    const planByRef = matchPendantPlansByRef(status.caseId, proofNonce, fresh, plan.pendants)
+    for (let i = 0; i < job.pendantResults.length; i++) {
+      const r = job.pendantResults[i]!
+      if (r.errorCode !== 'PENDANT_SCAN_INCOMPLETE') continue
+      const pPlan = planByRef.get(r.pendantRef)
+      if (pPlan?.action === 'up_to_date') {
+        job.pendantResults[i] = {
+          ...r,
+          status: 'succeeded',
+          detail: '已完成仓位扫描并确认已是最新固件',
+          errorCode: null,
+        }
+      } else if (pPlan?.action === 'recovery_required') {
+        job.pendantResults[i] = {
+          ...r,
+          status: 'recovery_required',
+          detail: '吊坠处于恢复模式，已安全跳过',
+          errorCode: 'RECOVERY_REQUIRED',
+        }
+      } else if (pPlan && pPlan.available) {
+        job.pendantResults[i] = {
+          ...r,
+          status: 'pending',
+          detail: '已完成仓位扫描，可重新点击升级继续更新这颗吊坠',
+          targetDisplayVersion: sanitizePublicVersion(pPlan.target_display_version ?? pPlan.target_version),
+          errorCode: null,
+        }
+      }
+    }
+  }
+
   const unconf = job.pendantResults.find(r => r.status === 'unconfirmed' || r.status === 'blocked')
   if (currentJobPendingCount > 0 || unconf) {
     job.state = 'blocked'
@@ -842,6 +1067,16 @@ export function convergeBlockedJobOnRefresh(params: {
     job.currentStepLabel = '部分吊坠待继续核对'
     job.detail = unconf?.detail ?? '仍有吊坠待完成录音健康复核，请将吊坠留在盒内并稍后点击「刷新状态」核对。'
     job.errorCode = unconf?.errorCode ?? 'PENDANT_UNCONFIRMED'
+    return job
+  }
+
+  const resumable = job.pendantResults.find(r => r.status === 'pending')
+  if (resumable) {
+    job.state = 'failed'
+    job.stage = 'error'
+    job.currentStepLabel = '扫描已完成，可继续升级在仓吊坠'
+    job.detail = resumable.detail
+    job.errorCode = 'PENDANT_READY_TO_CONTINUE'
     return job
   }
 

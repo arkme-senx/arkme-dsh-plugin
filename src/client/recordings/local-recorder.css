@@ -213,3 +213,145 @@
 .arkme-rec-panel:focus{outline:none}
 .arkme-rec-header-status.is-critical{color:color-mix(in srgb,var(--case-err) 80%,var(--rec-text));font-weight:600}
 .arkme-rec-header-status .arkme-rec-link{padding:0;font-size:inherit;font-weight:600}
+
+
+/* Stage 1: Device Center Rail, iOS v3.2 Entity-Proximity Detail, 4-state Liquid Upload Capsule & Modals */
+.arkme-device-rail{background:color-mix(in srgb,var(--rec-text) 1.5%,var(--rec-base))}
+.arkme-device-rail-scroll{flex:1;min-height:0;overflow:auto;padding:12px 10px 18px;display:flex;flex-direction:column;gap:16px}
+.arkme-device-rail-group{display:flex;flex-direction:column;gap:4px}
+.arkme-device-rail-footer{margin-top:auto;padding-top:10px;border-top:1px solid color-mix(in srgb,var(--rec-border) 75%,transparent)}
+.arkme-device-rail-heading{display:flex;align-items:center;justify-content:space-between;padding:2px 8px 4px;font-size:11.5px;font-weight:600;color:var(--rec-secondary)}
+.arkme-rail-case-set{display:flex;flex-direction:column;gap:2px}
+.arkme-rec-panel button.arkme-rail-item{width:100%;display:flex;align-items:center;gap:9px;padding:9px 10px;border:0;border-radius:10px;background:transparent;color:var(--rec-text);cursor:pointer;text-align:left;transition:background-color 140ms ease}
+.arkme-rec-panel button.arkme-rail-item:hover{background:var(--dsw-alias-interactive-bg-hover,#f3f4f6)}
+.arkme-rec-panel button.arkme-rail-item.is-selected{background:color-mix(in srgb,var(--rec-blue) 13%,var(--rec-base))}
+.arkme-rail-item-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.arkme-rail-item-copy strong{font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.arkme-rail-item-copy small{font-size:11.5px;color:var(--rec-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.arkme-rail-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0;background:color-mix(in srgb,var(--rec-secondary) 55%,transparent)}
+.arkme-rail-dot.is-ok{background:#22c55e}
+.arkme-rail-dot.is-blue{background:var(--rec-blue)}
+.arkme-rail-dot.is-warn{background:var(--case-warn)}
+.arkme-rail-dot.is-err{background:var(--case-err)}
+.arkme-rail-origin-icon{color:var(--rec-secondary);opacity:.75;flex-shrink:0}
+.arkme-rail-nested{display:flex;flex-direction:column;gap:1px;padding-left:18px;margin-bottom:4px}
+.arkme-rec-panel button.arkme-rail-subitem{width:100%;display:flex;align-items:center;gap:7px;padding:6px 9px;border:0;border-radius:8px;background:transparent;color:var(--rec-text);cursor:pointer;text-align:left;font-size:12.5px}
+.arkme-rec-panel button.arkme-rail-subitem:hover{background:var(--dsw-alias-interactive-bg-hover,#f3f4f6)}
+.arkme-rec-panel button.arkme-rail-subitem.is-selected{background:color-mix(in srgb,var(--rec-blue) 13%,var(--rec-base))}
+.arkme-rail-subitem-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:530}
+.arkme-rail-subitem-status{font-size:11px;color:var(--rec-secondary);white-space:nowrap}
+.arkme-rail-subitem-status.is-ok{color:color-mix(in srgb,var(--case-ok) 80%,var(--rec-text))}
+.arkme-rail-subitem-status.is-blue{color:var(--rec-blue)}
+.arkme-rail-subitem-status.is-warn{color:color-mix(in srgb,var(--case-warn) 82%,var(--rec-text))}
+
+/* Cloud Case Connection Header & Entity Cards */
+.arkme-cloud-conn-card{padding:18px 20px;display:flex;flex-direction:column;gap:12px}
+.arkme-cloud-conn-main{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.arkme-cloud-conn-emblem{width:46px;height:46px;border-radius:14px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;background:color-mix(in srgb,var(--rec-text) 6%,transparent);color:var(--rec-secondary)}
+.arkme-cloud-conn-emblem.is-ok{background:color-mix(in srgb,var(--case-ok) 13%,transparent);color:color-mix(in srgb,var(--case-ok) 82%,var(--rec-text))}
+.arkme-cloud-conn-emblem.is-blue{background:color-mix(in srgb,var(--rec-blue) 12%,transparent);color:var(--rec-blue)}
+.arkme-cloud-conn-emblem.is-warn{background:color-mix(in srgb,var(--case-warn) 13%,transparent);color:color-mix(in srgb,var(--case-warn) 82%,var(--rec-text))}
+.arkme-cloud-conn-copy{flex:1;min-width:200px;display:flex;flex-direction:column;gap:4px}
+.arkme-cloud-conn-title-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.arkme-cloud-conn-title-row h2{margin:0;font-size:20px;line-height:1.25;font-weight:680;letter-spacing:-.02em}
+.arkme-cloud-safety-note{margin:0}
+
+.arkme-entity-list{overflow:hidden}
+.arkme-entity-row-wrap+.arkme-entity-row-wrap,.arkme-entity-row+.arkme-entity-row,.arkme-about-row+.arkme-about-row,.arkme-settings-toggle-row+.arkme-settings-toggle-row{border-top:1px solid color-mix(in srgb,var(--rec-border) 72%,transparent)}
+.arkme-entity-row{width:100%;display:flex;align-items:center;gap:12px;padding:14px 18px;background:transparent;color:var(--rec-text);border:0;text-align:left}
+.arkme-rec-panel button.arkme-entity-row.is-clickable{cursor:pointer;transition:background-color 140ms ease}
+.arkme-rec-panel button.arkme-entity-row.is-clickable:hover{background:color-mix(in srgb,var(--rec-text) 3%,var(--rec-base))}
+.arkme-entity-row-icon{width:34px;height:34px;border-radius:10px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;background:color-mix(in srgb,var(--rec-text) 5%,transparent);color:var(--rec-secondary)}
+.arkme-entity-row-icon.is-ok{background:color-mix(in srgb,var(--case-ok) 12%,transparent);color:color-mix(in srgb,var(--case-ok) 82%,var(--rec-text))}
+.arkme-entity-row-icon.is-blue{background:color-mix(in srgb,var(--rec-blue) 11%,transparent);color:var(--rec-blue)}
+.arkme-entity-row-icon.is-warn{background:color-mix(in srgb,var(--case-warn) 13%,transparent);color:color-mix(in srgb,var(--case-warn) 82%,var(--rec-text))}
+.arkme-entity-row-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.arkme-entity-row-top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.arkme-entity-row-label{font-size:13.5px;font-weight:560;color:var(--rec-text)}
+.arkme-entity-row-value{font-size:13.5px;font-weight:620;font-variant-numeric:tabular-nums}
+.arkme-entity-row-value.is-warn{color:color-mix(in srgb,var(--case-warn) 82%,var(--rec-text))}
+.arkme-entity-row-value.is-muted{color:var(--rec-secondary);font-weight:520}
+.arkme-entity-chevron{color:var(--rec-secondary);opacity:.65;flex-shrink:0}
+.arkme-entity-hint{display:block;font-size:11.5px;color:var(--rec-secondary);margin-top:2px}
+.arkme-entity-empty{padding:18px;text-align:center}
+.arkme-entity-footer-note{padding:10px 18px 13px;border-top:1px solid color-mix(in srgb,var(--rec-border) 60%,transparent);font-size:12.5px;color:var(--rec-secondary)}
+.arkme-entity-footer-note.is-warn{color:color-mix(in srgb,var(--case-warn) 82%,var(--rec-text));background:color-mix(in srgb,var(--case-warn) 6%,var(--rec-base))}
+.arkme-entity-inline-note{margin:0 18px 12px 68px}
+.arkme-pendant-inline-sync{margin:0 18px 12px 68px;padding:8px 12px;border-radius:10px;background:color-mix(in srgb,var(--rec-blue) 7%,var(--rec-base));display:flex;flex-direction:column;gap:5px}
+.arkme-pendant-inline-sync.is-warn{background:color-mix(in srgb,var(--case-warn) 9%,var(--rec-base));color:color-mix(in srgb,var(--case-warn) 82%,var(--rec-text))}
+.arkme-pendant-inline-sync-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-variant-numeric:tabular-nums}
+
+/* 4-State Self-Contained Liquid Upload Capsule */
+.arkme-case-upload-receipt{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:560;color:color-mix(in srgb,var(--case-ok) 82%,var(--rec-text))}
+.arkme-case-upload-capsule-wrap{display:inline-flex;align-items:center}
+.arkme-case-upload-capsule{position:relative;overflow:hidden;display:inline-flex;align-items:center;height:26px;padding:0 11px;border-radius:999px;background:color-mix(in srgb,var(--rec-blue) 12%,var(--rec-base));border:1px solid color-mix(in srgb,var(--rec-blue) 28%,transparent);color:color-mix(in srgb,var(--rec-blue) 88%,var(--rec-text));font-size:12px;font-variant-numeric:tabular-nums}
+.arkme-case-upload-liquid{position:absolute;inset:0 auto 0 0;background:color-mix(in srgb,var(--rec-blue) 18%,transparent);transition:width 320ms ease}
+.arkme-case-upload-sheen{position:absolute;inset:0;background:linear-gradient(110deg,transparent 25%,rgba(255,255,255,.32) 50%,transparent 75%);background-size:220% 100%;animation:arkme-case-shimmer 2.2s linear infinite;pointer-events:none}
+.arkme-case-upload-content{position:relative;z-index:1;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.arkme-case-upload-metrics{font-size:11px;opacity:.85}
+.arkme-case-upload-attention-wrap{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.arkme-case-upload-attention-detail{font-size:11.5px;color:var(--rec-secondary)}
+
+/* About Card, Sync Settings & Danger Footer */
+.arkme-about-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:13px 18px;flex-wrap:wrap}
+.arkme-about-value{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px}
+.arkme-about-value code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;color:var(--rec-secondary);user-select:all}
+.arkme-rec-panel button.arkme-rec-button.arkme-case-mini-btn{display:inline-flex;align-items:center;gap:4px;padding:4px 9px;min-height:26px;font-size:12px;border-radius:7px}
+.arkme-rec-panel button.arkme-inline-link-btn{display:inline-flex;align-items:center;gap:3px;padding:0;font-size:13px;font-weight:560}
+.arkme-about-diag-details{border-top:1px solid color-mix(in srgb,var(--rec-border) 72%,transparent)}
+.arkme-about-diag-details>summary{padding:12px 18px;cursor:pointer;font-size:13px;font-weight:550;color:var(--rec-secondary);list-style:none}
+.arkme-about-diag-details>summary:hover{color:var(--rec-text)}
+.arkme-about-diag-body{padding:0 18px 16px;display:flex;flex-direction:column;gap:12px}
+.arkme-about-diag-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 18px;margin:0;font-size:12.5px}
+.arkme-about-diag-item{display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px dashed color-mix(in srgb,var(--rec-border) 55%,transparent)}
+.arkme-about-diag-item dt{color:var(--rec-secondary)}
+.arkme-about-diag-item dd{margin:0;font-weight:540;text-align:right}
+.arkme-about-diag-actions{display:flex;justify-content:flex-end}
+.arkme-settings-toggle-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:15px 18px;cursor:pointer}
+.arkme-settings-toggle-row input[type="checkbox"]{width:18px;height:18px;accent-color:var(--rec-blue);cursor:pointer;flex-shrink:0}
+.arkme-danger-footer{padding:12px 18px;display:flex;flex-direction:column;align-items:center}
+.arkme-rec-panel button.arkme-danger-button{width:100%;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 14px;border:0;border-radius:10px;background:transparent;color:var(--case-err);font-size:13.5px;font-weight:600;cursor:pointer}
+.arkme-rec-panel button.arkme-danger-button:hover:not(:disabled){background:color-mix(in srgb,var(--case-err) 8%,transparent)}
+.arkme-rec-panel button.arkme-rec-button.arkme-rec-danger-primary{background:var(--case-err);border-color:var(--case-err);color:#fff}
+.arkme-rec-panel button.arkme-rec-button.arkme-rec-danger-primary:hover:not(:disabled){background:#b91c1c}
+
+/* Modal dialogs (Upgrade Confirm / Remove Confirm / Wi-Fi / Storage) */
+.arkme-case-modal-backdrop{position:fixed;inset:0;z-index:1700;background:rgba(15,18,24,.48);display:grid;place-items:center;padding:20px}
+.arkme-case-modal{width:460px;max-width:calc(100vw - 40px);max-height:calc(100vh - 48px);display:flex;flex-direction:column;border-radius:16px;background:var(--rec-base);color:var(--rec-text);border:1px solid var(--rec-border);box-shadow:0 24px 70px rgba(0,0,0,.26);overflow:hidden}
+.arkme-case-modal-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:15px 18px;border-bottom:1px solid color-mix(in srgb,var(--rec-border) 80%,transparent)}
+.arkme-case-modal-title{display:inline-flex;align-items:center;gap:8px}
+.arkme-case-modal-title h3{margin:0;font-size:15.5px;font-weight:660}
+.arkme-case-modal-body{padding:16px 18px;overflow:auto;display:flex;flex-direction:column;gap:12px;font-size:13.5px;line-height:1.6}
+.arkme-case-modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:13px 18px;border-top:1px solid color-mix(in srgb,var(--rec-border) 80%,transparent)}
+.arkme-case-confirm-targets{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.arkme-case-confirm-targets li{padding:10px 12px;border-radius:10px;background:color-mix(in srgb,var(--rec-text) 3.5%,var(--rec-base));display:flex;flex-direction:column;gap:3px}
+.arkme-case-confirm-target-main{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+
+
+/* Stage 2: Wi-Fi & Storage Management Sheets */
+.arkme-case-modal-wide{width:520px}
+.arkme-case-banner.is-info{background:color-mix(in srgb,var(--rec-blue) 8%,var(--rec-base));border:1px solid color-mix(in srgb,var(--rec-blue) 22%,transparent);color:var(--rec-text);justify-content:space-between}
+.arkme-wifi-section{display:flex;flex-direction:column;gap:8px}
+.arkme-wifi-section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px}
+.arkme-wifi-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;max-height:170px;overflow:auto}
+.arkme-wifi-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 11px;border-radius:10px;border:1px solid color-mix(in srgb,var(--rec-border) 80%,transparent);background:color-mix(in srgb,var(--rec-text) 2%,var(--rec-base))}
+.arkme-wifi-item-main{display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden}
+.arkme-wifi-item-main strong{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.arkme-rec-panel button.arkme-wifi-pick-btn{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 11px;border-radius:10px;border:1px solid color-mix(in srgb,var(--rec-border) 80%,transparent);background:var(--rec-base);color:var(--rec-text);cursor:pointer;text-align:left}
+.arkme-rec-panel button.arkme-wifi-pick-btn:hover{background:var(--dsw-alias-interactive-bg-hover,#f3f4f6)}
+.arkme-rec-panel button.arkme-wifi-pick-btn.is-selected{border-color:var(--rec-blue);background:color-mix(in srgb,var(--rec-blue) 8%,var(--rec-base))}
+.arkme-wifi-form{display:flex;flex-direction:column;gap:10px;padding-top:10px;border-top:1px solid color-mix(in srgb,var(--rec-border) 75%,transparent)}
+.arkme-wifi-field{display:flex;flex-direction:column;gap:4px;font-size:12.5px;color:var(--rec-secondary)}
+.arkme-wifi-field input{min-height:34px;padding:6px 10px;border-radius:9px;border:1px solid var(--rec-border);background:var(--rec-base);color:var(--rec-text);font-size:13.5px}
+.arkme-storage-summary-box{padding:12px 14px;border-radius:12px;background:color-mix(in srgb,var(--rec-text) 3%,var(--rec-base));border:1px solid color-mix(in srgb,var(--rec-border) 75%,transparent)}
+.arkme-storage-toggle-card{border-radius:12px;border:1px solid color-mix(in srgb,var(--rec-border) 80%,transparent);padding:12px 14px}
+.arkme-storage-clean-box{display:flex;flex-direction:column;gap:10px;align-items:flex-start}
+.arkme-storage-clean-box .arkme-rec-button{display:inline-flex;align-items:center;gap:6px}
+
+
+/* Stage 3: Legacy V2 batch import selection */
+.arkme-rec-batch-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 6px 8px;border-bottom:1px solid color-mix(in srgb,var(--rec-border) 65%,transparent);margin-bottom:4px}
+.arkme-rec-batch-owner{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--rec-secondary)}
+.arkme-rec-batch-owner select{border:1px solid var(--rec-border);border-radius:6px;background:var(--rec-base);color:var(--rec-text);padding:2px 6px;font-size:11.5px}
+.arkme-rec-row-wrap{display:flex;align-items:center;gap:4px}
+.arkme-rec-row-check{width:15px;height:15px;accent-color:var(--rec-blue);flex-shrink:0;cursor:pointer}

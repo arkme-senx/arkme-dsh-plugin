@@ -169,6 +169,8 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     expect(mocks.call).toHaveBeenCalledWith('recorders.local.case.refresh', { caseId: 'case_e83dc1e3f37c' }, expect.any(AbortSignal))
 
     await act(async () => { findButton('一键升级至最新固件').props.onClick() })
+    expect(JSON.stringify(renderer!.toJSON())).toContain('确认开始升级')
+    await act(async () => { findButton('确认开始升级').props.onClick() })
     expect(mocks.call).toHaveBeenCalledWith('recorders.local.case.upgrade', { caseId: 'case_e83dc1e3f37c' }, expect.any(AbortSignal))
 
     await act(async () => { findButton('导出诊断').props.onClick() })
@@ -314,7 +316,7 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     expect(findButton('一键升级在仓吊坠').props.disabled).toBe(true)
   })
 
-  it('auto-reconnects once when casePortsPresent=true and no case is connected, without re-probing already connected cases', async () => {
+  it('does NOT auto-open CP210x serial port when casePortsPresent=true (prevents macOS ESP32-S3 reset); explicit click triggers discover', async () => {
     const disconnectedSnap: LocalRecorderSnapshot = {
       ...caseSnapshot({ connected: false, wifi: { connected: false, configured: true, ssid: null } }),
       casePortsPresent: true,
@@ -330,12 +332,20 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     await act(async () => {
       renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
     })
+    expect(mocks.call.mock.calls.map(c => c[0])).toEqual(['recorders.local.snapshot'])
+    // User explicitly clicks 查找设备 -> now discover runs cleanly and connects
+    await act(async () => {
+      findButton('查找设备').props.onClick()
+    })
     const ops = mocks.call.mock.calls.map(c => c[0])
     expect(ops).toEqual(['recorders.local.snapshot', 'recorders.local.discover'])
     const uiText = JSON.stringify(renderer!.toJSON())
     expect(uiText).toContain('USB 已连接')
     expect(uiText).toContain('未连接 Wi-Fi')
     expect(uiText).toContain('已保存网络')
+    // Never expose raw millivolts/volts in main status UI
+    expect(uiText).not.toContain('4.12 V')
+    expect(uiText).not.toContain('4120')
   })
 
   it('renders unified verified completion receipt without stale progress bar or disabled upgrade CTA when fully up to date', async () => {
@@ -778,7 +788,7 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     const jump = findButton('跳转到固件更新')
     expect(jump).toBeDefined()
     expect(jump.props['data-arkme-hover']).toBe('none')
-    expect(JSON.stringify(renderer!.toJSON())).toContain('可更新 1.4.2')
+    expect(JSON.stringify(renderer!.toJSON())).toContain('可更新 v1.4.2')
 
     // 2. Running job: firmware section promotes above status, hero jump cue hides, diagnostics stays in maintenance.
     await act(async () => renderer?.unmount())

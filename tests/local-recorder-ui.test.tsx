@@ -53,12 +53,20 @@ describe('native-style local recorder workspace', () => {
     await act(async()=>{button('确认导入').props.onClick()})
     expect(mocks.call).toHaveBeenCalledWith('recorders.local.import',expect.objectContaining({startAtMillis:stamp,timeZone:'Asia/Shanghai'}),expect.any(AbortSignal))
   })
-  it('displays real metadata and metrics, and supports keyboard resizing', async () => {
+  it('displays user-safe metadata without leaking raw voltages, VAD, CRC or block counts, and supports keyboard resizing', async () => {
     const value = snapshot(), device = value.devices[0]!
     device.recordings[0]!.info = { audioBytes: 9100000, cachedDurationMillis: 12000, endAtMillis: null, batteryStartMV: 4167, batteryEndMV: null, firmwareVersion: 0x02011c, gainStartDb: 4, gainChanges: 0, vadEnabled: false, vadThreshold: 200, stopReason: 3, blockCount: 36, crcVerified: true }
     device.job = { state: 'syncing', blocks: 37, detail: '正在读取', transfer: { phase: 'reading', startedAtMillis: Date.now(), elapsedMillis: 1000, readMillis: 700, readBytes: 9300000, scannedBlocks: 37, totalBlocks: 2039 } }
     await render(value)
-    const text = JSON.stringify(renderer!.toJSON()); expect(text).toContain('4.167 V'); expect(text).toContain('V2.1.28'); expect(text).toContain('9.1 MB'); expect(text).toContain('存储已满'); expect(text).toContain('未启用')
+    const text = JSON.stringify(renderer!.toJSON())
+    expect(text).toContain('v2.1.28')
+    expect(text).toContain('9.1 MB')
+    expect(text).toContain('存储已满')
+    // Strictly hide raw hardware engineering details from business UI
+    expect(text).not.toContain('4.167 V')
+    expect(text).not.toContain('VAD')
+    expect(text).not.toContain('CRC')
+    expect(text).not.toContain('物理区块')
     const separator = renderer!.root.findByProps({ role: 'separator' }); expect(separator.props['aria-valuenow']).toBe(320)
     await act(async () => separator.props.onKeyDown({ key: 'ArrowRight', preventDefault() {} })); expect(separator.props['aria-valuenow']).toBe(336)
   })

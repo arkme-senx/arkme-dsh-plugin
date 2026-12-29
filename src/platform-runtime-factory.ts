@@ -9,6 +9,7 @@ import {
 } from './extensions/trusted-signing-keys.js'
 import type { ArkmeSessionStore } from './keychain-store.js'
 import { LocalCaseOwner } from './local-case/owner.js'
+import { LocalUsbPortLease } from './local-device/port-lease.js'
 import { LocalRecorderOwner } from './local-recorder/owner.js'
 import { createDesktopChatArchiveBridge } from './miniapps/chat-import-host-bridge.js'
 import {
@@ -351,12 +352,14 @@ export interface ArkmeLocalHardwareOwnersHandle {
 export function createArkmeLocalHardwareOwners(
   params: CreateArkmeLocalHardwareOwnersParams,
 ): ArkmeLocalHardwareOwnersHandle {
+  const sharedPortLease = new LocalUsbPortLease()
   const localRecorder = new LocalRecorderOwner(
     join(params.stateDirectory, 'local-recorders'),
     params.service,
     undefined,
     undefined,
     `${params.environment}:${params.audioBaseUrl}`,
+    sharedPortLease,
   )
   const localCase = new LocalCaseOwner(
     join(params.stateDirectory, 'local-cases'),
@@ -364,6 +367,8 @@ export function createArkmeLocalHardwareOwners(
     undefined,
     undefined,
     `${params.environment}:${params.deviceBaseUrl ?? ''}`,
+    undefined,
+    sharedPortLease,
   )
   const unsubscribe = params.service.accountScope.subscribe(() => {
     localRecorder.cancelActive()

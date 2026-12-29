@@ -1,3 +1,18 @@
+import { sanitizePublicVersion } from '../local-case/state.js'
+import type { LocalRecorderAudioGain } from './contract.js'
+
+export interface RecorderInfoResult {
+  capabilities: number
+  capacityBytes: number
+}
+
+export interface RecorderDeviceIdentity {
+  deviceId: string | null
+  firmwareVersion: string | null
+}
+
+export type PlaintextReadCapability = 'supported' | 'encrypted_only' | 'busy' | 'unsupported'
+
 /** Read-only implementation of Arkme Recorder AKRQ/AKRS v1, shared by both OSes. */
 export interface RecorderTransport {
   write(data: Buffer): Promise<void>
@@ -29,12 +44,17 @@ export class RecorderStatusError extends Error {
 }
 export class RecorderProtocol {
   private capacityBytes: number | undefined
+  private capabilitiesMask = 0
   private sequence = 1
   private busy = false
   constructor(readonly transport: RecorderTransport) {}
 
-  /** Deliberately no public arbitrary command, erase, clock or configuration API. */
-  private async request(command: 1 | 2 | 3 | 7 | 10, address: number, length: number, signal: AbortSignal): Promise<Buffer> {
+  get capabilities(): number {
+    return this.capabilitiesMask
+  }
+
+  /** Deliberately no public arbitrary command, erase, clock, power-off (0x19), or configuration API. */
+  private async request(command: 1 | 2 | 3 | 7 | 10 | 11, address: number, length: number, signal: AbortSignal): Promise<Buffer> {
     if (this.busy) throw new Error('录音器正在处理另一读取请求')
     signal.throwIfAborted()
     this.busy = true
@@ -87,6 +107,87 @@ export class RecorderProtocol {
       || data.readUInt32LE(12) !== BLOCK_COUNT || safeUint64(data, 16) !== BLOCK_SIZE * BLOCK_COUNT) throw new Error('当前设备不是受支持的 Arkme 录音器')
     if (!data[2]) throw new Error('录音器存储尚未就绪')
     this.capacityBytes = safeUint64(data, 16)
+    this.capabilitiesMask = data[3] ?? 0
+  }
+  /** Read-only 0x0B GET_AUDIO_GAIN query (unencrypted on current firmware; older V2 returns UNSUPPORTED 0x06). */
+  async audioGain(signal: AbortSignal): Promise<LocalRecorderAudioGain | null> {
+    try {
+      const data = await this.request(11, 0, 0, signal)
+      if (data.length !== 5 || data[0] !== 1) return null
+      return {
+        activeStep: data[1]!,
+        defaultStep: data[2]!,
+        minStep: data[3]!,
+        maxStep: data[4]!,
+      }
+    } catch (error) {
+      if (error instanceof RecorderStatusError && (error.status === 6 || error.status === 5 || error.status === 8)) {
+        return null
+      }
+      throw error
+    }
+  }
+  /**
+   * Unencrypted text query `DEVICE_IDENTITY\n` supported by current JW_Recoder firmware.
+   * Extracts sanitized public semver & hardware ID; silently returns null on older V2 firmware.
+   */
+  async queryDeviceIdentity(signal: AbortSignal): Promise<RecorderDeviceIdentity | null> {
+    if (this.busy) return null
+    signal.throwIfAborted()
+    this.busy = true
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(900)])
+    try {
+      await this.transport.write(Buffer.from('DEVICE_IDENTITY\r\n', 'ascii'))
+      const chunks: number[] = []
+      for (let i = 0; i < 1024; i += 1) {
+        const byte = (await this.transport.readExactly(1, deadline))[0]!
+        if (byte === 0x0a) {
+          const line = Buffer.from(chunks).toString('utf8').trim()
+          chunks.length = 0
+          if (line.startsWith('DEVICE_IDENTITY:')) {
+            const jsonText = line.slice('DEVICE_IDENTITY:'.length).trim()
+            try {
+              const doc = JSON.parse(jsonText) as Record<string, unknown>
+              const rawId = typeof doc.device_id === 'string' && doc.device_id.trim() !== '' ? doc.device_id.trim() : null
+              const rawFw = typeof doc.firmware_version === 'string' ? doc.firmware_version : typeof doc.firmware === 'string' ? doc.firmware : null
+              return {
+                deviceId: rawId,
+                firmwareVersion: sanitizePublicVersion(rawFw),
+              }
+            } catch {
+              return null
+            }
+          }
+          continue
+        }
+        if (byte !== 0x0d) chunks.push(byte)
+      }
+      return null
+    } catch {
+      return null
+    } finally {
+      this.busy = false
+    }
+  }
+  /**
+   * Positive read-capability check via 0x03 GET_BAD_BLOCK_TABLE:
+   * - 0x00 OK -> plaintext V2 sync supported
+   * - 0x08 UNAUTHORIZED -> current encrypted JSC1/V4/LC3 pendant (NEVER treat as disconnect!)
+   * - 0x05 BUSY -> device busy (keep connected with calm notice)
+   * - 0x06 UNSUPPORTED -> unsupported plaintext table
+   */
+  async probePlaintextReadCapability(signal: AbortSignal): Promise<PlaintextReadCapability> {
+    try {
+      await this.badBlocks(signal)
+      return 'supported'
+    } catch (error) {
+      if (error instanceof RecorderStatusError) {
+        if (error.status === 8) return 'encrypted_only'
+        if (error.status === 5) return 'busy'
+        if (error.status === 6) return 'unsupported'
+      }
+      throw error
+    }
   }
   async badBlocks(signal: AbortSignal): Promise<Buffer> {
     const data = await this.request(3, 0, 0, signal)

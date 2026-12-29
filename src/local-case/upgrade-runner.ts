@@ -23,7 +23,8 @@ import {
   selectInactiveOtaSlot,
   verifyMcubootPendantImage,
 } from './flash-plan.js'
-import type { CaseSerialPortInfo, CaseSerialProvider, CaseSerialTransport } from './serial.js'
+import type { CaseSerialPortInfo, CaseSerialProvider } from './serial.js'
+import { SingleCaseSerialSession, requestVerifiedCasePlanOnUart } from './session.js'
 import {
   assertActiveEnvironment,
   assertBindingRevUnchanged,
@@ -43,11 +44,12 @@ import {
   sanitizePublicVersion,
   shortDeviceSuffix,
   type StoredCase,
+  type StoredPendingCaseVerification,
   VALID_CASE_ID,
 } from './state.js'
 import {
   CaseCommitOutcomeUnknownError,
-  CaseUartClient,
+  CaseSelfCommitOutcomeUnknownError,
   type CaseProofPayload,
   type ParsedCaseStatus,
   type ParsedDeviceIdentity,
@@ -88,73 +90,9 @@ export interface UpgradeRunnerContext {
   signal: AbortSignal
   guardAccount: () => Promise<void>
   updateJob: (patch: Partial<CaseUpgradeJobSnapshot>) => Promise<void>
-}
-
-/**
- * Holds ONE single open CP210x serial handle across the entire two-stage upgrade lifecycle.
- * On macOS, re-opening a CP210x port toggles DTR/RTS and hardware-resets ESP32-S3; holding
- * one handle across hardReset, 30s PENDING_VERIFY confirmation, USB Hub scan settle, and
- * pendant flashing prevents spurious resets and OTA rollbacks.
- */
-class SingleCaseSerialSession {
-  private transport: CaseSerialTransport | null = null
-  private uartClient: CaseUartClient | null = null
-
-  constructor(
-    private readonly serial: CaseSerialProvider,
-    private readonly candidate: CaseSerialPortInfo,
-  ) {}
-
-  async openIfNeeded(): Promise<{ transport: CaseSerialTransport; uart: CaseUartClient }> {
-    if (!this.transport || !this.uartClient) {
-      this.transport = await this.serial.open(this.candidate, 115200)
-      this.uartClient = new CaseUartClient(this.transport)
-    }
-    return { transport: this.transport, uart: this.uartClient }
-  }
-
-  async reopen(): Promise<{ transport: CaseSerialTransport; uart: CaseUartClient }> {
-    await this.close()
-    return await this.openIfNeeded()
-  }
-
-  async flushAfterReboot(): Promise<void> {
-    if (!this.transport) return
-    await this.transport.flush().catch(() => undefined)
-    this.uartClient = new CaseUartClient(this.transport)
-  }
-
-  async close(): Promise<void> {
-    const tr = this.transport
-    this.transport = null
-    this.uartClient = null
-    if (tr) {
-      await tr.close().catch(() => undefined)
-    }
-  }
-}
-
-async function requestVerifiedPlanOnUart(
-  ctx: UpgradeRunnerContext,
-  uart: CaseUartClient,
-  status: ParsedCaseStatus,
-): Promise<{ proof: CaseProofPayload; plan: CaseUsbPlanResponse }> {
-  assertExpectedCaseId(status.caseId, ctx.expectedCaseId)
-  assertActiveEnvironment(status, ctx.env)
-  const proof = await uart.requestCaseProof(ctx.env, ctx.userId, Date.now(), 3000, ctx.signal)
-  assertExpectedCaseId(proof.device_id, status.caseId)
-  if (proof.environment !== ctx.env) {
-    throw new ArkmePluginError('case-environment-mismatch', '充电盒返回的归属证明环境与当前登录环境不一致，已中止操作', false, 409)
-  }
-  const plan = await ctx.service.requestDeviceUsbFirmwarePlan(
-    { case_proof: proof, raw_case_json: status.rawJson },
-    ctx.signal,
-  )
-  if (plan.environment !== ctx.env) {
-    throw new ArkmePluginError('case-environment-mismatch', '云端返回的固件计划环境与当前登录环境不一致，已中止操作', false, 409)
-  }
-  assertExpectedCaseId(plan.case_id, status.caseId)
-  return { proof, plan }
+  persistSafetyState?: () => Promise<void>
+  onEnterCommitDangerWindow?: (reason: 'case_commit_pending' | 'pendant_commit_pending' | 'rom_otadata_pending') => void
+  onClearCommitDangerWindow?: () => void
 }
 
 async function readLiveStatusAndPlanOnSession(
@@ -185,7 +123,15 @@ async function readLiveStatusAndPlanOnSession(
     }
     throw statusErr
   }
-  const { proof, plan } = await requestVerifiedPlanOnUart(ctx, uart, status)
+  const { proof, plan } = await requestVerifiedCasePlanOnUart({
+    service: ctx.service,
+    uart,
+    status,
+    env: ctx.env,
+    userId: ctx.userId,
+    expectedCaseId: ctx.expectedCaseId,
+    signal: ctx.signal,
+  })
   return { mpLocked: false, status, proof, plan }
 }
 
@@ -239,6 +185,9 @@ async function waitForCaseRebootAndConfirm(
           status.firmwareElfSha256 !== null &&
           ((oldElfSha && status.firmwareElfSha256.toLowerCase() === oldElfSha.toLowerCase()) || status.otaState === 'valid')
         ) {
+          ctx.row.pendingCaseVerification = null
+          await ctx.persistSafetyState?.().catch(() => undefined)
+          ctx.onClearCommitDangerWindow?.()
           throw new Error('新固件启动自检未通过，充电盒已自动安全回滚至原固件，绑定与数据均保持完好')
         }
 
@@ -254,6 +203,9 @@ async function waitForCaseRebootAndConfirm(
             status.uptimeMs !== null &&
             status.uptimeMs >= legacyConfirmUptimeMs
           if (status.otaState === 'valid' || legacyConfirmed) {
+            ctx.row.pendingCaseVerification = null
+            await ctx.persistSafetyState?.().catch(() => undefined)
+            ctx.onClearCommitDangerWindow?.()
             const safeVer = sanitizePublicVersion(status.firmware)
             await ctx.updateJob({
               caseDone: true,
@@ -290,10 +242,10 @@ async function waitForCaseRebootAndConfirm(
     }
   }
 
-  throw new Error(
+  throw new CaseSelfCommitOutcomeUnknownError(
     sawNewImage
-      ? '充电盒已启动新固件，但超过预期时间尚未完成稳定性确认，请稍后点击「刷新状态」核对'
-      : '等待充电盒重启上线超时，请检查 USB 连接后点击「查找设备」核对当前状态',
+      ? '充电盒已启动新固件，但超过预期时间尚未完成稳定性确认。请保持供电不要拔线，稍后点击「刷新状态」核对。'
+      : '充电盒新固件已提交但尚未确认重启上线。请保持供电不要拔线，等待约 30 秒后点击「刷新状态」核对。',
   )
 }
 
@@ -407,7 +359,15 @@ async function waitForStage2ReadyPlan(
           stableCompleteCount = 1
         }
         if (preUpgradeFreshByRef.size === 0 || allPrevPresent || stableCompleteCount >= 2 || Date.now() >= deadline) {
-          const { proof, plan } = await requestVerifiedPlanOnUart(ctx, uart, status)
+          const { proof, plan } = await requestVerifiedCasePlanOnUart({
+            service: ctx.service,
+            uart,
+            status,
+            env: ctx.env,
+            userId: ctx.userId,
+            expectedCaseId: ctx.expectedCaseId,
+            signal: ctx.signal,
+          })
           return { status, proof, plan, scanIncomplete: false }
         }
       } else if (Date.now() >= deadline) {
@@ -497,26 +457,63 @@ async function executeCaseRuntimeUartUpgrade(
   }
 
   let lastPct = 15
-  await uart.streamFirmwareViaUartFrame({
-    target: 'case',
-    environment: ctx.env,
-    bindingRev: authorizedBindingRev,
-    binary,
-    sha256: casePlan.sha256,
-    signal: ctx.signal,
-    onProgress: (sent, total) => {
-      const pct = 15 + Math.floor(30 * (total ? sent / total : 1))
-      if (pct > lastPct) {
-        lastPct = pct
-        void ctx
-          .updateJob({
-            progressPct: pct,
-            detail: `正在写入充电盒固件 (${Math.round((sent * 100) / total)}%)，请勿拔出 USB…`,
-          })
-          .catch(() => undefined)
-      }
-    },
-  })
+  let caseCommitDispatched = false
+  const pendingCaseCheckpoint: StoredPendingCaseVerification = {
+    expectedImageHash: casePlan.image_hash,
+    expectedDisplayVersion: targetVer,
+    prevBootId: liveStatus.bootId,
+    prevImageHash: liveStatus.firmwareElfSha256,
+    mode: 'uart_commit',
+    recordedAtMillis: Date.now(),
+    jobStartedAtMillis: ctx.row.device.upgradeJob?.startedAtMillis,
+  }
+  try {
+    await uart.streamFirmwareViaUartFrame({
+      target: 'case',
+      environment: ctx.env,
+      bindingRev: authorizedBindingRev,
+      binary,
+      sha256: casePlan.sha256,
+      signal: ctx.signal,
+      onBeforeCommit: async () => {
+        ctx.row.pendingCaseVerification = pendingCaseCheckpoint
+        await ctx.persistSafetyState?.()
+        await ctx.updateJob({
+          stage: 'rebooting_case',
+          doNotUnplug: true,
+          progressPct: 46,
+          currentStepLabel: '提交并重启充电盒固件',
+          detail: '固件已写入充电盒，正在提交切换并重启，请保持供电不要拔线…',
+        })
+        ctx.onEnterCommitDangerWindow?.('case_commit_pending')
+        caseCommitDispatched = true
+      },
+      onProgress: (sent, total) => {
+        const pct = 15 + Math.floor(30 * (total ? sent / total : 1))
+        if (pct > lastPct) {
+          lastPct = pct
+          void ctx
+            .updateJob({
+              progressPct: pct,
+              detail: `正在写入充电盒固件 (${Math.round((sent * 100) / total)}%)，请勿拔出 USB…`,
+            })
+            .catch(() => undefined)
+        }
+      },
+    })
+  } catch (err) {
+    if (!caseCommitDispatched) {
+      ctx.row.pendingCaseVerification = null
+      await ctx.persistSafetyState?.().catch(() => undefined)
+      ctx.onClearCommitDangerWindow?.()
+    } else if (err instanceof Error && err.message.startsWith('固件提交失败')) {
+      // Explicit FW_BLE_ERR proves the case rejected activation before rebooting.
+      ctx.row.pendingCaseVerification = null
+      await ctx.persistSafetyState?.().catch(() => undefined)
+      ctx.onClearCommitDangerWindow?.()
+    }
+    throw err
+  }
 
   await waitForCaseRebootAndConfirm(
     ctx,
@@ -712,14 +709,40 @@ async function executeCaseRomInactiveSlotUpgrade(
     }
 
     const otaSector = buildEspOtaDataSector(slotPlan.nextSeq, ESP_OTA_IMG_NEW)
-    await rom.flashRegion(slotPlan.targetOtaDataOffset, otaSector, { signal: ctx.signal })
-    const writtenOtaMd5 = await rom.spiFlashMd5(slotPlan.targetOtaDataOffset, ESP_OTA_DATA_SECTOR_SIZE, ctx.signal)
-    if (writtenOtaMd5 !== md5Hex(otaSector)) {
-      throw new Error('启动槽位记录写入校验失败')
+    ctx.row.pendingCaseVerification = {
+      expectedImageHash: targetImageHash,
+      expectedDisplayVersion: targetVer,
+      prevBootId: liveStatus.bootId,
+      prevImageHash: liveStatus.firmwareElfSha256,
+      mode: 'rom_otadata',
+      recordedAtMillis: Date.now(),
+      jobStartedAtMillis: ctx.row.device.upgradeJob?.startedAtMillis,
+    }
+    await ctx.persistSafetyState?.()
+    ctx.onEnterCommitDangerWindow?.('rom_otadata_pending')
+    let otaDataWriteStarted = false
+    try {
+      otaDataWriteStarted = true
+      await rom.flashRegion(slotPlan.targetOtaDataOffset, otaSector, { signal: ctx.signal })
+      const writtenOtaMd5 = await rom.spiFlashMd5(slotPlan.targetOtaDataOffset, ESP_OTA_DATA_SECTOR_SIZE, ctx.signal)
+      if (writtenOtaMd5 !== md5Hex(otaSector)) {
+        throw new Error('启动槽位记录写入校验失败')
+      }
+    } catch (otaErr) {
+      if (!otaDataWriteStarted) {
+        ctx.row.pendingCaseVerification = null
+        await ctx.persistSafetyState?.().catch(() => undefined)
+        ctx.onClearCommitDangerWindow?.()
+      }
+      throw otaErr
     }
 
     const nvsMd5After = await rom.spiFlashMd5(partTable.nvs.offset, partTable.nvs.size, ctx.signal)
     if (nvsMd5After !== nvsMd5Before) {
+      // Explicit NVS integrity anomaly is a fatal hardware tamper/corruption error, NOT a transient unknown commit.
+      ctx.row.pendingCaseVerification = null
+      await ctx.persistSafetyState?.().catch(() => undefined)
+      ctx.onClearCommitDangerWindow?.()
       throw new Error('配置分区完整性复核异常，请勿重复刷写并联系技术支持')
     }
 
@@ -1257,7 +1280,7 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
 
         const classified = classifyPendantFailure(err)
 
-        if (!commitDispatched || (err instanceof Error && err.name === 'AbortError')) {
+        if (!commitDispatched) {
           restorePreviousPending()
           resultSlot.status = classified.status
           resultSlot.detail = classified.detail
@@ -1271,6 +1294,27 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
             detail: classified.detail,
             pendantResults: finalized,
             errorCode: classified.errorCode,
+          })
+          return
+        }
+
+        if (err instanceof Error && err.name === 'AbortError') {
+          // Commit was ALREADY dispatched before abort: keep pending verification + doNotUnplug safety lock!
+          const unknownDetail =
+            '吊坠提交指令已送达充电盒后任务被中断，充电盒可能仍在自主刷写与激活吊坠。请保持吊坠在仓供电，稍后点击「刷新状态」自动复核结果。'
+          ctx.onEnterCommitDangerWindow?.('pendant_commit_pending')
+          resultSlot.status = 'unconfirmed'
+          resultSlot.detail = unknownDetail
+          resultSlot.errorCode = 'PENDANT_COMMIT_OUTCOME_UNKNOWN'
+          const finalized = finalizeNonTerminalPendantResults(pendantResults, '前置吊坠刷写结果未确认，暂未继续')
+          await ctx.updateJob({
+            state: 'blocked',
+            stage: 'verifying_pendant',
+            doNotUnplug: true,
+            currentStepLabel: `吊坠 ${entry.shortId} 刷写结果待确认`,
+            detail: unknownDetail,
+            pendantResults: finalized,
+            errorCode: 'PENDANT_COMMIT_OUTCOME_UNKNOWN',
           })
           return
         }
@@ -1363,7 +1407,15 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
         }
       }
       if (finalStatus) {
-        const { proof, plan } = await requestVerifiedPlanOnUart(ctx, uart, finalStatus)
+        const { proof, plan } = await requestVerifiedCasePlanOnUart({
+          service: ctx.service,
+          uart,
+          status: finalStatus,
+          env: ctx.env,
+          userId: ctx.userId,
+          expectedCaseId: ctx.expectedCaseId,
+          signal: ctx.signal,
+        })
         finalScanComplete = scanSettled
         ctx.row.device = buildBaseDeviceSnapshot(
           finalStatus,
@@ -1437,6 +1489,27 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
       errorCode: null,
     })
   } catch (error) {
+    if (error instanceof CaseSelfCommitOutcomeUnknownError || ctx.row.pendingCaseVerification) {
+      const unknownDetail =
+        error instanceof CaseSelfCommitOutcomeUnknownError
+          ? error.message
+          : '充电盒新固件已提交但结果尚未确认，充电盒可能正在重启与自检。请保持供电不要拔线，等待约 30 秒后再点击「刷新状态」核对。'
+      ctx.onEnterCommitDangerWindow?.('case_commit_pending')
+      try {
+        await ctx.updateJob({
+          state: 'blocked',
+          stage: 'waiting_case_confirm',
+          doNotUnplug: true,
+          currentStepLabel: '等待确认充电盒新固件生效',
+          detail: unknownDetail,
+          pendantResults: finalizeNonTerminalPendantResults(ctx.row.device.upgradeJob?.pendantResults ?? [], '充电盒升级结果待确认，未继续执行吊坠升级'),
+          errorCode: 'CASE_COMMIT_OUTCOME_UNKNOWN',
+        })
+      } catch {
+        /* Account switched mid-flight; safety lock & pendingCaseVerification remain persisted. */
+      }
+      return
+    }
     const message = formatPlanError(error, '升级未完成，请检查 USB 连接后重试')
     try {
       await ctx.updateJob({

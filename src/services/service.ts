@@ -846,6 +846,7 @@ export class ServiceRuntime {
       ...(this.config.teamBaseUrl ? [[this.config.teamBaseUrl, 'team'] as [string, ArkmeRequestService]] : []),
       [this.config.recordBaseUrl, 'record'],
       [this.config.audioBaseUrl, 'audio'],
+      [this.resolveDeviceBaseUrl(), 'device'],
       ...(this.config.deviceBaseUrl ? [[this.config.deviceBaseUrl, 'device'] as [string, ArkmeRequestService]] : []),
       [this.config.worldBaseUrl, 'world'],
       [this.config.relationBaseUrl, 'relation'],
@@ -897,6 +898,13 @@ export class ServiceRuntime {
       '/api/v1/audio/transcripts/current/query', '/api/v1/audio/transcripts/current/overview',
       '/api/v1/audio/speaker-directory/summary', '/api/v1/audio/speaker-directory/list',
       '/api/v1/audio/speaker-directory/similar', '/api/v1/audio/speaker-directory/voice-samples',
+      '/api/v1/audio/device-sync/settings/get',
+    ]).has(path)) return true
+    if (baseUrl.replace(/\/+$/, '') === this.resolveDeviceBaseUrl() && new Set([
+      '/api/v1/device/hardware/inventory',
+      '/api/v1/device/get-bound-ls',
+      '/api/v1/device/hardware/list',
+      '/api/v1/device/case/status',
     ]).has(path)) return true
     if (baseUrl === this.config.intelligentBaseUrl && path === '/api/v1/agent/product-guide/query') return true
     return false
@@ -1850,6 +1858,29 @@ export class ServiceRuntime {
     return this.config.environment === 'prod' ? 'https://device.jotmo.cc' : 'https://jotmo-device.senguo.me'
   }
 
+  async authenticatedDeviceRead<T>(
+    path: string,
+    body: Record<string, unknown>,
+    initialSession?: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+    options: ArkmeRemoteRequestOptions = {},
+  ): Promise<T> {
+    const baseUrl = this.resolveDeviceBaseUrl()
+    let session = initialSession ?? await this.requireSession()
+    const lane = options.lane ?? 'interactive-read'
+    const requestOptions = () => this.authenticatedRequestOptions(session, 'device', lane, options)
+    try {
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true)
+    } catch (error) {
+      // Only refresh on genuine HTTP 401 auth expiration; NEVER replay business 403 rejections.
+      if (!(error instanceof ArkmePluginError) || error.code !== 'auth-http-401') {
+        throw error
+      }
+      session = await this.refreshAccessToken(session, signal)
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true)
+    }
+  }
+
   async authenticatedDevicePost<T>(
     path: string,
     body: Record<string, unknown>,
@@ -1863,7 +1894,8 @@ export class ServiceRuntime {
     try {
       return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true)
     } catch (error) {
-      if (!(error instanceof ArkmePluginError) || !['auth-http-401', 'auth-http-403'].includes(error.code)) {
+      // Only refresh on HTTP 401; business HTTP 403 (unauthorized/forbidden device) must fail closed without replay.
+      if (!(error instanceof ArkmePluginError) || error.code !== 'auth-http-401') {
         throw error
       }
       session = await this.refreshAccessToken(session, signal)
