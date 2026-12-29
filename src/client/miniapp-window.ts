@@ -19,6 +19,8 @@ import {
   type MiniAppPlayerShellGeometry,
 } from './miniapp-player-layout.js'
 import { isOfficialStatisticsMiniAppId } from './statistics-miniapp-config.js'
+import { openDocsTarget } from './docs-open.js'
+import { ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB } from '../miniapps/types.js'
 import { arkmeUi } from './ui-controller.js'
 
 export const MINIAPP_HOST_EVENTS_CHANNEL = 'arkme.miniapp.host-events.v1'
@@ -677,9 +679,47 @@ export async function openMiniAppInWindowOrFallback(input: {
     throw new DOMException('Aborted', 'AbortError')
   }
 
+  // First-party online system MiniApp (`system_slug="docs"`): always delegate to the dedicated
+  // Docs singleton WebContentsView window (or browser per user setting), never the 127.0.0.1 sandbox iframe.
+  if (input.systemSlug?.trim() === 'docs') {
+    const requestedAcct = input.accountKey?.trim() || miniAppAccountKey()
+    if (!requestedAcct) {
+      throw new MiniAppWindowOpenError('请先登录后再打开小程序')
+    }
+    assertAccountMatchesMainHost(requestedAcct)
+    const targetPath = typeof input.launchParams?.path === 'string' ? input.launchParams.path : undefined
+    await openDocsTarget(targetPath ? { path: targetPath } : {}, {
+      ...(input.signal ? { signal: input.signal } : {}),
+      expectedAccountKey: requestedAcct,
+    })
+    if (input.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    if (!isDetachedChildWindow() && miniAppAccountKey() !== requestedAcct) {
+      throw new MiniAppWindowOpenError('账号已切换或已退出，请重新登录后打开小程序')
+    }
+    return { mode: 'window', reused: true }
+  }
+
   const bridge = miniAppWindowBridge()
   if (!bridge) {
     const session = await invokeOpen()
+    if (input.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    if (session.executionModel === ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB && session.systemSlug === 'docs') {
+      const requestedAcct = input.accountKey?.trim() || miniAppAccountKey()
+      if (requestedAcct) assertAccountMatchesMainHost(requestedAcct)
+      const targetPath = typeof input.launchParams?.path === 'string' ? input.launchParams.path : undefined
+      await openDocsTarget(targetPath ? { path: targetPath } : {}, {
+        ...(input.signal ? { signal: input.signal } : {}),
+        ...(requestedAcct ? { expectedAccountKey: requestedAcct } : {}),
+      })
+      if (input.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      return { mode: 'window', reused: true }
+    }
     return { mode: 'modal', reused: false, session }
   }
 
@@ -751,13 +791,32 @@ export async function openMiniAppInWindowOrFallback(input: {
     const session = await invokeOpen()
 
     if (input.signal?.aborted) {
-      void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+      if (session.executionModel !== ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB) {
+        void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+      }
       throw new DOMException('Aborted', 'AbortError')
     }
 
     if (!isDetachedChildWindow() && miniAppAccountKey() !== acct) {
-      void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+      if (session.executionModel !== ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB) {
+        void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+      }
       throw new MiniAppWindowOpenError('账号已切换或已退出，请重新登录后打开小程序')
+    }
+
+    if (session.executionModel === ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB && session.systemSlug === 'docs') {
+      const targetPath = typeof input.launchParams?.path === 'string' ? input.launchParams.path : undefined
+      await openDocsTarget(targetPath ? { path: targetPath } : {}, {
+        ...(input.signal ? { signal: input.signal } : {}),
+        expectedAccountKey: acct,
+      })
+      if (input.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      if (!isDetachedChildWindow() && miniAppAccountKey() !== acct) {
+        throw new MiniAppWindowOpenError('账号已切换或已退出，请重新登录后打开小程序')
+      }
+      return { mode: 'window', reused: true }
     }
 
     const finalWindowKey = buildMiniAppWindowKey(acct, {

@@ -258,7 +258,7 @@ export interface ArkmeExtensionCatalogItem {
   miniapp_kind?: MiniAppCatalogKind
   miniapp_kind_source?: string
   room_summary?: MiniAppRoomSummary
-  execution_model?: 'arkme-sandboxed' | 'dsh-native' | 'arkme-miniapp-webview'
+  execution_model?: 'arkme-sandboxed' | 'dsh-native' | 'arkme-miniapp-webview' | 'arkme-system-online-web'
   native_capabilities?: ArkmeNativeCapability[]
   icon_ref?: string
   preview_cover_ref?: string

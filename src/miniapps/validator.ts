@@ -116,6 +116,7 @@ const STRICT_ISOLATED_FORBIDDEN_SCOPES = new Set<string>([
 const SYSTEM_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'system:contacts',
   'system:mail',
+  'system:docs',
 ])
 
 const ROOM_SCOPES = new Set<string>(['room:session', 'room:state'])
@@ -466,6 +467,94 @@ export function validateMiniAppManifest(
     }
 
     const rawPrivacyTier = obj.privacy_tier
+    if (obj.online_web !== undefined) {
+      if (options?.allowSystemScopes !== true || !declaredScopes.has('system:docs')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_online_web_forbidden',
+          path: 'manifest.json#online_web',
+          message: 'online_web 仅限声明 system:docs 的官方第一方系统小程序使用',
+        })
+      } else if (obj.online_web === null || typeof obj.online_web !== 'object' || Array.isArray(obj.online_web)) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_online_web_invalid',
+          path: 'manifest.json#online_web',
+          message: 'online_web 必须为合法对象',
+        })
+      } else {
+        const ow = obj.online_web as Record<string, unknown>
+        const entryRaw = typeof ow.entry_url === 'string' ? ow.entry_url.trim() : ''
+        let entryOrigin = ''
+        try {
+          const parsed = new URL(entryRaw)
+          if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash || entryRaw.includes('?')) {
+            throw new Error('invalid entry_url')
+          }
+          entryOrigin = parsed.origin.toLowerCase()
+        } catch {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_online_web_entry_invalid',
+            path: 'manifest.json#online_web.entry_url',
+            message: 'online_web.entry_url 必须为不含 query/fragment/凭据的合法 HTTPS 地址',
+          })
+        }
+        if (!Array.isArray(ow.trusted_origins) || ow.trusted_origins.length === 0 || ow.trusted_origins.length > 4) {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_online_web_origins_invalid',
+            path: 'manifest.json#online_web.trusted_origins',
+            message: 'online_web.trusted_origins 必须声明 1..4 个精确 HTTPS Origin',
+          })
+        } else {
+          const normOrigins = new Set<string>()
+          for (const rawOrigin of ow.trusted_origins) {
+            if (typeof rawOrigin !== 'string') {
+              errors.push({
+                severity: 'error',
+                code: 'manifest_online_web_origins_invalid',
+                path: 'manifest.json#online_web.trusted_origins',
+                message: 'online_web.trusted_origins 每一项必须为精确 HTTPS Origin 字符串',
+              })
+              break
+            }
+            const trimmedOrigin = rawOrigin.trim()
+            try {
+              const u = new URL(trimmedOrigin)
+              if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash || trimmedOrigin.includes('?') || (u.pathname !== '/' && u.pathname !== '') || trimmedOrigin.endsWith('/')) {
+                throw new Error('invalid origin')
+              }
+              normOrigins.add(u.origin.toLowerCase())
+            } catch {
+              errors.push({
+                severity: 'error',
+                code: 'manifest_online_web_origins_invalid',
+                path: 'manifest.json#online_web.trusted_origins',
+                message: `online_web.trusted_origins 包含不合法 Origin: ${rawOrigin}`,
+              })
+              break
+            }
+          }
+          if (entryOrigin && normOrigins.size > 0 && !normOrigins.has(entryOrigin)) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_online_web_entry_not_in_trusted_origins',
+              path: 'manifest.json#online_web.entry_url',
+              message: 'online_web.entry_url 的 Origin 必须包含在 trusted_origins 中',
+            })
+          }
+        }
+        if (ow.hide_arko_companion !== undefined && typeof ow.hide_arko_companion !== 'boolean') {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_online_web_invalid',
+            path: 'manifest.json#online_web.hide_arko_companion',
+            message: 'online_web.hide_arko_companion 必须为布尔值',
+          })
+        }
+      }
+    }
     if (rawPrivacyTier !== undefined && rawPrivacyTier !== 'standard' && rawPrivacyTier !== 'strict_isolated') {
       errors.push({
         severity: 'error',
