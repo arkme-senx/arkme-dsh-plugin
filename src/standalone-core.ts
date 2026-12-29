@@ -381,11 +381,11 @@ function createDesktopProxyTrustPolicy(
     if (rawSecFetchSite !== undefined) {
       const site = rawSecFetchSite.trim().toLowerCase()
       if (site !== 'same-origin' && site !== 'none') {
-        const explicitlyAllowedCrossSite = allowNonLoopback
-          && site === 'cross-site'
+        const explicitlyAllowedFetchSite = allowNonLoopback
+          && (site === 'cross-site' || site === 'same-site')
           && typeof rawOrigin === 'string'
           && isExplicitlyAllowedOrigin(rawOrigin, allowedOriginSet)
-        if (!explicitlyAllowedCrossSite) {
+        if (!explicitlyAllowedFetchSite) {
           return rejectDesktopProxy('origin-rejected', '请求来源不受信任')
         }
       }

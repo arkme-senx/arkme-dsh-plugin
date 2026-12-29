@@ -157,6 +157,9 @@ describe('Desktop standalone-core proxy trust policy', () => {
         headers: { host: '127.0.0.1:4173', 'sec-fetch-site': site },
       }), base)).toMatchObject({ ok: false, code: 'origin-rejected' })
     }
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      headers: { host: '127.0.0.1:4173', origin: 'http://127.0.0.1:5173', 'sec-fetch-site': 'same-site' },
+    }), { ...base, allowedOrigins: ['http://127.0.0.1:5173'] })).toMatchObject({ ok: false, code: 'origin-rejected' })
 
     // Origin rejections & cross-loopback hostname mismatch
     expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
@@ -258,6 +261,63 @@ describe('Desktop standalone-core proxy trust policy', () => {
       headers: { host: 'app.jiwo.cc', 'sec-fetch-site': 'cross-site' },
     }), withAllowlist)).toMatchObject({ ok: false, code: 'origin-rejected' })
 
+    // Explicit same-site cross-subdomain / cross-port origins under allowNonLoopback + allowedOrigins
+    const withSubdomainAllowlist = {
+      expectedPort: 4173,
+      allowNonLoopback: true,
+      allowedOrigins: ['https://app.jiwo.cc', 'https://web.jiwo.cc'],
+      boundHost: '0.0.0.0',
+    }
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '10.0.0.8',
+      headers: { host: 'app.jiwo.cc', origin: 'https://web.jiwo.cc', 'sec-fetch-site': 'same-site' },
+    }), withSubdomainAllowlist)).toEqual({ ok: true })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '10.0.0.8',
+      headers: { host: 'app.jiwo.cc', origin: 'https://web.jiwo.cc', 'sec-fetch-site': 'same-site' },
+    }), { ...withSubdomainAllowlist, requireOrigin: true })).toEqual({ ok: true })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '10.0.0.8',
+      headers: { host: 'app.jiwo.cc', origin: 'https://untrusted.jiwo.cc', 'sec-fetch-site': 'same-site' },
+    }), withSubdomainAllowlist)).toMatchObject({ ok: false, code: 'origin-rejected' })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '10.0.0.8',
+      headers: { host: 'app.jiwo.cc', 'sec-fetch-site': 'same-site' },
+    }), withSubdomainAllowlist)).toMatchObject({ ok: false, code: 'origin-rejected' })
+
+    const withLocalDevPortAllowlist = {
+      expectedPort: 4173,
+      allowNonLoopback: true,
+      allowedOrigins: ['http://127.0.0.1:5173'],
+      boundHost: '127.0.0.1',
+    }
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1:4173', origin: 'http://127.0.0.1:5173', 'sec-fetch-site': 'same-site' },
+    }), withLocalDevPortAllowlist)).toEqual({ ok: true })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1:4173', origin: 'http://127.0.0.1:5173', 'sec-fetch-site': 'same-site' },
+    }), { ...withLocalDevPortAllowlist, requireOrigin: true })).toEqual({ ok: true })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1:4173', origin: 'http://127.0.0.1:3000', 'sec-fetch-site': 'same-site' },
+    }), withLocalDevPortAllowlist)).toMatchObject({ ok: false, code: 'origin-rejected' })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1:4173', 'sec-fetch-site': 'same-site' },
+    }), withLocalDevPortAllowlist)).toMatchObject({ ok: false, code: 'origin-rejected' })
+
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '192.168.1.20',
+      headers: { host: '192.168.1.5:4173', origin: 'http://192.168.1.5:3000', 'sec-fetch-site': 'same-site' },
+    }), {
+      expectedPort: 4173,
+      allowNonLoopback: true,
+      allowedOrigins: ['http://192.168.1.5:4173', 'http://192.168.1.5:3000'],
+      boundHost: '192.168.1.5',
+    })).toEqual({ ok: true })
+
     const lanBound = {
       expectedPort: 4173,
       allowNonLoopback: true,
@@ -267,6 +327,10 @@ describe('Desktop standalone-core proxy trust policy', () => {
       remoteAddress: '192.168.1.20',
       headers: { host: '192.168.1.5:4173', origin: 'http://192.168.1.5:4173', 'sec-fetch-site': 'same-origin' },
     }), lanBound)).toEqual({ ok: true })
+    expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
+      remoteAddress: '192.168.1.20',
+      headers: { host: '192.168.1.5:4173', origin: 'http://192.168.1.5:3000', 'sec-fetch-site': 'same-site' },
+    }), lanBound)).toMatchObject({ ok: false, code: 'origin-rejected' })
     expect(evaluateDesktopProxyRequestTrust(makeFakeReq({
       remoteAddress: '192.168.1.20',
       headers: { host: 'evil.example:4173', origin: 'http://evil.example:4173' },
@@ -577,6 +641,96 @@ describe('Desktop standalone-core HTTP/WS fallback proxy enforcement', () => {
     expect(dshHttpHits.length).toBeGreaterThanOrEqual(8)
     expect(dshHttpHits.every(hit => hit.cookie?.includes('dsh_session=secret-cookie'))).toBe(true)
     expect(dshUpgradeHits).toHaveLength(2)
+  })
+
+  it('allows explicit allowedOrigins same-site traffic on DSH API, fallback HTTP, and fallback WS while rejecting unlisted same-site origins', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-sec-same-site-'))
+    const dshHttpHits: string[] = []
+    const dshUpgradeHits: string[] = []
+
+    mockDshServer = createServer((req, res) => {
+      dshHttpHits.push(`${req.method ?? ''} ${req.url ?? ''}`)
+      if (req.url === '/arkme-self/api' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, value: { proxied: true } }))
+        return
+      }
+      if (req.url === '/dsh-page') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end('<html><body>DSH_PAGE</body></html>')
+        return
+      }
+      res.writeHead(404).end('not found')
+    })
+    mockWss = new WebSocketServer({ noServer: true })
+    mockDshServer.on('upgrade', (req, socket, head) => {
+      dshUpgradeHits.push(req.url ?? '')
+      mockWss!.handleUpgrade(req, socket, head, ws => {
+        ws.on('message', () => {
+          ws.send(JSON.stringify({ ok: true, cookie: req.headers.cookie ?? '' }))
+        })
+      })
+    })
+    await new Promise<void>(resolve => { mockDshServer!.listen(0, '127.0.0.1', () => { resolve() }) })
+    const dshPort = (mockDshServer.address() as { port: number }).port
+    const dshOrigin = `http://127.0.0.1:${String(dshPort)}`
+
+    const trustedDevOrigin = 'http://127.0.0.1:5173'
+    const untrustedPortOrigin = 'http://127.0.0.1:3000'
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state'),
+      allowNonLoopback: true,
+      allowedOrigins: [trustedDevOrigin],
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+    })
+    core.setDshEngineTarget({ origin: dshOrigin, cookieHeader: 'dsh_session=secret-cookie' })
+    const baseUrl = core.url.replace(/\/+$/, '')
+    const wsUrl = `ws://127.0.0.1:${String(core.port)}/dsh-ws`
+
+    // Unlisted same-site origin and missing-Origin same-site requests must still be rejected across all 3 proxy paths.
+    const apiUnlisted = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: untrustedPortOrigin, 'sec-fetch-site': 'same-site' },
+      body: JSON.stringify({ operation: 'remote.status' }),
+    })
+    expect(apiUnlisted.status).toBe(403)
+    expect(await apiUnlisted.json()).toMatchObject({ ok: false, error: { code: 'origin-rejected' } })
+
+    const fallbackMissingOrigin = await fetch(`${baseUrl}/dsh-page`, {
+      headers: { 'sec-fetch-site': 'same-site' },
+    })
+    expect(fallbackMissingOrigin.status).toBe(403)
+    expect(await fallbackMissingOrigin.json()).toMatchObject({ ok: false, error: { code: 'origin-rejected' } })
+
+    const wsUnlisted = await attemptWs(wsUrl, { origin: untrustedPortOrigin, 'sec-fetch-site': 'same-site' })
+    expect(wsUnlisted.opened).toBe(false)
+    expect(wsUnlisted.errorMessage).toContain('403')
+
+    expect(dshHttpHits).toHaveLength(0)
+    expect(dshUpgradeHits).toHaveLength(0)
+
+    // Explicitly allowed same-site origin must succeed across DSH API forwarding, fallback HTTP, and fallback WS.
+    const apiAllowed = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: trustedDevOrigin, 'sec-fetch-site': 'same-site' },
+      body: JSON.stringify({ operation: 'remote.status' }),
+    })
+    expect(apiAllowed.status).toBe(200)
+
+    const fallbackAllowed = await fetch(`${baseUrl}/dsh-page`, {
+      headers: { origin: trustedDevOrigin, 'sec-fetch-site': 'same-site' },
+    })
+    expect(fallbackAllowed.status).toBe(200)
+
+    const wsAllowed = await attemptWs(wsUrl, { origin: trustedDevOrigin, 'sec-fetch-site': 'same-site' })
+    expect(wsAllowed.opened).toBe(true)
+    expect(JSON.parse(wsAllowed.message!)).toMatchObject({ ok: true, cookie: 'dsh_session=secret-cookie' })
+
+    expect(dshHttpHits).toEqual(['POST /arkme-self/api', 'GET /dsh-page'])
+    expect(dshUpgradeHits).toEqual(['/dsh-ws'])
   })
 
   it('does not supersede built-in local latest MiniApp session when an invalid-url open request is rejected', async () => {
