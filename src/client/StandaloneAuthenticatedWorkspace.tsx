@@ -28,7 +28,7 @@ import {
   type ArkmeDesktopNotificationActivationOutcome,
 } from './desktop-notification-runtime.js'
 import { openEmbeddedDshSession } from './DeepSeekHarnessSurface.js'
-import { observeExtensionShareDeepLinks } from './extension-share-deeplink.js'
+import { bindArkmeDeepLinks, emitArkmeDeepLinkError } from './arkme-deeplink-consumer.js'
 import { bindPrivateChatDeepLinks, emitPrivateChatDeepLinkError } from './private-chat-deeplink.js'
 import { ArkmePrivateChatDeepLinkFeedback } from './ArkmePrivateChatDeepLinkFeedback.js'
 import { installModalInteractions } from './modal-interactions.js'
@@ -110,12 +110,14 @@ export default function StandaloneAuthenticatedWorkspace({
           (window as Window & { arkmeDesktop?: { branding?: DesktopBrandingBridge } }).arkmeDesktop?.branding,
         )
     const stopModal = installModalInteractions()
-    const stopDeepLinks = observeExtensionShareDeepLinks(
-      window.location,
-      window.history,
-      window,
-      intent => { arkmeUi.openExtensionShare(intent.shareRef, intent.action) },
-    )
+    const stopDeepLinks = bindArkmeDeepLinks({
+      location: window.location,
+      history: window.history,
+      target: window,
+      authStore: arkmeAuthStore,
+      ui: arkmeUi,
+      onError: error => { emitArkmeDeepLinkError(error) },
+    })
     const stopPrivateChatDeepLinks = bindPrivateChatDeepLinks({
       location: window.location,
       history: window.history,

@@ -645,6 +645,7 @@ export async function openMiniAppInWindowOrFallback(input: {
   extensionId?: string
   systemSlug?: string
   version?: string
+  shareRef?: string
   launchSource?: string
   launchTeamRef?: string
   launchTeamHint?: MiniAppLaunchTeamHint
@@ -659,10 +660,12 @@ export async function openMiniAppInWindowOrFallback(input: {
   signal?: AbortSignal
 }): Promise<OpenMiniAppExperienceResult> {
   const cleanVersion = input.version?.trim()
+  const cleanShareRef = input.shareRef?.trim()
   const openParams = {
     ...(input.extensionId === undefined ? {} : { extensionId: input.extensionId }),
     ...(input.systemSlug === undefined ? {} : { systemSlug: input.systemSlug }),
     ...(cleanVersion ? { version: cleanVersion } : {}),
+    ...(cleanShareRef ? { shareRef: cleanShareRef } : {}),
     ...(input.launchSource === undefined ? {} : { launchSource: input.launchSource }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
@@ -759,7 +762,7 @@ export async function openMiniAppInWindowOrFallback(input: {
     }
 
     const isOfficialStats = input.extensionId !== undefined && isOfficialStatisticsMiniAppId(input.extensionId, acct)
-    if (isOfficialStats || !singleInstanceWithParams) {
+    if (!cleanShareRef && (isOfficialStats || !singleInstanceWithParams)) {
       const focused = await bridge.focusExisting(acct, initialWindowKey).catch(() => false)
       if (focused) {
         if (input.launchParams !== undefined && isOfficialStats && input.extensionId) {
@@ -833,7 +836,7 @@ export async function openMiniAppInWindowOrFallback(input: {
       ...(convKey ? { conversationKey: convKey } : {}),
     })
 
-    if (finalWindowKey !== initialWindowKey && !singleInstanceWithParams) {
+    if ((finalWindowKey !== initialWindowKey || Boolean(cleanShareRef)) && !singleInstanceWithParams) {
       const focusedByFinal = await bridge.focusExisting(acct, finalWindowKey).catch(() => false)
       if (focusedByFinal) {
         if ((session.launchParams ?? input.launchParams) !== undefined && isOfficialStatisticsMiniAppId(session.extensionId)) {

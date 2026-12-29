@@ -170,6 +170,7 @@ export interface ArkmeMiniAppOpenRequest {
   extensionId?: string
   systemSlug?: string
   version?: string
+  shareRef?: string
   launchParams?: Record<string, string>
   conversationContext?:
     | { kind: 'direct'; sourceRef: string; titleHint?: string }
@@ -294,6 +295,7 @@ export class ArkmeUiController {
     const systemSlug = request.systemSlug?.trim() ?? ''
     if (extensionId === '' && systemSlug === '') throw new TypeError('小程序 ID 或系统组件标识不能为空')
     const version = request.version?.trim()
+    const shareRef = request.shareRef?.trim()
     const launchTeamRef = request.launchTeamRef?.trim()
     const launchTeamHint = request.launchTeamHint
     const launchSource = request.launchSource?.trim()
@@ -311,6 +313,7 @@ export class ArkmeUiController {
         ...(extensionId ? { extensionId } : {}),
         ...(systemSlug ? { systemSlug } : {}),
         ...(version ? { version } : {}),
+        ...(shareRef ? { shareRef } : {}),
         ...(request.launchParams === undefined ? {} : { launchParams: { ...request.launchParams } }),
         ...(request.conversationContext === undefined ? {} : { conversationContext: { ...request.conversationContext } }),
         ...(request.singleInstance === true ? { singleInstance: true } : {}),
