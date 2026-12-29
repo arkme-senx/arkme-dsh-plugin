@@ -120,6 +120,9 @@ export interface ArkmeUiState {
   arkoOriginAnchor?: { revision: number; origin: ArkmeArkoDelegationOrigin }
   locationOpen?: boolean
   calendarOpen?: boolean
+  tagSpaceOpen?: boolean
+  tagSpaceLaunchParams?: Record<string, string>
+  tagSpaceRevision?: number
   worldTarget?: ArkmeWorldViewTarget
   worldTeamTarget?: TeamWorldTarget
   worldInteractionRef?: string
@@ -474,6 +477,27 @@ export class ArkmeUiController {
 
   hideCalendar(): void {
     const { calendarInitialDate: _calendarInitialDate, calendarOpen: _calendarOpen, ...rest } = this.state
+    this.publish(rest)
+  }
+
+  showTagSpace(options?: { tag?: string; isSelf?: boolean; entrySource?: string }): void {
+    this.leaveContacts()
+    const launchParams: Record<string, string> = {}
+    const normalizedTag = (options?.tag ?? '').trim().replace(/^[#＃]+/u, '').trim()
+    if (normalizedTag !== '') launchParams.tag = normalizedTag
+    if (typeof options?.isSelf === 'boolean') launchParams.is_self = options.isSelf ? 'true' : 'false'
+    if (options?.entrySource) launchParams.entry_source = options.entrySource
+    const { productMode: _productMode, tagSpaceLaunchParams: _staleTagSpaceLaunchParams, ...rest } = this.state
+    this.publish({
+      ...rest,
+      tagSpaceOpen: true,
+      tagSpaceRevision: (this.state.tagSpaceRevision ?? 0) + 1,
+      ...(Object.keys(launchParams).length > 0 ? { tagSpaceLaunchParams: launchParams } : {}),
+    })
+  }
+
+  hideTagSpace(): void {
+    const { tagSpaceOpen: _tagSpaceOpen, tagSpaceLaunchParams: _tagSpaceLaunchParams, ...rest } = this.state
     this.publish(rest)
   }
 
@@ -1241,6 +1265,9 @@ export class ArkmeUiController {
       && next.productMode === this.state.productMode
       && next.locationOpen === this.state.locationOpen
       && next.calendarOpen === this.state.calendarOpen
+      && next.tagSpaceOpen === this.state.tagSpaceOpen
+      && next.tagSpaceRevision === this.state.tagSpaceRevision
+      && next.tagSpaceLaunchParams === this.state.tagSpaceLaunchParams
       && next.notificationActivationRevision === this.state.notificationActivationRevision
       && next.conversationUnreadJumpRevision === this.state.conversationUnreadJumpRevision
       && next.conversationUnreadSelection === this.state.conversationUnreadSelection

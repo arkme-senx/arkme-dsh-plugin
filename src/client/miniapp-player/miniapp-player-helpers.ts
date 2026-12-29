@@ -366,6 +366,10 @@ export const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; o
   'ai:complete': { title: '调用托管 AI 能力' },
   'topic:read': { title: '读取个人主题列表' },
   'record:read': { title: '读取快记内容' },
+  'tag:manage': {
+    title: '整理与消除个人标签',
+    disclosure: '允许此小程序隐藏不需要的代码/杂项标签或从单条快记移出标签，并随时在回收站恢复（绝不修改原记录与聊天正文）。',
+  },
   'record:write': { title: '创建快记内容' },
   'person:read': { title: '读取关联联系人展示名称' },
   'recording:read': { title: '读取录音与转写摘要' },

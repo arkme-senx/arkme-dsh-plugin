@@ -51,6 +51,7 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'topic:read',
   'record:read',
   'record:write',
+  'tag:manage',
   'quick_note:read',
   'quick_note:write',
   'person:read',
@@ -102,6 +103,7 @@ const STRICT_ISOLATED_FORBIDDEN_SCOPES = new Set<string>([
   'conversation:mount',
   'conversation:state',
   'chat:common_groups.read',
+  'tag:manage',
   'storage:team',
   'hardware:team',
   'hardware:control',
@@ -131,6 +133,7 @@ const CONVERSATION_PERSONAL_TOOL_ALLOWED_SCOPES = new Set<string>([
   'chat:read',
   'chat:common_groups.read',
   'record:read',
+  'tag:manage',
   'recording:read',
   'call:read',
   'topic:read',
@@ -717,6 +720,24 @@ export function validateMiniAppManifest(
           code: 'manifest_common_groups_min_bridge_too_low',
           path: 'manifest.json#min_bridge_version',
           message: '声明 chat:common_groups.read 权限的小程序要求 min_bridge_version >= 2.6.0',
+        })
+      }
+    }
+    if (seen.has('tag:manage')) {
+      if (requiredByScope.get('tag:manage') === true) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_tag_manage_must_be_optional',
+          path: 'manifest.json#permissions',
+          message: 'tag:manage 权限必须声明为可选（required: false），禁止强制索取标签整理权限',
+        })
+      }
+      if (typeof obj.min_bridge_version !== 'string' || !semver.valid(obj.min_bridge_version) || semver.lt(obj.min_bridge_version, '2.11.0')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_tag_manage_min_bridge_too_low',
+          path: 'manifest.json#min_bridge_version',
+          message: '声明 tag:manage 权限的小程序要求 min_bridge_version >= 2.11.0',
         })
       }
     }
@@ -1661,8 +1682,9 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})ai(?:${dot})media(?:${dot})(?:submit|getJob|cancelJob)\b|['"]mp\.ai\.media\.(?:submit|getJob|cancelJob)['"]`, 'g'), 'ai:media_gen'],
     [new RegExp(String.raw`\bmp(?:${dot})pipeline(?:${dot})(?:list|trigger|cancel|getStatus)\b|['"]mp\.pipeline\.(?:list|trigger|cancel|getStatus)['"]`, 'g'), 'pipeline:run'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})topic(?:${dot})(?:list|resolve)\b|['"]mp\.data\.topic\.(?:list|resolve)['"]`, 'g'), 'topic:read'],
-    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})(?:record(?:${dot})(?:query|search|batchGet)|stats(?:${dot})(?:summary|activeTime|longRecords|keywords|keywordRecords)|calendar(?:${dot})(?:buckets|heat|dayRecords|firstRecord)|location(?:${dot})query)\b|['"]mp\.data\.(?:record\.(?:query|search|batchGet)|stats\.(?:summary|activeTime|longRecords|keywords|keywordRecords)|calendar\.(?:buckets|heat|dayRecords|firstRecord)|location\.query)['"]`, 'g'), 'record:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})(?:record(?:${dot})(?:query|search|batchGet)|stats(?:${dot})(?:summary|activeTime|longRecords|keywords|keywordRecords)|calendar(?:${dot})(?:buckets|heat|dayRecords|firstRecord)|location(?:${dot})query|tag(?:${dot})(?:tree|records|listSuppressed))\b|['"]mp\.data\.(?:record\.(?:query|search|batchGet)|stats\.(?:summary|activeTime|longRecords|keywords|keywordRecords)|calendar\.(?:buckets|heat|dayRecords|firstRecord)|location\.query|tag\.(?:tree|records|listSuppressed))['"]`, 'g'), 'record:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})record(?:${dot})create\b|['"]mp\.data\.record\.create['"]`, 'g'), 'record:write'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})tag(?:${dot})(?:suppress|restore)\b|['"]mp\.data\.tag\.(?:suppress|restore)['"]`, 'g'), 'tag:manage'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})quickNote(?:${dot})(?:query|batchGet|search)\b|['"]mp\.data\.quickNote\.(?:query|batchGet|search)['"]`, 'g'), 'quick_note:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})quickNote(?:${dot})(?:create|update|move)\b|['"]mp\.data\.quickNote\.(?:create|update|move)['"]`, 'g'), 'quick_note:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})person(?:${dot})resolve\b|['"]mp\.data\.person\.resolve['"]`, 'g'), 'person:read'],
@@ -1693,7 +1715,7 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})dingtalkArchive(?:${dot})manage\b|['"]mp\.data\.dingtalkArchive\.manage['"]`, 'g'), 'dingtalk_archive:manage'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})recording(?:${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\b|['"]mp\.data\.recording\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]`, 'g'), 'recording:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})call(?:${dot})(?:query|batchGet|transcript)\b|['"]mp\.data\.call\.(?:query|batchGet|transcript)['"]`, 'g'), 'call:read'],
-    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})chat(?:${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\b|['"]mp\.data\.chat\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]`, 'g'), 'chat:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})(?:chat(?:${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)|tag(?:${dot})conversationMessages)\b|['"]mp\.data\.(?:chat\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)|tag\.conversationMessages)['"]`, 'g'), 'chat:read'],
     [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})(?:getContext|getLaunchContext|inviteToChat|shareCurrentRoom|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|setStatus|updateStatus|emitMilestone|host(?:${dot})(?:kick|lock)|hostKick|hostLock|realtime(?:${dot})(?:connect|send|disconnect|getStatus))\b|['"]mp\.room\.(?:getContext|getLaunchContext|inviteToChat|shareCurrentRoom|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|setStatus|updateStatus|emitMilestone|host\.(?:kick|lock)|hostKick|hostLock|realtime\.(?:connect|send|disconnect|getStatus))['"]`, 'g'), 'room:session'],
     [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})state(?:${dot})(?:upsert|delete|query|sync)\b|['"]mp\.room\.state\.(?:upsert|delete|query|sync)['"]`, 'g'), 'room:state'],
     [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})(?:getContext|getMountSettings|openMountPicker|pickContext|listSpaces|listCommonGroups)\b|['"]mp\.conversation\.(?:getContext|getMountSettings|openMountPicker|pickContext|listSpaces|listCommonGroups)['"]`, 'g'), 'conversation:mount'],

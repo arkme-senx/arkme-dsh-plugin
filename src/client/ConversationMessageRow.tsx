@@ -30,6 +30,7 @@ import { ArkmeGroupMemberPresenceDot } from './ArkmePresenceDot.js'
 import { ArkmeReactionPreview, ArkmeReactionSelections } from './ArkmeReactionPreview.js'
 import { ArkmeRecallPolicyCard, ArkmeRecalledMessage, recallPolicyUpdatedText } from './ArkmeConversationRecall.js'
 import { ArkmeMessageContent } from './ArkmeRichContent.js'
+import { ArkmeTagClickContext } from './ArkmeRichText.js'
 import type { ArkmeRichComposerHandle } from './ArkmeRichComposerInput.js'
 import { ArkmeSendTaskStatus } from './ArkmeSendTaskStatus.js'
 import { ArkmeTimelinePublicNote } from './ArkmeTimelinePublicNote.js'
@@ -176,6 +177,7 @@ export interface ConversationRowActions {
   refreshTimelineAfterOfflineContext: () => void
   retryTimelineNotice: () => void
   openRecallDetail: (target: RecallSnapshotTarget) => void
+  openTagSpace?: (item: ArkmeTimelineItem, tagText: string) => void
   openMemberRemovalFromWarning?: (memberRef: string, displayName: string) => void
   setReactionMenuRequest: (request: ConversationRowReactionMenuRequest | undefined) => void
   onLongArticleUpdated: (detail: ArkmeLongArticleDetail) => void
@@ -697,6 +699,14 @@ const MessageItemTimelineRow = memo(function MessageItemTimelineRow(props: Conve
                 type="button" style={styles.retry} onClick={event => { event.stopPropagation(); void timelineActions.current.retryAiPolish(item) }}
               >{polishStatus}</button> : polishStatus}
             </span>}
+              <ArkmeTagClickContext.Provider value={tagText => {
+                if (source.privacyLocked === true) return
+                if (timelineActions.current.openTagSpace) {
+                  timelineActions.current.openTagSpace(item, tagText)
+                } else {
+                  arkmeUi.showTagSearch(tagText)
+                }
+              }}>
               <ArkmeMessageContent
                 key={`message-content:${conversationOverlayKey}`}
                 sessionAttachmentPreview
@@ -717,6 +727,7 @@ const MessageItemTimelineRow = memo(function MessageItemTimelineRow(props: Conve
                 onMediaRetry={(_block, attempt) => { timelineActions.current.retryMessageMedia(attempt) }}
                 onLongArticleUpdated={detail => { timelineActions.current.onLongArticleUpdated(detail) }}
               />
+              </ArkmeTagClickContext.Provider>
               {!isSharedRecordingCard && <ArkmeTimelineAgentSourceBadge item={item} />}
               {canReact && authenticatedAccountKey && <ArkmeReactionSelections scope={authenticatedAccountKey} target={reactionTarget}
                 actorName={selfProfile?.displayName.trim() || selfProfile?.nickname.trim() || '我'}

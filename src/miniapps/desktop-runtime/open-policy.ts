@@ -35,6 +35,12 @@ export const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.calendar.dayRecords': 'queryRecordCalendarDayRecords',
   'mp.data.calendar.firstRecord': 'queryRecordCalendarFirstRecord',
   'mp.data.location.query': 'queryRecordLocations',
+  'mp.data.tag.tree': 'queryTagTree',
+  'mp.data.tag.records': 'queryTagRecords',
+  'mp.data.tag.conversationMessages': 'queryConversationTagMessages',
+  'mp.data.tag.suppress': 'suppressTags',
+  'mp.data.tag.restore': 'restoreTags',
+  'mp.data.tag.listSuppressed': 'listSuppressedTags',
   'mp.data.person.resolve': 'resolvePeople',
   'mp.data.recording.query': 'queryRecordings',
   'mp.data.recording.batchGet': 'batchGetRecordings',
@@ -186,6 +192,12 @@ export const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.calendar.dayRecords': 'record:read',
   'mp.data.calendar.firstRecord': 'record:read',
   'mp.data.location.query': 'record:read',
+  'mp.data.tag.tree': 'record:read',
+  'mp.data.tag.records': 'record:read',
+  'mp.data.tag.conversationMessages': 'chat:read',
+  'mp.data.tag.suppress': 'tag:manage',
+  'mp.data.tag.restore': 'tag:manage',
+  'mp.data.tag.listSuppressed': 'record:read',
   'mp.data.person.resolve': 'person:read',
   'mp.data.recording.query': 'recording:read',
   'mp.data.recording.batchGet': 'recording:read',
@@ -349,6 +361,7 @@ export const DESKTOP_CROSS_BOUNDARY_EGRESS_SCOPES: ReadonlySet<string> = new Set
 export const DESKTOP_PERSONAL_DATA_SCOPES: ReadonlySet<string> = new Set([
   'record:read',
   'record:write',
+  'tag:manage',
   'topic:read',
   'quick_note:read',
   'quick_note:write',
@@ -971,7 +984,7 @@ export function evaluateDesktopMiniAppOpenPolicy(input: {
         valid = false
         break
       }
-      if (sc === 'notification:send' || sc === 'pipeline:run') {
+      if (sc === 'notification:send' || sc === 'pipeline:run' || sc === 'tag:manage') {
         valid = false
         break
       }

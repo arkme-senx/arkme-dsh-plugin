@@ -55,6 +55,7 @@ import { ArkmeConfirmDialog } from './ArkmeConfirmDialog.js'
 import { ArkmeConversationArrangements } from './ArkmeConversationArrangements.js'
 import { ArkmeConversationMiniAppStrip } from './ArkmeConversationMiniAppStrip.js'
 import { ArkmeSelfCalendarChip } from './ArkmeSelfCalendarChip.js'
+import { ArkmeSelfTagSpaceChip } from './ArkmeSelfTagSpaceChip.js'
 import { ArkmeDictationButton } from './ArkmeDictationButton.js'
 import { ArkmeEmojiPicker } from './ArkmeEmojiPicker.js'
 import { ArkmeMentionSuggestions } from './ArkmeMentionSuggestions.js'
@@ -200,7 +201,13 @@ export interface ArkmeConversationComposerProps {
   selfCalendarMiniAppEligible?: boolean
   selfCalendarDeferPrefetch?: boolean
   activeSidebarMiniAppExtensionId: string | undefined
-  onOpenConversationSheetApp: (item: { extensionId: string; name: string; iconRef?: string }) => void
+  onOpenConversationSheetApp: (item: {
+    extensionId: string
+    name: string
+    iconRef?: string
+    launchParams?: Record<string, string>
+    forceOpen?: boolean
+  }) => void
   quoteNavigation: {
     back: ArkmeTimelineItem | undefined
     notice: string
@@ -1183,6 +1190,13 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
           active={active && activeConversation}
           source={source}
           deferPrefetch={selfCalendarDeferPrefetch}
+          {...(activeSidebarMiniAppExtensionId ? { activeExtensionId: activeSidebarMiniAppExtensionId } : {})}
+          onOpenSidebar={onOpenConversationSheetApp}
+        />
+        <ArkmeSelfTagSpaceChip
+          accountKey={authenticatedAccountKey}
+          active={active && activeConversation}
+          source={source}
           {...(activeSidebarMiniAppExtensionId ? { activeExtensionId: activeSidebarMiniAppExtensionId } : {})}
           onOpenSidebar={onOpenConversationSheetApp}
         />

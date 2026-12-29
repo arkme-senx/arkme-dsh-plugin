@@ -1354,13 +1354,21 @@ export async function executeHandleBridgeCallWithSession(
 
   const operationId = METHOD_TO_OPERATION_ID[method]
   if (operationId) {
+    if (method === 'mp.data.tag.listSuppressed' && matchedGrant && matchedGrant.range !== 'all') {
+      return errReply('permission_denied', '查询已消除标签需要 record:read 的 all 授权范围')
+    }
     let boundConversationFenceActive = false
-    if (method.startsWith('mp.data.chat.') && session.conversationContext) {
+    if ((method.startsWith('mp.data.chat.') || method === 'mp.data.tag.conversationMessages') && session.conversationContext) {
       const convCtx = session.conversationContext
       boundConversationFenceActive = true
       if (convCtx.kind === 'quick_note') {
         if (method !== 'mp.data.chat.stats') {
-          return errReply('permission_denied', '快记日历上下文仅支持读取当前日历统计')
+          return errReply(
+            'permission_denied',
+            method.startsWith('mp.data.tag.')
+              ? '快记上下文不支持读取聊天标签消息'
+              : '快记日历上下文仅支持读取当前日历统计',
+          )
         }
         const rawRequestedChatUid = typeof params.chat_session_uid === 'string' ? params.chat_session_uid.trim() : ''
         if (rawRequestedChatUid !== '') {

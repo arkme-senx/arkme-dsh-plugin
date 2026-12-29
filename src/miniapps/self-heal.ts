@@ -98,6 +98,7 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'pipeline:run': '运行小程序声明的后台分析管线',
   'topic:read': '读取您的个人主题列表',
   'record:read': '读取已授权范围内的快记内容',
+  'tag:manage': '手动隐藏或恢复个人标签（绝不修改原记录与聊天正文）',
   'record:write': '向已授权范围写入新的快记内容',
   'quick_note:read': '读取已授权主题下的快记内容',
   'quick_note:write': '向已授权主题写入快记内容',
