@@ -600,6 +600,7 @@ export function verifyMiniAppResolutionSignature(
   resolution: {
     extension_id: string
     version: string
+    execution_model?: string
     artifact_sha256: string
     manifest_sha256: string
     published_at: number
@@ -633,6 +634,15 @@ export function verifyMiniAppResolutionSignature(
   }
   const isSystemEnvelope = rawTrustTier === 'system' && rawSystemSlug !== ''
   const isOfficialEnvelope = !isSystemEnvelope && rawTrustTier === 'official'
+  const rawExecutionModel = typeof resolution.execution_model === 'string' && resolution.execution_model.trim() !== ''
+    ? resolution.execution_model.trim()
+    : 'arkme-miniapp-webview'
+  if (rawExecutionModel === 'arkme-system-online-web' && !isSystemEnvelope) {
+    throw new Error('仅官方系统小程序允许使用 arkme-system-online-web 执行模型')
+  }
+  if (rawExecutionModel !== 'arkme-miniapp-webview' && rawExecutionModel !== 'arkme-system-online-web') {
+    throw new Error(`不支持的小程序执行模型：${rawExecutionModel}`)
+  }
 
   // Strict 3-way trust-tier ring isolation (parity with iOS MiniAppSignatureVerifier.verify):
   // - `official`: strictly `officialKeys` only (NEVER falls back to community `trustedKeys`).
@@ -654,7 +664,7 @@ export function verifyMiniAppResolutionSignature(
     artifact_kind: ARKME_MINIAPP_FORMAT,
     extension_id: resolution.extension_id,
     version: resolution.version,
-    execution_model: 'arkme-miniapp-webview',
+    execution_model: rawExecutionModel,
     artifact_sha256: resolution.artifact_sha256,
     manifest_sha256: resolution.manifest_sha256,
     published_at: resolution.published_at,

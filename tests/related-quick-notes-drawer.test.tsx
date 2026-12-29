@@ -1624,7 +1624,7 @@ describe('normal timeline related quick note drawer', () => {
       input.props.onSelectionChange('@阿', 2, 2)
     })
     const option = renderer.root.findByProps({ role: 'option' })
-    expect(option.findByType('img').props.src).toContain('image/svg+xml')
+    expect(option.findByProps({ 'data-arkme-arko-avatar': 'default' }).findByType('svg').props.viewBox).toBe('0 0 64 64')
     expect(option.findAllByType('span').some(span => span.children.includes('阿森'))).toBe(true)
     act(() => {
       option.props.onMouseDown({ preventDefault: vi.fn() })

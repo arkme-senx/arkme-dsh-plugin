@@ -4,7 +4,8 @@
 export const ARKME_MINIAPP_FORMAT = 'arkme-miniapp' as const
 export const ARKME_MINIAPP_FORMAT_VERSION = 1 as const
 export const ARKME_MINIAPP_SCHEME = 'arkme-mp' as const
-export const DESKTOP_MINIAPP_BRIDGE_VERSION = '2.6.0' as const
+export const DESKTOP_MINIAPP_BRIDGE_VERSION = '2.10.0' as const
+export const ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB = 'arkme-system-online-web' as const
 
 export type MiniAppPrivacyTier = 'standard' | 'strict_isolated'
 
@@ -106,6 +107,7 @@ export type MiniAppPermissionScope =
   | 'activity:write'
   | 'system:contacts'
   | 'system:mail'
+  | 'system:docs'
   | 'wechat_import:read'
   | 'wechat_import:manage'
   | 'dingtalk_archive:read'
@@ -224,6 +226,7 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'activity:write',
   'system:contacts',
   'system:mail',
+  'system:docs',
   'dingtalk_archive:bind',
   'dingtalk_archive:bound_read',
   'wechat_import:read',
@@ -480,6 +483,12 @@ export interface MiniAppActivitySpecDeclaration {
   metric_agg?: Record<string, MiniAppActivityMetricAggMode>
 }
 
+export interface MiniAppOnlineWebDecl {
+  entry_url: string
+  trusted_origins: string[]
+  hide_arko_companion?: boolean
+}
+
 /**
  * Manifest for `arkme-miniapp` (format_version 1 or 2).
  * Deliberately omits `id`: authoritative `extension_id` is allocated by
@@ -499,6 +508,7 @@ export interface MiniAppManifestV0 {
   privacy_tier?: MiniAppPrivacyTier
   pages?: MiniAppPageDeclaration[]
   display?: MiniAppDisplayDeclaration
+  online_web?: MiniAppOnlineWebDecl
   storage?: {
     schema_version: number
   }

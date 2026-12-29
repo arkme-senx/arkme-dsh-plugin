@@ -35,6 +35,8 @@ import { callArkme } from './api.js'
 import { ArkmeExternalAi } from './ArkmeExternalAi.js'
 import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
 import { arkmeContactsMiniAppPref } from './contacts-miniapp-pref.js'
+import { arkmeDocsBrowserPref } from './docs-browser-pref.js'
+import { getArkmeDocsMiniAppBridge } from './docs-open.js'
 import type { WorkBuddyGrantTarget } from './workbuddy-authorization.js'
 import { ArkmeProfileEditor } from './ArkmeProfileEditor.js'
 import { publishProfileChange } from './profile-change-store.js'
@@ -872,6 +874,12 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
     () => arkmeContactsMiniAppPref.isEnabled(settingsAccountKey),
     () => false,
   )
+  const docsAlwaysOpenInBrowser = useSyncExternalStore(
+    arkmeDocsBrowserPref.subscribe,
+    () => arkmeDocsBrowserPref.alwaysOpenInBrowser(settingsAccountKey),
+    () => false,
+  )
+  const hasDesktopDocsMiniAppBridge = getArkmeDocsMiniAppBridge() !== undefined
   const [profile, setProfile] = useState<ArkmeUserProfile>()
   const [clientConfig, setClientConfig] = useState<ArkmeClientConfig>()
   const [logoutBusy, setLogoutBusy] = useState(false)
@@ -1310,6 +1318,13 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
           checked={contactsMiniAppEnabled}
           busy={false}
           onChange={enabled => { arkmeContactsMiniAppPref.setEnabled(settingsAccountKey, enabled) }}
+        />}
+        {settingsAccountKey !== undefined && hasDesktopDocsMiniAppBridge && <ArkmeSettingsToggleRow
+          title={tr("始终在系统浏览器中打开即我文档")}
+          description={tr("默认在桌面端即我文档小程序窗口中打开，随时可通过窗口右上角「···」一键切到系统浏览器；开启后点击文档将直接打开系统默认浏览器")}
+          checked={docsAlwaysOpenInBrowser}
+          busy={false}
+          onChange={enabled => { arkmeDocsBrowserPref.setAlwaysOpenInBrowser(settingsAccountKey, enabled) }}
         />}
       </SettingsGroup>
 

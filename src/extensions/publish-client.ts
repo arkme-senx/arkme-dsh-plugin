@@ -500,7 +500,7 @@ export class ExtensionPublishClient {
         manifest?: ArkmeExtensionCatalogItem['manifest']
         artifact_contract_version?: 2 | 3 | 4
         artifact_kind?: 'dsh-bundle-tgz' | 'dsh-native-package-tgz' | 'arkme-miniapp'
-        execution_model?: 'arkme-sandboxed' | 'dsh-native' | 'arkme-miniapp-webview'
+        execution_model?: 'arkme-sandboxed' | 'dsh-native' | 'arkme-miniapp-webview' | 'arkme-system-online-web'
         native_capabilities?: import('./types.js').ArkmeNativeCapability[]
         platform_capabilities?: MiniAppPlatformCapability[]
         pending_capability_upgrades?: string[]
