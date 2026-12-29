@@ -3939,8 +3939,8 @@ describe('conversation send directory projection', () => {
     }
 
     const candidates = arkmeGroupMentionCandidates('', [], [member])
-    expect(candidates.map(candidate => candidate.kind)).toEqual(['all', 'bot'])
-    expect(candidates.map(candidate => candidate.displayName)).toEqual(['所有人', '阿森'])
+    expect(candidates.map(candidate => candidate.kind)).toEqual(['all'])
+    expect(candidates.map(candidate => candidate.displayName)).toEqual(['所有人'])
   })
 
   it('queues the caret after a mention selected from a group avatar context menu', async () => {
@@ -8477,11 +8477,11 @@ describe('conversation send directory projection', () => {
     const composer = () => renderer!.root.findByType(ArkmeRichComposerInput)
     await act(async () => { composer().props.onTextChange('@'); composer().props.onSelectionChange('@', 1, 1) })
     const options = () => renderer!.root.findAllByProps({ role: 'option' })
-    const intended = options()[2]!
+    const intended = options()[1]!
     const initialOrder = options().map(row => row.props.children)
     await act(async () => { intended.props.onMouseEnter() })
     await act(async () => { pending.resolve({ items: [{ botRef: 'late-bot', name: '晚到助手', installed: true, description: '' }] }) })
-    expect(options().slice(0, 3).map(row => row.props.children)).toEqual(initialOrder)
+    expect(options().slice(0, 2).map(row => row.props.children)).toEqual(initialOrder)
     expect(intended.props['aria-selected']).toBe(true)
     await act(async () => {
       if (method === 'pointer') intended.props.onMouseDown({ preventDefault: vi.fn() })

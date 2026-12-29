@@ -258,6 +258,7 @@ return await service.createGroup(
         ...(params.introduction === undefined ? {} : { introduction: stringParam(params, 'introduction') }),
         ...(params.accountScope === undefined ? {} : { accountScope: stringParam(params, 'accountScope') }),
         ...(typeof params.ownerTeamRef === 'string' && params.ownerTeamRef.trim() !== '' ? { ownerTeamRef: params.ownerTeamRef.trim() } : {}),
+        ...(typeof params.internalTeamRef === 'string' && params.internalTeamRef.trim() !== '' ? { internalTeamRef: params.internalTeamRef.trim() } : {}),
         ...(requestSignal ? { signal: requestSignal } : {}),
       },
     )
@@ -612,6 +613,21 @@ const targetOwnerKind = stringParam(params, 'targetOwnerKind')
         },
         requestSignal,
       )
+  },
+  'group.internal.candidates': async (ctx) => {
+const { service, params, requestSignal } = ctx
+const accountScope = typeof params.accountScope === 'string' ? params.accountScope : undefined
+return await service.listInternalGroupCandidates(stringParam(params, 'sourceRef'), requestSignal, ...(accountScope !== undefined ? [{ accountScope }] as const : [] as const))
+  },
+  'group.internal.bind': async (ctx) => {
+const { service, params, requestSignal } = ctx
+const accountScope = typeof params.accountScope === 'string' ? params.accountScope : undefined
+return await service.bindInternalGroup(stringParam(params, 'sourceRef'), stringParam(params, 'teamId'), requestSignal, ...(accountScope !== undefined ? [{ accountScope }] as const : [] as const))
+  },
+  'group.internal.unbind': async (ctx) => {
+const { service, params, requestSignal } = ctx
+const accountScope = typeof params.accountScope === 'string' ? params.accountScope : undefined
+return await service.unbindInternalGroup(stringParam(params, 'sourceRef'), requestSignal, ...(accountScope !== undefined ? [{ accountScope }] as const : [] as const))
   },
   'group.report': async (ctx) => {
 const { service, params } = ctx

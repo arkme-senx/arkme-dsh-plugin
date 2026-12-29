@@ -4,11 +4,9 @@ import type { CSSProperties } from 'react'
 import { RobotIcon } from '@phosphor-icons/react/dist/csr/Robot'
 import mentionAllAvatarDarkBase64 from '../../assets/mention/image_at_all_member_dark.png'
 import mentionAllAvatarLightBase64 from '../../assets/mention/image_at_all_member_light.png'
-import { ArkmeArkoAvatar } from './ArkmeArkoAvatar.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { teamAvatarImages } from './team-avatar-image-runtime.js'
-import { arkmeMentionCandidateIsReservedAsen, arkmeMentionCandidatePrimaryText, type ArkmeMentionCandidate } from './mention-candidates.js'
-import { arkmeTheme } from './arkme-theme.js'
+import { arkmeMentionCandidatePrimaryText, type ArkmeMentionCandidate } from './mention-candidates.js'
 
 export interface ArkmeMentionSuggestionRowStyles {
   row: CSSProperties
@@ -33,18 +31,6 @@ const themeImageStyle: CSSProperties = {
   objectFit: 'cover',
 }
 
-const reservedAgentBadgeStyle: CSSProperties = {
-  flex: 'none',
-  padding: '2px 6px',
-  borderRadius: 10,
-  background: 'rgba(144, 151, 161, 0.10)',
-  color: arkmeTheme.tertiary,
-  fontSize: 10,
-  lineHeight: '12px',
-  fontWeight: 400,
-  whiteSpace: 'nowrap',
-}
-
 export function ArkmeMentionSuggestionThemeStyles() {
   return <style>{`
 .arkme-mention-all-avatar [data-arkme-theme-image="dark"] { display: none; }
@@ -64,9 +50,6 @@ function ArkmeMentionSuggestionAvatar({ candidate, styles }: {
       <img data-arkme-theme-image="dark" src={allMemberDarkUrl} alt="" style={{ ...themeImageStyle, display: 'none' }} />
     </span>
   }
-  if (arkmeMentionCandidateIsReservedAsen(candidate)) {
-    return <ArkmeArkoAvatar size={28} />
-  }
   if (candidate.kind === 'bot') {
     return candidate.avatarRef === undefined
       ? <span style={styles.botAvatar}><RobotIcon size={14} weight="fill" /></span>
@@ -84,8 +67,7 @@ export function ArkmeMentionSuggestionRow({ candidate, active, disabled = false,
   onSelect: () => void
 }) {
   const primary = arkmeMentionCandidatePrimaryText(candidate)
-  const reservedAgent = arkmeMentionCandidateIsReservedAsen(candidate)
-  const secondary = candidate.kind==='team'?(candidate.secondaryName??'团队'):candidate.kind === 'bot' && !reservedAgent ? (candidate.secondaryName ?? 'Bot').trim() : ''
+  const secondary = candidate.kind==='team'?(candidate.secondaryName??'团队'):candidate.kind === 'bot' ? (candidate.secondaryName ?? 'Bot').trim() : ''
   return <button
     type="button"
     role="option"
@@ -112,6 +94,5 @@ export function ArkmeMentionSuggestionRow({ candidate, active, disabled = false,
         ? <span style={styles.secondary}>{secondary}</span>
         : null}
     </span>
-    {reservedAgent ? <span style={reservedAgentBadgeStyle}>{tr("Arko")}</span> : null}
   </button>
 }

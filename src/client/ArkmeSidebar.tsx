@@ -518,7 +518,6 @@ import {
   arkmeGroupMentionCandidates,
   arkmeMemberForMention,
   arkmePrivateMentionCandidates,
-  arkmeReservedAsenMentionCandidate,
   type ArkmeComposerMentionTrigger,
   type ArkmeMentionCandidate,
 } from './mention-candidates.js'
@@ -8021,8 +8020,8 @@ export function ArkmeSurface({
     setMemberRecords(undefined)
     setBotRecords({ identity, mode })
   }, [])
-  const fillThoughtSuggestion = useCallback((text: string, mentionAsen?: boolean) => {
-    composerHandleRef.current?.fillThoughtSuggestion(text, mentionAsen)
+  const fillThoughtSuggestion = useCallback((text: string) => {
+    composerHandleRef.current?.fillThoughtSuggestion(text)
   }, [])
   const resolveSendToSelfSource = useCallback(async (signal: AbortSignal): Promise<ArkmeSourceItem> => {
     if (effectiveAggregateSource !== undefined) return effectiveAggregateSource

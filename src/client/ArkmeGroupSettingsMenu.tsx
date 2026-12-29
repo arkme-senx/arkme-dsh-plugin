@@ -94,7 +94,7 @@ export function GroupSettingsMenu(props: {
   onRestrictionsOpen: () => void
   onModerationLogsOpen?: () => void
   onCapabilitiesResolved?: (capabilities: import('../team-group-contract.js').GroupGovernanceCapabilities | undefined) => void
-  onInternalGroupOpen?: () => void
+  onInternalGroupOpen?: (mode?: 'link' | 'unbind', internalTeamName?: string) => void
   onSourceProjectionUpdated: (source: ArkmeSourceItem) => void
   onMembershipChanged: (target: ArkmeGroupActionTarget) => void
   onMessageDndUpdated: (target: ArkmeGroupActionTarget, result: ArkmeGroupNotificationResult) => boolean
@@ -378,15 +378,17 @@ export function GroupSettingsMenu(props: {
   }
 
   const entries: MenuEntry[] = [
-    ...(effective.ownerDisplay?.kind === 'team'
-      ? [{ type: 'label' as const, id: 'team-owner-label', text: tr('团队群主：{v0}', { v0: effective.ownerDisplay.name || '团队' }) }]
-      : []),
+    ...(effective.isInternalGroup
+      ? [{ type: 'label' as const, id: 'internal-team-label', text: tr('团队内部群：{v0}', { v0: effective.internalTeam?.name || '团队' }) }]
+      : effective.ownerDisplay?.kind === 'team'
+        ? [{ type: 'label' as const, id: 'team-owner-label', text: tr('团队群主：{v0}', { v0: effective.ownerDisplay.name || '团队' }) }]
+        : []),
     { type: 'label', id: 'personal-label', text: '个人设置' },
     { id: recognitionAction.id, label: recognitionAction.label, icon: recognitionAction.icon, disabled: recognitionAction.disabled === true },
     ...(recognitionAction.error ? [{ id: 'recognition-error', label: <span role="status">{recognitionAction.error}</span>, disabled: true }] : []),
     { id: 'self-nickname', label: '修改群昵称', icon: <ClientIcon src={icons.selfNickname} size={16} /> },
   ]
-  if (props.onPublicSettingsOpen) entries.push({ id: 'public-settings', label: '公开与展示', icon: <ClientIcon src={icons.members} size={16} /> })
+  if (props.onPublicSettingsOpen && !effective.isInternalGroup) entries.push({ id: 'public-settings', label: '公开与展示', icon: <ClientIcon src={icons.members} size={16} /> })
   if (props.onCopyLink) entries.push({ id: 'copy-group-link', label: '复制群聊链接', icon: <ClientIcon src={icons.members} size={16} /> })
   entries.push({
     id: 'message-dnd',
@@ -431,8 +433,10 @@ export function GroupSettingsMenu(props: {
     { id: 'rename', label: '修改群名称', icon: <ClientIcon src={icons.rename} size={16} />, disabled: !effective.canRename },
     { id: 'restrictions', label: '禁止加入名单', icon: <Prohibit size={16} aria-hidden />, disabled: !canManage },
     ...(props.onModerationLogsOpen ? [{ id: 'moderation-logs', label: '管理操作记录', icon: <ClientIcon src={icons.members} size={16} />, disabled: !canModerateSpam }] : []),
-    ...(canTransferOwner ? [{ id: 'transfer-owner', label: tr(effective.ownerDisplay?.kind === 'team' ? '转回给我个人' : '转让给我的团队'), icon: <ClientIcon src={icons.members} size={16} /> }] : []),
-    ...(props.onInternalGroupOpen ? [{ id: 'internal-group', label: '关联为团队内部群', icon: <ClientIcon src={icons.members} size={16} />, disabled: !canManage }] : []),
+    ...(canTransferOwner && !effective.isInternalGroup ? [{ id: 'transfer-owner', label: tr(effective.ownerDisplay?.kind === 'team' ? '转回给我个人' : '转让给我的团队'), icon: <ClientIcon src={icons.members} size={16} /> }] : []),
+    ...(props.onInternalGroupOpen && effective.ownerDisplay?.kind !== 'team'
+      ? [{ id: 'internal-group', label: tr(effective.isInternalGroup ? '转为普通群' : '转为团队内部群'), icon: <ClientIcon src={icons.members} size={16} />, disabled: !canManage }]
+      : []),
   ]
   entries.push(
     { type: 'separator', id: 'export-separator' },
@@ -492,7 +496,10 @@ export function GroupSettingsMenu(props: {
         return
       }
       if (id === 'internal-group') {
-        if (canManage) { close(); props.onInternalGroupOpen?.() }
+        if (canManage) {
+          close()
+          props.onInternalGroupOpen?.(effective.isInternalGroup ? 'unbind' : 'link', effective.internalTeam?.name)
+        }
         return
       }
       if (id === 'transfer-owner') {

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/retire-at-asen-mention.md
 import { buildStickerMetaWire, validateStickerProvenanceWire, type StickerPackSendInput } from '../../sticker-pack-contract.js'
 import { withNotWrittenOutcome } from '../service-error.js'
 import type { PendingAttachment } from '../progressive-attachments.js'
@@ -20,7 +21,7 @@ import { ArkmePluginError, objectValue, stringValue } from '../service.js'
 import { arkmeRichBackgroundSound } from '../../record-background-sound.js'
 import { arkmeHashTagContentPayload, arkmeHashTagPayload } from '../../hashtag.js'
 import type { ArkmeSourceRefPayload } from '../source-service.js'
-import { type ChatServiceCore, type ArkmeChatHumanMentionRefPayload, type ArkmeMessageActionRefPayload, type ArkmeSentMessageActionInput, RESERVED_ASEN_BOT_UID, RESERVED_ASEN_DISPLAY_NAME, arkmeRichContentPayload, booleanValue, favoriteStickerPersistenceItem, isAgentAuthoredChatSend, listValue, numberValue, resolveDelegatedSendMode, sourceChatPost, sourceMessageCreation } from './shared.js'
+import { type ChatServiceCore, type ArkmeChatHumanMentionRefPayload, type ArkmeMessageActionRefPayload, type ArkmeSentMessageActionInput, RESERVED_ASEN_BOT_UID, arkmeRichContentPayload, booleanValue, favoriteStickerPersistenceItem, isAgentAuthoredChatSend, listValue, numberValue, resolveDelegatedSendMode, sourceChatPost, sourceMessageCreation } from './shared.js'
 
 export interface MessageWritesHost extends ChatServiceCore {
   confirmSourceSend(input: import('../../file-transfer-contract.js').ArkmeFileSendInput, signal?: AbortSignal): Promise<ArkmeSourceSendResult|undefined|null|false>
@@ -398,9 +399,15 @@ export async function sendSourceText(host: MessageWritesHost, sourceRef: string,
           && ((options.humanMentions?.length ?? 0) > 0 || (options.botMentions?.length ?? 0) > 0 || (options.teamMentions?.length ?? 0)>0)) {
           throw new ArkmePluginError('mention-kind-conflict', 'bot_refs 不能和结构化 mention 同时使用', false)
         }
-        if (options.botRefs !== undefined && options.botRefs.length > 0) {
+        const rawBotRefs = options.botRefs ?? []
+        if (rawBotRefs.some(ref => ref.trim() === '')) {
+          throw new ArkmePluginError('bot-mention-ref-invalid', 'Bot mention 引用为空或重复', false)
+        }
+        const activeBotRefs = rawBotRefs.filter(ref => ref.trim().toLowerCase() !== RESERVED_ASEN_BOT_UID)
+        const activeBotMentions = (options.botMentions ?? []).filter(input => input.botRef.trim().toLowerCase() !== RESERVED_ASEN_BOT_UID)
+        if (activeBotRefs.length > 0) {
           sent = await host.groupBotMentionSend(
-            sourceRef, source, text, options.botRefs, recordUid, relationUid, session, options.signal,
+            sourceRef, source, text, activeBotRefs, recordUid, relationUid, session, options.signal,
             {
               ...options,
               agentAuthored,
@@ -409,9 +416,9 @@ export async function sendSourceText(host: MessageWritesHost, sourceRef: string,
               ...(options.captureContext === undefined ? {} : { captureContext: options.captureContext }),
             },
           )
-        } else if ((options.humanMentions?.length ?? 0) > 0 || (options.botMentions?.length ?? 0) > 0 || (options.teamMentions?.length ?? 0)>0) {
+        } else if ((options.humanMentions?.length ?? 0) > 0 || activeBotMentions.length > 0 || (options.teamMentions?.length ?? 0)>0) {
           const contentPayload = await host.mentionContentPayload(
-            source, textContent, text, options.humanMentions ?? [], options.botMentions ?? [], session, options.signal, textFormat ?? 'plain', options.teamMentions,
+            source, textContent, text, options.humanMentions ?? [], activeBotMentions, session, options.signal, textFormat ?? 'plain', options.teamMentions,
           ).catch(error => {
             throw withNotWrittenOutcome(error)
           })
@@ -448,9 +455,10 @@ export async function sendSourceText(host: MessageWritesHost, sourceRef: string,
         throw new ArkmePluginError('mention-group-required', '真人 mention 只能发送到群聊', false)
       } else if ((options.botRefs?.length ?? 0) > 0) {
         throw new ArkmePluginError('mention-group-required', 'bot_refs 只能发送到群聊', false)
-      } else if ((options.botMentions?.length ?? 0) > 0 || (options.teamMentions?.length ?? 0)>0) {
+      } else if ((options.botMentions?.filter(input => input.botRef.trim().toLowerCase() !== RESERVED_ASEN_BOT_UID).length ?? 0) > 0 || (options.teamMentions?.length ?? 0)>0) {
+        const activeBotMentions = (options.botMentions ?? []).filter(input => input.botRef.trim().toLowerCase() !== RESERVED_ASEN_BOT_UID)
         const contentPayload = await host.mentionContentPayload(
-          source, textContent, text, [], options.botMentions ?? [], session, options.signal, textFormat ?? 'plain',
+          source, textContent, text, [], activeBotMentions, session, options.signal, textFormat ?? 'plain',
         ).catch(error => {
           throw withNotWrittenOutcome(error)
         })
@@ -483,13 +491,14 @@ export async function mentionContentPayload(host: MessageWritesHost, source: Ark
     const hashTags = textFormat === 'markdown'
       ? arkmeMarkdownHashTagRanges(normalizedText).map(tag => ({ tag: tag.tag, start_index: tag.startIndex, length: tag.length }))
       : arkmeHashTagPayload(normalizedText)
+    const hasMentions = mentions.humans.length > 0 || mentions.bots.length > 0 || (mentions.teams?.length ?? 0) > 0
     return {
       payload_kind: 1,
       schema_version: 1,
       text_state: 1,
       ...(textFormat === 'markdown' ? { text_format: 'markdown' } : {}),
       ...(hashTags.length === 0 ? {} : { hash_tags: hashTags }),
-      mention_metadata: encodeMentionMetadata(normalizedText, mentions),
+      ...(hasMentions ? { mention_metadata: encodeMentionMetadata(normalizedText, mentions) } : {}),
     }
   }
 
@@ -640,24 +649,20 @@ export async function humanMentionMetadata(host: MessageWritesHost, source: Arkm
   }
 
 export async function botMentionMetadata(host: MessageWritesHost, source: ArkmeSourceRefPayload, rawText: string, normalizedText: string, inputs: readonly ArkmeBotMentionInput[], session: ArkmeSessionCredentials, signal?: AbortSignal, textFormat: 'plain' | 'markdown' = 'plain'): Promise<Array<{ bot_uid: string; display_name_snapshot: string; start_index: number; length: number }>> {
-    if (inputs.length === 0) return []
-    if (source.kind !== 'group_chat' && source.kind !== 'private_chat'
-      && (!['send_to_self', 'default_category', 'topic'].includes(source.kind) || inputs.some(input => input.botRef.trim().toLowerCase() !== RESERVED_ASEN_BOT_UID))) {
-      throw new ArkmePluginError('mention-chat-required', '当前会话仅支持 @阿森', false)
+    // Gracefully strip retired @阿森 mentions (e.g. from pre-upgrade local drafts) so plain text still sends cleanly.
+    const activeInputs = inputs.filter(input => input.botRef.trim().toLowerCase() !== RESERVED_ASEN_BOT_UID)
+    if (activeInputs.length === 0) return []
+    if (source.kind !== 'group_chat' && source.kind !== 'private_chat') {
+      throw new ArkmePluginError('mention-chat-required', 'Bot mention 只能发送到聊天', false)
     }
     const leadingTrim = textFormat === 'markdown' ? 0 : rawText.length - rawText.trimStart().length
-    const uniqueRefs = [...new Set(inputs.map(input => input.botRef.trim()))]
+    const uniqueRefs = [...new Set(activeInputs.map(input => input.botRef.trim()))]
     if (uniqueRefs.some(ref => ref === '')) throw new ArkmePluginError('bot-mention-ref-invalid', 'Bot mention 引用为空', false)
-    const requestedReservedAsen = uniqueRefs.some(ref => ref.toLowerCase() === RESERVED_ASEN_BOT_UID)
-    const regularRefs = uniqueRefs.filter(ref => ref.toLowerCase() !== RESERVED_ASEN_BOT_UID)
-    const references = await Promise.all(regularRefs.map(async ref => ({
+    const references = await Promise.all(uniqueRefs.map(async ref => ({
       ref,
       value: await host.bot.openBotRef(ref, session.userId),
     })))
     const allowedByBotId = new Map<string, { bot_uid: string; display_name_snapshot: string }>()
-    const reservedAsen = requestedReservedAsen
-      ? { bot_uid: RESERVED_ASEN_BOT_UID, display_name_snapshot: RESERVED_ASEN_DISPLAY_NAME }
-      : undefined
     if (source.kind === 'group_chat') {
       if (references.length > 0) {
         const groupBots = await host.bot.listMentionableGroupBots(source, session, signal)
@@ -686,11 +691,10 @@ export async function botMentionMetadata(host: MessageWritesHost, source: ArkmeS
       }
     }
     const refToBotId = new Map(references.map(item => [item.ref, item.value.botId]))
-    return [...inputs].sort((left, right) => left.startIndex - right.startIndex).map(input => {
+    return [...activeInputs].sort((left, right) => left.startIndex - right.startIndex).map(input => {
       const botRef = input.botRef.trim()
-      const isReservedAsen = botRef.toLowerCase() === RESERVED_ASEN_BOT_UID
-      const botId = isReservedAsen ? undefined : refToBotId.get(botRef)
-      const bot = isReservedAsen ? reservedAsen : botId === undefined ? undefined : allowedByBotId.get(botId)
+      const botId = refToBotId.get(botRef)
+      const bot = botId === undefined ? undefined : allowedByBotId.get(botId)
       if (bot === undefined) throw new ArkmePluginError('bot-mention-not-available', '所选 Bot 当前不可 mention', false, 409)
       const startIndex = Math.trunc(input.startIndex) - leadingTrim
       const length = Math.trunc(input.length)
@@ -707,16 +711,16 @@ export async function botMentionMetadata(host: MessageWritesHost, source: ArkmeS
   }
 
 export async function groupBotMentionSend(host: MessageWritesHost, sourceRef: string, source: ArkmeSourceRefPayload, text: string, botRefs: readonly string[], recordUid: string, relationUid: string, session: ArkmeSessionCredentials, signal?: AbortSignal, options: { representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext; textFormat?: 'plain' | 'markdown' } = {}): Promise<ArkmeSourceSendResult> {
-      const normalizedRefs = botRefs.map(ref => {
-        const normalized = ref.trim()
-        return normalized.toLowerCase() === RESERVED_ASEN_BOT_UID ? RESERVED_ASEN_BOT_UID : normalized
-      })
-      const uniqueRefs = new Set(normalizedRefs)
-      if (uniqueRefs.has('') || uniqueRefs.size !== botRefs.length) {
+      const normalizedRefs = botRefs.map(ref => ref.trim())
+      if (normalizedRefs.includes('')) {
         throw new ArkmePluginError('bot-mention-ref-invalid', 'Bot mention 引用为空或重复', false)
       }
-      const requestedReservedAsen = [...uniqueRefs].some(ref => ref.toLowerCase() === RESERVED_ASEN_BOT_UID)
-      const regularRefs = [...uniqueRefs].filter(ref => ref.toLowerCase() !== RESERVED_ASEN_BOT_UID)
+      const activeRefs = normalizedRefs.filter(ref => ref.toLowerCase() !== RESERVED_ASEN_BOT_UID)
+      const uniqueRefs = new Set(activeRefs)
+      if (uniqueRefs.size !== activeRefs.length) {
+        throw new ArkmePluginError('bot-mention-ref-invalid', 'Bot mention 引用为空或重复', false)
+      }
+      const regularRefs = [...uniqueRefs]
       const references = await Promise.all(regularRefs.map(async ref => ({
         ref,
         value: await host.bot.openBotRef(ref, session.userId),
@@ -762,9 +766,6 @@ export async function groupBotMentionSend(host: MessageWritesHost, sourceRef: st
           requestedById.delete(botId)
         }
       }
-      if (requestedReservedAsen) {
-        appendBotMention(RESERVED_ASEN_BOT_UID, RESERVED_ASEN_DISPLAY_NAME)
-      }
       if (requestedById.size > 0) {
         throw new ArkmePluginError('bot-mention-not-installed', '所选 Bot 未安装到该群聊', false, 409)
       }
@@ -775,17 +776,21 @@ export async function groupBotMentionSend(host: MessageWritesHost, sourceRef: st
       const hashTags = options.textFormat === 'markdown'
         ? arkmeMarkdownHashTagRanges(visibleText).map(tag => ({ tag: tag.tag, start_index: tag.startIndex, length: tag.length }))
         : arkmeHashTagPayload(visibleText)
-      const contentPayload = {
-        payload_kind: 1,
-        schema_version: 1,
-        text_state: 1,
-        ...(options.textFormat === 'markdown' ? { text_format: 'markdown' } : {}),
-        ...(hashTags.length === 0 ? {} : { hash_tags: hashTags }),
-        mention_metadata: {
-          ...encodeMentionMetadata(visibleText, { humans: [], bots: mentions }),
-          bot_mentions: mentions,
-        },
-      }
+      const contentPayload = mentions.length === 0 && hashTags.length === 0 && options.textFormat !== 'markdown'
+        ? undefined
+        : {
+          payload_kind: 1,
+          schema_version: 1,
+          text_state: 1,
+          ...(options.textFormat === 'markdown' ? { text_format: 'markdown' } : {}),
+          ...(hashTags.length === 0 ? {} : { hash_tags: hashTags }),
+          ...(mentions.length === 0 ? {} : {
+            mention_metadata: {
+              ...encodeMentionMetadata(visibleText, { humans: [], bots: mentions }),
+              bot_mentions: mentions,
+            },
+          }),
+        }
       return await host.sendChatSourceTextRaw(
         sourceRef, source.ownerRef, visibleText, recordUid, relationUid, session, undefined, contentPayload, signal, options,
       )

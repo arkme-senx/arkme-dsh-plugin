@@ -1274,12 +1274,8 @@ describe('ArkmeService Bot owner adapter', () => {
     expect(requests.at(-1)?.body).toMatchObject({
       chat_session_uid: 'group-session-asen',
       text_content: '@阿森 看看',
-      content_payload: {
-        mention_metadata: {
-          bot_mentions: [{ bot_uid: 'asen', display_name_snapshot: '阿森', start_index: 0, length: 3 }],
-        },
-      },
     })
+    expect((requests.at(-1)?.body as { content_payload?: { mention_metadata?: unknown } })?.content_payload?.mention_metadata).toBeUndefined()
 
     requests.length = 0
     await expect(service.sendSourceText(groupRef, '看看', {
@@ -1290,13 +1286,70 @@ describe('ArkmeService Bot owner adapter', () => {
     expect(requests.map(request => request.url).some(url => url.endsWith('/bot/list') || url.endsWith('/bot/group/list'))).toBe(false)
     expect(requests.at(-1)?.body).toMatchObject({
       chat_session_uid: 'group-session-asen',
-      text_content: '@阿森 看看',
-      content_payload: {
-        mention_metadata: {
-          bot_mentions: [{ bot_uid: 'asen', display_name_snapshot: '阿森', start_index: 0, length: 3 }],
-        },
-      },
+      text_content: '看看',
     })
+    expect((requests.at(-1)?.body as { content_payload?: { mention_metadata?: unknown } })?.content_payload?.mention_metadata).toBeUndefined()
+
+    // Duplicate case-variant retired asen refs also degrade gracefully without error.
+    requests.length = 0
+    await expect(service.sendSourceText(groupRef, '重复看看', {
+      recordUid: 'record-asen-dup-prefix',
+      relationUid: 'relation-asen-dup-prefix',
+      botRefs: ['asen', 'ASEN'],
+    })).resolves.toMatchObject({ itemUid: 'record-asen-dup-prefix', sequence: 14, localState: 'synced' })
+    expect((requests.at(-1)?.body as { content_payload?: { mention_metadata?: unknown } })?.content_payload?.mention_metadata).toBeUndefined()
+  })
+
+  it('strips retired Asen while preserving real Bot and human mention offsets in mixed group sends', async () => {
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = []
+    const sessions = new BotTestSessionStore({ userId: 10001, accessToken: 'access', refreshToken: 'refresh' })
+    const service = new ArkmeService(config, sessions, stateStore, async (input, init) => {
+      const url = String(input)
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      requests.push({ url, body })
+      if (url.endsWith('/bot/group/list')) return json({ code: 200, data: {
+        subject_uid: 'group-session-mixed', subject_title: '混合群', can_current_user_add_bots: true,
+        bots: [{ bot_id: 'bot-weather', name: '天气', provider: 'openclaw', description: '天气助手', status: 'online', installed: true }],
+      } })
+      if (url.endsWith('/api/v1/chats/records/send')) return json({ code: 200, data: {
+        record_uid: body.record_uid, rel_uid: body.rel_uid, seq: 15, audit_status: 1,
+      } })
+      throw new Error(`unexpected ${url}`)
+    })
+    const groupRef = groupSourceRef(10001, 'group-session-mixed', '混合群', { rmSubjectId: 88003 })
+    const groupBots = await service.listGroupBots(groupRef)
+    const weatherRef = groupBots.items[0]!.botRef
+
+    await expect(service.sendSourceText(groupRef, '@阿森 @天气 @所有人 看看', {
+      recordUid: 'record-mixed-asen-bot',
+      relationUid: 'relation-mixed-asen-bot',
+      botMentions: [
+        { botRef: 'asen', startIndex: 0, length: 3 },
+        { botRef: weatherRef, startIndex: 4, length: 3 },
+      ],
+      humanMentions: [{ all: true, startIndex: 8, length: 4 }],
+    })).resolves.toMatchObject({ itemUid: 'record-mixed-asen-bot', sequence: 15, localState: 'synced' })
+
+    const sendBody = requests.at(-1)?.body as { content_payload?: { mention_metadata?: { bot_mentions?: Array<Record<string, unknown>>; human_mentions?: Array<Record<string, unknown>> } } }
+    expect(sendBody.content_payload?.mention_metadata?.bot_mentions).toEqual([
+      { bot_uid: 'bot-weather', display_name_snapshot: '天气', start_index: 4, length: 3 },
+    ])
+    expect(sendBody.content_payload?.mention_metadata?.human_mentions).toEqual([
+      { user_id: 0, display_name_snapshot: '所有人', start_index: 8, length: 4 },
+    ])
+
+    // Mixed botRefs: ['asen', weatherRef] only prefixes the real bot and omits asen.
+    requests.length = 0
+    await expect(service.sendSourceText(groupRef, '明天天气', {
+      recordUid: 'record-mixed-bot-refs',
+      relationUid: 'relation-mixed-bot-refs',
+      botRefs: ['asen', weatherRef],
+    })).resolves.toMatchObject({ itemUid: 'record-mixed-bot-refs', sequence: 15, localState: 'synced' })
+    const prefixSendBody = requests.at(-1)?.body as { text_content?: string; content_payload?: { mention_metadata?: { bot_mentions?: Array<Record<string, unknown>> } } }
+    expect(prefixSendBody.text_content).toBe('@天气 明天天气')
+    expect(prefixSendBody.content_payload?.mention_metadata?.bot_mentions).toEqual([
+      { bot_uid: 'bot-weather', display_name_snapshot: '天气', start_index: 0, length: 3 },
+    ])
   })
 
   it('fails closed for duplicate or uninstalled Bot mentions before sending chat text', async () => {

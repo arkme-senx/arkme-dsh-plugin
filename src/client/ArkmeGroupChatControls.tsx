@@ -28,6 +28,7 @@ import {
 import { copyIdentityShareLink } from './IdentityCopyLinkButton.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { PublicGroupSettingsDialog } from './PublicSocialDialogs.js'
+import { invalidateTeamGroupContext } from './TeamGroupControls.js'
 import { TeamInternalGroupDialog } from './TeamInternalGroupDialog.js'
 import { arkmeGroupBotsChanged } from './use-group-bots.js'
 
@@ -87,7 +88,7 @@ export function ArkmeGroupChatControls(props: {
   const [aiPolishOpen, setAiPolishOpen] = useState(false)
   const [restrictionsOpen, setRestrictionsOpen] = useState(false)
   const [moderationLogsOpen, setModerationLogsOpen] = useState(false)
-  const [internalGroupOpen, setInternalGroupOpen] = useState(false)
+  const [internalGroupDialog, setInternalGroupDialog] = useState<{ mode: 'link' | 'unbind'; teamName?: string }>()
   const [selfNicknameOpen, setSelfNicknameOpen] = useState(false)
   const [renameSource, setRenameSource] = useState<ArkmeGroupActionTarget>()
   const settingsButtonRef = useRef<HTMLButtonElement>(null)
@@ -101,7 +102,7 @@ export function ArkmeGroupChatControls(props: {
     setModerationLogsOpen(false)
     setSelfNicknameOpen(false)
     setPublicSettingsOpen(false)
-    setInternalGroupOpen(false)
+    setInternalGroupDialog(undefined)
   }, [props.source.sourceRef, props.accountScope])
   const reportError = useCallback((message: string) => {
     if (mountedRef.current) props.onError(message)
@@ -176,7 +177,7 @@ export function ArkmeGroupChatControls(props: {
         onRestrictionsOpen={openRestrictions}
         onModerationLogsOpen={openModerationLogs}
         {...(props.onCapabilitiesResolved ? { onCapabilitiesResolved: props.onCapabilitiesResolved } : {})}
-        {...(props.accountScope ? { onInternalGroupOpen: () => setInternalGroupOpen(true) } : {})}
+        {...(props.accountScope ? { onInternalGroupOpen: (mode = 'link', teamName) => setInternalGroupDialog({ mode, ...(teamName ? { teamName } : {}) }) } : {})}
         onSourceProjectionUpdated={props.onSourceProjectionUpdated}
         onMembershipChanged={props.onMembershipChanged}
         onMessageDndUpdated={props.onMessageDndUpdated}
@@ -189,8 +190,22 @@ export function ArkmeGroupChatControls(props: {
         exportProcessed={props.exportProcessed ?? 0}
       />
     </div>
-    {internalGroupOpen && props.accountScope && <TeamInternalGroupDialog accountKey={props.accountScope} target={{ mode: 'link', source: props.source }}
-      onClose={() => { setInternalGroupOpen(false); settingsButtonRef.current?.focus({ preventScroll: true }) }} />}
+    {internalGroupDialog && props.accountScope && <TeamInternalGroupDialog
+      accountKey={props.accountScope}
+      target={internalGroupDialog.mode === 'unbind'
+        ? { mode: 'unbind', source: props.source, ...(internalGroupDialog.teamName ? { internalTeamName: internalGroupDialog.teamName } : {}) }
+        : { mode: 'link', source: props.source }}
+      onCompleted={() => {
+        if (props.accountScope) invalidateTeamGroupContext(props.accountScope, props.source.sourceRef)
+        props.onMembershipChanged({
+          sourceRef: props.source.sourceRef,
+          ...(props.source.sourceKey === undefined ? {} : { sourceKey: props.source.sourceKey }),
+          kind: 'group_chat',
+          displayName: props.source.displayName,
+        })
+      }}
+      onClose={() => { setInternalGroupDialog(undefined); settingsButtonRef.current?.focus({ preventScroll: true }) }}
+    />}
     {overlayHost !== null && createPortal(<>
       <GroupAiPolishPanel
         source={props.source}
