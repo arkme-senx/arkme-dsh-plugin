@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.170",
+  "version": "3.0.171",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.170 更新",
-      "summary": "release: 市集与团队外部 AI Agent 小程序开发引导与团队内部发布闭环",
-      "publishedAt": "2026-12-29T14:00:33.565Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.170"
+      "title": "Arkme 插件 3.0.171 更新",
+      "summary": "release: merge dev to master (stabilize 60-burst sync test timeout & publish)",
+      "publishedAt": "2026-12-29T20:49:27.280Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.171"
     },
     "localHistory": {
       "version": 1
