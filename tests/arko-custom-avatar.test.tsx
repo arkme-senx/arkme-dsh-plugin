@@ -348,15 +348,6 @@ describe('Arko custom avatar UI surfaces & owner-private boundary', () => {
         <div>
           <div data-test="arko-avatar"><ArkmeArkoAvatar size={36} /></div>
           <div data-test="arko-default"><ArkmeArkoAvatar size={36} forceDefault /></div>
-          <div data-test="mention-row">
-            <ArkmeMentionSuggestionRow
-              candidate={{ kind: 'bot', botRef: 'asen', displayName: 'Arko', reservedAgent: 'asen' }}
-              active={false}
-              styles={{ row: {}, rowActive: {}, avatar: {}, botAvatar: {}, text: {}, name: {}, secondary: {} }}
-              onActive={() => undefined}
-              onSelect={() => undefined}
-            />
-          </div>
           <div data-test="agent-source-badge">
             <ArkmeTimelineAgentSourceBadge item={agentSourceItem} />
           </div>
@@ -378,16 +369,11 @@ describe('Arko custom avatar UI surfaces & owner-private boundary', () => {
     expect(host.querySelector('[data-test="arko-default"] img')).toBeNull()
     expect(host.querySelector('[data-test="arko-default"] svg')).not.toBeNull()
 
-    // @Arko mention row shows the same custom avatar
-    const mentionImg = host.querySelector('[data-test="mention-row"] img') as HTMLImageElement | null
-    expect(mentionImg).not.toBeNull()
-    expect(mentionImg?.src).toContain(`data:image/png;base64,${PNG_1X1_BASE64}`)
-
     // Arko代发 badge NEVER renders the viewer's private custom avatar (privacy boundary)
     expect(host.querySelector('[data-test="agent-source-badge"] img')).toBeNull()
     expect(host.querySelector('[data-test="agent-source-badge"] [data-arkme-agent-source-icon="assistant"]')).not.toBeNull()
 
-    // Explicit reset immediately reverts both ArkmeArkoAvatar and @Arko mention row to default SVG mark
+    // Explicit reset immediately reverts ArkmeArkoAvatar to default SVG mark
     await act(async () => {
       arkmeArkoProfileStore.setProfile(11, {
         displayName: '小可',
@@ -398,8 +384,6 @@ describe('Arko custom avatar UI surfaces & owner-private boundary', () => {
     })
     expect(host.querySelector('[data-test="arko-avatar"] img')).toBeNull()
     expect(host.querySelector('[data-test="arko-avatar"] svg')).not.toBeNull()
-    expect(host.querySelector('[data-test="mention-row"] img')).toBeNull()
-    expect(host.querySelector('[data-test="mention-row"] svg')).not.toBeNull()
   })
 
   it('renders custom Arko avatar and handles reset across main, quick-window, and miniapp floating companion surfaces', async () => {

@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1 | docs/feature-parity/member-join-display-name.md@v1 | docs/feature-parity/historical-sender-avatar.md@v2 | docs/feature-parity/desktop-proxy-im-latency.md@v3
+// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1 | docs/feature-parity/member-join-display-name.md@v1 | docs/feature-parity/historical-sender-avatar.md@v2 | docs/feature-parity/desktop-proxy-im-latency.md@v3 | docs/feature-parity/retire-at-asen-mention.md@v1
 import { ChatReadRecovery } from '../../chat-read-recovery.js'
 import { validateStickerProvenanceWire } from '../../sticker-pack-contract.js'
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../../group-interaction-diagnostics.js'
@@ -190,9 +190,8 @@ export const OFFICIAL_AUTHOR_USER_ID = 11
 
 export const OFFICIAL_AUTHOR_FALLBACK_DISPLAY_NAME = '即' + '我作者'
 
+// Retired legacy @阿森 bot_uid retained solely for graceful stripping of pre-upgrade local drafts/requests.
 export const RESERVED_ASEN_BOT_UID = 'asen'
-
-export const RESERVED_ASEN_DISPLAY_NAME = '阿森'
 
 export const MAX_MESSAGE_COPY_LINK_ITEMS = 100
 

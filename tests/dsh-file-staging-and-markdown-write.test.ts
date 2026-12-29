@@ -2480,16 +2480,17 @@ describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatS
         botRefs: ['asen'],
         textFormat: 'markdown',
       })
-      const builtinBotPayload = sentPayloads.findLast(p => p.url.endsWith('/api/v1/chats/records/send'))!.body
-      const builtinText = String(builtinBotPayload.text_content)
-      expect(builtinText).toBe(`@阿森\n\n${fencedBody}`)
-      const builtinTree = arkmeMarkdownTree(builtinText)
-      expect(builtinTree.children?.[1]?.type).toBe('code')
+      const retiredBotPayload = sentPayloads.findLast(p => p.url.endsWith('/api/v1/chats/records/send'))!.body
+      const retiredText = String(retiredBotPayload.text_content)
+      expect(retiredText).toBe(fencedBody)
+      expect((retiredBotPayload.content_payload as { mention_metadata?: unknown } | undefined)?.mention_metadata).toBeUndefined()
+      const retiredTree = arkmeMarkdownTree(retiredText)
+      expect(retiredTree.children?.[0]?.type).toBe('code')
 
-      // Plain text bot_refs preserves original single-line `@Bot text` concatenation.
+      // Plain text with retired `asen` bot_ref degrades cleanly to plain text without emitting mention_metadata.
       await enabled.service.sendSourceText(groupChat.sourceRef, '纯文本内容', { botRefs: ['asen'] })
       expect(sentPayloads.findLast(p => p.url.endsWith('/api/v1/chats/records/send'))!.body.text_content)
-        .toBe('@阿森 纯文本内容')
+        .toBe('纯文本内容')
 
       // 9. Tools & SDK end-to-end checks for record, topic, private chat, and files send.
       const enabledTools = createArkmeCoreToolDefinitions(enabled.service)

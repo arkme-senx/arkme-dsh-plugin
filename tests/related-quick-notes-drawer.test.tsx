@@ -1578,7 +1578,8 @@ describe('normal timeline related quick note drawer', () => {
     expect(renderer.root.findAllByProps({ 'data-arkme-profile-send-state': 'idle' })).toHaveLength(1)
   })
 
-  it('sends detail extension reserved Asen mentions as bot mention metadata', async () => {
+  it('sends detail extension installed bot mentions as bot mention metadata and hides retired Asen', async () => {
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 11 })
     const sent: ArkmeSourceMessageExtendResult = {
       recordUid: '11111111-1111-4111-8111-111111111111',
       parentRecordUid: 'record-source',
@@ -1587,7 +1588,7 @@ describe('normal timeline related quick note drawer', () => {
       localState: 'synced',
       extension: {
         recordUid: '11111111-1111-4111-8111-111111111111', level: 2, sourceKind: 'record_extension',
-        senderDisplayName: '我', title: '', textContent: '@阿森 帮看', sendAtMillis: 1_710_000_180_000,
+        senderDisplayName: '我', title: '', textContent: '@天气 帮看', sendAtMillis: 1_710_000_180_000,
         templateKind: 1, displayKind: 0, officialMark: 0, mediaItems: [],
       },
     }
@@ -1597,7 +1598,8 @@ describe('normal timeline related quick note drawer', () => {
         parentRecordUid: 'record-source', extensionCount: 0, extensions: [],
       }
       if (operation === 'group.bots') return {
-        groupSourceRef: 'opaque-source', displayName: '测试群', canAddBots: false, items: [],
+        groupSourceRef: 'opaque-source', displayName: '测试群', canAddBots: false,
+        items: [{ botRef: 'bot-weather', name: '天气', description: '天气助手', installed: true }],
       }
       if (operation === 'source.message-extension.extend') return sent
       throw new Error(`unexpected operation: ${operation}`)
@@ -1610,6 +1612,7 @@ describe('normal timeline related quick note drawer', () => {
       renderer = create(<ArkmeTimelineDetailDrawer
         item={timelineItem}
         sourceRef="opaque-source"
+        sourceIdentityKey="opaque-source-bot-1"
         sourceKind="group_chat"
         conversationMembers={[]}
         showOriginal={false}
@@ -1623,14 +1626,19 @@ describe('normal timeline related quick note drawer', () => {
       input.props.onTextChange('@阿')
       input.props.onSelectionChange('@阿', 2, 2)
     })
+    expect(renderer.root.findAllByProps({ role: 'option' })).toHaveLength(0)
+    act(() => {
+      const input = renderer.root.findByType(ArkmeRichComposerInput)
+      input.props.onTextChange('@天')
+      input.props.onSelectionChange('@天', 2, 2)
+    })
     const option = renderer.root.findByProps({ role: 'option' })
-    expect(option.findByProps({ 'data-arkme-arko-avatar': 'default' }).findByType('svg').props.viewBox).toBe('0 0 64 64')
-    expect(option.findAllByType('span').some(span => span.children.includes('阿森'))).toBe(true)
+    expect(option.findAllByType('span').some(span => span.children.includes('天气'))).toBe(true)
     act(() => {
       option.props.onMouseDown({ preventDefault: vi.fn() })
     })
     act(() => {
-      renderer.root.findByType(ArkmeRichComposerInput).props.onTextChange('@阿森 帮看')
+      renderer.root.findByType(ArkmeRichComposerInput).props.onTextChange('@天气 帮看')
     })
     await act(async () => {
       renderer.root.findByProps({ 'aria-label': '发送延展' }).props.onClick()
@@ -1640,12 +1648,13 @@ describe('normal timeline related quick note drawer', () => {
     expect(mocks.callArkme).toHaveBeenCalledWith('source.message-extension.extend', expect.objectContaining({
       sourceRef: 'opaque-source',
       messageActionRef: 'opaque-action',
-      textContent: '@阿森 帮看',
-      botMentions: [{ botRef: 'asen', startIndex: 0, length: 3 }],
+      textContent: '@天气 帮看',
+      botMentions: [{ botRef: 'bot-weather', startIndex: 0, length: 3 }],
     }), expect.any(AbortSignal))
   })
 
-  it('triggers and sends detail Asen mentions after leading text like the desktop composer', async () => {
+  it('triggers and sends detail bot mentions after leading text like the desktop composer', async () => {
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 11 })
     const sent: ArkmeSourceMessageExtendResult = {
       recordUid: '11111111-1111-4111-8111-111111111111',
       parentRecordUid: 'record-source',
@@ -1654,7 +1663,7 @@ describe('normal timeline related quick note drawer', () => {
       localState: 'synced',
       extension: {
         recordUid: '11111111-1111-4111-8111-111111111111', level: 2, sourceKind: 'record_extension',
-        senderDisplayName: '我', title: '', textContent: '前缀@阿森 帮看', sendAtMillis: 1_710_000_180_000,
+        senderDisplayName: '我', title: '', textContent: '前缀@天气 帮看', sendAtMillis: 1_710_000_180_000,
         templateKind: 1, displayKind: 0, officialMark: 0, mediaItems: [],
       },
     }
@@ -1664,7 +1673,8 @@ describe('normal timeline related quick note drawer', () => {
         parentRecordUid: 'record-source', extensionCount: 0, extensions: [],
       }
       if (operation === 'group.bots') return {
-        groupSourceRef: 'opaque-source', displayName: '测试群', canAddBots: false, items: [],
+        groupSourceRef: 'opaque-source', displayName: '测试群', canAddBots: false,
+        items: [{ botRef: 'bot-weather', name: '天气', description: '天气助手', installed: true }],
       }
       if (operation === 'source.message-extension.extend') return sent
       throw new Error(`unexpected operation: ${operation}`)
@@ -1677,6 +1687,7 @@ describe('normal timeline related quick note drawer', () => {
       renderer = create(<ArkmeTimelineDetailDrawer
         item={timelineItem}
         sourceRef="opaque-source"
+        sourceIdentityKey="opaque-source-bot-2"
         sourceKind="group_chat"
         conversationMembers={[]}
         showOriginal={false}
@@ -1687,15 +1698,15 @@ describe('normal timeline related quick note drawer', () => {
     })
     act(() => {
       const input = renderer.root.findByType(ArkmeRichComposerInput)
-      input.props.onTextChange('前缀@阿')
-      input.props.onSelectionChange('前缀@阿', 4, 4)
+      input.props.onTextChange('前缀@天')
+      input.props.onSelectionChange('前缀@天', 4, 4)
     })
     const option = renderer.root.findByProps({ role: 'option' })
     act(() => {
       option.props.onMouseDown({ preventDefault: vi.fn() })
     })
     act(() => {
-      renderer.root.findByType(ArkmeRichComposerInput).props.onTextChange('前缀@阿森 帮看')
+      renderer.root.findByType(ArkmeRichComposerInput).props.onTextChange('前缀@天气 帮看')
     })
     await act(async () => {
       renderer.root.findByProps({ 'aria-label': '发送延展' }).props.onClick()
@@ -1705,12 +1716,13 @@ describe('normal timeline related quick note drawer', () => {
     expect(mocks.callArkme).toHaveBeenCalledWith('source.message-extension.extend', expect.objectContaining({
       sourceRef: 'opaque-source',
       messageActionRef: 'opaque-action',
-      textContent: '前缀@阿森 帮看',
-      botMentions: [{ botRef: 'asen', startIndex: 2, length: 3 }],
+      textContent: '前缀@天气 帮看',
+      botMentions: [{ botRef: 'bot-weather', startIndex: 2, length: 3 }],
     }), expect.any(AbortSignal))
   })
 
-  it('keeps raw detail extension text so leading trim does not corrupt Asen mention ranges', async () => {
+  it('keeps raw detail extension text so leading trim does not corrupt bot mention ranges', async () => {
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 11 })
     const sent: ArkmeSourceMessageExtendResult = {
       recordUid: '11111111-1111-4111-8111-111111111111',
       parentRecordUid: 'record-source',
@@ -1719,7 +1731,7 @@ describe('normal timeline related quick note drawer', () => {
       localState: 'synced',
       extension: {
         recordUid: '11111111-1111-4111-8111-111111111111', level: 2, sourceKind: 'record_extension',
-        senderDisplayName: '我', title: '', textContent: '@阿森 帮看', sendAtMillis: 1_710_000_180_000,
+        senderDisplayName: '我', title: '', textContent: '@天气 帮看', sendAtMillis: 1_710_000_180_000,
         templateKind: 1, displayKind: 0, officialMark: 0, mediaItems: [],
       },
     }
@@ -1729,7 +1741,8 @@ describe('normal timeline related quick note drawer', () => {
         parentRecordUid: 'record-source', extensionCount: 0, extensions: [],
       }
       if (operation === 'group.bots') return {
-        groupSourceRef: 'opaque-source', displayName: '测试群', canAddBots: false, items: [],
+        groupSourceRef: 'opaque-source', displayName: '测试群', canAddBots: false,
+        items: [{ botRef: 'bot-weather', name: '天气', description: '天气助手', installed: true }],
       }
       if (operation === 'source.message-extension.extend') return sent
       throw new Error(`unexpected operation: ${operation}`)
@@ -1742,6 +1755,7 @@ describe('normal timeline related quick note drawer', () => {
       renderer = create(<ArkmeTimelineDetailDrawer
         item={timelineItem}
         sourceRef="opaque-source"
+        sourceIdentityKey="opaque-source-bot-3"
         sourceKind="group_chat"
         conversationMembers={[]}
         showOriginal={false}
@@ -1752,15 +1766,15 @@ describe('normal timeline related quick note drawer', () => {
     })
     act(() => {
       const input = renderer.root.findByType(ArkmeRichComposerInput)
-      input.props.onTextChange('  @阿')
-      input.props.onSelectionChange('  @阿', 4, 4)
+      input.props.onTextChange('  @天')
+      input.props.onSelectionChange('  @天', 4, 4)
     })
     const option = renderer.root.findByProps({ role: 'option' })
     act(() => {
       option.props.onMouseDown({ preventDefault: vi.fn() })
     })
     act(() => {
-      renderer.root.findByType(ArkmeRichComposerInput).props.onTextChange('  @阿森 帮看')
+      renderer.root.findByType(ArkmeRichComposerInput).props.onTextChange('  @天气 帮看')
     })
     await act(async () => {
       renderer.root.findByProps({ 'aria-label': '发送延展' }).props.onClick()
@@ -1770,8 +1784,8 @@ describe('normal timeline related quick note drawer', () => {
     expect(mocks.callArkme).toHaveBeenCalledWith('source.message-extension.extend', expect.objectContaining({
       sourceRef: 'opaque-source',
       messageActionRef: 'opaque-action',
-      textContent: '  @阿森 帮看',
-      botMentions: [{ botRef: 'asen', startIndex: 2, length: 3 }],
+      textContent: '  @天气 帮看',
+      botMentions: [{ botRef: 'bot-weather', startIndex: 2, length: 3 }],
     }), expect.any(AbortSignal))
   })
 

@@ -44,33 +44,33 @@ describe('asynchronous mention candidates', () => {
     const height = popup.style.height
     const list = host.querySelector<HTMLElement>('[role="listbox"]')!
     list.scrollTop = 40
-    key('ArrowDown'); key('ArrowDown')
-    expect(rows()[2]!.getAttribute('aria-selected')).toBe('true')
+    key('ArrowDown')
+    expect(rows()[1]!.getAttribute('aria-selected')).toBe('true')
     list.scrollTop = 40
     act(() => root.render(<Harness late loading={false} />))
-    expect(rows().slice(0, 4)).toEqual(originalRows)
-    expect(rows()[4]!.textContent).toContain('晚到 Bot')
+    expect(rows().slice(0, 3)).toEqual(originalRows)
+    expect(rows()[3]!.textContent).toContain('晚到 Bot')
     expect(popup.style.height).toBe(height)
     expect(list.scrollTop).toBe(40)
-    expect(rows()[2]!.getAttribute('aria-selected')).toBe('true')
+    expect(rows()[1]!.getAttribute('aria-selected')).toBe('true')
     key('Enter')
     expect(selected && arkmeMentionCandidateKey(selected)).toBe('member:甲')
   })
   it('keeps the hovered member under the same button after a delayed response', () => {
     act(() => root.render(<Harness />))
-    const member = rows()[2]!
+    const member = rows()[1]!
     act(() => member.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })))
     act(() => root.render(<Harness late />))
-    expect(rows()[2]).toBe(member)
+    expect(rows()[1]).toBe(member)
     expect(member.getAttribute('aria-selected')).toBe('true')
     act(() => member.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })))
     expect(selected && arkmeMentionCandidateKey(selected)).toBe('member:甲')
   })
   it('keeps a disabled slot for a removed member and never silently selects the next person', () => {
-    act(() => root.render(<Harness />)); key('ArrowDown'); key('ArrowDown')
+    act(() => root.render(<Harness />)); key('ArrowDown')
     act(() => root.render(<Harness remove late />))
-    expect(rows()[2]!.disabled).toBe(true)
-    expect(rows()[3]!.textContent).toContain('乙')
+    expect(rows()[1]!.disabled).toBe(true)
+    expect(rows()[2]!.textContent).toContain('乙')
     key('Enter'); expect(selected).toBeUndefined()
     key('ArrowDown'); key('Enter'); expect(selected?.kind).toBe('all')
   })
@@ -90,7 +90,7 @@ describe('asynchronous mention candidates', () => {
     const session = reconcileMentionSuggestions(undefined, 'same', first, true)
     const changed = arkmeGroupMentionCandidates('', bots, [{ ...members[1]!, displayName: '乙新名字' }, members[0]!])
     const next = reconcileMentionSuggestions(session, 'same', changed, false)
-    expect(next.rows.map(row => row.key)).toEqual(['all', 'bot:asen', 'member:甲', 'bot:late', 'member:乙'])
+    expect(next.rows.map(row => row.key)).toEqual(['all', 'member:甲', 'bot:late', 'member:乙'])
     expect(next.rows.at(-1)?.candidate.displayName).toBe('乙新名字')
   })
 })

@@ -109,7 +109,7 @@ describe('chat member action menu placement', () => {
       .toBe('Purge')
   })
 
-  it('keeps every matching group member after all, installed bot, and reserved Asen candidates', () => {
+  it('keeps every matching group member after all and installed bot candidates without retired Asen', () => {
     const members = [
       ...Array.from({ length: 12 }, (_, index) => ({
         ...member,
@@ -121,26 +121,24 @@ describe('chat member action menu placement', () => {
     const candidates = arkmeGroupMentionCandidates('', [
       { botRef: 'bot-1', name: 'Bot 1', description: '', installed: true, avatarRef: 'arkme-bot-image-v1.avatar-1' },
       { botRef: 'bot-2', name: 'Bot 2', description: '', installed: true },
+      { botRef: 'asen', name: '阿森', description: '', installed: true },
       { botRef: 'bot-3', name: 'Bot 3', description: '', installed: false },
     ], members)
 
-    expect(candidates).toHaveLength(16)
+    expect(candidates).toHaveLength(15)
     expect(candidates.map(candidate => candidate.displayName)).toEqual([
-      '所有人', 'Bot 1', 'Bot 2', '阿森', ...Array.from({ length: 12 }, (_, index) => `成员${index}`),
+      '所有人', 'Bot 1', 'Bot 2', ...Array.from({ length: 12 }, (_, index) => `成员${index}`),
     ])
     expect(candidates[0]).toEqual({ kind: 'all', displayName: '所有人' })
     expect(candidates[1]).toMatchObject({ kind: 'bot', avatarRef: 'arkme-bot-image-v1.avatar-1' })
-    expect(candidates[3]).toMatchObject({ kind: 'bot', botRef: 'asen', displayName: '阿森', reservedAgent: 'asen' })
+    expect(candidates.some(candidate => candidate.kind === 'bot' && candidate.botRef === 'asen')).toBe(false)
   })
 
-  it('adds the reserved Asen mention candidate to private chats', () => {
-    expect(arkmePrivateMentionCandidates('asen', [])).toEqual([{
-      kind: 'bot',
-      botRef: 'asen',
-      displayName: '阿森',
-      searchText: '阿森 asen',
-      reservedAgent: 'asen',
-    }])
+  it('never exposes retired Asen mention candidate in private chats', () => {
+    expect(arkmePrivateMentionCandidates('asen', [])).toEqual([])
+    expect(arkmePrivateMentionCandidates('', [
+      { botRef: 'asen', name: '阿森', description: '', provider: 'openclaw', status: 'online' } as never,
+    ])).toEqual([])
   })
 
   it('flips above near the lower edge and clamps horizontally', () => {

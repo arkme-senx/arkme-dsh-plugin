@@ -2257,21 +2257,13 @@ describe('ChatService', () => {
         child_record_uid: childRecordUid,
         child_rel_uid: childRelationUid,
         text_content: '@阿森 看看',
-        content_payload: expect.objectContaining({
-          mention_metadata: expect.objectContaining({
-            bot_mentions: [expect.objectContaining({
-              bot_uid: 'asen',
-              display_name_snapshot: '阿森',
-              start_index: 0,
-              length: 3,
-            })],
-          }),
-        }),
       }),
       expect.anything(),
       undefined,
       { trackWriteOutcome: true },
     )
+    const sentPayload = chatPost.mock.calls[0]?.[1]?.content_payload as { mention_metadata?: unknown } | undefined
+    expect(sentPayload?.mention_metadata).toBeUndefined()
     expect(runtime.authenticatedWorldPost).not.toHaveBeenCalled()
     expect(realtime.scheduleChatSessionProjection).toHaveBeenCalledWith('chat-1', 19)
   })
@@ -4134,7 +4126,7 @@ it('preserves adjacent int64 member refs through paging, presentation and live t
  expect(ref).not.toBe(first.items[0]!.memberRef)
 })
 
-it.each(['send_to_self', 'default_category', 'topic'])('sends structured @Asen metadata through the existing %s record contract', async kind => {
+it.each(['send_to_self', 'default_category', 'topic'])('strips retired @Asen metadata gracefully while rejecting regular Bot mentions on %s records', async kind => {
   const session = { userId: 42, accessToken: 'fixture', refreshToken: 'fixture' }
   const createPersonalRecord = vi.fn(async (_path: string, body: Record<string, unknown>) => ({ record_uid: body.record_uid, status: 1, record_status: 1 }))
   const runtime = { config, requireSession: async () => session, stateStore: { uniqueCode: async () => 'signing-key' } }
@@ -4145,10 +4137,9 @@ it.each(['send_to_self', 'default_category', 'topic'])('sends structured @Asen m
   await chat.sendSourceRich('signed-source', { textContent: '  @阿森 看看 ', botMentions: [{ botRef: 'asen', startIndex: 2, length: 3 }] }, { recordUid: 'note' })
   expect(createPersonalRecord).toHaveBeenCalledOnce()
   expect(createPersonalRecord.mock.calls[0]?.[0]).toBe(kind === 'topic' ? '/api/v1/topics/records/create' : '/api/v1/records/create')
-  expect(createPersonalRecord.mock.calls[0]?.[1]).toMatchObject({ text_content: '@阿森 看看', content_payload: { mention_metadata: { bot_mentions: [
-    { bot_uid: 'asen', display_name_snapshot: '阿森', start_index: 0, length: 3 },
-  ] } } })
-  await expect(chat.sendSourceRich('signed-source', { textContent: '@别的机器人 看看', botMentions: [{ botRef: 'other', startIndex: 0, length: 6 }] })).rejects.toThrow('当前会话仅支持 @阿森')
+  expect(createPersonalRecord.mock.calls[0]?.[1]).toMatchObject({ text_content: '@阿森 看看' })
+  expect((createPersonalRecord.mock.calls[0]?.[1]?.content_payload as { mention_metadata?: unknown } | undefined)?.mention_metadata).toBeUndefined()
+  await expect(chat.sendSourceRich('signed-source', { textContent: '@别的机器人 看看', botMentions: [{ botRef: 'other', startIndex: 0, length: 6 }] })).rejects.toThrow('Bot mention 只能发送到聊天')
   expect(createPersonalRecord).toHaveBeenCalledOnce()
 })
 
