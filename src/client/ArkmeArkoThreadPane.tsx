@@ -57,6 +57,7 @@ import {
 import { isArkoThreadRunActive, pollArkoRunStatus } from './arko/arko-polling.js'
 import {
   evaluateArkoViewportScroll,
+  hasArkoOriginLocator,
   readArkoScrollMetrics,
   shouldStartArkoEntryAtBottom,
   snapArkoViewportToBottom,
@@ -376,6 +377,7 @@ export function ArkmeArkoThreadPane({
   const contentRef = useRef<HTMLDivElement>(null)
   const hasPendingThreadOriginAnchor = ui.arkoOriginAnchor?.origin.surface === 'arko_thread'
     && ui.arkoOriginAnchor.origin.sessionId === sessionId
+    && hasArkoOriginLocator(ui.arkoOriginAnchor.origin)
   const hasPendingThreadOriginAnchorRef = useRef(hasPendingThreadOriginAnchor)
   useLayoutEffect(() => {
     hasPendingThreadOriginAnchorRef.current = hasPendingThreadOriginAnchor
@@ -422,6 +424,22 @@ export function ArkmeArkoThreadPane({
     }
   }, [])
 
+  const snapBodyToBottom = useCallback((node: HTMLDivElement) => {
+    lastProgrammaticSnapRef.current = snapArkoViewportToBottom(node)
+  }, [])
+
+  const scrollToBottom = useCallback((force = false) => {
+    if (force) {
+      followTailRef.current = true
+      pendingSnapToBottomRef.current = true
+    }
+    requestAnimationFrame(() => {
+      const node = bodyRef.current
+      if (!node || !followTailRef.current) return
+      snapBodyToBottom(node)
+    })
+  }, [snapBodyToBottom])
+
   useEffect(() => {
     const anchor = ui.arkoOriginAnchor
     if (!anchor || loading || loadedSessionId !== sessionId) return
@@ -454,8 +472,19 @@ export function ArkmeArkoThreadPane({
         originHighlightTimerRef.current = undefined
         setHighlightedMsgId(current => (current === matchedId ? undefined : current))
       }, 2200)
+    } else {
+      hasPendingThreadOriginAnchorRef.current = false
+      followTailRef.current = true
+      lastProgrammaticSnapRef.current = undefined
+      if (bodyRef.current !== null && messages.length > 0) {
+        pendingSnapToBottomRef.current = false
+        snapBodyToBottom(bodyRef.current)
+        scrollToBottom()
+      } else {
+        pendingSnapToBottomRef.current = true
+      }
     }
-  }, [error, loadedSessionId, loading, messages, sessionId, ui.arkoOriginAnchor?.revision])
+  }, [error, loadedSessionId, loading, messages, scrollToBottom, sessionId, snapBodyToBottom, ui.arkoOriginAnchor?.revision])
 
   const cloudMeta = unified.snapshot.cloudItems.find(item => item.sessionId === sessionId)
   const effectiveTitle = cloudMeta?.title || propTitle || tr('分支对话')
@@ -463,22 +492,6 @@ export function ArkmeArkoThreadPane({
   const effectiveLocalReady = desktopEngine.upright
     ? desktopEngine.status === 'ready'
     : (typeof document !== 'undefined' && isLocalHarnessReady(userId, accountKey))
-
-  const snapBodyToBottom = useCallback((node: HTMLDivElement) => {
-    lastProgrammaticSnapRef.current = snapArkoViewportToBottom(node)
-  }, [])
-
-  const scrollToBottom = useCallback((force = false) => {
-    if (force) {
-      followTailRef.current = true
-      pendingSnapToBottomRef.current = true
-    }
-    requestAnimationFrame(() => {
-      const node = bodyRef.current
-      if (!node || !followTailRef.current) return
-      snapBodyToBottom(node)
-    })
-  }, [snapBodyToBottom])
 
   const sizeObserverRef = useRef<ResizeObserver | null>(null)
   const ensureSizeObserver = useCallback(() => {

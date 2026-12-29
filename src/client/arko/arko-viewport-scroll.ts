@@ -99,8 +99,16 @@ export function shouldAllowArkoEarlierSentinel(input: {
   return true
 }
 
+export function hasArkoOriginLocator(
+  origin: { messageId?: number; runUid?: string } | undefined,
+): boolean {
+  if (!origin) return false
+  return origin.messageId !== undefined || (origin.runUid !== undefined && origin.runUid.trim() !== '')
+}
+
 export function shouldStartArkoEntryAtBottom(input: {
   hasPendingOriginAnchor: boolean
+  hasActiveLocationTarget?: boolean
 }): boolean {
-  return !input.hasPendingOriginAnchor
+  return !input.hasPendingOriginAnchor && input.hasActiveLocationTarget !== true
 }

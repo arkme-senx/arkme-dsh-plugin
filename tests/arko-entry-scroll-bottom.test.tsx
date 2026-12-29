@@ -8,7 +8,9 @@ import { ArkmeArkoSurface } from '../src/client/ArkmeArkoSurface.js'
 import { ArkmeArkoThreadPane } from '../src/client/ArkmeArkoThreadPane.js'
 import {
   evaluateArkoViewportScroll,
+  hasArkoOriginLocator,
   shouldAllowArkoEarlierSentinel,
+  shouldStartArkoEntryAtBottom,
 } from '../src/client/arko/arko-viewport-scroll.js'
 import { arkoModelCache } from '../src/client/arko-model-cache.js'
 import { arkmeArkoProfileStore } from '../src/client/arko-profile-store.js'
@@ -123,6 +125,17 @@ describe('arko-viewport-scroll pure decision invariants', () => {
       pendingBottomSnap: false,
     })).toBe(true)
   })
+
+  it('recognizes origin anchors with locators vs legacy anchors without messageId/runUid', () => {
+    expect(hasArkoOriginLocator(undefined)).toBe(false)
+    expect(hasArkoOriginLocator({})).toBe(false)
+    expect(hasArkoOriginLocator({ runUid: '   ' })).toBe(false)
+    expect(hasArkoOriginLocator({ messageId: 42 })).toBe(true)
+    expect(hasArkoOriginLocator({ runUid: 'run-1' })).toBe(true)
+    expect(shouldStartArkoEntryAtBottom({ hasPendingOriginAnchor: false })).toBe(true)
+    expect(shouldStartArkoEntryAtBottom({ hasPendingOriginAnchor: true })).toBe(false)
+    expect(shouldStartArkoEntryAtBottom({ hasPendingOriginAnchor: false, hasActiveLocationTarget: true })).toBe(false)
+  })
 })
 
 describe('Arko entry scroll-to-bottom DOM regressions', () => {
@@ -134,6 +147,7 @@ describe('Arko entry scroll-to-bottom DOM regressions', () => {
   let resizeObservers: Array<{ callback: ResizeObserverCallback; targets: Set<Element> }>
   let intersectionObservers: Array<{ callback: IntersectionObserverCallback; targets: Set<Element>; options?: IntersectionObserverInit }>
   let extraHeight: number
+  let rowHeight: number
   let scrollIntoViewMock: ReturnType<typeof vi.fn>
   const originalScrollIntoView = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
 
@@ -165,6 +179,7 @@ describe('Arko entry scroll-to-bottom DOM regressions', () => {
     resizeObservers = []
     intersectionObservers = []
     extraHeight = 0
+    rowHeight = 200
     scrollIntoViewMock = vi.fn()
     Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: scrollIntoViewMock })
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -199,7 +214,7 @@ describe('Arko entry scroll-to-bottom DOM regressions', () => {
       return isView(this) ? 400 : 0
     })
     vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function (this: Element) {
-      return isView(this) ? rowCount(this) * 200 + extraHeight : 0
+      return isView(this) ? rowCount(this) * rowHeight + extraHeight : 0
     })
     vi.spyOn(Element.prototype, 'scrollTop', 'get').mockImplementation(function (this: Element) {
       return scrollTops.get(this) ?? 0
@@ -228,41 +243,62 @@ describe('Arko entry scroll-to-bottom DOM regressions', () => {
     else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
   })
 
-  it('lands at the bottom immediately on entry even when cached viewport was poisoned with scrollTop=0, followTail=false and incremental sync returns 0 new items', async () => {
-    vi.useFakeTimers()
-    arkoTimelineMemory.set('test:10001', {
+  it('lands at the bottom immediately on entry and drops legacy poisoned viewport across home round-trip writes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    const cacheWrites: Array<Record<string, unknown>> = []
+    const poisonedDiskCache: ArkmeArkoTimelineCache = {
       schemaVersion: 1,
-      savedAtMillis: Date.now(),
+      savedAtMillis: Date.now() - 5_000,
       messages: cachedMessages(10),
       interactions: [],
       session: { sessionId: 88, name: 'Arko', created: false },
       historyCursor: 'older-cursor',
       viewport: { scrollTop: 0, followTail: false, anchorId: 'history:1', anchorOffset: 0 },
-    })
+    }
 
-    vi.mocked(callArkme).mockImplementation(async (method) => {
+    vi.mocked(callArkme).mockImplementation(async (method, params: any) => {
       if (method === 'arko.session') return { sessionId: 88, name: 'Arko', created: false } as never
       if (method === 'arko.messages') return { items: [], hasMore: false, scanned: 0, consistency: 'live' } as never
       if (method === 'arko.profile') return { displayName: 'Arko', version: 2 } as never
       if (method === 'user.profile') return { profile: {} } as never
       if (method === 'arko.models') return { options: [] } as never
-      if (method === 'arko.timeline.cache') return undefined as never
+      if (method === 'arko.timeline.cache') {
+        if (params?.value !== undefined) {
+          cacheWrites.push(params.value)
+          return params.value as never
+        }
+        return poisonedDiskCache as never
+      }
       return { items: [], hasMore: false } as never
     })
     installArkoPendingHostMock(vi.mocked(callArkme))
+
+    // Start in arko-home with poisoned disk cache, wait for 700ms coalesce write,
+    // enter full Arko, verify bottom landing, return to arko-home, and unmount.
+    await act(async () => { root.render(<ArkmeArkoSurface homeMode={true} />) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(750) })
 
     await act(async () => { root.render(<ArkmeArkoSurface homeMode={false} />) })
     // 10 rows * 200 - 400 clientHeight = 1600; must land at bottom synchronously before rAF!
     expect(getView().scrollTop).toBe(1600)
     expect(host.querySelector('button[aria-label="回到底部"]')).toBeNull()
 
-    // After 700ms coalesce timer, the poisoned disk/memory viewport is healed to followTail=true
-    await act(async () => { await vi.advanceTimersByTimeAsync(750) })
-    expect(arkoTimelineMemory.get('test:10001')?.viewport?.followTail).toBe(true)
+    await act(async () => { root.render(<ArkmeArkoSurface homeMode={true} />) })
+    await act(async () => { root.unmount() })
+    root = createRoot(host)
+
+    expect(cacheWrites.length).toBeGreaterThanOrEqual(2)
+    for (const written of cacheWrites) {
+      expect(written.viewport).toBeUndefined()
+    }
+    expect(arkoTimelineMemory.get('test:10001')?.viewport).toBeUndefined()
   })
 
-  it('lands at the bottom when entering full Arko from arko-home via sidebar (homeMode true -> false without unmount) and rebinds earlier-history sentinel', async () => {
-    vi.useFakeTimers()
+  it('lands at the bottom when entering full Arko from arko-home via sidebar (homeMode true -> false without unmount) and loads earlier on both slightly-overflowing and long lists', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    // 10 rows * 50 = 500px scrollHeight vs 400px clientHeight -> 100px overflow
+    // (sentinel stays continuously intersecting inside 120px rootMargin from bottom to top!)
+    rowHeight = 50
     const items = Array.from({ length: 10 }, (_, idx) => historyItem(idx + 1))
     const earlierQueries: unknown[] = []
     vi.mocked(callArkme).mockImplementation(async (method, params: any) => {
@@ -274,7 +310,11 @@ describe('Arko entry scroll-to-bottom DOM regressions', () => {
       if (method === 'arko.messages') {
         if (params?.cursor === 'older-page') {
           earlierQueries.push(params)
-          return { items: [historyItem(0)], hasMore: false, scanned: 1, consistency: 'live' } as never
+          return { items: [historyItem(0)], hasMore: true, nextCursor: 'older-page-2', scanned: 1, consistency: 'live' } as never
+        }
+        if (params?.cursor === 'older-page-2') {
+          earlierQueries.push(params)
+          return { items: [], hasMore: false, scanned: 0, consistency: 'live' } as never
         }
         return { items, hasMore: true, nextCursor: 'older-page', scanned: items.length, consistency: 'live' } as never
       }
@@ -285,26 +325,131 @@ describe('Arko entry scroll-to-bottom DOM regressions', () => {
     // Start in default arko-home (body viewport does not exist yet)
     await act(async () => { root.render(<ArkmeArkoSurface homeMode={true} />) })
     expect(host.querySelector('[data-arko-message-viewport]')).toBeNull()
-    // Let 700ms cache timer run while in arko-home
     await act(async () => { await vi.advanceTimersByTimeAsync(750) })
 
-    // User clicks Arko in left sidebar -> same component flips homeMode: true -> false (no openFullMainFromHome!)
+    // User clicks Arko in left sidebar -> same component flips homeMode: true -> false
     await act(async () => { root.render(<ArkmeArkoSurface homeMode={false} />) })
-    expect(getView().scrollTop).toBe(1600)
+    expect(getView().scrollTop).toBe(100)
 
-    // Sentinel observer must be bound after homeMode -> full, and guarded while still following tail
+    // Initial intersection while pinned at bottom must NOT load earlier or alter scrollTop
     const sentinelObs = intersectionObservers.filter(o => o.options?.rootMargin === '120px 0px 0px').at(-1)
     expect(sentinelObs).toBeDefined()
     await act(async () => { sentinelObs!.callback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
     expect(earlierQueries).toHaveLength(0)
+    expect(getView().scrollTop).toBe(100)
 
-    // Once user genuinely scrolls up near the top, sentinel loads earlier history
+    // User scrolls to top with NO second IntersectionObserver callback (browser keeps sentinel intersecting!)
     await act(async () => {
-      getView().scrollTop = 20
+      getView().dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+      getView().scrollTop = 0
       getView().dispatchEvent(new Event('scroll', { bubbles: true }))
     })
-    await act(async () => { sentinelObs!.callback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
     expect(earlierQueries).toHaveLength(1)
+
+    // On a long list where the sentinel enters the preload zone only after scrolling up, IO still loads once
+    rowHeight = 200
+    const nextSentinelObs = intersectionObservers.filter(o => o.options?.rootMargin === '120px 0px 0px').at(-1)
+    expect(nextSentinelObs).toBeDefined()
+    await act(async () => {
+      getView().scrollTop = 40
+      getView().dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await act(async () => { nextSentinelObs!.callback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+    expect(earlierQueries).toHaveLength(2)
+  })
+
+  it('preserves user reading position during latest-history retry and keeps following if user returned to bottom', async () => {
+    const initial = cachedMessages(10)
+    arkoTimelineMemory.set('test:10001', {
+      schemaVersion: 1,
+      savedAtMillis: Date.now(),
+      messages: initial,
+      interactions: [],
+      session: { sessionId: 88, name: 'Arko', created: false },
+    })
+
+    let resolveRetry: ((page: any) => void) | undefined
+    let messageCalls = 0
+    vi.mocked(callArkme).mockImplementation(async (method) => {
+      if (method === 'arko.session') return { sessionId: 88, name: 'Arko', created: false } as never
+      if (method === 'arko.profile') return { displayName: 'Arko', version: 2 } as never
+      if (method === 'user.profile') return { profile: {} } as never
+      if (method === 'arko.models') return { options: [] } as never
+      if (method === 'arko.timeline.cache') return undefined as never
+      if (method === 'arko.messages') {
+        messageCalls += 1
+        if (messageCalls === 1) throw new Error('network failed')
+        if (messageCalls === 2) {
+          return await new Promise(resolve => { resolveRetry = resolve }) as never
+        }
+        return { items: [...Array.from({ length: 10 }, (_, idx) => historyItem(idx + 1)), historyItem(11)], hasMore: false, scanned: 11, consistency: 'live' } as never
+      }
+      return { items: [], hasMore: false } as never
+    })
+    installArkoPendingHostMock(vi.mocked(callArkme))
+
+    await act(async () => { root.render(<ArkmeArkoSurface homeMode={false} />) })
+    expect(getView().scrollTop).toBe(1600)
+
+    // Trigger retry ("重新加载"), then scroll up to read middle while retry is in flight
+    const retryBtn = [...host.querySelectorAll('button')].find(btn => btn.textContent?.includes('重新加载'))!
+    expect(retryBtn).toBeDefined()
+    await act(async () => { retryBtn.click() })
+    await act(async () => {
+      getView().dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+      getView().scrollTop = 500
+      getView().dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+
+    // Retry resolves with duplicate items -> must keep reading position at 500!
+    await act(async () => {
+      resolveRetry!({
+        items: Array.from({ length: 10 }, (_, idx) => historyItem(idx + 1)),
+        hasMore: false,
+        scanned: 10,
+        consistency: 'live',
+      })
+    })
+    await flushFrames()
+    expect(getView().scrollTop).toBe(500)
+
+    // Now test the second sub-case: user scrolls back to bottom while retry is in flight -> stays pinned to new bottom
+    await act(async () => { root.unmount() })
+    root = createRoot(host)
+    arkoTimelineMemory.set('test:10001', {
+      schemaVersion: 1,
+      savedAtMillis: Date.now(),
+      messages: cachedMessages(10),
+      interactions: [],
+      session: { sessionId: 88, name: 'Arko', created: false },
+    })
+    messageCalls = 0
+    resolveRetry = undefined
+    await act(async () => { root.render(<ArkmeArkoSurface homeMode={false} />) })
+    const retryBtn2 = [...host.querySelectorAll('button')].find(btn => btn.textContent?.includes('重新加载'))!
+    expect(retryBtn2).toBeDefined()
+    await act(async () => { retryBtn2.click() })
+    // User scrolls up then returns to bottom before retry resolves
+    await act(async () => {
+      getView().dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+      getView().scrollTop = 500
+      getView().dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await act(async () => {
+      getView().scrollTop = 1600
+      getView().dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await act(async () => {
+      resolveRetry!({
+        items: [...Array.from({ length: 10 }, (_, idx) => historyItem(idx + 1)), historyItem(11)],
+        hasMore: false,
+        scanned: 11,
+        consistency: 'live',
+      })
+    })
+    await flushFrames()
+    // 11 rows * 200 - 400 = 1800
+    expect(getView().scrollTop).toBe(1800)
   })
 
   it('snaps to bottom on cold load before arko.session resolves, survives synthetic scroll after layout growth, and still yields to genuine user scroll-up', async () => {
@@ -345,7 +490,7 @@ describe('Arko entry scroll-to-bottom DOM regressions', () => {
     expect(getView().scrollTop).toBe(500)
   })
 
-  it('respects explicit arkoOriginAnchor navigation instead of snapping to bottom', async () => {
+  it('respects explicit arkoOriginAnchor navigation (including from homeMode) and falls back to bottom for legacy or deleted origin targets', async () => {
     arkoTimelineMemory.set('test:10001', {
       schemaVersion: 1,
       savedAtMillis: Date.now(),
@@ -363,15 +508,47 @@ describe('Arko entry scroll-to-bottom DOM regressions', () => {
     })
     installArkoPendingHostMock(vi.mocked(callArkme))
 
+    // 1. Valid origin anchor on full mount scrolls to center and does not snap to bottom
     arkmeUi.showArkoOrigin({ surface: 'arko_main', messageId: 1 })
     await act(async () => { root.render(<ArkmeArkoSurface homeMode={false} />) })
     await flushFrames()
     expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: 'center' })
     expect(getView().scrollTop).toBe(0)
+
+    // 2. Valid origin anchor triggered while in arko-home transitions to full without snapping to bottom
+    await act(async () => { root.unmount() })
+    root = createRoot(host)
+    scrollIntoViewMock.mockClear()
+    arkmeUi.showArkoOrigin({ surface: 'arko_main', messageId: 1 })
+    await act(async () => { root.render(<ArkmeArkoSurface homeMode={true} />) })
+    await act(async () => { root.render(<ArkmeArkoSurface homeMode={false} />) })
+    await flushFrames()
+    expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: 'center' })
+    expect(getView().scrollTop).toBe(0)
+
+    // 3. Legacy origin without messageId/runUid lands at bottom
+    await act(async () => { root.unmount() })
+    root = createRoot(host)
+    scrollIntoViewMock.mockClear()
+    arkmeUi.showArkoOrigin({ surface: 'arko_main', label: '手机主对话 Arko' })
+    await act(async () => { root.render(<ArkmeArkoSurface homeMode={false} />) })
+    await flushFrames()
+    expect(scrollIntoViewMock).not.toHaveBeenCalled()
+    expect(getView().scrollTop).toBe(1600)
+
+    // 4. Deleted/unmatched origin target falls back to bottom instead of sticking at top
+    await act(async () => { root.unmount() })
+    root = createRoot(host)
+    scrollIntoViewMock.mockClear()
+    arkmeUi.showArkoOrigin({ surface: 'arko_main', messageId: 9999 })
+    await act(async () => { root.render(<ArkmeArkoSurface homeMode={false} />) })
+    await flushFrames()
+    expect(scrollIntoViewMock).not.toHaveBeenCalled()
+    expect(getView().scrollTop).toBe(1600)
   })
 
-  it('lands at the bottom in ArkmeArkoThreadPane on entry and keeps following late growth until user scrolls up', async () => {
-    vi.useFakeTimers()
+  it('lands at the bottom in ArkmeArkoThreadPane on entry, falls back to bottom on deleted origin anchor, and keeps following late growth until user scrolls up', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
     const items = Array.from({ length: 8 }, (_, idx) => ({ ...historyItem(idx + 1), sessionId: 99 }))
     vi.mocked(callArkme).mockImplementation(async (method) => {
       if (method === 'arko.messages') return { items, hasMore: false, scanned: items.length, consistency: 'live' } as never
@@ -382,8 +559,27 @@ describe('Arko entry scroll-to-bottom DOM regressions', () => {
       return { items: [], hasMore: false } as never
     })
 
+    // 1. Deleted/missing origin target in thread pane must degrade to bottom (1200), not stay at 0
+    arkmeUi.showArkoOrigin({ surface: 'arko_thread', sessionId: 99, messageId: 9999 })
     await act(async () => { root.render(<ArkmeArkoThreadPane sessionId={99} title="测试分支" />) })
-    // 8 rows * 200 - 400 = 1200; must land at bottom synchronously
+    await flushFrames()
+    expect(scrollIntoViewMock).not.toHaveBeenCalled()
+    expect(getView().scrollTop).toBe(1200)
+
+    // 2. Valid origin target in thread pane centers matched message and stays off bottom
+    await act(async () => { root.unmount() })
+    root = createRoot(host)
+    scrollIntoViewMock.mockClear()
+    arkmeUi.showArkoOrigin({ surface: 'arko_thread', sessionId: 99, messageId: 1 })
+    await act(async () => { root.render(<ArkmeArkoThreadPane sessionId={99} title="测试分支" />) })
+    await flushFrames()
+    expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' })
+    expect(getView().scrollTop).toBe(0)
+
+    // 3. Normal thread entry lands at bottom, follows late growth, and yields to genuine scroll-up
+    await act(async () => { root.unmount() })
+    root = createRoot(host)
+    await act(async () => { root.render(<ArkmeArkoThreadPane sessionId={99} title="测试分支" />) })
     expect(getView().scrollTop).toBe(1200)
 
     // Late markdown/image resize keeps thread pinned to bottom
