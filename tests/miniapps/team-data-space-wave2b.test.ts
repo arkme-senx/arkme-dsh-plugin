@@ -1807,6 +1807,142 @@ describe('Team Data Space Wave 2B', () => {
       expect(r7bRunningV1.summary.grantsConfirmed).toBe(false)
       expect(r7bCloud.rows.get(r7bKey)).toEqual(v2CloudSnapshot)
 
+      // R8-002a: After 409 refresh, re-submitting full-form grants from the stale v1 window using the
+      // refreshed grantRevision MUST STILL reject 409 and leave cloud v2 version/SHA/revision untouched.
+      const r8aRefreshed = r7bRunningV1.rt.getSessionSummary(r7bRunningV1.sessionId)!
+      expect(r8aRefreshed.grantsConfirmed).toBe(false)
+      await expect(r7bRunningV1.rt.confirmGrants({
+        sessionId: r7bRunningV1.sessionId,
+        grants: [{ scope: 'storage:team', range: 'all' }],
+        expectedGrantRevision: r8aRefreshed.grantRevision,
+      })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+      expect(r7bCloud.rows.get(r7bKey)).toEqual(v2CloudSnapshot)
+
+      // R8-002b: Same-runtime v1 sibling window MUST have its cloudGrantRevision cleared when v2 confirms,
+      // so re-submitting full-form grants from the v1 sibling NEVER downgrades cloud v2 back to v1.
+      const r8bDir = makeTempDir('tds-r8b-sibling-')
+      const r8bCloud = makeCloudGrantStore()
+      const r8bKey = `dsh-preview-7-${SAMPLE_DST_EXT}\0${SAMPLE_DST_EXT}`
+      const r8bPublishedAt = 1798000000000
+      const r8bSignBundle = (ver: string, manifest: ReturnType<typeof makeValidManifest>, js: string) => {
+        const d = makeTempDir(`tds-r8b-${ver}-`)
+        createMinimalBundle(d, manifest, js)
+        const p = packMiniAppDirectoryToZip(d)
+        const canonical = JSON.stringify({
+          format_version: 4,
+          artifact_kind: 'arkme-miniapp',
+          extension_id: SAMPLE_DST_EXT,
+          version: ver,
+          execution_model: 'arkme-miniapp-webview',
+          artifact_sha256: p.artifactSha256,
+          manifest_sha256: p.manifestSha256,
+          published_at: r8bPublishedAt,
+          signing_key_id: keyId,
+        })
+        const s = sign(null, Buffer.from(canonical, 'utf8'), privateKey).toString('base64')
+        return { version: ver, packed: p, sig: s }
+      }
+      const r8bV1Bundle = r8bSignBundle('1.0.0', r7bV1Manifest, 'console.log("r8b-v1")')
+      const r8bV2Bundle = r8bSignBundle('2.0.0', r7bV2Manifest, 'console.log("r8b-v2")')
+      let r8bActive = r8bV1Bundle
+      const r8bRt = new ArkmeDesktopMiniAppRuntime({
+        webPort: 4173,
+        environment: 'test',
+        cacheDirectory: r8bDir,
+        currentUserId: async () => 7,
+        trustedSigningKeys: { [keyId]: rawPubKey },
+        fetchImpl: (async () => new Response(new Uint8Array(r8bActive.packed.zipBytes), { status: 200 })) as unknown as typeof fetch,
+        extensionPost: async <T>(p: string, body: Record<string, unknown>) => {
+          if (p === '/api/v1/extensions/resolve-install') {
+            return {
+              extension_id: SAMPLE_DST_EXT,
+              version: r8bActive.version,
+              artifact_kind: 'arkme-miniapp',
+              artifact_url: `https://cdn.example.test/${r8bActive.version}.zip`,
+              artifact_sha256: r8bActive.packed.artifactSha256,
+              manifest_sha256: r8bActive.packed.manifestSha256,
+              published_at: r8bPublishedAt,
+              signing_key_id: keyId,
+              signature: r8bActive.sig,
+              visibility: 'team',
+            } as T
+          }
+          return r8bCloud.handle(p, body) as T
+        },
+      })
+      try {
+        const sibV1 = await r8bRt.openCloud({ extensionId: SAMPLE_DST_EXT, launchParams: { team_id: 901 } })
+        await r8bRt.confirmGrants({ sessionId: sibV1.sessionId, grants: [{ scope: 'storage:team', range: 'all' }] })
+        r8bActive = r8bV2Bundle
+        const sibV2 = await r8bRt.openCloud({ extensionId: SAMPLE_DST_EXT, launchParams: { team_id: 901 }, bypassLocalCache: true })
+        await r8bRt.confirmGrants({ sessionId: sibV2.sessionId, grants: [{ scope: 'storage:team', range: 'all' }] })
+        const r8bV2Snapshot = { ...r8bCloud.rows.get(r8bKey)! }
+        expect(r8bV2Snapshot.version).toBe('2.0.0')
+        const sibV1After = r8bRt.getSessionSummary(sibV1.sessionId)!
+        expect(sibV1After.grantsConfirmed).toBe(false)
+        await expect(r8bRt.confirmGrants({
+          sessionId: sibV1.sessionId,
+          grants: [{ scope: 'storage:team', range: 'all' }],
+          expectedGrantRevision: sibV1After.grantRevision,
+        })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+        expect(r8bCloud.rows.get(r8bKey)).toEqual(r8bV2Snapshot)
+      } finally {
+        r8bRt.close()
+      }
+
+      // R8-003: Fresh Desktop v2 with single_card plan (default_range=all) hits 409 against cloud v1
+      // narrowed to team [901]. Conflict refresh MUST drop single_card -> legacy, clear singleCardBaseGrants,
+      // and hydrate [901] so the next confirmation preserves [901] instead of silently writing all.
+      const r8cCloud = makeCloudGrantStore()
+      const r8cKey = `dsh-preview-7-${SAMPLE_DST_EXT}\0${SAMPLE_DST_EXT}`
+      const r8cDirV1 = makeTempDir('tds-r8c-v1-')
+      const r8cDirV2 = makeTempDir('tds-r8c-v2-')
+      const r8cV1 = await openWithBundle(r8cDirV1, { version: '1.0.0', manifest: r7bV1Manifest, appJs: 'console.log("r8c-v1")', cloudStore: r8cCloud })
+      const r8cV2 = await openWithBundle(r8cDirV2, {
+        version: '2.0.0',
+        manifest: r7bV2Manifest,
+        appJs: 'console.log("r8c-v2")',
+        cloudStore: r8cCloud,
+        openPolicy: {
+          policy_version: 'v2',
+          mode: 'single_card',
+          reason: 'team_single_card',
+          redline_safe: true,
+        },
+      })
+      try {
+        await r8cV1.rt.confirmGrants({
+          sessionId: r8cV1.sessionId,
+          grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
+        })
+        const beforeConflict = r8cV2.rt.getSessionSummary(r8cV2.sessionId)!
+        expect(beforeConflict.openPlanMode).toBe('single_card')
+        expect(beforeConflict.singleCardBaseGrants).toEqual([{ scope: 'storage:team', range: 'all' }])
+        await expect(r8cV2.rt.confirmGrants({
+          sessionId: r8cV2.sessionId,
+          grants: beforeConflict.singleCardBaseGrants ?? [],
+          expectedGrantRevision: beforeConflict.grantRevision,
+        })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+        const afterConflict = r8cV2.rt.getSessionSummary(r8cV2.sessionId)!
+        expect(afterConflict.openPlanMode).toBe('legacy')
+        expect(afterConflict.singleCardBaseGrants).toBeUndefined()
+        expect(afterConflict.grantedPermissions).toEqual([
+          { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+        ])
+        await r8cV2.rt.confirmGrants({
+          sessionId: r8cV2.sessionId,
+          grants: afterConflict.grantedPermissions,
+          expectedGrantRevision: afterConflict.grantRevision,
+        })
+        expect(r8cCloud.rows.get(r8cKey)?.version).toBe('2.0.0')
+        expect(r8cCloud.rows.get(r8cKey)?.grants).toEqual([
+          { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+        ])
+      } finally {
+        r8cV1.rt.close()
+        r8cV2.rt.close()
+      }
+
       // 2) Cold-reopened v1 (separate stale cache dir) toggles notification:send -> preflight sees cloud v2 mismatch -> MUST NOT write v1
       const r7bDirColdV1 = makeTempDir('tds-r7b-cold-v1-')
       const r7bSeedCold = await openWithBundle(r7bDirColdV1, { version: '1.0.0', manifest: r7bV1Manifest, appJs: 'console.log("r7b-v1")', cloudStore: makeCloudGrantStore() })

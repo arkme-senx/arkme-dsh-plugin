@@ -1134,7 +1134,7 @@ export class ArkmeDesktopMiniAppRuntime {
    * opt-outs of `activity:write` (the backend may auto-fill baseline `activity:write`).
    */
   private static doesCloudGrantMatchSessionArtifact(
-    cloudAuth: PersistedDesktopGrantRecord,
+    cloudAuth: Pick<PersistedDesktopGrantRecord, 'version' | 'webSha256'>,
     session: Pick<DesktopMiniAppSessionInternal, 'version' | 'webSha256'>,
   ): boolean {
     const cloudVersion = cloudAuth.version.trim()
@@ -1145,19 +1145,56 @@ export class ArkmeDesktopMiniAppRuntime {
     return true
   }
 
-  private static projectCloudGrantsForDesktop(
+  private static canSessionWriteOverCloudArtifact(
+    cloudAuth: Pick<PersistedDesktopGrantRecord, 'version' | 'webSha256'> | undefined,
+    target: Pick<DesktopMiniAppSessionInternal, 'version' | 'webSha256'>,
+    allowForwardUpgrade: boolean,
+  ): boolean {
+    if (!cloudAuth) return true
+    if (ArkmeDesktopMiniAppRuntime.doesCloudGrantMatchSessionArtifact(cloudAuth, target)) {
+      return true
+    }
+    if (!allowForwardUpgrade) return false
+    const cloudVersion = cloudAuth.version.trim()
+    return cloudVersion !== ''
+      && semver.valid(target.version) !== null
+      && semver.valid(cloudVersion) !== null
+      && semver.gt(target.version, cloudVersion)
+  }
+
+  private static clearSingleCardPlan(session: DesktopMiniAppSessionInternal): void {
+    if (session.openPlanMode === 'single_card') {
+      session.openPlanMode = 'legacy'
+    }
+    delete session.singleCardSummary
+    delete session.singleCardUsesAI
+    delete session.singleCardHasHighSensitivity
+    delete session.singleCardDeferredScopes
+    delete session.singleCardBaseGrants
+    delete session.singleCardPickerScopes
+  }
+
+  private resolveLocalDeclaredScopes(saved: PersistedDesktopGrantRecord | undefined): string[] | undefined {
+    if (!saved) return undefined
+    return saved.declaredScopes ?? this.recoverLegacyDeclaredScopes(saved)
+  }
+
+  private projectCloudGrantsForDesktop(
     cloudGrants: readonly DesktopMiniAppGrantInput[],
     localPriorSaved: PersistedDesktopGrantRecord | undefined,
     normalizedPermissions: DesktopMiniAppSessionSummary['permissions'],
     installationId: string,
     extensionId: string,
   ): { all: DesktopMiniAppGrantInput[]; forSession: DesktopMiniAppGrantInput[]; localOptedOutActivity: boolean } {
-    const localOptedOutActivity = Boolean(
-      localPriorSaved
+    const localEffectiveDeclared = localPriorSaved
       && localPriorSaved.installationId === installationId
       && localPriorSaved.extensionId === extensionId
-      && Array.isArray(localPriorSaved.declaredScopes)
-      && localPriorSaved.declaredScopes.includes('activity:write')
+      ? this.resolveLocalDeclaredScopes(localPriorSaved)
+      : undefined
+    const localOptedOutActivity = Boolean(
+      localPriorSaved
+      && Array.isArray(localEffectiveDeclared)
+      && localEffectiveDeclared.includes('activity:write')
       && !localPriorSaved.grants.some((g) => g.scope === 'activity:write'),
     )
     const all = cloudGrants
@@ -1296,10 +1333,17 @@ export class ArkmeDesktopMiniAppRuntime {
       | { ok: false },
   ): never {
     this.grantRevisions.set(session.installationId, currentRevision + 1)
-    if (latest.ok) {
-      session.cloudGrantRevision = latest.grantRevision
+    if (!latest.ok) {
+      delete session.cloudGrantRevision
+    } else {
       const refreshedDeclaredBase = latest.recoveredPriorDeclared ?? localPriorForCloud?.declaredScopes ?? session.previouslyDeclaredScopes ?? []
       if (latest.revoked || !latest.exists) {
+        if (latest.revoked) {
+          delete session.cloudGrantRevision
+          ArkmeDesktopMiniAppRuntime.clearSingleCardPlan(session)
+        } else {
+          session.cloudGrantRevision = latest.grantRevision
+        }
         session.grantedPermissions = []
         session.grantsConfirmed = false
         if (!this.hasActivityWriteGrant(session)) this.discardTrackedActivities(session)
@@ -1313,11 +1357,11 @@ export class ArkmeDesktopMiniAppRuntime {
           refreshedDeclaredBase,
           latest.priorUnknown,
           session.permissions,
-          latest.grantRevision,
+          latest.revoked ? undefined : latest.grantRevision,
         )
       } else {
         const cloudAuth = latest.authoritativePrior
-        const projected = ArkmeDesktopMiniAppRuntime.projectCloudGrantsForDesktop(
+        const projected = this.projectCloudGrantsForDesktop(
           cloudAuth.grants,
           localPriorForCloud,
           session.permissions,
@@ -1332,11 +1376,22 @@ export class ArkmeDesktopMiniAppRuntime {
           && session.permissions.every(
             (p) => !p.required || filteredScopes.has(p.scope) || DESKTOP_PROVISIONAL_DEFERRABLE_SCOPES.has(p.scope),
           )
-        const exactMatch = cloudAuth.version === session.version
-          && cloudAuth.webSha256.toLowerCase() === session.webSha256.toLowerCase()
+        const exactMatch = ArkmeDesktopMiniAppRuntime.doesCloudGrantMatchSessionArtifact(cloudAuth, session)
+        const canWriteOver = ArkmeDesktopMiniAppRuntime.canSessionWriteOverCloudArtifact(cloudAuth, session, !exactMatch)
+        if (canWriteOver) {
+          session.cloudGrantRevision = latest.grantRevision
+        } else {
+          delete session.cloudGrantRevision
+        }
+        ArkmeDesktopMiniAppRuntime.clearSingleCardPlan(session)
         session.grantedPermissions = projected.forSession
         session.grantsConfirmed = exactMatch && allRequiredSatisfied
         session.previouslyDeclaredScopes = preservedDeclared
+        if (latest.priorUnknown) {
+          session.priorDeclaredScopesUnknown = true
+        } else {
+          delete session.priorDeclaredScopesUnknown
+        }
         if (!this.hasActivityWriteGrant(session)) this.discardTrackedActivities(session)
         this.savePersistedGrant({
           installationId: session.installationId,
@@ -1345,7 +1400,7 @@ export class ArkmeDesktopMiniAppRuntime {
           webSha256: cloudAuth.webSha256 || session.webSha256.toLowerCase(),
           grants: projected.all,
           ...(preservedDeclared.length > 0 ? { declaredScopes: preservedDeclared } : {}),
-          ...(latest.priorUnknown && !preservedDeclared.includes('activity:write') ? { declaredScopesIncomplete: true } : {}),
+          ...(latest.priorUnknown ? { declaredScopesIncomplete: true } : {}),
           updatedAt: Date.now(),
         })
         this.syncSiblingSessionGrants(
@@ -1356,7 +1411,7 @@ export class ArkmeDesktopMiniAppRuntime {
           cloudAuth.webSha256 || session.webSha256,
           projected.all,
           preservedDeclared,
-          latest.priorUnknown && !preservedDeclared.includes('activity:write'),
+          latest.priorUnknown,
           session.permissions,
           latest.grantRevision,
         )
@@ -1558,29 +1613,30 @@ export class ArkmeDesktopMiniAppRuntime {
     if (!cloudState.ok || cloudState.revoked) {
       return { ok: false }
     }
+    if (
+      cloudState.exists
+      && cloudState.authoritativePrior
+      && !ArkmeDesktopMiniAppRuntime.canSessionWriteOverCloudArtifact(cloudState.authoritativePrior, input, true)
+    ) {
+      return { ok: false }
+    }
     const expectedGrantRevision = cloudState.grantRevision
     let authoritativePrior = cloudState.authoritativePrior
-    let recoveredPriorDeclared = cloudState.recoveredPriorDeclared
+    const recoveredPriorDeclared = cloudState.recoveredPriorDeclared
     const priorUnknown = cloudState.priorUnknown
+    let localOptedOutActivity = false
     if (authoritativePrior) {
-      const projected = ArkmeDesktopMiniAppRuntime.projectCloudGrantsForDesktop(
+      const projected = this.projectCloudGrantsForDesktop(
         authoritativePrior.grants,
         localPriorSaved,
         input.normalizedPermissions,
         input.installationId,
         input.extensionId,
       )
-      const preservedDeclared = projected.localOptedOutActivity
-        ? Array.from(new Set([...(recoveredPriorDeclared ?? []), 'activity:write']))
-        : recoveredPriorDeclared
+      localOptedOutActivity = projected.localOptedOutActivity
       authoritativePrior = {
         ...authoritativePrior,
         grants: projected.all,
-        ...(preservedDeclared ? { declaredScopes: preservedDeclared } : {}),
-        ...(projected.localOptedOutActivity ? { declaredScopesIncomplete: false } : {}),
-      }
-      if (projected.localOptedOutActivity) {
-        recoveredPriorDeclared = preservedDeclared
       }
     }
 
@@ -1618,10 +1674,11 @@ export class ArkmeDesktopMiniAppRuntime {
     const cumulativeDeclaredScopes = Array.from(
       new Set([
         ...(recoveredPriorDeclared ?? []),
+        ...(localOptedOutActivity ? ['activity:write'] : []),
         ...input.normalizedPermissions.map((p) => p.scope),
       ]),
     )
-    const stillIncomplete = priorUnknown && !cumulativeDeclaredScopes.includes('activity:write')
+    const stillIncomplete = priorUnknown
     this.grantRevisions.set(input.installationId, currentRevision + 1)
     this.savePersistedGrant({
       installationId: input.installationId,
@@ -2768,8 +2825,8 @@ export class ArkmeDesktopMiniAppRuntime {
         }
         this.ensurePersistedGrantsLoaded()
         const priorSaved = this.persistedGrants.get(installationId)
-        const recoveredPriorDeclared = priorSaved && priorSaved.extensionId === extensionId
-          ? (priorSaved.declaredScopes ?? this.recoverLegacyDeclaredScopes(priorSaved))
+        const recoveredPriorDeclared = priorSaved && priorSaved.extensionId === extensionId && priorSaved.declaredScopesIncomplete !== true
+          ? this.resolveLocalDeclaredScopes(priorSaved)
           : undefined
         const evalPolicy = (
           prior: PersistedDesktopGrantRecord | undefined,
@@ -2786,7 +2843,12 @@ export class ArkmeDesktopMiniAppRuntime {
           ...(manifestPrivacyTier ? { privacyTier: manifestPrivacyTier } : {}),
           hasAcknowledgedPublicSocial: this.hasAcknowledgedPublicSocial(userId),
           ...(parsedLaunchTeamId !== undefined ? { launchTeamId: parsedLaunchTeamId } : {}),
-          ...(prior ? { priorSaved: { ...prior, ...(priorDeclared ? { declaredScopes: priorDeclared } : {}) } } : {}),
+          ...(prior ? {
+            priorSaved: (() => {
+              const { declaredScopes: _ignoredDeclared, ...priorRest } = prior
+              return { ...priorRest, ...(priorDeclared ? { declaredScopes: priorDeclared } : {}) }
+            })(),
+          } : {}),
           extensionId,
         })
         const plan = evalPolicy(priorSaved, recoveredPriorDeclared)
@@ -2850,8 +2912,8 @@ export class ArkmeDesktopMiniAppRuntime {
         }
         this.ensurePersistedGrantsLoaded()
         const priorSaved = this.persistedGrants.get(installationId)
-        const recoveredPriorDeclared = priorSaved && priorSaved.extensionId === extensionId
-          ? (priorSaved.declaredScopes ?? this.recoverLegacyDeclaredScopes(priorSaved))
+        const recoveredPriorDeclared = priorSaved && priorSaved.extensionId === extensionId && priorSaved.declaredScopesIncomplete !== true
+          ? this.resolveLocalDeclaredScopes(priorSaved)
           : undefined
         const priorUnknown = priorSaved && priorSaved.extensionId === extensionId
           ? (priorSaved.declaredScopesIncomplete === true || recoveredPriorDeclared === undefined)
@@ -3815,9 +3877,19 @@ export class ArkmeDesktopMiniAppRuntime {
       ) {
         continue
       }
-      if (cloudGrantRevision !== undefined) {
+      const exactPackageMatch =
+        sibling.version === version && sibling.webSha256.toLowerCase() === targetHash
+      const siblingCanWriteOver = ArkmeDesktopMiniAppRuntime.canSessionWriteOverCloudArtifact(
+        { version, webSha256: targetHash },
+        sibling,
+        !exactPackageMatch,
+      )
+      if (cloudGrantRevision !== undefined && siblingCanWriteOver) {
         sibling.cloudGrantRevision = cloudGrantRevision
+      } else {
+        delete sibling.cloudGrantRevision
       }
+      ArkmeDesktopMiniAppRuntime.clearSingleCardPlan(sibling)
       sibling.previouslyDeclaredScopes = [...cumulativeDeclaredScopes]
       if (declaredScopesIncomplete) {
         sibling.priorDeclaredScopesUnknown = true
@@ -3834,8 +3906,6 @@ export class ArkmeDesktopMiniAppRuntime {
       if (filtered.some((g) => g.scope === 'notification:send')) {
         sibling.notificationPromptDismissedInSession = false
       }
-      const exactPackageMatch =
-        sibling.version === version && sibling.webSha256.toLowerCase() === targetHash
       const siblingContractKey = sibling.permissions
         .map((p) => `${p.scope}:${p.required ? '1' : '0'}:${p.default_range}`)
         .sort()
@@ -3844,12 +3914,10 @@ export class ArkmeDesktopMiniAppRuntime {
       const allRequiredSatisfied = !hasDesktopCrossBoundaryCoexistenceConflict(filteredScopes) && sibling.permissions.every(
         (p) => !p.required || filteredScopes.has(p.scope) || DESKTOP_PROVISIONAL_DEFERRABLE_SCOPES.has(p.scope),
       )
-      // Auto-confirm only matching contract siblings; if required scopes are no longer satisfied,
-      // or a superseded old-version window holds storage:team, require re-consent / fail closed.
-      const siblingHasTeamStorage = sibling.permissions.some((p) => p.scope === 'storage:team')
+      // Auto-confirm only matching contract siblings; superseded older artifacts or unsatisfied scopes must fail closed.
       if (exactPackageMatch && siblingContractKey === confirmedContractKey && allRequiredSatisfied) {
         sibling.grantsConfirmed = true
-      } else if (!allRequiredSatisfied || (!exactPackageMatch && siblingHasTeamStorage)) {
+      } else if (!allRequiredSatisfied || !siblingCanWriteOver) {
         sibling.grantsConfirmed = false
       }
       if (!this.hasActivityWriteGrant(sibling)) {
@@ -3974,7 +4042,7 @@ export class ArkmeDesktopMiniAppRuntime {
           }
           expectedCloudRev = prefetchedCloud.grantRevision
           if (prefetchedCloud.exists) {
-            baseGrants = ArkmeDesktopMiniAppRuntime.projectCloudGrantsForDesktop(
+            baseGrants = this.projectCloudGrantsForDesktop(
               prefetchedCloud.authoritativePrior.grants,
               localPriorForCloud,
               session.permissions,
@@ -4072,20 +4140,16 @@ export class ArkmeDesktopMiniAppRuntime {
             this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
           }
           if (prefetchedCloud.exists && !prefetchedCloud.revoked) {
-            const artifactMatches = ArkmeDesktopMiniAppRuntime.doesCloudGrantMatchSessionArtifact(
-              prefetchedCloud.authoritativePrior,
-              session,
-            )
-            const cloudVersion = prefetchedCloud.authoritativePrior.version.trim()
-            const isForwardUpgradeConsent = !session.grantsConfirmed
-              && cloudVersion !== ''
-              && semver.valid(session.version) !== null
-              && semver.valid(cloudVersion) !== null
-              && semver.gt(session.version, cloudVersion)
-            if (!artifactMatches && !isForwardUpgradeConsent) {
+            if (
+              !ArkmeDesktopMiniAppRuntime.canSessionWriteOverCloudArtifact(
+                prefetchedCloud.authoritativePrior,
+                session,
+                !session.grantsConfirmed,
+              )
+            ) {
               this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
             }
-            const projectedCloud = ArkmeDesktopMiniAppRuntime.projectCloudGrantsForDesktop(
+            const projectedCloud = this.projectCloudGrantsForDesktop(
               prefetchedCloud.authoritativePrior.grants,
               localPriorForCloud,
               session.permissions,
@@ -4148,7 +4212,7 @@ export class ArkmeDesktopMiniAppRuntime {
             && !latest.revoked
             && ArkmeDesktopMiniAppRuntime.doesCloudGrantMatchSessionArtifact(latest.authoritativePrior, session)
           ) {
-            const retryBase = ArkmeDesktopMiniAppRuntime.projectCloudGrantsForDesktop(
+            const retryBase = this.projectCloudGrantsForDesktop(
               latest.authoritativePrior.grants,
               localPriorForCloud,
               session.permissions,
