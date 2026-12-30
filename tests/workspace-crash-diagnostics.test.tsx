@@ -64,3 +64,45 @@ it('does not mask the original failure when console logging fails', () => {
   vi.spyOn(console, 'error').mockImplementation(() => { throw new Error('logger failed') })
   expect(() => reportWorkspaceCrash(new Error('original'), { componentStack: '' }, new WorkspaceNavigationTrace())).not.toThrow()
 })
+
+it('isolates non-main panel crashes with surface tag, retry reset, and deduplicates rethrown reports', () => {
+  const logs = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const trace = new WorkspaceNavigationTrace()
+  let shouldThrow = true
+  const boom = new Error('sidebar boom')
+  function FlakyPanel() {
+    if (shouldThrow) throw boom
+    return <span>recovered</span>
+  }
+  let resetFn: (() => void) | undefined
+  let renderer: ReturnType<typeof create> | undefined
+  act(() => {
+    renderer = create(
+      <WorkspaceCrashDiagnostics
+        trace={trace}
+        surface="sidebar"
+        isolate
+        fallback={reset => { resetFn = reset; return <span>sidebar fallback</span> }}
+      >
+        <FlakyPanel />
+      </WorkspaceCrashDiagnostics>,
+    )
+  })
+  try {
+    expect(renderer!.root.findByType('span').children).toEqual(['sidebar fallback'])
+    const crashRows = logs.mock.calls.filter(call => call[0] === '[ArkmeWorkspaceCrash]').map(call => JSON.parse(call[1]))
+      .filter(row => row.event === 'crash')
+    expect(crashRows).toHaveLength(1)
+    expect(crashRows[0]).toMatchObject({ surface: 'sidebar' })
+
+    // Rethrown error object reaching an outer reporter is not logged twice.
+    reportWorkspaceCrash(boom, { componentStack: '' }, trace, { surface: 'shell' })
+    const afterDedupe = logs.mock.calls.filter(call => call[0] === '[ArkmeWorkspaceCrash]').map(call => JSON.parse(call[1]))
+      .filter(row => row.event === 'crash')
+    expect(afterDedupe).toHaveLength(1)
+
+    shouldThrow = false
+    act(() => { resetFn?.() })
+    expect(renderer!.root.findByType('span').children).toEqual(['recovered'])
+  } finally { act(() => renderer?.unmount()) }
+})

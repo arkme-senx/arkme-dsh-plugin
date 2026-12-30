@@ -35,6 +35,7 @@ export class WorkspaceNavigationTrace {
 }
 
 let crashSequence = 0
+const reportedErrors = new WeakSet<object>()
 function stackFrames(stack: string): string {
   // Drop free-form error messages; retain frames and remove URL query/fragment values.
   return stack.split('\n').filter(line => /^\s+at\s/.test(line))
@@ -43,12 +44,22 @@ function stackFrames(stack: string): string {
     .join('\n').slice(0, 16000)
 }
 
-export function reportWorkspaceCrash(error: unknown, info: ErrorInfo, trace: WorkspaceNavigationTrace): void {
+export function reportWorkspaceCrash(
+  error: unknown,
+  info: ErrorInfo,
+  trace: WorkspaceNavigationTrace,
+  options?: { surface?: string },
+): void {
   try {
+    if (error !== null && typeof error === 'object') {
+      if (reportedErrors.has(error)) return
+      reportedErrors.add(error)
+    }
     const id = `${Date.now()}-${++crashSequence}`
     const errorStack = error instanceof Error ? stackFrames(error.stack ?? '') : ''
     const componentStack = stackFrames(info.componentStack ?? '')
     console.error('[ArkmeWorkspaceCrash]', JSON.stringify({ id, event: 'crash',
+      ...(options?.surface ? { surface: options.surface } : {}),
       name: error instanceof Error ? error.name : typeof error,
       maximumUpdateDepth: error instanceof Error && /Maximum update depth|Minified React error #185/.test(error.message),
       navigation: trace.snapshot() }))
@@ -63,13 +74,25 @@ export function reportWorkspaceCrash(error: unknown, info: ErrorInfo, trace: Wor
   } catch { /* Preserve the original failure even when diagnostic output is unavailable. */ }
 }
 
-/** Report the component stack, then pass the same failure to the existing Harness boundary. */
-export class WorkspaceCrashDiagnostics extends Component<{ children: ReactNode; trace: WorkspaceNavigationTrace }, { failed: boolean }> {
+export interface WorkspaceCrashDiagnosticsProps {
+  children: ReactNode
+  trace: WorkspaceNavigationTrace
+  surface?: string
+  isolate?: boolean
+  fallback?: (reset: () => void) => ReactNode
+}
+
+/** Report the component stack; isolate non-main panels or rethrow to the shell boundary. */
+export class WorkspaceCrashDiagnostics extends Component<WorkspaceCrashDiagnosticsProps, { failed: boolean }> {
   state = { failed: false }
+  private readonly reset = () => { this.setState({ failed: false }) }
   static getDerivedStateFromError() { return { failed: true } }
   componentDidCatch(error: unknown, info: ErrorInfo): void {
-    reportWorkspaceCrash(error, info, this.props.trace)
-    throw error
+    reportWorkspaceCrash(error, info, this.props.trace, this.props.surface ? { surface: this.props.surface } : undefined)
+    if (!this.props.isolate) throw error
   }
-  render() { return this.state.failed ? null : this.props.children }
+  render() {
+    if (!this.state.failed) return this.props.children
+    return this.props.fallback ? this.props.fallback(this.reset) : null
+  }
 }

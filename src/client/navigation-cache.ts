@@ -334,6 +334,38 @@ export function clearLastNavigationCache(storage?: Storage): void {
   catch { /* Ignore unavailable browser storage. */ }
 }
 
+/** Clear only the target account's persisted selectedSourceRef and last-user pointer, keeping directory and team caches intact. */
+export function clearNavigationSelectedSource(options?: { userId?: number; storage?: Storage }): void {
+  const target = storageOrUndefined(options?.storage)
+  if (target === undefined) return
+  try {
+    const pointerRaw = target.getItem(POINTER_KEY)
+    const pointerUserId = pointerRaw === null ? undefined : Number(pointerRaw)
+    const requestedUserId = options?.userId
+    const targetUserId = typeof requestedUserId === 'number' && Number.isSafeInteger(requestedUserId) && requestedUserId > 0
+      ? requestedUserId
+      : (typeof pointerUserId === 'number' && Number.isSafeInteger(pointerUserId) && pointerUserId > 0
+          ? pointerUserId
+          : undefined)
+    if (targetUserId === undefined) return
+    if (pointerRaw === String(targetUserId)) {
+      target.removeItem(POINTER_KEY)
+    }
+    const key = `${CACHE_KEY_PREFIX}${String(targetUserId)}`
+    const raw = target.getItem(key)
+    if (raw === null) return
+    const parsed = parseCacheWithSanitizeFlag(raw, targetUserId)
+    if (parsed === undefined) {
+      target.removeItem(key)
+      return
+    }
+    if (parsed.cache.selectedSourceRef === undefined) return
+    const nextCache: ArkmeNavigationCache = { ...parsed.cache }
+    delete nextCache.selectedSourceRef
+    target.setItem(key, JSON.stringify(nextCache))
+  } catch { /* Ignore unavailable browser storage. */ }
+}
+
 /** Signed source/image references are valid only inside the Provider instance that issued them. */
 export function reconcileNavigationProviderInstance(instanceId: string, storage?: Storage): boolean {
   const normalized = instanceId.trim()
