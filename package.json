@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.171",
+  "version": "3.0.172",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.171 更新",
-      "summary": "release: merge dev to master (stabilize 60-burst sync test timeout & publish)",
-      "publishedAt": "2026-12-29T20:49:27.280Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.171"
+      "title": "Arkme 插件 3.0.172 更新",
+      "summary": "release: merge dev to master (PR #2022-#2028 incl. Arko image send feedback & deep links)",
+      "publishedAt": "2026-12-30T08:52:38.348Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.172"
     },
     "localHistory": {
       "version": 1
