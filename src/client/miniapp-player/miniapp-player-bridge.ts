@@ -1196,33 +1196,21 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
     teamEventChannelReadyRef.current = false
   }, [activeSession.sessionId, reloadSeq])
 
-  // Sole gate for team_collection SSE hints: fail-closed until Host confirms effective grants.
-  // Never mutates activeSession or settings form state, avoiding cross-window race regressions.
+  // Gate every coalesced team_collection batch directly against Host effective grants.
+  // Eliminates cached auth flags, cross-version/auto-grant broadcast gaps, and form mutations.
   useEffect(() => {
     if (!activeSession.grantsConfirmed || !declaresTeamDataScope || activeSession.privacyTier === 'strict_isolated') return
     const scope = resolvedAccountKey.trim()
     if (!scope || scope === 'default') return
     const observedSessionId = activeSession.sessionId
-    const observedExtensionId = activeSession.extensionId
     const controller = new AbortController()
-    let authorized = false
-    let waitingInitialAuth = true
-    let authSeq = 0
+    let checkSeq = 0
     let pendingTeamData = false
+    let checking = false
+    let dirty = false
     let timer: ReturnType<typeof setTimeout> | undefined
 
-    const clearScheduled = () => {
-      pendingTeamData = false
-      if (timer !== undefined) {
-        clearTimeout(timer)
-        timer = undefined
-      }
-    }
     const scheduleDispatch = () => {
-      if (!authorized) {
-        if (waitingInitialAuth) pendingTeamData = true
-        return
-      }
       if (!teamEventChannelReadyRef.current && !iframeReadyRef.current) {
         pendingTeamData = true
         return
@@ -1230,81 +1218,69 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
       if (timer !== undefined) return
       timer = setTimeout(() => {
         timer = undefined
-        if (!authorized) return
+        if (checking) {
+          dirty = true
+          return
+        }
         if (!teamEventChannelReadyRef.current && !iframeReadyRef.current) {
           pendingTeamData = true
           return
         }
-        postReplyToIframe({
-          v: 1, type: 'event', source: 'host', target: 'web',
-          event: 'data.changed',
-          payload: { category: 'team_collection', entity_uids: [] },
-        }, observedSessionId)
+        checking = true
+        checkSeq += 1
+        void callArkme<DesktopMiniAppBridgeCallResult>(
+          'miniapps.desktop.bridge',
+          {
+            sessionId: observedSessionId,
+            envelope: { v: 1, type: 'request', id: `team-event-check-${checkSeq}`, source: 'web', target: 'host', method: '__bridge.capabilities.get', params: {} },
+          },
+          controller.signal,
+        ).then((res) => {
+          if (controller.signal.aborted || activeSessionIdRef.current !== observedSessionId) return
+          const result = res.reply?.result && typeof res.reply.result === 'object' ? res.reply.result as Record<string, unknown> : undefined
+          const data = result?.ok !== false && result?.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined
+          const rawGrants = data?.grants
+          const allowed = data?.privacy_tier !== 'strict_isolated' && Array.isArray(rawGrants) && rawGrants.some((g) => (
+            Boolean(g && typeof g === 'object' && ((g as { scope?: unknown }).scope === 'storage:team' || (g as { scope?: unknown }).scope === 'hardware:team'))
+          ))
+          if (!allowed) return
+          if (!teamEventChannelReadyRef.current && !iframeReadyRef.current) {
+            pendingTeamData = true
+            return
+          }
+          postReplyToIframe({
+            v: 1, type: 'event', source: 'host', target: 'web',
+            event: 'data.changed',
+            payload: { category: 'team_collection', entity_uids: [] },
+          }, observedSessionId)
+        }).catch(() => undefined).finally(() => {
+          checking = false
+          if (dirty && !controller.signal.aborted) {
+            dirty = false
+            scheduleDispatch()
+          }
+        })
       }, 100)
-    }
-    const refreshAuth = (isGrantChange: boolean) => {
-      authSeq += 1
-      const seq = authSeq
-      authorized = false
-      if (isGrantChange) {
-        waitingInitialAuth = false
-        clearScheduled()
-      }
-      void callArkme<DesktopMiniAppBridgeCallResult>(
-        'miniapps.desktop.bridge',
-        {
-          sessionId: observedSessionId,
-          envelope: { v: 1, type: 'request', id: `team-event-auth-${seq}`, source: 'web', target: 'host', method: '__bridge.capabilities.get', params: {} },
-        },
-        controller.signal,
-      ).then((res) => {
-        if (controller.signal.aborted || activeSessionIdRef.current !== observedSessionId || authSeq !== seq) return
-        waitingInitialAuth = false
-        const result = res.reply?.result && typeof res.reply.result === 'object' ? res.reply.result as Record<string, unknown> : undefined
-        const data = result?.ok !== false && result?.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined
-        const rawGrants = data?.grants
-        authorized = Array.isArray(rawGrants) && rawGrants.some((g) => (
-          Boolean(g && typeof g === 'object' && ((g as { scope?: unknown }).scope === 'storage:team' || (g as { scope?: unknown }).scope === 'hardware:team'))
-        ))
-        if (!authorized) {
-          clearScheduled()
-          return
-        }
-        if (pendingTeamData && (teamEventChannelReadyRef.current || iframeReadyRef.current)) {
-          pendingTeamData = false
-          scheduleDispatch()
-        }
-      }).catch(() => {
-        if (controller.signal.aborted || activeSessionIdRef.current !== observedSessionId || authSeq !== seq) return
-        waitingInitialAuth = false
-        authorized = false
-        clearScheduled()
-      })
     }
 
     teamEventReadyCallbackRef.current = () => {
-      if (authorized && pendingTeamData) {
+      if (pendingTeamData) {
         pendingTeamData = false
         scheduleDispatch()
       }
     }
     const unsubscribe = subscribeMiniAppHostEvents((ev) => {
-      if (ev.accountKey !== scope) return
-      if (ev.type === 'team-grants-changed' && ev.extensionId === observedExtensionId) {
-        refreshAuth(true)
-        return
-      }
-      if (ev.type === 'team-data-changed') scheduleDispatch()
+      if (ev.type === 'team-data-changed' && ev.accountKey === scope) scheduleDispatch()
     })
-    refreshAuth(false)
     return () => {
       controller.abort()
       unsubscribe()
-      authorized = false
       teamEventReadyCallbackRef.current = null
-      clearScheduled()
+      pendingTeamData = false
+      dirty = false
+      if (timer !== undefined) clearTimeout(timer)
     }
-  }, [activeSession.sessionId, activeSession.extensionId, activeSession.grantsConfirmed, activeSession.privacyTier, declaresTeamDataScope, resolvedAccountKey, reloadSeq])
+  }, [activeSession.sessionId, activeSession.grantsConfirmed, activeSession.privacyTier, declaresTeamDataScope, resolvedAccountKey, reloadSeq])
 
   useEffect(() => {
     if (!activeSession.grantsConfirmed || !hasStoragePrivateGrant || !PUBLISHED_MINIAPP_ID_RE.test(activeSession.extensionId)) return

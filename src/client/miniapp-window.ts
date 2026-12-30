@@ -77,11 +77,6 @@ export type MiniAppHostBroadcastEvent =
       type: 'team-data-changed'
       accountKey: string
     }
-  | {
-      type: 'team-grants-changed'
-      accountKey: string
-      extensionId: string
-    }
 
 export type DesktopMiniAppOpenConversationContext =
   | { kind: 'direct'; sourceRef: string; titleHint?: string }

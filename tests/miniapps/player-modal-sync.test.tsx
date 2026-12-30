@@ -766,26 +766,18 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
       },
     }])
 
-    // Cross-window revocation syncs authoritative Host grants, cancels queued dispatch, and stays revoked after reload.
+    // Host revokes silently (cross-version upgrade / auto-grant, no broadcast needed): next batch checks Host and drops.
     posted.length = 0
     hostGrants = []
     await act(async () => {
       publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
-      publishMiniAppHostEvent({
-        type: 'team-grants-changed',
-        accountKey: 'test:42',
-        extensionId: session.extensionId,
-      })
-    })
-    await flushMicrotasks()
-    await act(async () => {
       await vi.advanceTimersByTimeAsync(200)
       publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
       await vi.advanceTimersByTimeAsync(200)
     })
     expect(posted).toEqual([])
 
-    // Simulate reload via the real refresh button (delayed / failed grant sync must stay fail-closed).
+    // Simulate reload via the real refresh button: must still stay revoked.
     const reloadBtn = document.querySelector<HTMLButtonElement>('button[data-miniapp-refresh-btn="true"]')
       ?? [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '刷新')
       ?? null
@@ -810,16 +802,8 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
     })
     expect(reloaded.posted).toEqual([])
 
-    // Cross-window re-grant restores authoritative Host grants and resumes delivery.
+    // Re-grant on Host (even without a broadcast) resumes delivery on the next batch.
     hostGrants = [{ scope: 'storage:team', range: 'selected_teams' }]
-    await act(async () => {
-      publishMiniAppHostEvent({
-        type: 'team-grants-changed',
-        accountKey: 'test:42',
-        extensionId: session.extensionId,
-      })
-    })
-    await flushMicrotasks()
     reloaded.posted.length = 0
     await act(async () => {
       publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
@@ -842,269 +826,90 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
     }])
   })
 
-  it('stays fail-closed across real reload while cross-window revocation sync is delayed, fails, or races a stale capabilities reply', async () => {
+  it('stays fail-closed across silent cross-version revocation, delayed/failed checks, and stale summaries, then recovers', async () => {
     vi.useFakeTimers()
-    let mode: 'grant' | 'delay' | 'fail' = 'grant'
+    let mode: 'grant' | 'revoke' | 'delay-revoke' | 'fail' = 'revoke'
     const deferredResolvers: Array<() => void> = []
-    let resolveStaleReady: (() => void) | undefined
+    let resolveStaleSession: (() => void) | undefined
+    const session = makeSession({
+      sessionId: 'sess-team-per-batch-check',
+      permissions: [{ scope: 'storage:team', required: false, default_range: 'selected_teams', reason: '团队数据同步' }],
+      grantedPermissions: [{ scope: 'storage:team', range: 'selected_teams' }],
+    })
     mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
       if (op === 'miniapps.desktop.bridge') {
         const env = params.envelope as Record<string, unknown>
-        if (env.type === 'ready') {
+        if (env.method === 'mp.notification.request') {
           return new Promise((resolve) => {
-            resolveStaleReady = () => resolve({
-              reply: {
-                v: 1, type: 'capabilities', source: 'host', target: 'web', method: 'capabilities.changed',
-                params: { grants: [{ scope: 'storage:team', range: 'selected_teams' }] },
-              },
+            resolveStaleSession = () => resolve({
+              session: { ...session, grantedPermissions: [{ scope: 'storage:team', range: 'selected_teams' }, { scope: 'notification:send', range: 'all' }] },
+              reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: { granted: true }, error: null, meta: {} } },
             })
           })
         }
         if (env.method === '__bridge.capabilities.get') {
           if (mode === 'fail') return Promise.reject(new Error('host unavailable'))
-          if (mode === 'delay') {
+          if (mode === 'delay-revoke') {
             return new Promise((resolve) => {
               deferredResolvers.push(() => resolve({
                 reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: { grants: [] }, error: null, meta: {} } },
               }))
             })
           }
+          const grants = mode === 'grant' ? [{ scope: 'storage:team', range: 'selected_teams' }] : []
           return Promise.resolve({
-            reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: { grants: [{ scope: 'storage:team', range: 'selected_teams' }] }, error: null, meta: {} } },
+            reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: { grants }, error: null, meta: {} } },
+          })
+        }
+        if (env.method === 'mp.ui.toast') {
+          return Promise.resolve({
+            reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: {}, error: null, meta: {} } },
           })
         }
       }
       return Promise.resolve({ changed: false, latest_seq: 0, active: false })
     })
 
-    const session = makeSession({
-      sessionId: 'sess-team-fail-closed-reload',
-      permissions: [{ scope: 'storage:team', required: true, default_range: 'selected_teams', reason: '团队数据同步' }],
-      grantedPermissions: [{ scope: 'storage:team', range: 'selected_teams' }],
-    })
     await act(async () => {
       root.render(<ArkmeMiniAppPlayerModal session={session} accountKey="test:42" onClose={() => {}} />)
     })
     const iframe1 = document.querySelector('iframe')!
     const win1 = attachMockIframeWindow(iframe1)
 
-    // Start an in-flight ready handshake BEFORE revocation.
+    // Non-ready first bridge request marks transport ready; stale startup summary does NOT authorize delivery.
     await act(async () => {
       dispatchFromIframe(win1.fakeWindow, {
         __arkme_miniapp_bridge_req__: true,
         sessionId: session.sessionId,
-        envelope: { v: 1, type: 'ready', source: 'web', target: 'host' },
+        envelope: { v: 1, type: 'request', id: 'toast-1', source: 'web', target: 'host', method: 'mp.ui.toast', params: { message: 'hi' } },
       })
-    })
-    await flushMicrotasks()
-
-    // Case 1: Delayed revocation sync + stale pre-revocation ready reply + real reload click.
-    mode = 'delay'
-    await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-grants-changed', accountKey: 'test:42', extensionId: session.extensionId })
-      // Even if the stale pre-revocation ready reply lands on the same iframe, capSyncSeq drops it.
-      resolveStaleReady?.()
-    })
-    await flushMicrotasks()
-    win1.posted.length = 0
-    await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
-      await vi.advanceTimersByTimeAsync(200)
-    })
-    expect(win1.posted).toEqual([])
-    const reloadBtn1 = document.querySelector<HTMLButtonElement>('button[data-miniapp-refresh-btn="true"]')
-      ?? [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '刷新')
-      ?? null
-    expect(reloadBtn1).not.toBeNull()
-    await act(async () => { reloadBtn1!.click() })
-    await flushMicrotasks()
-    const iframe2 = document.querySelector('iframe')!
-    expect(iframe2).not.toBe(iframe1)
-    const win2 = attachMockIframeWindow(iframe2)
-    await act(async () => {
-      dispatchFromIframe(win2.fakeWindow, {
-        __arkme_miniapp_bridge_req__: true,
-        sessionId: session.sessionId,
-        envelope: { v: 1, type: 'request', id: 'cap-delayed', source: 'web', target: 'host', method: '__bridge.capabilities.get', params: {} },
-      })
-    })
-    await flushMicrotasks()
-    win2.posted.length = 0
-    await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
-      await vi.advanceTimersByTimeAsync(200)
-    })
-    expect(win2.posted).toEqual([])
-    deferredResolvers.splice(0).forEach((fn) => fn())
-    await flushMicrotasks()
-
-    // Case 2: Failed revocation sync + real reload click + new iframe first bridge request.
-    mode = 'fail'
-    await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-grants-changed', accountKey: 'test:42', extensionId: session.extensionId })
-    })
-    await flushMicrotasks()
-    const reloadBtn2 = document.querySelector<HTMLButtonElement>('button[data-miniapp-refresh-btn="true"]')
-      ?? [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '刷新')
-      ?? null
-    expect(reloadBtn2).not.toBeNull()
-    await act(async () => { reloadBtn2!.click() })
-    await flushMicrotasks()
-    const iframe3 = document.querySelector('iframe')!
-    expect(iframe3).not.toBe(iframe2)
-    const win3 = attachMockIframeWindow(iframe3)
-    await act(async () => {
-      dispatchFromIframe(win3.fakeWindow, {
-        __arkme_miniapp_bridge_req__: true,
-        sessionId: session.sessionId,
-        envelope: { v: 1, type: 'request', id: 'cap-fail', source: 'web', target: 'host', method: '__bridge.capabilities.get', params: {} },
-      })
-    })
-    await flushMicrotasks()
-    win3.posted.length = 0
-    await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
-      await vi.advanceTimersByTimeAsync(200)
-    })
-    expect(win3.posted).toEqual([])
-
-    // Case 3: Subsequent Host-confirmed re-grant resumes delivery.
-    mode = 'grant'
-    await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-grants-changed', accountKey: 'test:42', extensionId: session.extensionId })
-    })
-    await flushMicrotasks()
-    win3.posted.length = 0
-    await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
-      await vi.advanceTimersByTimeAsync(120)
-    })
-    expect(win3.posted).toEqual([{
-      targetOrigin: '*',
-      data: {
-        __arkme_miniapp_bridge_res__: true,
-        sessionId: session.sessionId,
-        reply: {
-          v: 1,
-          type: 'event',
-          source: 'host',
-          target: 'web',
-          event: 'data.changed',
-          payload: { category: 'team_collection', entity_uids: [] },
-        },
-      },
-    }])
-  })
-
-  it('ignores stale full session summaries arriving before or after empty revocation sync and across reload', async () => {
-    vi.useFakeTimers()
-    let hostGrants: Array<{ scope: string; range: string }> = [{ scope: 'storage:team', range: 'selected_teams' }]
-    let deferCaps = false
-    const pendingCaps: Array<() => void> = []
-    const pendingSessions: Array<() => void> = []
-
-    const session = makeSession({
-      sessionId: 'sess-team-stale-summary',
-      permissions: [{ scope: 'storage:team', required: true, default_range: 'selected_teams', reason: '团队数据同步' }],
-      grantedPermissions: [{ scope: 'storage:team', range: 'selected_teams' }],
-    })
-    const staleSummary = {
-      ...session,
-      grantedPermissions: [
-        { scope: 'storage:team', range: 'selected_teams' },
-        { scope: 'notification:send', range: 'all' },
-      ],
-    }
-
-    mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
-      if (op === 'miniapps.desktop.bridge') {
-        const env = params.envelope as Record<string, unknown>
-        if (env.method === 'mp.notification.request') {
-          return new Promise((resolve) => {
-            pendingSessions.push(() => resolve({
-              session: staleSummary,
-              reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: { granted: true }, error: null, meta: {} } },
-            }))
-          })
-        }
-        if (env.method === '__bridge.capabilities.get') {
-          const reply = {
-            reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: { grants: [...hostGrants] }, error: null, meta: {} } },
-          }
-          if (deferCaps) {
-            return new Promise((resolve) => {
-              pendingCaps.push(() => resolve(reply))
-            })
-          }
-          return Promise.resolve(reply)
-        }
-      }
-      return Promise.resolve({ changed: false, latest_seq: 0, active: false })
-    })
-
-    await act(async () => {
-      root.render(<ArkmeMiniAppPlayerModal session={session} accountKey="test:42" onClose={() => {}} />)
-    })
-    const iframe1 = document.querySelector('iframe')!
-    const win1 = attachMockIframeWindow(iframe1)
-
-    // Subcase A: stale res.session arrives BEFORE deferred empty capabilities sync resolves.
-    await act(async () => {
       dispatchFromIframe(win1.fakeWindow, {
         __arkme_miniapp_bridge_req__: true,
         sessionId: session.sessionId,
         envelope: { v: 1, type: 'request', id: 'notif-1', source: 'web', target: 'host', method: 'mp.notification.request', params: {} },
       })
-    })
-    hostGrants = []
-    deferCaps = true
-    await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-grants-changed', accountKey: 'test:42', extensionId: session.extensionId })
-    })
-    await act(async () => {
-      pendingSessions.shift()?.()
-    })
-    await flushMicrotasks()
-    win1.posted.length = 0
-    await act(async () => {
       publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
       await vi.advanceTimersByTimeAsync(200)
     })
-    expect(win1.posted).toEqual([])
-    await act(async () => {
-      pendingCaps.splice(0).forEach((fn) => fn())
-    })
-    await flushMicrotasks()
-    win1.posted.length = 0
-    await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
-      await vi.advanceTimersByTimeAsync(200)
-    })
-    expect(win1.posted).toEqual([])
+    expect(win1.posted.filter((p) => (p.data.reply as Record<string, unknown>)?.event === 'data.changed')).toEqual([])
 
-    // Subcase B: re-grant, start second delayed res.session, revoke + resolve empty sync, THEN land stale res.session, then reload.
-    hostGrants = [{ scope: 'storage:team', range: 'selected_teams' }]
-    deferCaps = false
+    // Delayed empty Host check + stale full session summary arriving while checking: still zero dispatch.
+    mode = 'delay-revoke'
+    win1.posted.length = 0
     await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-grants-changed', accountKey: 'test:42', extensionId: session.extensionId })
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(120)
+      resolveStaleSession?.()
     })
     await flushMicrotasks()
+    expect(win1.posted.filter((p) => (p.data.reply as Record<string, unknown>)?.event === 'data.changed')).toEqual([])
     await act(async () => {
-      dispatchFromIframe(win1.fakeWindow, {
-        __arkme_miniapp_bridge_req__: true,
-        sessionId: session.sessionId,
-        envelope: { v: 1, type: 'request', id: 'notif-2', source: 'web', target: 'host', method: 'mp.notification.request', params: {} },
-      })
-    })
-    hostGrants = []
-    await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-grants-changed', accountKey: 'test:42', extensionId: session.extensionId })
+      deferredResolvers.splice(0).forEach((fn) => fn())
     })
     await flushMicrotasks()
-    await act(async () => {
-      pendingSessions.shift()?.()
-    })
-    await flushMicrotasks()
+
+    // Transient failure drops the batch safely; reload stays closed while failing.
+    mode = 'fail'
     win1.posted.length = 0
     await act(async () => {
       publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
@@ -1125,79 +930,35 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
       dispatchFromIframe(win2.fakeWindow, {
         __arkme_miniapp_bridge_req__: true,
         sessionId: session.sessionId,
-        envelope: { v: 1, type: 'request', id: 'cap-after-reload', source: 'web', target: 'host', method: '__bridge.capabilities.get', params: {} },
+        envelope: { v: 1, type: 'request', id: 'toast-2', source: 'web', target: 'host', method: 'mp.ui.toast', params: { message: 'hi' } },
       })
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(200)
     })
-    await flushMicrotasks()
+    expect(win2.posted.filter((p) => (p.data.reply as Record<string, unknown>)?.event === 'data.changed')).toEqual([])
+
+    // Once Host recovers and confirms grant, delivery automatically resumes without reload or broadcast.
+    mode = 'grant'
     win2.posted.length = 0
     await act(async () => {
       publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
-      await vi.advanceTimersByTimeAsync(200)
+      await vi.advanceTimersByTimeAsync(120)
     })
-    expect(win2.posted).toEqual([])
-  })
-
-  it('fails closed on stale startup summary mounted after revocation until Host confirms grants', async () => {
-    vi.useFakeTimers()
-    let resolveAuth: (() => void) | undefined
-    mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
-      if (op === 'miniapps.desktop.bridge') {
-        const env = params.envelope as Record<string, unknown>
-        if (env.method === '__bridge.capabilities.get') {
-          return new Promise((resolve) => {
-            resolveAuth = () => resolve({
-              reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: { grants: [] }, error: null, meta: {} } },
-            })
-          })
-        }
-        if (env.method === 'mp.ui.toast') {
-          return Promise.resolve({
-            reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: {}, error: null, meta: {} } },
-          })
-        }
-      }
-      return Promise.resolve({ changed: false, latest_seq: 0, active: false })
-    })
-
-    // Window B mounts with a stale startup summary containing storage:team after Window A already revoked it.
-    const staleStartupSession = makeSession({
-      sessionId: 'sess-team-stale-startup',
-      permissions: [{ scope: 'storage:team', required: false, default_range: 'selected_teams', reason: '团队数据同步' }],
-      grantedPermissions: [{ scope: 'storage:team', range: 'selected_teams' }],
-    })
-    await act(async () => {
-      root.render(<ArkmeMiniAppPlayerModal session={staleStartupSession} accountKey="test:42" onClose={() => {}} />)
-    })
-    const iframe = document.querySelector('iframe')!
-    const { fakeWindow, posted } = attachMockIframeWindow(iframe)
-
-    // Non-ready first bridge request marks transport ready, NOT authorization.
-    await act(async () => {
-      dispatchFromIframe(fakeWindow, {
-        __arkme_miniapp_bridge_req__: true,
-        sessionId: staleStartupSession.sessionId,
-        envelope: { v: 1, type: 'request', id: 'toast-1', source: 'web', target: 'host', method: 'mp.ui.toast', params: { message: 'hi' } },
-      })
-      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
-    })
-    await flushMicrotasks()
-    posted.length = 0
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(200)
-    })
-    expect(posted).toEqual([])
-
-    // Delayed empty Host reply confirms revocation and clears any buffered hint.
-    await act(async () => {
-      resolveAuth?.()
-    })
-    await flushMicrotasks()
-    posted.length = 0
-    await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
-      await vi.advanceTimersByTimeAsync(200)
-    })
-    expect(posted).toEqual([])
+    expect(win2.posted).toEqual([{
+      targetOrigin: '*',
+      data: {
+        __arkme_miniapp_bridge_res__: true,
+        sessionId: session.sessionId,
+        reply: {
+          v: 1,
+          type: 'event',
+          source: 'host',
+          target: 'web',
+          event: 'data.changed',
+          payload: { category: 'team_collection', entity_uids: [] },
+        },
+      },
+    }])
   })
 
   it('does not forward team-data-changed when session lacks team grants or is strict_isolated', async () => {
