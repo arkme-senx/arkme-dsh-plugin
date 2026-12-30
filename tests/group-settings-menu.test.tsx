@@ -1031,6 +1031,7 @@ describe('group settings menu', () => {
     expect(mocks.callArkme).toHaveBeenCalledWith('group.dissolve', {
       sourceRef: settingsSource.sourceRef,
     }, expect.any(AbortSignal))
+    expect(renderer!.root.findAllByProps({ 'data-arkme-confirm-dialog': 'true' })).toHaveLength(0)
     expect(onMembershipChanged).toHaveBeenCalledOnce()
     expect(onMembershipChanged).toHaveBeenCalledWith({
       sourceRef: settingsSource.sourceRef,
@@ -1043,7 +1044,6 @@ describe('group settings menu', () => {
   it('shows server conflict message inside the dissolve dialog when dissolve fails', async () => {
     const settingsSource = { ...source, sourceRef: 'group-dissolve-conflict-ref' }
     const onMembershipChanged = vi.fn()
-    const onClose = vi.fn()
     const onError = vi.fn()
     const conflictMessage = '当前群聊状态已变更，请刷新后重试'
     mocks.callArkme.mockImplementation(async (operation: string) => {
@@ -1055,7 +1055,7 @@ describe('group settings menu', () => {
       if (operation === 'group.dissolve') throw new Error(conflictMessage)
       throw new Error(`unexpected ${operation}`)
     })
-    await act(async () => { renderer = create(controls(source, { onMembershipChanged, onClose, onError })) })
+    await act(async () => { renderer = create(controls(source, { onMembershipChanged, onError })) })
 
     await act(async () => {
       renderer!.root.findByProps({ 'aria-label': '群聊设置' }).props.onClick()
@@ -1076,10 +1076,11 @@ describe('group settings menu', () => {
       await Promise.resolve()
     })
 
-    expect(dissolveDialog.findByProps({ role: 'alert' }).children).toContain(conflictMessage)
+    const remainingDialogs = renderer!.root.findAllByProps({ 'data-arkme-confirm-dialog': 'true' })
+    expect(remainingDialogs).toHaveLength(1)
+    expect(remainingDialogs[0]!.findByProps({ role: 'alert' }).children).toContain(conflictMessage)
     expect(onError).toHaveBeenCalledWith(conflictMessage)
     expect(onMembershipChanged).not.toHaveBeenCalled()
-    expect(onClose).not.toHaveBeenCalled()
   })
 
   it('keeps the current group and menu when the settings read fails', async () => {
