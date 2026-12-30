@@ -82,12 +82,9 @@ import {
   buildMiniAppIframeBootUrl,
   createMiniAppVisitId,
   isStrictIsolatedMiniAppSession,
-  isTeamDataScope,
-  mergeSessionPreservingTeamGrants,
   miniAppPlayerStyles,
   readHostThemeMode,
   shouldMountMiniAppFloatingArko,
-  teamGrantsKey,
   type EvidenceDrawerState,
   type MiniAppDiagEntry,
   type PendingAskArkoState,
@@ -362,7 +359,6 @@ export function ArkmeMiniAppPlayerModal({
   const diagSeqRef = useRef(0)
   const activeSessionRef = useRef<DesktopMiniAppSessionSummary>(session)
   const activeSessionIdRef = useRef<string>(session.sessionId)
-  const teamGrantEpochRef = useRef<number>(0)
   const activeVisitIdRef = useRef<string>('')
   const bridgeGenRef = useRef<number>(0)
   const bridgeAbortRef = useRef<AbortController | null>(null)
@@ -378,46 +374,6 @@ export function ArkmeMiniAppPlayerModal({
 
   activeSessionIdRef.current = activeSession.sessionId
   activeSessionRef.current = activeSession
-
-  const commitTeamGrants = (
-    nextGrants: DesktopMiniAppSessionSummary['grantedPermissions'],
-    sessionId: string,
-  ) => {
-    if (activeSessionIdRef.current !== sessionId) return
-    const cur = activeSessionRef.current
-    const nextTeam = nextGrants.filter((g) => isTeamDataScope(g.scope))
-    const nextTeamKey = teamGrantsKey(nextTeam)
-    if (teamGrantsKey(cur.grantedPermissions) === nextTeamKey) return
-    activeSessionRef.current = {
-      ...cur,
-      grantedPermissions: [...cur.grantedPermissions.filter((g) => !isTeamDataScope(g.scope)), ...nextTeam],
-    }
-    setActiveSession((prev) => {
-      if (prev.sessionId !== sessionId) return prev
-      if (teamGrantsKey(prev.grantedPermissions) === nextTeamKey) return prev
-      return {
-        ...prev,
-        grantedPermissions: [...prev.grantedPermissions.filter((g) => !isTeamDataScope(g.scope)), ...nextTeam],
-      }
-    })
-  }
-
-  // Single write gatekeeper for full Host session summaries so stale responses never resurrect revoked team grants.
-  const commitSessionSummary = (
-    incoming: DesktopMiniAppSessionSummary,
-    reqEpoch: number,
-  ): DesktopMiniAppSessionSummary => {
-    if (activeSessionIdRef.current !== incoming.sessionId) return activeSessionRef.current
-    if (reqEpoch === teamGrantEpochRef.current) {
-      activeSessionRef.current = incoming
-      setActiveSession(incoming)
-      return incoming
-    }
-    const merged = mergeSessionPreservingTeamGrants(incoming, activeSessionRef.current)
-    activeSessionRef.current = merged
-    setActiveSession((prev) => (prev.sessionId === incoming.sessionId ? mergeSessionPreservingTeamGrants(incoming, prev) : prev))
-    return merged
-  }
 
   const resetWhiteScreenConfirmation = useCallback(() => {
     whiteScreenPendingRef.current = false
@@ -536,10 +492,9 @@ export function ArkmeMiniAppPlayerModal({
     initialSession: session,
     activeSession,
     activeSessionIdRef,
-    teamGrantEpochRef,
     resolvedAccountKey,
     settingsOpen,
-    commitSessionSummary,
+    setActiveSession,
     postReplyToIframe,
     onRefreshCapabilities: () => {
       void executeBridgeRef.current?.({ v: 1, type: 'ready', source: 'web', target: 'host' }, '__bridge.capabilities.refresh', Date.now())
@@ -584,7 +539,6 @@ export function ArkmeMiniAppPlayerModal({
     backVisibleRef.current = false
     setBackVisible(false)
     if (switchedSession) {
-      teamGrantEpochRef.current += 1
       iframeDocGenRef.current += 1
       clearCompanionSessionState()
       setDiagEntries([])
@@ -907,9 +861,6 @@ export function ArkmeMiniAppPlayerModal({
     activeSession,
     activeSessionRef,
     activeSessionIdRef,
-    teamGrantEpochRef,
-    commitSessionSummary,
-    commitTeamGrants,
     activeVisitIdRef,
     bridgeGenRef,
     bridgeAbortRef,

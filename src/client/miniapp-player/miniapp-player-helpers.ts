@@ -20,31 +20,6 @@ import {
   type PlayerViewportPreset,
 } from '../miniapp-player-layout.js'
 
-export const isTeamDataScope = (scope: string): boolean => scope === 'storage:team' || scope === 'hardware:team'
-
-export const hasTeamDataGrantIn = (session: DesktopMiniAppSessionSummary): boolean => (
-  session.grantsConfirmed && session.grantedPermissions.some((g) => isTeamDataScope(g.scope))
-)
-
-export const teamGrantsKey = (grants: DesktopMiniAppSessionSummary['grantedPermissions']): string => (
-  grants
-    .filter((g) => isTeamDataScope(g.scope))
-    .map((g) => `${g.scope}:${g.range}`)
-    .sort()
-    .join('|')
-)
-
-export const mergeSessionPreservingTeamGrants = (
-  incoming: DesktopMiniAppSessionSummary,
-  current: DesktopMiniAppSessionSummary,
-): DesktopMiniAppSessionSummary => ({
-  ...incoming,
-  grantedPermissions: [
-    ...incoming.grantedPermissions.filter((g) => !isTeamDataScope(g.scope)),
-    ...current.grantedPermissions.filter((g) => isTeamDataScope(g.scope)),
-  ],
-})
-
 export interface PlayerRuntimeAuditEvent {
   id: number
   kind: 'page_error' | 'unhandled_rejection' | 'csp_violation' | 'local_storage_write'

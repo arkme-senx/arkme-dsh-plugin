@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
 import { callArkme } from '../api.js'
 import { arkmeAuthStore } from '../auth-store.js'
 import { handleMiniAppInstalledOrGranted } from '../common-groups-miniapp-config.js'
@@ -27,10 +27,9 @@ export interface UseMiniAppGrantsAndRulesOptions {
   initialSession: DesktopMiniAppSessionSummary
   activeSession: DesktopMiniAppSessionSummary
   activeSessionIdRef: MutableRefObject<string>
-  teamGrantEpochRef: MutableRefObject<number>
   resolvedAccountKey: string
   settingsOpen: boolean
-  commitSessionSummary: (incoming: DesktopMiniAppSessionSummary, reqEpoch: number) => DesktopMiniAppSessionSummary
+  setActiveSession: Dispatch<SetStateAction<DesktopMiniAppSessionSummary>>
   postReplyToIframe: (reply: Record<string, unknown>, targetSessionId?: string) => void
   onRefreshCapabilities: () => void
 }
@@ -39,10 +38,9 @@ export function useMiniAppGrantsAndRules({
   initialSession,
   activeSession,
   activeSessionIdRef,
-  teamGrantEpochRef,
   resolvedAccountKey,
   settingsOpen,
-  commitSessionSummary,
+  setActiveSession,
   postReplyToIframe,
   onRefreshCapabilities,
 }: UseMiniAppGrantsAndRulesOptions) {
@@ -258,12 +256,11 @@ export function useMiniAppGrantsAndRules({
     opts?: { refreshCapabilities?: boolean; notifyInstalled?: boolean; fallbackError?: string },
   ) => {
     setGrantBusy(true)
-    const reqEpoch = teamGrantEpochRef.current
     try {
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', payload)
       if (activeSessionIdRef.current !== callSessionId) return undefined
-      const applied = commitSessionSummary(updated, reqEpoch)
-      setSelectedGrants(buildInitialSelectedGrants(applied))
+      setActiveSession(updated)
+      setSelectedGrants(buildInitialSelectedGrants(updated))
       setSettingsTeamDirty(false)
       const touchesTeamScope = updated.permissions.some((p) => p.scope === 'storage:team' || p.scope === 'hardware:team')
       if (touchesTeamScope && resolvedAccountKey && resolvedAccountKey !== 'default') {

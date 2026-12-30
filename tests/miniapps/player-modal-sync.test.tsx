@@ -628,6 +628,11 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
             reply: { v: 1, type: 'capabilities', source: 'host', target: 'web', method: 'capabilities.changed', params: {} },
           })
         }
+        if (env.method === '__bridge.capabilities.get') {
+          return Promise.resolve({
+            reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: { grants: [{ scope, range: 'selected_teams' }] }, error: null, meta: {} } },
+          })
+        }
       }
       return Promise.resolve({ changed: false, latest_seq: 0, active: false })
     })
@@ -1130,6 +1135,69 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
       await vi.advanceTimersByTimeAsync(200)
     })
     expect(win2.posted).toEqual([])
+  })
+
+  it('fails closed on stale startup summary mounted after revocation until Host confirms grants', async () => {
+    vi.useFakeTimers()
+    let resolveAuth: (() => void) | undefined
+    mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
+      if (op === 'miniapps.desktop.bridge') {
+        const env = params.envelope as Record<string, unknown>
+        if (env.method === '__bridge.capabilities.get') {
+          return new Promise((resolve) => {
+            resolveAuth = () => resolve({
+              reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: { grants: [] }, error: null, meta: {} } },
+            })
+          })
+        }
+        if (env.method === 'mp.ui.toast') {
+          return Promise.resolve({
+            reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: {}, error: null, meta: {} } },
+          })
+        }
+      }
+      return Promise.resolve({ changed: false, latest_seq: 0, active: false })
+    })
+
+    // Window B mounts with a stale startup summary containing storage:team after Window A already revoked it.
+    const staleStartupSession = makeSession({
+      sessionId: 'sess-team-stale-startup',
+      permissions: [{ scope: 'storage:team', required: false, default_range: 'selected_teams', reason: '团队数据同步' }],
+      grantedPermissions: [{ scope: 'storage:team', range: 'selected_teams' }],
+    })
+    await act(async () => {
+      root.render(<ArkmeMiniAppPlayerModal session={staleStartupSession} accountKey="test:42" onClose={() => {}} />)
+    })
+    const iframe = document.querySelector('iframe')!
+    const { fakeWindow, posted } = attachMockIframeWindow(iframe)
+
+    // Non-ready first bridge request marks transport ready, NOT authorization.
+    await act(async () => {
+      dispatchFromIframe(fakeWindow, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: staleStartupSession.sessionId,
+        envelope: { v: 1, type: 'request', id: 'toast-1', source: 'web', target: 'host', method: 'mp.ui.toast', params: { message: 'hi' } },
+      })
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+    })
+    await flushMicrotasks()
+    posted.length = 0
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    expect(posted).toEqual([])
+
+    // Delayed empty Host reply confirms revocation and clears any buffered hint.
+    await act(async () => {
+      resolveAuth?.()
+    })
+    await flushMicrotasks()
+    posted.length = 0
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    expect(posted).toEqual([])
   })
 
   it('does not forward team-data-changed when session lacks team grants or is strict_isolated', async () => {
