@@ -28,8 +28,10 @@ type NotificationRuntimePort = Pick<typeof arkmeDesktopNotifications, 'onActivat
 
 export interface StandaloneNotificationCoordinator {
   start(): () => void
+  markWorkspaceReady(): () => void
   cancelPendingAndFail(): Promise<void>
   recoverToHome(options?: { userId?: number; storage?: Storage }): Promise<void>
+  enterCrashRecovery(options?: { userId?: number; storage?: Storage }): Promise<void>
 }
 
 export function createStandaloneNotificationCoordinator(options: {
@@ -48,7 +50,12 @@ export function createStandaloneNotificationCoordinator(options: {
   const dispatchEvent = options.dispatchEvent ?? (event => document.dispatchEvent(event))
 
   let active = false
+  let workspaceReady = false
+  let crashRecoveryMode = false
   let generation = 0
+  let pendingChatActivation: ArkmeDesktopNotificationActivation | undefined
+  let pendingWorkBuddyActivation: ArkmeWorkBuddyNotificationActivation | undefined
+  const inFlightCompletions = new Set<Promise<void>>()
   let resolving: {
     activation: ArkmeDesktopNotificationActivation
     controller: AbortController
@@ -60,12 +67,20 @@ export function createStandaloneNotificationCoordinator(options: {
     return auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined
   }
 
+  const trackCompletion = (promise: Promise<void>): Promise<void> => {
+    const tracked = promise.catch(() => undefined).finally(() => {
+      inFlightCompletions.delete(tracked)
+    })
+    inFlightCompletions.add(tracked)
+    return tracked
+  }
+
   const complete = (
     activation: ArkmeDesktopNotificationActivation,
     outcome: ArkmeDesktopNotificationActivationOutcome,
   ): Promise<void> => {
     if (activation.activationId === undefined) return Promise.resolve()
-    return notifications.completeActivationV2(activation.activationId, outcome)
+    return trackCompletion(notifications.completeActivationV2(activation.activationId, outcome))
   }
 
   const completeDisplaced = (displaced: ArkmeNotificationActivationSnapshot | undefined): void => {
@@ -77,28 +92,74 @@ export function createStandaloneNotificationCoordinator(options: {
     }, 'superseded')
   }
 
+  const dispatchWorkBuddy = (activation: ArkmeWorkBuddyNotificationActivation): void => {
+    const current = activation.accountScope === currentAccountScope()
+    if (current) {
+      dispatchEvent(new CustomEvent(WORKBUDDY_AUTHORIZATION_OPEN_EVENT, {
+        detail: { accountScope: activation.accountScope, grantId: activation.grantId },
+      }))
+    }
+    void trackCompletion(notifications.completeActivationV2(activation.activationId, current ? 'resolved' : 'not-found'))
+  }
+
+  const startChatResolution = (activation: ArkmeDesktopNotificationActivation): void => {
+    if (resolving !== undefined) {
+      const previous = resolving
+      resolving = undefined
+      previous.controller.abort()
+      void complete(previous.activation, 'superseded')
+    }
+
+    const request = new AbortController()
+    const opGeneration = ++generation
+    resolving = { activation, controller: request, generation: opGeneration }
+
+    void options.loadWorkspace().then(async bridge => {
+      if (!active || crashRecoveryMode || generation !== opGeneration || resolving?.controller !== request) return
+      const result = await bridge.resolveStandaloneNotificationSource(activation, request.signal)
+      if (!active || crashRecoveryMode || generation !== opGeneration || resolving?.controller !== request) return
+      if (result.source === undefined) {
+        resolving = undefined
+        void complete(activation, 'not-found')
+        return
+      }
+      bridge.commitResolvedNotificationSource(result.source)
+      completeDisplaced(activationStore.publish(activation.activationId, result.source))
+      resolving = undefined
+    }).catch(() => {
+      if (!active || crashRecoveryMode || generation !== opGeneration || resolving?.controller !== request) return
+      resolving = undefined
+      void complete(activation, request.signal.aborted ? 'superseded' : 'failed')
+    })
+  }
+
   const cancelPendingAndFail = (): Promise<void> => {
     generation += 1
-    const completions: Array<Promise<void>> = []
 
     if (resolving !== undefined) {
       const current = resolving
       resolving = undefined
       current.controller.abort()
-      completions.push(complete(current.activation, 'failed'))
+      void complete(current.activation, 'failed')
+    }
+
+    if (pendingChatActivation !== undefined) {
+      const queued = pendingChatActivation
+      pendingChatActivation = undefined
+      void complete(queued, 'failed')
     }
 
     const pending = activationStore.getSnapshot()
     if (pending.source !== undefined) {
       activationStore.consume(pending.revision)
       if (pending.activationId !== undefined) {
-        completions.push(notifications.completeActivationV2(pending.activationId, 'failed'))
+        void trackCompletion(notifications.completeActivationV2(pending.activationId, 'failed'))
       }
     }
 
-    return completions.length === 0
+    return inFlightCompletions.size === 0
       ? Promise.resolve()
-      : Promise.all(completions).then(() => undefined)
+      : Promise.all([...inFlightCompletions]).then(() => undefined)
   }
 
   const recoverToHome = (recoveryOptions?: { userId?: number; storage?: Storage }): Promise<void> => {
@@ -118,56 +179,80 @@ export function createStandaloneNotificationCoordinator(options: {
     return completion
   }
 
+  const enterCrashRecovery = (recoveryOptions?: { userId?: number; storage?: Storage }): Promise<void> => {
+    crashRecoveryMode = true
+    workspaceReady = false
+    return recoverToHome(recoveryOptions)
+  }
+
   const handleActivation = (
     activation: ArkmeDesktopNotificationActivation | ArkmeWorkBuddyNotificationActivation,
   ): void => {
     if (activation.kind === 'workbuddy-grant') {
-      const current = activation.accountScope === currentAccountScope()
-      if (current) {
-        dispatchEvent(new CustomEvent(WORKBUDDY_AUTHORIZATION_OPEN_EVENT, {
-          detail: { accountScope: activation.accountScope, grantId: activation.grantId },
-        }))
+      if (!workspaceReady || crashRecoveryMode) {
+        if (
+          pendingWorkBuddyActivation !== undefined
+          && pendingWorkBuddyActivation.activationId !== activation.activationId
+        ) {
+          void trackCompletion(notifications.completeActivationV2(pendingWorkBuddyActivation.activationId, 'superseded'))
+        }
+        pendingWorkBuddyActivation = activation
+        return
       }
-      void notifications.completeActivationV2(activation.activationId, current ? 'resolved' : 'not-found')
+      dispatchWorkBuddy(activation)
       return
     }
 
-    if (resolving !== undefined) {
-      const previous = resolving
-      resolving = undefined
-      previous.controller.abort()
-      void complete(previous.activation, 'superseded')
+    if (crashRecoveryMode) {
+      void complete(activation, 'failed')
+      return
     }
 
-    const request = new AbortController()
-    const opGeneration = ++generation
-    resolving = { activation, controller: request, generation: opGeneration }
-
-    void options.loadWorkspace().then(async bridge => {
-      if (!active || generation !== opGeneration || resolving?.controller !== request) return
-      const result = await bridge.resolveStandaloneNotificationSource(activation, request.signal)
-      if (!active || generation !== opGeneration || resolving?.controller !== request) return
-      if (result.source === undefined) {
-        resolving = undefined
-        void complete(activation, 'not-found')
-        return
+    if (!workspaceReady) {
+      if (
+        pendingChatActivation !== undefined
+        && pendingChatActivation.activationId !== undefined
+        && pendingChatActivation.activationId !== activation.activationId
+      ) {
+        void complete(pendingChatActivation, 'superseded')
       }
-      bridge.commitResolvedNotificationSource(result.source)
-      completeDisplaced(activationStore.publish(activation.activationId, result.source))
-      resolving = undefined
-    }).catch(() => {
-      if (!active || generation !== opGeneration || resolving?.controller !== request) return
-      resolving = undefined
-      void complete(activation, request.signal.aborted ? 'superseded' : 'failed')
-    })
+      pendingChatActivation = activation
+      return
+    }
+
+    startChatResolution(activation)
+  }
+
+  const markWorkspaceReady = (): (() => void) => {
+    if (!active || crashRecoveryMode) return () => undefined
+    workspaceReady = true
+    const queuedWorkBuddy = pendingWorkBuddyActivation
+    pendingWorkBuddyActivation = undefined
+    if (queuedWorkBuddy !== undefined) {
+      dispatchWorkBuddy(queuedWorkBuddy)
+    }
+    const queuedChat = pendingChatActivation
+    pendingChatActivation = undefined
+    if (queuedChat !== undefined) {
+      startChatResolution(queuedChat)
+    }
+    return () => {
+      workspaceReady = false
+    }
   }
 
   const start = (): (() => void) => {
     active = true
+    workspaceReady = false
+    crashRecoveryMode = false
     const stopActivation = notifications.onActivated(handleActivation)
     return () => {
       active = false
+      workspaceReady = false
+      crashRecoveryMode = false
       generation += 1
+      pendingChatActivation = undefined
+      pendingWorkBuddyActivation = undefined
       if (resolving !== undefined) {
         resolving.controller.abort()
         resolving = undefined
@@ -176,5 +261,5 @@ export function createStandaloneNotificationCoordinator(options: {
     }
   }
 
-  return { start, cancelPendingAndFail, recoverToHome }
+  return { start, markWorkspaceReady, cancelPendingAndFail, recoverToHome, enterCrashRecovery }
 }

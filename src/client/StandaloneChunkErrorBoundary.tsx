@@ -174,7 +174,6 @@ export class StandaloneChunkErrorBoundary extends Component<
   }
   private readonly fallbackTrace = new WorkspaceNavigationTrace()
   private recovering = false
-  private pendingRecovery?: Promise<void>
 
   static getDerivedStateFromError(error: unknown): { failureKind: 'chunk' | 'runtime' } {
     return { failureKind: isDynamicChunkLoadError(error) ? 'chunk' : 'runtime' }
@@ -191,7 +190,7 @@ export class StandaloneChunkErrorBoundary extends Component<
     if (this.props.enableHomeRecovery && !isChunkError) {
       const crashLoop = recordCrashAttempt()
       if (crashLoop) {
-        this.pendingRecovery ??= (this.props.onRecoverHomeAction ?? recoverWorkspaceToHome)()
+        void (this.props.onRecoverHomeAction ?? recoverWorkspaceToHome)()
         if (!this.state.crashLoop) this.setState({ crashLoop: true })
       }
     }
@@ -209,7 +208,7 @@ export class StandaloneChunkErrorBoundary extends Component<
       if (this.recovering) return
       if (isCrashLoop) {
         this.recovering = true
-        const task = this.pendingRecovery ?? runHomeRecovery()
+        const task = runHomeRecovery()
         if (this.props.onReload) performReload()
         else reloadAfter(task, performReload)
         return
@@ -219,7 +218,7 @@ export class StandaloneChunkErrorBoundary extends Component<
     const recoverHome = () => {
       if (this.recovering) return
       this.recovering = true
-      const task = this.pendingRecovery ?? runHomeRecovery()
+      const task = runHomeRecovery()
       if (this.props.onRecoverHome) this.props.onRecoverHome()
       else if (this.props.onReload) performReload()
       else reloadAfter(task, performReload)

@@ -527,13 +527,14 @@ export function StandaloneApp({
       ? <StandaloneChunkErrorBoundary
         locale={locale}
         enableHomeRecovery
-        onRecoverHomeAction={notificationCoordinator.recoverToHome}
+        onRecoverHomeAction={notificationCoordinator.enterCrashRecovery}
       >
         <Suspense fallback={workspaceFallback}>
           <LazyStandaloneAuthenticatedWorkspace
             preferences={preferences}
             loginT={loginT}
             gateEnabled={gateEnabled}
+            onWorkspaceReady={notificationCoordinator.markWorkspaceReady}
             onRecoverHome={notificationCoordinator.recoverToHome}
           />
         </Suspense>

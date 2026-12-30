@@ -86,6 +86,7 @@ export interface StandaloneAuthenticatedWorkspaceProps {
   preferences: ArkmeSettingsPreferences
   loginT: TranslateNS<'arkme.login'>
   gateEnabled: boolean
+  onWorkspaceReady?: () => (() => void) | void
   onRecoverHome?: () => Promise<void> | void
 }
 
@@ -93,10 +94,13 @@ export default function StandaloneAuthenticatedWorkspace({
   preferences,
   loginT,
   gateEnabled,
+  onWorkspaceReady,
   onRecoverHome,
 }: StandaloneAuthenticatedWorkspaceProps) {
   const [trace] = useState(() => new WorkspaceNavigationTrace())
   const webMode = isArkmeWebRuntimeMode()
+
+  useEffect(() => onWorkspaceReady?.(), [onWorkspaceReady])
 
   useLayoutEffect(() => {
     installArkmeRedesignStyles()
