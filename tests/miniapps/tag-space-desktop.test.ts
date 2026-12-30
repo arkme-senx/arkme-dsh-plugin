@@ -228,7 +228,8 @@ describe('Desktop Tag Space v1.1.0 & tag:manage bridge', () => {
     const extensionPost = vi.fn(async (apiPath: string) => {
       if (apiPath === '/api/v1/extensions/resolve-install') return bundle.resolution as never
       if (apiPath === '/api/v1/miniapps/grants/list') return { items: [] } as never
-      if (apiPath === '/api/v1/miniapps/grants/upsert') return { ok: true } as never
+      if (apiPath === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+      if (apiPath === '/api/v1/miniapps/grants/upsert-conditional') return { ok: true, grant_revision: 1 } as never
       return {} as never
     })
     const runtimeInvoke = vi.fn(async (body: { operation_id: string; input: Record<string, unknown> }) => {

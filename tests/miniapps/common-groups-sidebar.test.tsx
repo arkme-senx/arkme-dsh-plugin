@@ -194,7 +194,10 @@ describe('ArkmeDesktopMiniAppRuntime common groups opaque tokens, cursor & lifec
     const runtime = new ArkmeDesktopMiniAppRuntime({
       storageDir: path.join(rootDir, 'storage'),
       currentUserId: async () => 11,
-      extensionPost: async () => ({}),
+      extensionPost: async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {}
+      },
       runtimeInvoke: async (req) => {
         const reqInput = (req.input ?? {}) as Record<string, unknown>
         runtimeCalls.push({

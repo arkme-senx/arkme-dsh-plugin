@@ -197,7 +197,10 @@ describe('Official Statistics MiniApp Desktop Replacement', () => {
     const runtime = new ArkmeDesktopMiniAppRuntime({
       storageDir: path.join(rootDir, 'storage'),
       currentUserId: async () => 11,
-      extensionPost: async () => ({}),
+      extensionPost: async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {}
+      },
       runtimeInvoke: async (req) => {
         runtimeInvocations.push({ operation_id: req.operation_id, input: req.input })
         return { ok: true, result: { echoed_op: req.operation_id } }
@@ -367,6 +370,7 @@ describe('Official Statistics MiniApp Desktop Replacement', () => {
 
     let activeBundle = v203NarrowDefault
     const upsertedGrants: Array<unknown> = []
+    let cloudGrantState: { grant_revision: number; revoked: boolean; version: string; web_sha256: string; grants: unknown } | undefined
     let releaseBlockedUpsert: (() => void) | undefined
     let notifyBlockedUpsertEntered: (() => void) | undefined
     let notifyNextFetchCompleted: (() => void) | undefined
@@ -399,7 +403,13 @@ describe('Official Statistics MiniApp Desktop Replacement', () => {
             revoked: false,
           }
         }
-        if (endpoint === '/api/v1/miniapps/grants/upsert') {
+        if (endpoint === '/api/v1/miniapps/grants/get') {
+          if (!cloudGrantState) {
+            throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+          }
+          return { ...cloudGrantState }
+        }
+        if (endpoint === '/api/v1/miniapps/grants/upsert-conditional') {
           if (blockNextUpsert) {
             blockNextUpsert = false
             notifyBlockedUpsertEntered?.()
@@ -408,8 +418,16 @@ describe('Official Statistics MiniApp Desktop Replacement', () => {
               releaseBlockedUpsert = resolve
             })
           }
+          const nextRev = (cloudGrantState?.grant_revision ?? 0) + 1
+          cloudGrantState = {
+            grant_revision: nextRev,
+            revoked: false,
+            version: String(body.version ?? ''),
+            web_sha256: String(body.web_sha256 ?? '').toLowerCase(),
+            grants: body.grants,
+          }
           upsertedGrants.push(body.grants)
-          return { ok: true }
+          return { ok: true, grant_revision: nextRev }
         }
         return { ok: true }
       },

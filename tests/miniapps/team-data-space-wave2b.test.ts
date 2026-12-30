@@ -1056,6 +1056,7 @@ describe('Team Data Space Wave 2B', () => {
     type MockCloudGrantRow = {
       grant_revision: number
       revoked: boolean
+      cas_protected: boolean
       version: string
       web_sha256: string
       grants: Array<Record<string, unknown>>
@@ -1077,10 +1078,16 @@ describe('Team Data Space Wave 2B', () => {
         }
         if (p === '/api/v1/miniapps/grants/upsert') {
           const prev = rows.get(key)
+          // Match real jotmo-extension-publish MongoDB invariant: once CAS-protected,
+          // unconditional /grants/upsert is permanently rejected with 409 grant_conflict.
+          if (prev?.cas_protected) {
+            throw Object.assign(new Error('grant_conflict'), { code: 'grant_conflict', upstreamStatus: 409 })
+          }
           const nextRev = prev ? prev.grant_revision + 1 : 1
           rows.set(key, {
             grant_revision: nextRev,
             revoked: false,
+            cas_protected: false,
             version: String(body.version ?? ''),
             web_sha256: String(body.web_sha256 ?? '').toLowerCase(),
             grants: Array.isArray(body.grants) ? (body.grants as Array<Record<string, unknown>>).map(g => ({ ...g })) : [],
@@ -1101,6 +1108,7 @@ describe('Team Data Space Wave 2B', () => {
           rows.set(key, {
             grant_revision: nextRev,
             revoked: false,
+            cas_protected: true,
             version: String(body.version ?? ''),
             web_sha256: String(body.web_sha256 ?? '').toLowerCase(),
             grants: Array.isArray(body.grants) ? (body.grants as Array<Record<string, unknown>>).map(g => ({ ...g })) : [],
@@ -1330,6 +1338,7 @@ describe('Team Data Space Wave 2B', () => {
     casCloud.rows.set(casKey, {
       grant_revision: 1,
       revoked: false,
+      cas_protected: true,
       version: '1.0.0',
       web_sha256: 'b'.repeat(64),
       grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
@@ -1339,6 +1348,7 @@ describe('Team Data Space Wave 2B', () => {
       const snapshot = {
         grant_revision: 1,
         revoked: false,
+        cas_protected: true,
         version: '1.0.0',
         web_sha256: 'b'.repeat(64),
         grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
@@ -1346,6 +1356,7 @@ describe('Team Data Space Wave 2B', () => {
       casCloud.rows.set(casKey, {
         grant_revision: 2,
         revoked: false,
+        cas_protected: true,
         version: '1.0.0',
         web_sha256: 'b'.repeat(64),
         grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [902] }],
@@ -1420,6 +1431,83 @@ describe('Team Data Space Wave 2B', () => {
       } finally {
         failDev.rt.close()
       }
+    }
+
+    // R5-001: Once auto-grant writes via upsert-conditional (cas_protected=true), ALL subsequent
+    // confirmGrants (permission narrowing, delayed notification toggle, and stale-rev conflict refresh)
+    // MUST also go through /upsert-conditional and never regress to unconditional /upsert.
+    const r5Cloud = makeCloudGrantStore()
+    const r5Key = `dsh-preview-7-${SAMPLE_DST_EXT}\0${SAMPLE_DST_EXT}`
+    const r5Dev = await openWithBundle(makeTempDir('tds-r5-cas-'), {
+      version: '2.0.0',
+      manifest: makeValidManifest({
+        version: '2.0.0',
+        permissions: [
+          { scope: 'storage:team', required: true, default_range: 'all', reason: 'CAS 收窄测试' },
+          { scope: 'notification:send', required: false, default_range: 'all', reason: '延迟通知测试' },
+        ],
+      }),
+      appJs: 'console.log("r5-cas")',
+      firstPartyOfficial: true,
+      openPolicy: {
+        policy_version: 'v2',
+        mode: 'direct_auto',
+        redline_safe: true,
+        first_party_official: true,
+        auto_grants: [{ scope: 'storage:team', range: 'all' }],
+      },
+      cloudStore: r5Cloud,
+    })
+    try {
+      expect(r5Dev.summary.grantsConfirmed).toBe(true)
+      expect(r5Cloud.rows.get(r5Key)?.cas_protected).toBe(true)
+      expect(r5Cloud.rows.get(r5Key)?.grant_revision).toBe(1)
+
+      // 1) User narrows storage:team to [901] via confirmGrants
+      const narrowed = await r5Dev.rt.confirmGrants({
+        sessionId: r5Dev.sessionId,
+        grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
+      })
+      expect(narrowed.grantedPermissions).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+      ])
+      expect(r5Cloud.rows.get(r5Key)?.grant_revision).toBe(2)
+
+      // 2) Delayed notification:send incremental toggle succeeds via CAS
+      const notifEnabled = await r5Dev.rt.confirmGrants({
+        sessionId: r5Dev.sessionId,
+        toggle: { scope: 'notification:send', enabled: true },
+      })
+      expect(notifEnabled.grantedPermissions).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+        { scope: 'notification:send', range: 'all' },
+      ])
+      expect(r5Cloud.rows.get(r5Key)?.grant_revision).toBe(3)
+
+      // 3) Device B concurrently narrows cloud to rev=4 ([902]); Device A submitting stale rev=3
+      // MUST fail with grant_conflict (409), leave rev=4 intact, and refresh local session to [902] at rev=4.
+      r5Cloud.rows.set(r5Key, {
+        grant_revision: 4,
+        revoked: false,
+        cas_protected: true,
+        version: '2.0.0',
+        web_sha256: r5Dev.webSha256.toLowerCase(),
+        grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [902] }],
+      })
+      await expect(r5Dev.rt.confirmGrants({
+        sessionId: r5Dev.sessionId,
+        grants: [{ scope: 'storage:team', range: 'all' }],
+      })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+      expect(r5Cloud.rows.get(r5Key)?.grant_revision).toBe(4)
+      expect(r5Cloud.rows.get(r5Key)?.grants).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [902] },
+      ])
+      expect(r5Dev.summary.grantedPermissions).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [902] },
+      ])
+      expect(r5Cloud.calls.some(c => c.path === '/api/v1/miniapps/grants/upsert')).toBe(false)
+    } finally {
+      r5Dev.rt.close()
     }
 
     // External grants-v1.json update is picked up on next ensurePersistedGrantsLoaded() check

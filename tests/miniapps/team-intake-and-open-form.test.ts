@@ -329,7 +329,10 @@ describe('Desktop runtime mp.data.teamIntake.* forwarding & selected_teams gatin
     const extId = 'mp-abababababababababababababababab'
     const invokeCalls: Array<Record<string, unknown>> = []
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async (body) => {
         invokeCalls.push(body)
         return { ok: true as const, result: { ok: true, op: body.operation_id, input: body.input } }
@@ -517,7 +520,10 @@ describe('Controlled universal bridge mp.ui.openTaskForm({ code })', () => {
     // 1. PROD zero-permission session with openExternalUrl hook -> auto-confirmed, calls hook directly, no openUrl fallback
     const openedUrls: string[] = []
     const prodRuntime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 11,
       webPort: 34567,
@@ -549,7 +555,10 @@ describe('Controlled universal bridge mp.ui.openTaskForm({ code })', () => {
     const unconfirmedDir = makeTempDir('arkme-mp-open-form-test-')
     writeTeamIntakeMiniApp(unconfirmedDir)
     const testRuntime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 11,
       webPort: 34567,

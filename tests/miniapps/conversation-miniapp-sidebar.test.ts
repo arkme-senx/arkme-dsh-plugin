@@ -143,7 +143,7 @@ describe('Desktop conversation MiniApp runtime & sidebar fence', () => {
       }
       if (apiPath === '/api/v1/miniapps/grants/upsert' || apiPath === '/api/v1/miniapps/grants/upsert-conditional') {
         grantUpsertCalls.push(body)
-        return { ok: true } as never
+        return { ok: true, grant_revision: grantUpsertCalls.length } as never
       }
       return {} as never
     })
@@ -492,6 +492,7 @@ describe('Desktop conversation MiniApp runtime & sidebar fence', () => {
       extensionPost: vi.fn(async (apiPath: string) => {
         if (apiPath === '/api/v1/extensions/resolve-install') return bundle.resolution as never
         if (apiPath === '/api/v1/miniapps/grants/list') return { items: [] } as never
+        if (apiPath === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
         return { ok: true } as never
       }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
@@ -565,7 +566,8 @@ describe('Desktop conversation MiniApp runtime & sidebar fence', () => {
       extensionPost: vi.fn(async (apiPath: string) => {
         if (apiPath === '/api/v1/extensions/resolve-install') return nonOfficialBundle.resolution as never
         if (apiPath === '/api/v1/miniapps/grants/list') return { items: [] } as never
-        if (apiPath === '/api/v1/miniapps/grants/upsert') return { ok: true } as never
+        if (apiPath === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+      if (apiPath === '/api/v1/miniapps/grants/upsert-conditional') return { ok: true, grant_revision: 1 } as never
         return {} as never
       }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
@@ -970,7 +972,8 @@ describe('Host API group conversation MiniApp resolve/hide/open & readingDate fo
         return otherBundle.resolution as never
       }
       if (apiPath === '/api/v1/miniapps/grants/list') return { items: [] } as never
-      if (apiPath === '/api/v1/miniapps/grants/upsert') return { ok: true } as never
+      if (apiPath === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+      if (apiPath === '/api/v1/miniapps/grants/upsert-conditional') return { ok: true, grant_revision: 1 } as never
       throw new Error(`unexpected extensionPost: ${apiPath}`)
     })
 
