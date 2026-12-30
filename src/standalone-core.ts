@@ -66,6 +66,7 @@ import {
   shouldRunLegacyTeamCodexCleanupOnStartup,
 } from './legacy-team-codex-cleanup.js'
 import { createArkmeVoiceprintEnrollmentHandler } from './voiceprint-routes.js'
+import { ARKME_HARNESS_EMBED_PATH } from './harness-embed-contract.js'
 import {
   ArkmeWebCookieSessionStore,
   appendSetCookie,
@@ -73,6 +74,7 @@ import {
   formatHttpOnlyCookie,
   isOriginTrusted,
   isRequestSecure,
+  normalizeAllowedOrigins,
   parseCookieHeader,
   runOutsideWebCookieContext,
   runWithWebCookieContext,
@@ -195,6 +197,320 @@ function isLoopbackAddress(address: string | undefined): boolean {
   return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  // Match repository-wide loopback origin contract (isOriginTrusted / host-api / docs-sso / miniapps).
+  return hostname === '127.0.0.1' || hostname === 'localhost'
+}
+
+export type DesktopProxyTrustRejectionCode =
+  | 'loopback-required'
+  | 'host-rejected'
+  | 'origin-required'
+  | 'origin-invalid'
+  | 'origin-rejected'
+
+export type DesktopProxyTrustResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: DesktopProxyTrustRejectionCode; readonly message: string }
+
+export interface DesktopProxyTrustOptions {
+  readonly expectedPort: number
+  readonly allowNonLoopback: boolean
+  readonly allowedOrigins?: readonly string[]
+  /** Optional non-wildcard listen host trusted together with expectedPort when allowNonLoopback=true. */
+  readonly boundHost?: string
+  /** When true (WebSocket upgrade), a missing Origin header is rejected with origin-required. */
+  readonly requireOrigin?: boolean
+}
+
+const SENSITIVE_PROXY_HEADERS = new Set(['host', 'origin', 'sec-fetch-site', 'referer'])
+const WILDCARD_BIND_HOSTS = new Set(['0.0.0.0', '::', '[::]', ''])
+const HAS_FRAME_ANCESTORS_DIRECTIVE = /(?:^|[;,])\s*frame-ancestors(?:\s|;|,|$)/i
+
+function rejectDesktopProxy(code: DesktopProxyTrustRejectionCode, message: string): DesktopProxyTrustResult {
+  return { ok: false, code, message }
+}
+
+function hasDuplicateSensitiveHeader(req: IncomingMessage): boolean {
+  const raw = req.rawHeaders
+  if (!Array.isArray(raw)) return false
+  const seen = new Set<string>()
+  for (let i = 0; i < raw.length; i += 2) {
+    const name = raw[i]?.toLowerCase()
+    if (!name || !SENSITIVE_PROXY_HEADERS.has(name)) continue
+    if (seen.has(name)) return true
+    seen.add(name)
+  }
+  return false
+}
+
+function parseNormalizedRequestHost(rawHost: string): {
+  hostname: string
+  port: number
+  explicitPort: number | undefined
+  host: string
+} | undefined {
+  if (rawHost === '' || rawHost !== rawHost.trim() || /[\s,@/\\?#]/.test(rawHost)) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(`http://${rawHost}`)
+  } catch {
+    return undefined
+  }
+  if (parsed.username !== '' || parsed.password !== '' || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') {
+    return undefined
+  }
+  const hasExplicitPort = parsed.port !== '' || rawHost.endsWith(':80')
+  const port = parsed.port === '' ? 80 : Number(parsed.port)
+  if (!Number.isSafeInteger(port) || port <= 0 || port > 65_535) return undefined
+  const lowerRaw = rawHost.toLowerCase()
+  const parsedHost = parsed.host.toLowerCase()
+  const parsedHostname = parsed.hostname.toLowerCase()
+  if (lowerRaw !== parsedHost && !(port === 80 && lowerRaw === `${parsedHostname}:80`)) return undefined
+  return {
+    hostname: parsedHostname,
+    port,
+    explicitPort: hasExplicitPort ? port : undefined,
+    host: parsedHost,
+  }
+}
+
+function normalizeBoundHostname(boundHost: string | undefined): string | undefined {
+  const trimmed = (boundHost ?? '').trim().toLowerCase()
+  if (WILDCARD_BIND_HOSTS.has(trimmed) || /[\s,@/\\?#]/.test(trimmed)) return undefined
+  const bracketed = trimmed.includes(':') && !trimmed.startsWith('[') ? `[${trimmed}]` : trimmed
+  try {
+    const parsed = new URL(`http://${bracketed}`)
+    if (
+      parsed.username !== ''
+      || parsed.password !== ''
+      || parsed.port !== ''
+      || parsed.pathname !== '/'
+      || parsed.search !== ''
+      || parsed.hash !== ''
+    ) {
+      return undefined
+    }
+    return parsed.hostname.toLowerCase()
+  } catch {
+    return undefined
+  }
+}
+
+function isExplicitlyAllowedOrigin(originHeader: string, allowedOriginSet: ReadonlySet<string>): boolean {
+  if (allowedOriginSet.size === 0) return false
+  let parsed: URL
+  try {
+    parsed = new URL(originHeader)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+  return allowedOriginSet.has(parsed.origin.toLowerCase())
+}
+
+function parseLoopbackHttpOrigin(
+  originHeader: string,
+  expectedPort: number,
+): { ok: true; host: string } | { ok: false; code: 'origin-invalid' | 'origin-rejected'; message: string } {
+  let parsed: URL
+  try {
+    parsed = new URL(originHeader)
+  } catch {
+    return { ok: false, code: 'origin-invalid', message: '请求来源无效' }
+  }
+  if (parsed.protocol !== 'http:' || parsed.username !== '' || parsed.password !== '') {
+    return { ok: false, code: 'origin-rejected', message: '请求来源不受信任' }
+  }
+  const port = parsed.port === '' ? 80 : Number(parsed.port)
+  if (!isLoopbackHostname(parsed.hostname.toLowerCase()) || port !== expectedPort) {
+    return { ok: false, code: 'origin-rejected', message: '请求来源不受信任' }
+  }
+  return { ok: true, host: parsed.host.toLowerCase() }
+}
+
+function createDesktopProxyTrustPolicy(
+  options: Omit<DesktopProxyTrustOptions, 'requireOrigin'>,
+): (req: IncomingMessage, callOptions?: { requireOrigin?: boolean }) => DesktopProxyTrustResult {
+  const { expectedPort, allowNonLoopback, allowedOrigins } = options
+  const allowedOriginSet = allowNonLoopback ? normalizeAllowedOrigins(allowedOrigins) : new Set<string>()
+  const allowedTargets: Array<{ hostname: string; port: number }> = []
+  for (const origin of allowedOriginSet) {
+    try {
+      const parsed = new URL(origin)
+      const port = parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : Number(parsed.port)
+      allowedTargets.push({ hostname: parsed.hostname.toLowerCase(), port })
+    } catch { /* normalized origins are already valid URLs */ }
+  }
+  const matchesAllowedHost = (parsedHost: { hostname: string; explicitPort: number | undefined }): boolean => (
+    allowedTargets.some(target => target.hostname === parsedHost.hostname && (
+      parsedHost.explicitPort !== undefined
+        ? parsedHost.explicitPort === target.port
+        : (target.port === 80 || target.port === 443)
+    ))
+  )
+  const boundHostname = allowNonLoopback ? normalizeBoundHostname(options.boundHost) : undefined
+  const originTrustOpts = {
+    expectedPort,
+    allowNonLoopback,
+    ...(allowedOrigins ? { allowedOrigins } : {}),
+  }
+
+  return (req, callOptions) => {
+    if (hasDuplicateSensitiveHeader(req)) {
+      return rejectDesktopProxy('origin-rejected', '请求头包含重复来源字段')
+    }
+    if (!allowNonLoopback && !isLoopbackAddress(req.socket?.remoteAddress)) {
+      return rejectDesktopProxy('loopback-required', 'Arkme 插件仅允许本机访问')
+    }
+    const rawHost = req.headers.host
+    if (typeof rawHost !== 'string') {
+      return rejectDesktopProxy('host-rejected', '请求 Host 无效')
+    }
+    const parsedHost = parseNormalizedRequestHost(rawHost)
+    if (!parsedHost) {
+      return rejectDesktopProxy('host-rejected', '请求 Host 无效')
+    }
+    const isLoopbackHost = expectedPort > 0
+      && isLoopbackHostname(parsedHost.hostname)
+      && parsedHost.port === expectedPort
+    const isBoundHost = boundHostname !== undefined
+      && expectedPort > 0
+      && parsedHost.hostname === boundHostname
+      && parsedHost.port === expectedPort
+    if (!allowNonLoopback) {
+      if (!isLoopbackHost) {
+        return rejectDesktopProxy('host-rejected', '请求 Host 不受信任')
+      }
+    } else if (allowedOriginSet.size > 0) {
+      if (!isLoopbackHost && !isBoundHost && !matchesAllowedHost(parsedHost)) {
+        return rejectDesktopProxy('host-rejected', '请求 Host 不受信任')
+      }
+    } else if (boundHostname !== undefined && !isLoopbackHost && !isBoundHost) {
+      return rejectDesktopProxy('host-rejected', '请求 Host 不受信任')
+    }
+
+    const rawOrigin = req.headers.origin
+    if (Array.isArray(rawOrigin)) {
+      return rejectDesktopProxy('origin-invalid', '请求来源无效')
+    }
+    const rawSecFetchSite = req.headers['sec-fetch-site']
+    if (Array.isArray(rawSecFetchSite)) {
+      return rejectDesktopProxy('origin-rejected', '请求来源不受信任')
+    }
+    if (rawSecFetchSite !== undefined) {
+      const site = rawSecFetchSite.trim().toLowerCase()
+      if (site !== 'same-origin' && site !== 'none') {
+        const explicitlyAllowedFetchSite = allowNonLoopback
+          && (site === 'cross-site' || site === 'same-site')
+          && typeof rawOrigin === 'string'
+          && isExplicitlyAllowedOrigin(rawOrigin, allowedOriginSet)
+        if (!explicitlyAllowedFetchSite) {
+          return rejectDesktopProxy('origin-rejected', '请求来源不受信任')
+        }
+      }
+    }
+
+    if (rawOrigin !== undefined) {
+      if (!allowNonLoopback) {
+        const parsedOrigin = parseLoopbackHttpOrigin(rawOrigin, expectedPort)
+        if (!parsedOrigin.ok) {
+          return rejectDesktopProxy(parsedOrigin.code, parsedOrigin.message)
+        }
+        if (parsedOrigin.host !== parsedHost.host) {
+          return rejectDesktopProxy('origin-rejected', '请求来源不受信任')
+        }
+        return { ok: true }
+      }
+      const trust = isOriginTrusted(rawOrigin, rawHost, originTrustOpts)
+      if (trust === 'invalid') return rejectDesktopProxy('origin-invalid', '请求来源无效')
+      if (trust !== 'ok') return rejectDesktopProxy('origin-rejected', '请求来源不受信任')
+      return { ok: true }
+    }
+
+    if (callOptions?.requireOrigin === true) {
+      return rejectDesktopProxy('origin-required', 'WebSocket 连接缺少受信任来源')
+    }
+
+    const rawReferer = req.headers.referer
+    if (Array.isArray(rawReferer)) {
+      return rejectDesktopProxy('origin-rejected', '请求来源不受信任')
+    }
+    if (rawReferer !== undefined && rawReferer.trim() !== '') {
+      let refUrl: URL
+      try {
+        refUrl = new URL(rawReferer)
+      } catch {
+        return rejectDesktopProxy('origin-rejected', '请求来源不受信任')
+      }
+      if (!allowNonLoopback) {
+        if (
+          refUrl.protocol !== 'http:'
+          || refUrl.username !== ''
+          || refUrl.password !== ''
+          || refUrl.host.toLowerCase() !== parsedHost.host
+        ) {
+          return rejectDesktopProxy('origin-rejected', '请求来源不受信任')
+        }
+      } else if (
+        (refUrl.protocol !== 'http:' && refUrl.protocol !== 'https:')
+        || isOriginTrusted(refUrl.origin, rawHost, originTrustOpts) !== 'ok'
+      ) {
+        return rejectDesktopProxy('origin-rejected', '请求来源不受信任')
+      }
+    }
+    return { ok: true }
+  }
+}
+
+export function evaluateDesktopProxyRequestTrust(
+  req: IncomingMessage,
+  options: DesktopProxyTrustOptions,
+): DesktopProxyTrustResult {
+  return createDesktopProxyTrustPolicy(options)(req, { requireOrigin: options.requireOrigin === true })
+}
+
+function writeInvalidProxyUrlRejection(res: ServerResponse): void {
+  if (res.headersSent || res.writableEnded || res.destroyed) return
+  res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+  res.end(JSON.stringify({ ok: false, error: { code: 'invalid-proxy-url', message: '无效的代理请求路径', retryable: false } }))
+}
+
+function writeDesktopProxyRejection(
+  res: ServerResponse,
+  rejection: Extract<DesktopProxyTrustResult, { ok: false }>,
+): void {
+  if (res.headersSent || res.writableEnded || res.destroyed) return
+  res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+  res.end(JSON.stringify({
+    ok: false,
+    error: { code: rejection.code, message: rejection.message, retryable: false },
+  }))
+}
+
+function writeUpgradeRejection(socket: Duplex, statusLine = 'HTTP/1.1 403 Forbidden'): void {
+  const destroySocket = () => {
+    if (!socket.destroyed) socket.destroy()
+  }
+  socket.on('error', destroySocket)
+  if (!socket.destroyed && socket.writable) {
+    socket.end(`${statusLine}\r\nConnection: close\r\n\r\n`, destroySocket)
+  } else {
+    destroySocket()
+  }
+}
+
+function ensureSelfFrameAncestorsCsp(existing: string | string[] | undefined): string | string[] {
+  if (existing === undefined) return "frame-ancestors 'self'"
+  const values = Array.isArray(existing) ? existing : [existing]
+  const nonEmpty = values.map(value => value.trim()).filter(Boolean)
+  if (nonEmpty.length === 0) return "frame-ancestors 'self'"
+  if (nonEmpty.some(value => HAS_FRAME_ANCESTORS_DIRECTIVE.test(value))) {
+    return existing
+  }
+  return [...nonEmpty, "frame-ancestors 'self'"]
+}
+
 const DESKTOP_BOOTSTRAP_MAX_AVATAR_ROWS = 25
 const DESKTOP_BOOTSTRAP_AVATAR_BUDGET_BYTES = 768 * 1024
 const DESKTOP_BOOTSTRAP_TEAM_AVATAR_BUDGET_BYTES = 384 * 1024
@@ -305,6 +621,7 @@ const CLOUD_FALLBACK_READ_OPERATIONS = new Set([
   'extensions.mine.list',
   'extensions.share.detail',
   'extensions.share.resolve',
+  'extensions.share.resolve-target',
   'extensions.reviews.list',
 ])
 
@@ -753,6 +1070,31 @@ function shouldTrackDesktopHttpMethod(method: string | undefined): boolean {
 const PROXY_HTTP_CONNECT_TIMEOUT_MS = 10_000
 const PROXY_UPGRADE_TIMEOUT_MS = 10_000
 
+function resolveProxyTargetUrl(rawUrl: string | undefined, targetOrigin: string): URL | undefined {
+  let base: URL
+  try {
+    base = new URL(targetOrigin)
+  } catch {
+    return undefined
+  }
+  const raw = rawUrl ?? '/'
+  if (!raw.startsWith('/')) return undefined
+  const safeReqUrl = raw.replace(/^\/+/, '/')
+  let resolved: URL
+  try {
+    resolved = new URL(safeReqUrl, base.origin)
+  } catch {
+    return undefined
+  }
+  if (resolved.origin !== base.origin) return undefined
+  return resolved
+}
+
+/**
+ * Pure forwarding transport to the local DSH engine.
+ * Callers handling untrusted HTTP requests MUST enforce `evaluateDesktopProxyRequestTrust`
+ * before calling this function because it rewrites Host/Origin/Referer and injects `cookieHeader`.
+ */
 export function proxyHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -764,16 +1106,25 @@ export function proxyHttpRequest(
   headerTimeoutMs = 0,
   connectTimeoutMs = PROXY_HTTP_CONNECT_TIMEOUT_MS,
 ): void {
-  const safeReqUrl = (req.url ?? '/').replace(/^\/+/, '/')
-  const targetUrl = new URL(safeReqUrl, target.origin)
+  const targetUrl = resolveProxyTargetUrl(req.url, target.origin)
+  if (!targetUrl) {
+    writeInvalidProxyUrlRejection(res)
+    return
+  }
   const headers: Record<string, string | string[] | undefined> = { ...req.headers }
   headers.host = targetUrl.host
   if (headers.origin) headers.origin = targetUrl.origin
   if (headers.referer) {
     try {
       const refUrl = new URL(String(headers.referer))
-      headers.referer = `${targetUrl.origin}${refUrl.pathname}${refUrl.search}`
-    } catch { /* keep */ }
+      if (refUrl.protocol === 'http:' || refUrl.protocol === 'https:') {
+        headers.referer = `${targetUrl.origin}${refUrl.pathname}${refUrl.search}`
+      } else {
+        delete headers.referer
+      }
+    } catch {
+      delete headers.referer
+    }
   }
   if (target.cookieHeader) {
     const existing = typeof headers.cookie === 'string' && headers.cookie.trim() !== '' ? `${headers.cookie}; ` : ''
@@ -864,7 +1215,10 @@ export function proxyHttpRequest(
     }
     onUpstreamResponse?.(upstreamRes)
     const responseHeaders: Record<string, string | string[] | undefined> = { ...upstreamRes.headers }
-    delete responseHeaders['x-frame-options']
+    if (targetUrl.pathname === ARKME_HARNESS_EMBED_PATH) {
+      delete responseHeaders['x-frame-options']
+      responseHeaders['content-security-policy'] = ensureSelfFrameAncestorsCsp(responseHeaders['content-security-policy'])
+    }
     res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders)
     upstreamRes.pipe(res)
   })
@@ -937,6 +1291,11 @@ export function proxyHttpRequest(
   else req.pipe(upstream)
 }
 
+/**
+ * Pure WebSocket upgrade forwarding transport to the local DSH engine.
+ * Callers handling untrusted upgrade requests MUST enforce `evaluateDesktopProxyRequestTrust`
+ * with `requireOrigin: true` before calling this function because it rewrites Host/Origin and injects `cookieHeader`.
+ */
 export function proxyUpgradeRequest(
   req: IncomingMessage,
   socket: Duplex,
@@ -945,8 +1304,11 @@ export function proxyUpgradeRequest(
   handshakeTimeoutMs = PROXY_UPGRADE_TIMEOUT_MS,
 ): void {
   if (socket.destroyed || !socket.writable) return
-  const safeReqUrl = (req.url ?? '/').replace(/^\/+/, '/')
-  const targetUrl = new URL(safeReqUrl, target.origin)
+  const targetUrl = resolveProxyTargetUrl(req.url, target.origin)
+  if (!targetUrl) {
+    writeUpgradeRejection(socket, 'HTTP/1.1 400 Bad Request')
+    return
+  }
   const headers: Record<string, string | string[] | undefined> = { ...req.headers }
   headers.host = targetUrl.host
   if (headers.origin) headers.origin = targetUrl.origin
@@ -2027,6 +2389,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   ])
 
   let desktopRuntime: ArkmeCoreRuntime | undefined
+  let desktopProxyTrust: ((req: IncomingMessage, callOptions?: { requireOrigin?: boolean }) => DesktopProxyTrustResult) | undefined
   interface WebSessionEntry {
     readonly sid: string
     readonly runtime: ArkmeCoreRuntime
@@ -2531,31 +2894,30 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
               }
             }
             if (shouldForwardOperationToDsh(parsedOp)) {
-              // Validate original request Origin BEFORE rewriting Origin/Host in proxyHttpRequest
-              // so untrusted cross-site requests (e.g. text/plain CSRF) can never bypass DSH host-api checks.
-              if (req.headers.origin !== undefined) {
-                const trust = isOriginTrusted(req.headers.origin, req.headers.host, {
-                  expectedPort: boundPort,
-                  allowNonLoopback,
-                  ...(allowedOrigins ? { allowedOrigins } : {}),
-                })
-                if (trust !== 'ok') {
-                  res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
-                    ok: false,
-                    error: {
-                      code: trust === 'invalid' ? 'origin-invalid' : 'origin-rejected',
-                      message: trust === 'invalid' ? '请求来源无效' : '请求来源不受信任',
-                      retryable: false,
-                    },
-                  }))
-                  return
-                }
-              }
               if (shuttingDown) {
                 respondShuttingDown(res)
                 return
               }
               if (dshTarget === undefined) {
+                // Validate original request Origin on the unattached local fallback branch.
+                if (req.headers.origin !== undefined) {
+                  const trust = isOriginTrusted(req.headers.origin, req.headers.host, {
+                    expectedPort: boundPort,
+                    allowNonLoopback,
+                    ...(allowedOrigins ? { allowedOrigins } : {}),
+                  })
+                  if (trust !== 'ok') {
+                    res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
+                      ok: false,
+                      error: {
+                        code: trust === 'invalid' ? 'origin-invalid' : 'origin-rejected',
+                        message: trust === 'invalid' ? '请求来源无效' : '请求来源不受信任',
+                        retryable: false,
+                      },
+                    }))
+                    return
+                  }
+                }
                 if (typeof parsedOp === 'string' && (
                   (
                     parsedOp.startsWith('miniapps.')
@@ -2579,6 +2941,17 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                 }
                 if (await invokeLocalReplay()) return
               } else {
+                // Enforce a single authoritative trust policy and validate target URL BEFORE
+                // mutating standaloneLatestSupersededByDsh or rewriting headers in proxyHttpRequest.
+                const proxyTrust = desktopProxyTrust!(req)
+                if (!proxyTrust.ok) {
+                  writeDesktopProxyRejection(res, proxyTrust)
+                  return
+                }
+                if (!resolveProxyTargetUrl(req.url, dshTarget.origin)) {
+                  writeInvalidProxyUrlRejection(res)
+                  return
+                }
                 if (typeof parsedOp === 'string' && parsedOp === 'miniapps.desktop.open') {
                   standaloneLatestSupersededByDsh = true
                 }
@@ -2666,6 +3039,11 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
         if (!webMode && dshTarget !== undefined) {
           if (shuttingDown) {
             respondShuttingDown(res)
+            return
+          }
+          const proxyTrust = desktopProxyTrust!(req)
+          if (!proxyTrust.ok) {
+            writeDesktopProxyRejection(res, proxyTrust)
             return
           }
           const releaseProxyTracking = shouldTrackDesktopHttpMethod(req.method)
@@ -2757,6 +3135,12 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     }
 
     if (!webMode) {
+      desktopProxyTrust = createDesktopProxyTrustPolicy({
+        expectedPort: boundPort,
+        allowNonLoopback,
+        boundHost: host,
+        ...(allowedOrigins ? { allowedOrigins } : {}),
+      })
       desktopRuntime = createArkmeCoreRuntime({
         ...(options.miniAppDesktopRuntime ? { miniAppDesktopRuntime: options.miniAppDesktopRuntime } : {}),
         environment,
@@ -2877,6 +3261,11 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       return
     }
     if (dshTarget !== undefined) {
+      const proxyTrust = desktopProxyTrust!(req, { requireOrigin: true })
+      if (!proxyTrust.ok) {
+        writeUpgradeRejection(socket)
+        return
+      }
       proxyUpgradeRequest(req, socket, head, dshTarget)
       return
     }

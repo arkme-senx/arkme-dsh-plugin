@@ -73,6 +73,10 @@ export type MiniAppHostBroadcastEvent =
       extensionId?: string
       action?: 'installed' | 'uninstalled' | 'dismissed' | 'restored'
     }
+  | {
+      type: 'team-data-changed'
+      accountKey: string
+    }
 
 export type DesktopMiniAppOpenConversationContext =
   | { kind: 'direct'; sourceRef: string; titleHint?: string }
@@ -521,6 +525,7 @@ export function buildMiniAppWindowKey(
     launchParams?: Record<string, unknown>
     launchTeamHint?: MiniAppLaunchTeamHint
     launchTeamRef?: string
+    shareRef?: string
     singleInstance?: boolean
     conversationKey?: string
   },
@@ -529,18 +534,20 @@ export function buildMiniAppWindowKey(
   const slug = input.systemSlug?.trim() ?? ''
   const ext = slug !== '' ? `system:${slug}` : (input.extensionId?.trim() ?? '')
   const verSuffix = slug === '' && input.version?.trim() ? `@${input.version.trim()}` : ''
+  const cleanShareRef = input.shareRef?.trim() ?? ''
+  const shareScope = cleanShareRef === '' ? '' : `:share:${fnv1aHex64(cleanShareRef)}`
   const convKey = input.conversationKey?.trim() ?? ''
   if (input.sourceKind === 'local') {
     return `local:${acct}:${ext}${convKey ? `:conv:${convKey}` : ''}`.slice(0, 512)
   }
   if (slug === '' && isOfficialStatisticsMiniAppId(ext, acct) && !convKey) {
-    return `cloud:${acct}:${ext}${verSuffix}`.slice(0, 512)
+    return `cloud:${acct}:${ext}${verSuffix}${shareScope}`.slice(0, 512)
   }
   const paramsKey = input.singleInstance === true ? '' : canonicalMiniAppLaunchParamsKey(input.launchParams)
   const teamScope = canonicalTeamScopeKey(input.launchParams, input.launchTeamHint, input.launchTeamRef)
   const baseSuffix = teamScope === '' ? paramsKey : `${teamScope}|${paramsKey}`
   const suffix = convKey === '' ? baseSuffix : `conv:${convKey}|${baseSuffix}`
-  return `cloud:${acct}:${ext}${verSuffix}:${suffix}`.slice(0, 512)
+  return `cloud:${acct}:${ext}${verSuffix}${shareScope}:${suffix}`.slice(0, 512)
 }
 
 function canonicalConversationWindowKey(ctx?: DesktopMiniAppOpenConversationContext): string {
@@ -645,6 +652,7 @@ export async function openMiniAppInWindowOrFallback(input: {
   extensionId?: string
   systemSlug?: string
   version?: string
+  shareRef?: string
   launchSource?: string
   launchTeamRef?: string
   launchTeamHint?: MiniAppLaunchTeamHint
@@ -659,10 +667,12 @@ export async function openMiniAppInWindowOrFallback(input: {
   signal?: AbortSignal
 }): Promise<OpenMiniAppExperienceResult> {
   const cleanVersion = input.version?.trim()
+  const cleanShareRef = input.shareRef?.trim()
   const openParams = {
     ...(input.extensionId === undefined ? {} : { extensionId: input.extensionId }),
     ...(input.systemSlug === undefined ? {} : { systemSlug: input.systemSlug }),
     ...(cleanVersion ? { version: cleanVersion } : {}),
+    ...(cleanShareRef ? { shareRef: cleanShareRef } : {}),
     ...(input.launchSource === undefined ? {} : { launchSource: input.launchSource }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
@@ -741,6 +751,7 @@ export async function openMiniAppInWindowOrFallback(input: {
     ...(input.launchParams === undefined ? {} : { launchParams: input.launchParams }),
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
+    ...(cleanShareRef ? { shareRef: cleanShareRef } : {}),
     ...(input.singleInstance === true ? { singleInstance: true } : {}),
     ...(convKey ? { conversationKey: convKey } : {}),
   })
@@ -759,7 +770,7 @@ export async function openMiniAppInWindowOrFallback(input: {
     }
 
     const isOfficialStats = input.extensionId !== undefined && isOfficialStatisticsMiniAppId(input.extensionId, acct)
-    if (isOfficialStats || !singleInstanceWithParams) {
+    if (!cleanShareRef && (isOfficialStats || !singleInstanceWithParams)) {
       const focused = await bridge.focusExisting(acct, initialWindowKey).catch(() => false)
       if (focused) {
         if (input.launchParams !== undefined && isOfficialStats && input.extensionId) {
@@ -788,18 +799,26 @@ export async function openMiniAppInWindowOrFallback(input: {
       throw new DOMException('Aborted', 'AbortError')
     }
 
+    const discardUndeliveredSession = (sessionId: string) => {
+      void callArkme('miniapps.desktop.close', { sessionId })
+        .catch(() => undefined)
+        .finally(() => {
+          void callArkme('miniapps.desktop.destroy-session', { sessionId }).catch(() => undefined)
+        })
+    }
+
     const session = await invokeOpen()
 
     if (input.signal?.aborted) {
       if (session.executionModel !== ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB) {
-        void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+        discardUndeliveredSession(session.sessionId)
       }
       throw new DOMException('Aborted', 'AbortError')
     }
 
     if (!isDetachedChildWindow() && miniAppAccountKey() !== acct) {
       if (session.executionModel !== ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB) {
-        void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+        discardUndeliveredSession(session.sessionId)
       }
       throw new MiniAppWindowOpenError('账号已切换或已退出，请重新登录后打开小程序')
     }
@@ -829,11 +848,12 @@ export async function openMiniAppInWindowOrFallback(input: {
         : { launchParams: session.launchParams ?? input.launchParams }),
       ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
       ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
+      ...(cleanShareRef ? { shareRef: cleanShareRef } : {}),
       ...(input.singleInstance === true ? { singleInstance: true } : {}),
       ...(convKey ? { conversationKey: convKey } : {}),
     })
 
-    if (finalWindowKey !== initialWindowKey && !singleInstanceWithParams) {
+    if (!cleanShareRef && finalWindowKey !== initialWindowKey && !singleInstanceWithParams) {
       const focusedByFinal = await bridge.focusExisting(acct, finalWindowKey).catch(() => false)
       if (focusedByFinal) {
         if ((session.launchParams ?? input.launchParams) !== undefined && isOfficialStatisticsMiniAppId(session.extensionId)) {
@@ -854,13 +874,13 @@ export async function openMiniAppInWindowOrFallback(input: {
             launchParams: cleanLp,
           })
         }
-        void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+        discardUndeliveredSession(session.sessionId)
         return { mode: 'window', reused: true }
       }
     }
 
     if (input.signal?.aborted) {
-      void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+      discardUndeliveredSession(session.sessionId)
       throw new DOMException('Aborted', 'AbortError')
     }
 
@@ -883,7 +903,7 @@ export async function openMiniAppInWindowOrFallback(input: {
         throw new Error('无法打开小程序新窗口，请稍后重试')
       }
     } catch (error) {
-      void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+      discardUndeliveredSession(session.sessionId)
       const msg = error instanceof Error && error.message.trim() !== ''
         ? error.message
         : '无法打开小程序新窗口，请稍后重试'
@@ -895,7 +915,8 @@ export async function openMiniAppInWindowOrFallback(input: {
       throw new DOMException('Aborted', 'AbortError')
     }
 
-    if (session.conversationKind !== undefined || input.conversationContext !== undefined) {
+    if (cleanShareRef !== undefined || session.conversationKind !== undefined || input.conversationContext !== undefined) {
+      // Share-ref sessions replace/re-verify in-place on reopen; destroy superseded ones on notifyClosed.
       registerConversationBoundWindowSession(session.sessionId)
     }
 

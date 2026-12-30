@@ -25,19 +25,17 @@ import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import {
   arkmeDesktopNotifications,
   type ArkmeDesktopNotificationActivation,
-  type ArkmeDesktopNotificationActivationOutcome,
 } from './desktop-notification-runtime.js'
 import { openEmbeddedDshSession } from './DeepSeekHarnessSurface.js'
-import { observeExtensionShareDeepLinks } from './extension-share-deeplink.js'
+import { bindArkmeDeepLinks, emitArkmeDeepLinkError } from './arkme-deeplink-consumer.js'
 import { bindPrivateChatDeepLinks, emitPrivateChatDeepLinkError } from './private-chat-deeplink.js'
 import { ArkmePrivateChatDeepLinkFeedback } from './ArkmePrivateChatDeepLinkFeedback.js'
 import { installModalInteractions } from './modal-interactions.js'
-import { arkmeNotificationActivation, type ArkmeNotificationActivationSnapshot } from './notification-activation-store.js'
 import { installArkmeRedesignStyles } from './redesign/styles.js'
 import { bindScreenshotAskDsh } from './screenshot-ask-dsh.js'
 import { arkmeUi } from './ui-controller.js'
-import { WORKBUDDY_AUTHORIZATION_OPEN, workBuddyAccountScope } from './workbuddy-authorization.js'
 import { WorkspaceCrashDiagnostics, WorkspaceNavigationTrace } from './workspace-crash-diagnostics.js'
+import { recoverWorkspaceToHome } from './StandaloneChunkErrorBoundary.js'
 import { callArkme } from './api.js'
 import { bindConversationWindows } from './conversation-window-sync.js'
 import { bindLongArticleWindowAccount } from './long-article-window.js'
@@ -55,7 +53,7 @@ function useEmptySessions<T>(select: (state: typeof EMPTY_SESSIONS_STATE) => T):
   return select(EMPTY_SESSIONS_STATE)
 }
 
-async function resolveNotificationSource(
+export async function resolveStandaloneNotificationSource(
   activation: ArkmeDesktopNotificationActivation,
   signal: AbortSignal,
 ): Promise<{ source?: ArkmeSourceItem; lookup: 'cache' | 'page' | 'miss' }> {
@@ -79,19 +77,30 @@ async function resolveNotificationSource(
   return { lookup: 'miss' }
 }
 
+export function commitResolvedNotificationSource(source: ArkmeSourceItem): void {
+  arkmeChatDirectory.upsert(source)
+  arkmeUi.activateNotificationSource(source)
+}
+
 export interface StandaloneAuthenticatedWorkspaceProps {
   preferences: ArkmeSettingsPreferences
   loginT: TranslateNS<'arkme.login'>
   gateEnabled: boolean
+  onWorkspaceReady?: () => (() => void) | void
+  onRecoverHome?: () => Promise<void> | void
 }
 
 export default function StandaloneAuthenticatedWorkspace({
   preferences,
   loginT,
   gateEnabled,
+  onWorkspaceReady,
+  onRecoverHome,
 }: StandaloneAuthenticatedWorkspaceProps) {
   const [trace] = useState(() => new WorkspaceNavigationTrace())
   const webMode = isArkmeWebRuntimeMode()
+
+  useEffect(() => onWorkspaceReady?.(), [onWorkspaceReady])
 
   useLayoutEffect(() => {
     installArkmeRedesignStyles()
@@ -110,12 +119,14 @@ export default function StandaloneAuthenticatedWorkspace({
           (window as Window & { arkmeDesktop?: { branding?: DesktopBrandingBridge } }).arkmeDesktop?.branding,
         )
     const stopModal = installModalInteractions()
-    const stopDeepLinks = observeExtensionShareDeepLinks(
-      window.location,
-      window.history,
-      window,
-      intent => { arkmeUi.openExtensionShare(intent.shareRef, intent.action) },
-    )
+    const stopDeepLinks = bindArkmeDeepLinks({
+      location: window.location,
+      history: window.history,
+      target: window,
+      authStore: arkmeAuthStore,
+      ui: arkmeUi,
+      onError: error => { emitArkmeDeepLinkError(error) },
+    })
     const stopPrivateChatDeepLinks = bindPrivateChatDeepLinks({
       location: window.location,
       history: window.history,
@@ -135,59 +146,7 @@ export default function StandaloneAuthenticatedWorkspace({
     const stopMiniAppWindows = webMode ? () => undefined : bindMiniAppWindowMainHost()
     const stopAttachmentPreview = bindAttachmentPreviewAccount()
 
-    let disposed = false
-    let resolving: { activation: ArkmeDesktopNotificationActivation; controller: AbortController } | undefined
-    const complete = (activation: ArkmeDesktopNotificationActivation, outcome: ArkmeDesktopNotificationActivationOutcome) => {
-      if (activation.activationId !== undefined) {
-        void arkmeDesktopNotifications.completeActivationV2(activation.activationId, outcome)
-      }
-    }
-    const completeDisplaced = (displaced: ArkmeNotificationActivationSnapshot | undefined) => {
-      if (displaced?.source === undefined) return
-      complete({
-        ...(displaced.activationId === undefined ? {} : { activationId: displaced.activationId }),
-        sourceRef: displaced.source.sourceRef,
-        ...(displaced.source.sourceKey === undefined ? {} : { sourceKey: displaced.source.sourceKey }),
-      }, 'superseded')
-    }
-    const stopActivation = arkmeDesktopNotifications.onActivated(activation => {
-      if (activation.kind === 'workbuddy-grant') {
-        const current = activation.accountScope === workBuddyAccountScope()
-        if (current) document.dispatchEvent(new CustomEvent(WORKBUDDY_AUTHORIZATION_OPEN, {
-          detail: { accountScope: activation.accountScope, grantId: activation.grantId },
-        }))
-        void arkmeDesktopNotifications.completeActivationV2(activation.activationId, current ? 'resolved' : 'not-found')
-        return
-      }
-      if (resolving !== undefined) {
-        resolving.controller.abort()
-        complete(resolving.activation, 'superseded')
-        resolving = undefined
-      }
-      const request = new AbortController()
-      resolving = { activation, controller: request }
-      void resolveNotificationSource(activation, request.signal).then(result => {
-        if (disposed || resolving?.controller !== request) return
-        if (result.source === undefined) {
-          resolving = undefined
-          complete(activation, 'not-found')
-          return
-        }
-        arkmeChatDirectory.upsert(result.source)
-        arkmeUi.activateNotificationSource(result.source)
-        completeDisplaced(arkmeNotificationActivation.publish(activation.activationId, result.source))
-        resolving = undefined
-      }).catch(() => {
-        if (disposed || resolving?.controller !== request) return
-        resolving = undefined
-        complete(activation, request.signal.aborted ? 'superseded' : 'failed')
-      })
-    })
-
     return () => {
-      disposed = true
-      resolving?.controller.abort()
-      stopActivation()
       stopAttachmentPreview()
       stopMiniAppWindows()
       stopLongArticle()
@@ -244,20 +203,132 @@ export default function StandaloneAuthenticatedWorkspace({
       }}
     >
       <div data-slot="sidebar" style={{ minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
-        <ArkmePersistentSidebar {...sidebarProps} />
+        <WorkspaceCrashDiagnostics
+          trace={trace}
+          surface="sidebar"
+          isolate
+          fallback={reset => <div
+            role="alert"
+            data-arkme-panel-error="sidebar"
+            style={{
+              height: '100%',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 10,
+              padding: 16,
+              background: 'var(--dsw-specific-sidebar-fill, #f6f7f9)',
+              color: 'var(--dsw-alias-label-secondary, #5c6470)',
+              fontSize: 13,
+              textAlign: 'center',
+              boxSizing: 'border-box',
+            }}
+          >
+            <span>侧栏遇到临时渲染异常</span>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+              <button
+                type="button"
+                onClick={reset}
+                style={{
+                  height: 30,
+                  padding: '0 12px',
+                  border: 0,
+                  borderRadius: 8,
+                  background: 'var(--dsw-alias-button-primary-fill, #17191c)',
+                  color: 'var(--dsw-alias-label-primary-inverted, #ffffff)',
+                  fontFamily: 'inherit',
+                  fontSize: 12,
+                  cursor: 'pointer',
+                }}
+              >
+                重试侧栏
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void (onRecoverHome ? onRecoverHome() : recoverWorkspaceToHome())
+                  reset()
+                }}
+                style={{
+                  height: 30,
+                  padding: '0 12px',
+                  border: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.12))',
+                  borderRadius: 8,
+                  background: 'var(--dsw-alias-bg-base, #ffffff)',
+                  color: 'var(--dsw-alias-label-primary, #17191c)',
+                  fontFamily: 'inherit',
+                  fontSize: 12,
+                  cursor: 'pointer',
+                }}
+              >
+                回到首页
+              </button>
+            </div>
+          </div>}
+        >
+          <ArkmePersistentSidebar {...sidebarProps} />
+        </WorkspaceCrashDiagnostics>
       </div>
       <div data-slot="main" style={{ minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
-        <WorkspaceCrashDiagnostics trace={trace}>
+        <WorkspaceCrashDiagnostics trace={trace} surface="main">
           <ArkmePersistentWorkspace {...workspaceProps} />
         </WorkspaceCrashDiagnostics>
       </div>
       <div data-slot="rightbar" style={{ width: 0, height: 0, overflow: 'hidden' }}>
-        <ArkmePersistentDetails {...detailsProps} />
+        <WorkspaceCrashDiagnostics trace={trace} surface="details" isolate fallback={() => null}>
+          <ArkmePersistentDetails {...detailsProps} />
+        </WorkspaceCrashDiagnostics>
       </div>
     </div>
 
     {!gateEnabled && <ArkmeWebLoginOverlay t={loginT} />}
-    <ArkmeSettingsHost preferences={preferences} />
+    <WorkspaceCrashDiagnostics
+      trace={trace}
+      surface="settings"
+      isolate
+      fallback={reset => <div
+        role="alert"
+        data-arkme-panel-error="settings"
+        style={{
+          position: 'fixed',
+          right: 20,
+          bottom: 20,
+          zIndex: 1200,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 10,
+          padding: '10px 14px',
+          borderRadius: 12,
+          border: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.12))',
+          background: 'var(--dsw-alias-bg-layer-2, #f3f4f6)',
+          color: 'var(--dsw-alias-label-primary, #17191c)',
+          boxShadow: 'var(--dsw-shadow-lv2, 0 4px 16px rgba(0,0,0,0.12))',
+          fontSize: 13,
+        }}
+      >
+        <span>设置面板遇到临时渲染异常</span>
+        <button
+          type="button"
+          onClick={reset}
+          style={{
+            height: 28,
+            padding: '0 10px',
+            border: 0,
+            borderRadius: 8,
+            background: 'var(--dsw-alias-button-primary-fill, #17191c)',
+            color: 'var(--dsw-alias-label-primary-inverted, #ffffff)',
+            fontFamily: 'inherit',
+            fontSize: 12,
+            cursor: 'pointer',
+          }}
+        >
+          关闭
+        </button>
+      </div>}
+    >
+      <ArkmeSettingsHost preferences={preferences} />
+    </WorkspaceCrashDiagnostics>
     <ArkmeSocialBindingDialog />
     {!webMode && <AppMigrationDialog />}
     <ArkmeWorkBuddyFeedback />

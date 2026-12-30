@@ -98,7 +98,7 @@ export interface FloatingTurnErrorDisplay {
   suggestOpenMainChat: boolean
 }
 
-const MODEL_SETTINGS_ERROR_CODES = new Set([
+export const MODEL_SETTINGS_ERROR_CODES = new Set([
   'arko-images-unavailable',
   'arko-image-continuation-unavailable',
   'arko-model-route-invalid',

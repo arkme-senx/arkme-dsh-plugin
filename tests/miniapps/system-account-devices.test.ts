@@ -908,4 +908,96 @@ describe('ArkmeDesktopMiniAppRuntime system MiniApp openCloud & bridge security'
     ).rejects.toMatchObject({ httpStatus: 401 })
     expect(batchCalls).toBe(1)
   })
+
+  it('accepts signed canonical sys-account-devices IDs for direct and share opens while rejecting slug mismatches and non-system trust tiers', async () => {
+    const key = makeEd25519KeyPair()
+    const sysManifest = JSON.stringify({
+      format: 'arkme-miniapp',
+      format_version: 2,
+      name: '登录设备与授权',
+      version: '1.0.6',
+      min_bridge_version: '1.0.0',
+      description: '官方系统小程序',
+      entry: 'index.html',
+      icon: 'icon.png',
+      allowed_external_urls: [],
+      permissions: [
+        { scope: 'system:account.devices', required: true, default_range: 'all', reason: '管理本账号登录设备' },
+      ],
+    })
+    const zipBuf = buildTestZip({
+      'manifest.json': sysManifest,
+      'index.html': '<!doctype html><html><head></head><body>ok</body></html>',
+    })
+    const artSha = sha256(zipBuf)
+    const manSha = sha256(sysManifest)
+    const cacheDir = mkdtempSync(path.join(os.tmpdir(), 'sys-canonical-cache-'))
+    tempDirs.push(cacheDir)
+
+    let mode: 'valid' | 'mismatch-slug' | 'non-system' = 'valid'
+    const resolveInstall = vi.fn(async (_apiPath: string, body: Record<string, unknown>) => {
+      const trust_tier = mode === 'non-system' ? 'community' : 'system'
+      const system_slug = mode === 'mismatch-slug' ? 'mail' : 'account-devices'
+      const sig = signResolution(key.privateKey, {
+        extension_id: 'sys-account-devices',
+        version: '1.0.6',
+        artifact_sha256: artSha,
+        manifest_sha256: manSha,
+        published_at: 1796711079109,
+        signing_key_id: 'test-key-1',
+        ...(trust_tier === 'system' ? { trust_tier: 'system', system_slug } : {}),
+      })
+      return {
+        extension_id: 'sys-account-devices',
+        version: '1.0.6',
+        artifact_kind: 'arkme-miniapp',
+        artifact_url: 'https://cdn.example/sys-account-devices.zip',
+        artifact_sha256: artSha,
+        manifest_sha256: manSha,
+        published_at: 1796711079109,
+        signing_key_id: 'test-key-1',
+        signature: sig,
+        trust_tier,
+        ...(trust_tier === 'system' ? { system_slug } : {}),
+        ...(body.share_ref ? { share_ref: body.share_ref } : {}),
+      }
+    })
+
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: resolveInstall as never,
+      runtimeInvoke: vi.fn(async () => ({ ok: true, data: {} })),
+      currentUserId: async () => 11,
+      webPort: 3001,
+      trustedSigningKeys: { 'test-key-1': key.rawPub },
+      cacheDirectory: cacheDir,
+      fetchImpl: (async () => new Response(new Uint8Array(zipBuf), { status: 200 })) as unknown as typeof fetch,
+    })
+    runtimes.push(runtime)
+
+    const direct = await runtime.openCloud({ systemSlug: 'account-devices', launchSource: 'miniapp_deeplink' })
+    expect(direct.extensionId).toBe('sys-account-devices')
+    expect(direct.trustTier).toBe('system')
+    expect(direct.systemSlug).toBe('account-devices')
+    expect(direct.grantsConfirmed).toBe(true)
+    expect(runtime.getLatestSession()?.sessionId).toBe(direct.sessionId)
+
+    const shareRef = 'extshare_0123456789abcdef0123456789abcdef'
+    const shared = await runtime.openCloud({ systemSlug: 'account-devices', shareRef, launchSource: 'share' })
+    expect(shared.extensionId).toBe('sys-account-devices')
+    expect(shared.trustTier).toBe('system')
+    expect(shared.systemSlug).toBe('account-devices')
+    // Share-opened session must not overwrite the generic marketplace `latest` slot.
+    expect(runtime.getLatestSession()?.sessionId).toBe(direct.sessionId)
+    expect(resolveInstall).toHaveBeenLastCalledWith(
+      '/api/v1/extensions/resolve-install',
+      expect.objectContaining({ system_slug: 'account-devices', share_ref: shareRef }),
+      undefined,
+    )
+
+    mode = 'mismatch-slug'
+    await expect(runtime.openCloud({ systemSlug: 'account-devices' })).rejects.toThrow(/无效的小程序 ID/)
+
+    mode = 'non-system'
+    await expect(runtime.openCloud({ systemSlug: 'account-devices' })).rejects.toThrow(/无效的小程序 ID/)
+  })
 })

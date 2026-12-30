@@ -6,6 +6,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ArkmeArkoSurface } from '../src/client/ArkmeArkoSurface.js'
 import { ArkmeClientError, callArkme } from '../src/client/api.js'
+import { connectArkmeLocale } from '../src/client/locale.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { arkmeArkoProfileStore } from '../src/client/arko-profile-store.js'
 import { arkmeDefaultEmojis } from '../src/client/arkme-emoji.js'
@@ -118,16 +119,532 @@ describe('Arko emoji input and send boundary', () => {
     })
   }
 
-  it('retains an image draft when the Host rejects the live model capability', async () => {
-    await imageDraft(false)
-    ask.mockRejectedValueOnce(new ArkmeClientError({ code: 'arko-images-unavailable', message: '当前模型的图片能力尚未接通', retryable: false }))
-    expect(button('发送').disabled).toBe(false)
+  it('pre-blocks image send on text-only models outside the scroll viewport and sends after switching to a vision model', async () => {
+    const visionSpec = { protocolVersion: 1 as const, maxImages: 9, maxImageBytes: 1024, maxTotalBytes: 4096, mimeTypes: ['image/png'] }
+    const original = vi.mocked(callArkme).getMockImplementation()!
+    vi.mocked(callArkme).mockImplementation(async (method, input) => {
+      if (method === 'arko.models') {
+        return {
+          defaultRouteKey: 'model-a',
+          effectiveRouteKey: 'model-a',
+          selectionSource: 'default',
+          options: [
+            { routeKey: 'model-a', displayName: 'Model A', provider: 'dashscope', description: '', recommended: false, selected: true },
+            { routeKey: 'model-b', displayName: 'Model B', provider: 'deepseek', description: '', recommended: true, selected: false, imageInput: visionSpec },
+          ],
+        } as never
+      }
+      if (method === 'arko.model.activate' && (input as { routeKey?: string })?.routeKey === 'model-b') {
+        return {
+          defaultRouteKey: 'model-a',
+          effectiveRouteKey: 'model-b',
+          selectionSource: 'personal',
+          options: [
+            { routeKey: 'model-a', displayName: 'Model A', provider: 'dashscope', description: '', recommended: false, selected: false },
+            { routeKey: 'model-b', displayName: 'Model B', provider: 'deepseek', description: '', recommended: true, selected: true, imageInput: visionSpec },
+          ],
+        } as never
+      }
+      return original(method, input)
+    })
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    const viewport = host.querySelector('[data-arko-message-viewport]')!
+    const seat = host.querySelector('[data-arkme-arko-composer-seat]')!
+    const errorBar = () => host.querySelector('[data-arkme-arko-error="true"]')
+    expect(errorBar()).not.toBeNull()
+    expect(viewport.contains(errorBar())).toBe(false)
+    expect(seat.contains(errorBar())).toBe(true)
+    expect(errorBar()!.compareDocumentPosition(host.querySelector('[data-arkme-arko-composer]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(errorBar()!.textContent).toContain('当前模型的图片能力尚未接通')
+    expect(host.querySelector('[data-arkme-arko-switch-model="true"]')?.textContent).toContain('切换支持图片的模型')
+
+    await click(button('关闭错误提示'))
+    expect(errorBar()).toBeNull()
+
+    await send()
+    expect(ask).not.toHaveBeenCalled()
+    expect(host.querySelector('[aria-label="消息图片"]')).toBeNull()
+    expect(await readArkoPendingTurn(10001)).toBeUndefined()
+    expect(arkmeComposerDraftStore.get(draftKey).attachments).toHaveLength(1)
+    expect(errorBar()).not.toBeNull()
+    expect(viewport.contains(errorBar())).toBe(false)
+
+    await click(host.querySelector('[data-arkme-arko-switch-model="true"]')!)
+    expect(document.querySelector('[data-arkme-model-vision="supported"]')?.textContent).toBe('支持图片')
+    expect(document.querySelector('[data-arkme-model-vision="text-only"]')?.textContent).toBe('仅文本')
+    await click([...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(node => node.textContent?.includes('Model B'))!)
+    expect(errorBar()).toBeNull()
+    expect(host.querySelector('[data-arkme-arko-notice="true"]')?.textContent).toContain('已切换到 Model B')
+    expect(arkmeComposerDraftStore.get(draftKey).attachments).toHaveLength(1)
+
     await send()
     expect(ask).toHaveBeenCalledWith(expect.objectContaining({ text: '', imageFileRefs: [imageFile.fileRef] }))
-    expect(ask.mock.calls[0]![0]).not.toHaveProperty('modelRouteKey')
-    expect(host.textContent).toContain('图片能力尚未接通')
+    expect(arkmeComposerDraftStore.get(draftKey).attachments).toHaveLength(0)
+  })
+
+  it.each([
+    { code: 'arko-images-unavailable', message: '当前模型的图片能力尚未接通', expected: '当前模型的图片能力尚未接通' },
+    { code: 'arkme-code-1206', message: '当前模型暂不支持识图', expected: '当前模型暂不支持识图' },
+    { code: 'arkme-code-1001', message: '参数错误', expected: '图片发送未通过校验' },
+  ])('shows $code outside the scroll viewport with model switch action and lets user resend after switching', async ({ code, message, expected }) => {
+    const visionSpec = { protocolVersion: 1 as const, maxImages: 9, maxImageBytes: 1024, maxTotalBytes: 4096, mimeTypes: ['image/png'] }
+    const original = vi.mocked(callArkme).getMockImplementation()!
+    vi.mocked(callArkme).mockImplementation(async (method, input) => {
+      if (method === 'arko.models') {
+        return {
+          defaultRouteKey: 'model-a',
+          effectiveRouteKey: 'model-a',
+          selectionSource: 'default',
+          options: [
+            { routeKey: 'model-a', displayName: 'Model A', provider: 'deepseek', description: '', recommended: false, selected: true, imageInput: visionSpec },
+            { routeKey: 'model-b', displayName: 'Model B', provider: 'deepseek', description: '', recommended: true, selected: false, imageInput: visionSpec },
+          ],
+        } as never
+      }
+      if (method === 'arko.model.activate' && (input as { routeKey?: string })?.routeKey === 'model-b') {
+        return {
+          defaultRouteKey: 'model-a',
+          effectiveRouteKey: 'model-b',
+          selectionSource: 'personal',
+          options: [
+            { routeKey: 'model-a', displayName: 'Model A', provider: 'deepseek', description: '', recommended: false, selected: false, imageInput: visionSpec },
+            { routeKey: 'model-b', displayName: 'Model B', provider: 'deepseek', description: '', recommended: true, selected: true, imageInput: visionSpec },
+          ],
+        } as never
+      }
+      return original(method, input)
+    })
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    ask.mockRejectedValueOnce(new ArkmeClientError({ code, message, retryable: false }))
+    await send()
+
+    const viewport = host.querySelector('[data-arko-message-viewport]')!
+    const errorBar = host.querySelector('[data-arkme-arko-error="true"]')!
+    expect(ask).toHaveBeenCalledTimes(1)
+    expect(errorBar).not.toBeNull()
+    expect(viewport.contains(errorBar)).toBe(false)
+    expect(errorBar.textContent).toContain(expected)
+    expect(host.querySelector('[data-arkme-arko-switch-model="true"]')).not.toBeNull()
+    expect(host.querySelector('[aria-label="消息图片"]')).toBeNull()
     expect(arkmeComposerDraftStore.get(draftKey).attachments).toHaveLength(1)
     expect(await readArkoPendingTurn(10001)).toBeUndefined()
+
+    await click(host.querySelector('[data-arkme-arko-switch-model="true"]')!)
+    await click([...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(node => node.textContent?.includes('Model B'))!)
+    expect(host.querySelector('[data-arkme-arko-error="true"]')).toBeNull()
+
+    await send()
+    expect(ask).toHaveBeenCalledTimes(2)
+    expect(ask.mock.calls[1]![0]).toMatchObject({ text: '', imageFileRefs: [imageFile.fileRef] })
+    expect(arkmeComposerDraftStore.get(draftKey).attachments).toHaveLength(0)
+  })
+
+  it('delegates waiting_user continuation image sends to Host and hides model switch on continuation rejection', async () => {
+    history = [{
+      messageId: 11,
+      sessionId: 88,
+      role: 'assistant',
+      text: '请上传截图',
+      reasoning: '',
+      status: 2,
+      createdAtMillis: 1000,
+      createdRecordUids: [],
+      runUid: 'run-wait-1',
+      runStatus: 'waiting_user',
+    }]
+    const original = vi.mocked(callArkme).getMockImplementation()!
+    vi.mocked(callArkme).mockImplementation(async (method, input) => {
+      if (method === 'arko.models') {
+        return {
+          defaultRouteKey: 'model-a',
+          effectiveRouteKey: 'model-a',
+          selectionSource: 'default',
+          options: [
+            { routeKey: 'model-a', displayName: 'Text Model', provider: 'dashscope', description: '', recommended: false, selected: true },
+          ],
+        } as never
+      }
+      return original(method, input)
+    })
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    // Continuation must NOT be pre-blocked or show the new-task model warning.
+    expect(host.querySelector('[data-arkme-arko-error="true"]')).toBeNull()
+
+    await send()
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({
+      imageFileRefs: [imageFile.fileRef],
+      replyToRunUid: 'run-wait-1',
+      replyToAssistantMsgId: 11,
+    }))
+
+    // Now simulate continuation rejection (original run does not support images).
+    await act(async () => { root.render(null) })
+    arkoTimelineMemory.clear()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    history = [{
+      messageId: 12,
+      sessionId: 88,
+      role: 'assistant',
+      text: '请补充说明',
+      reasoning: '',
+      status: 2,
+      createdAtMillis: 2000,
+      createdRecordUids: [],
+      runUid: 'run-wait-2',
+      runStatus: 'waiting_user',
+    }]
+    await mount()
+    ask.mockRejectedValueOnce(new ArkmeClientError({
+      code: 'arko-image-continuation-unavailable',
+      message: '当前任务使用的模型不支持图片，图片已保留',
+      retryable: false,
+    }))
+    await send()
+    const errorBar = host.querySelector('[data-arkme-arko-error="true"]')!
+    expect(errorBar).not.toBeNull()
+    expect(errorBar.textContent).toContain('当前任务使用的模型不支持图片')
+    expect(host.querySelector('[data-arkme-arko-switch-model="true"]')).toBeNull()
+    expect(arkmeComposerDraftStore.get(draftKey).attachments).toHaveLength(1)
+  })
+
+  it('refreshes a stale text-only catalog on image send and proceeds when Host now supports images', async () => {
+    const visionSpec = { protocolVersion: 1 as const, maxImages: 9, maxImageBytes: 1024, maxTotalBytes: 4096, mimeTypes: ['image/png'] }
+    let modelCalls = 0
+    const original = vi.mocked(callArkme).getMockImplementation()!
+    vi.mocked(callArkme).mockImplementation(async (method, input) => {
+      if (method === 'arko.models') {
+        modelCalls += 1
+        return {
+          defaultRouteKey: 'model-a',
+          effectiveRouteKey: 'model-a',
+          selectionSource: 'default',
+          options: [
+            modelCalls === 1
+              ? { routeKey: 'model-a', displayName: 'Model A', provider: 'deepseek', description: '', recommended: true, selected: true }
+              : { routeKey: 'model-a', displayName: 'Model A', provider: 'deepseek', description: '', recommended: true, selected: true, imageInput: visionSpec },
+          ],
+        } as never
+      }
+      return original(method, input)
+    })
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    expect(host.querySelector('[data-arkme-arko-error="true"]')).not.toBeNull()
+
+    await send()
+    expect(modelCalls).toBeGreaterThanOrEqual(2)
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ text: '', imageFileRefs: [imageFile.fileRef] }))
+    expect(host.querySelector('[data-arkme-arko-error="true"]')).toBeNull()
+    expect(arkmeComposerDraftStore.get(draftKey).attachments).toHaveLength(0)
+  })
+
+  it('awaits missing model catalog on cold start before creating pending turn or optimistic bubble', async () => {
+    let resolveModels!: (value: unknown) => void
+    const modelsPromise = new Promise(resolve => { resolveModels = resolve })
+    const original = vi.mocked(callArkme).getMockImplementation()!
+    vi.mocked(callArkme).mockImplementation(async (method, input) => {
+      if (method === 'arko.models') return modelsPromise as never
+      return original(method, input)
+    })
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    let sendPromise!: Promise<void>
+    await act(async () => {
+      const btn = host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!
+      sendPromise = Promise.resolve().then(() => { btn.click() })
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    expect(ask).not.toHaveBeenCalled()
+    expect(host.querySelector('[aria-label="消息图片"]')).toBeNull()
+    expect(await readArkoPendingTurn(10001)).toBeUndefined()
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')?.disabled).toBe(true)
+
+    await act(async () => {
+      resolveModels({
+        defaultRouteKey: 'model-a',
+        effectiveRouteKey: 'model-a',
+        selectionSource: 'default',
+        options: [
+          { routeKey: 'model-a', displayName: 'Text Only', provider: 'dashscope', description: '', recommended: true, selected: true },
+        ],
+      })
+      await sendPromise
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    expect(ask).not.toHaveBeenCalled()
+    expect(host.querySelector('[aria-label="消息图片"]')).toBeNull()
+    expect(await readArkoPendingTurn(10001)).toBeUndefined()
+    expect(host.querySelector('[data-arkme-arko-error="true"]')?.textContent).toContain('当前模型的图片能力尚未接通')
+  })
+
+  it('cancels preflight image send on unmount so remounting and resending only submits once', async () => {
+    const visionSpec = { protocolVersion: 1 as const, maxImages: 9, maxImageBytes: 1024, maxTotalBytes: 4096, mimeTypes: ['image/png'] }
+    let resolveModels!: (value: unknown) => void
+    const modelsPromise = new Promise(resolve => { resolveModels = resolve })
+    const original = vi.mocked(callArkme).getMockImplementation()!
+    vi.mocked(callArkme).mockImplementation(async (method, input) => {
+      if (method === 'arko.models') return modelsPromise as never
+      return original(method, input)
+    })
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click()
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    // Leave Arko and reopen before the shared model catalog request settles.
+    await act(async () => { root.render(null) })
+    await mount()
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click()
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    await act(async () => {
+      resolveModels({
+        defaultRouteKey: 'model-a',
+        effectiveRouteKey: 'model-a',
+        selectionSource: 'default',
+        options: [
+          { routeKey: 'model-a', displayName: 'Vision', provider: 'deepseek', description: '', recommended: true, selected: true, imageInput: visionSpec },
+        ],
+      })
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(ask).toHaveBeenCalledTimes(1)
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ imageFileRefs: [imageFile.fileRef] }))
+  })
+
+  it('does not submit an image send after unmounting while the model catalog is still loading', async () => {
+    const visionSpec = { protocolVersion: 1 as const, maxImages: 9, maxImageBytes: 1024, maxTotalBytes: 4096, mimeTypes: ['image/png'] }
+    let resolveModels!: (value: unknown) => void
+    const modelsPromise = new Promise(resolve => { resolveModels = resolve })
+    const original = vi.mocked(callArkme).getMockImplementation()!
+    vi.mocked(callArkme).mockImplementation(async (method, input) => {
+      if (method === 'arko.models') return modelsPromise as never
+      return original(method, input)
+    })
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click()
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    await act(async () => { root.render(null) })
+    await act(async () => {
+      resolveModels({
+        defaultRouteKey: 'model-a',
+        effectiveRouteKey: 'model-a',
+        selectionSource: 'default',
+        options: [
+          { routeKey: 'model-a', displayName: 'Vision', provider: 'deepseek', description: '', recommended: true, selected: true, imageInput: visionSpec },
+        ],
+      })
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(ask).not.toHaveBeenCalled()
+    expect(await readArkoPendingTurn(10001)).toBeUndefined()
+  })
+
+  it('allows waiting_user continuation image sends when the new-task model is unavailable', async () => {
+    history = [{
+      messageId: 15,
+      sessionId: 88,
+      role: 'assistant',
+      text: '请上传截图',
+      reasoning: '',
+      status: 2,
+      createdAtMillis: 1000,
+      createdRecordUids: [],
+      runUid: 'run-wait-unavail',
+      runStatus: 'waiting_user',
+    }]
+    const original = vi.mocked(callArkme).getMockImplementation()!
+    vi.mocked(callArkme).mockImplementation(async (method, input) => {
+      if (method === 'arko.models') {
+        return {
+          defaultRouteKey: 'model-a',
+          effectiveRouteKey: '',
+          selectionSource: 'unavailable',
+          options: [],
+        } as never
+      }
+      return original(method, input)
+    })
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')?.disabled).toBe(false)
+    await send()
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({
+      imageFileRefs: [imageFile.fileRef],
+      replyToRunUid: 'run-wait-unavail',
+      replyToAssistantMsgId: 15,
+    }))
+
+    // New task on the same unavailable catalog stays disabled.
+    await act(async () => { root.render(null) })
+    arkoTimelineMemory.clear()
+    history = []
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')?.disabled).toBe(true)
+  })
+
+  it('keeps a dismissed waiting_tool notice closed across identical polls and reopens on a new action_uid of the same kind', async () => {
+    vi.useFakeTimers()
+    try {
+      let pollCount = 0
+      history = [{
+        messageId: 21,
+        sessionId: 88,
+        role: 'assistant',
+        text: '',
+        reasoning: '',
+        status: 2,
+        createdAtMillis: 1000,
+        createdRecordUids: [],
+        runUid: 'run-tool-1',
+        runStatus: 'waiting_tool',
+      }]
+      const original = vi.mocked(callArkme).getMockImplementation()!
+      vi.mocked(callArkme).mockImplementation(async (method, input) => {
+        if (method === 'arko.run.status') {
+          pollCount += 1
+          return {
+            runUid: 'run-tool-1',
+            status: 'waiting_tool',
+            surfaceAssistantMsgId: 21,
+            clientAction: pollCount < 4
+              ? { kind: 'client.unsupported.same', action_uid: 'act-1' }
+              : { kind: 'client.unsupported.same', action_uid: 'act-2' },
+          } as never
+        }
+        return original(method, input)
+      })
+      await mount()
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+      expect(host.querySelector('[data-arkme-arko-notice="true"]')).not.toBeNull()
+
+      await click(button('关闭提示'))
+      expect(host.querySelector('[data-arkme-arko-notice="true"]')).toBeNull()
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2600) })
+      expect(pollCount).toBeGreaterThanOrEqual(3)
+      expect(host.querySelector('[data-arkme-arko-notice="true"]')).toBeNull()
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+      expect(pollCount).toBeGreaterThanOrEqual(4)
+      expect(host.querySelector('[data-arkme-arko-notice="true"]')).not.toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a dismissed call_start failure notice closed when the same failed action_uid repeats', async () => {
+    vi.useFakeTimers()
+    try {
+      let pollCount = 0
+      history = [{
+        messageId: 22,
+        sessionId: 88,
+        role: 'assistant',
+        text: '',
+        reasoning: '',
+        status: 2,
+        createdAtMillis: 1000,
+        createdRecordUids: [],
+        runUid: 'run-call-1',
+        runStatus: 'waiting_tool',
+      }]
+      const original = vi.mocked(callArkme).getMockImplementation()!
+      vi.mocked(callArkme).mockImplementation(async (method, input) => {
+        if (method === 'arko.run.status') {
+          pollCount += 1
+          return {
+            runUid: 'run-call-1',
+            status: 'waiting_tool',
+            surfaceAssistantMsgId: 22,
+            clientAction: {
+              kind: 'client.call.start.v1',
+              action_uid: 'call-act-1',
+              tool_call_id: 'tc-1',
+              tool_name: 'start_call',
+              policy: {},
+            },
+          } as never
+        }
+        if (method === 'arko.call.start') return { ok: false, status: 'failed' } as never
+        return original(method, input)
+      })
+      await mount()
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+      expect(host.querySelector('[data-arkme-arko-notice="true"]')?.textContent).toContain('发起通话未完成')
+
+      await click(button('关闭提示'))
+      expect(host.querySelector('[data-arkme-arko-notice="true"]')).toBeNull()
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2600) })
+      expect(pollCount).toBeGreaterThanOrEqual(3)
+      expect(host.querySelector('[data-arkme-arko-notice="true"]')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('renders vision labels and dismiss/switch controls in English locale', async () => {
+    const stopLocale = connectArkmeLocale({ getLocale: () => ({ active: 'en' }), subscribe: () => () => {} })
+    try {
+      const visionSpec = { protocolVersion: 1 as const, maxImages: 9, maxImageBytes: 1024, maxTotalBytes: 4096, mimeTypes: ['image/png'] }
+      const original = vi.mocked(callArkme).getMockImplementation()!
+      vi.mocked(callArkme).mockImplementation(async (method, input) => {
+        if (method === 'arko.models') {
+          return {
+            defaultRouteKey: 'model-a',
+            effectiveRouteKey: 'model-a',
+            selectionSource: 'default',
+            options: [
+              { routeKey: 'model-a', displayName: 'Model A', provider: 'dashscope', description: '', recommended: false, selected: true },
+              { routeKey: 'model-b', displayName: 'Model B', provider: 'deepseek', description: '', recommended: true, selected: false, imageInput: visionSpec },
+            ],
+          } as never
+        }
+        return original(method, input)
+      })
+      await mount()
+      await act(async () => {
+        arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+      })
+      expect(host.querySelector('[data-arkme-arko-switch-model="true"]')?.textContent).toBe('Switch to a vision model')
+      expect(host.querySelector('[data-arkme-arko-error-dismiss="true"]')?.getAttribute('aria-label')).toBe('Dismiss error')
+      await click(host.querySelector('[data-arkme-arko-switch-model="true"]')!)
+      expect(document.querySelector('[data-arkme-model-vision="supported"]')?.textContent).toBe('Supports images')
+      expect(document.querySelector('[data-arkme-model-vision="text-only"]')?.textContent).toBe('Text only')
+    } finally {
+      stopLocale()
+      connectArkmeLocale({ getLocale: () => ({ active: 'zh' }), subscribe: () => () => {} })()
+    }
   })
 
   it.each(['', '请看这张图'])('clears the visible image draft while awaiting acceptance, text: %s', async text => {

@@ -1020,6 +1020,7 @@ describe('group settings menu', () => {
     })
     expect(mocks.callArkme.mock.calls.filter(call => call[0] === 'group.dissolve')).toHaveLength(0)
     const dissolveDialog = renderer!.root.findByProps({ 'data-arkme-confirm-dialog': 'true' })
+    expect(dissolveDialog.findAll(node => node.children.includes('解散后将移出群内全部活跃成员及协作团队，且无法恢复，确定解散吗？')).length).toBeGreaterThan(0)
     const confirmDissolve = dissolveDialog.findAllByType('button').find(node => node.children.includes('确认解散'))!
     await act(async () => {
       confirmDissolve.props.onClick()
@@ -1030,6 +1031,7 @@ describe('group settings menu', () => {
     expect(mocks.callArkme).toHaveBeenCalledWith('group.dissolve', {
       sourceRef: settingsSource.sourceRef,
     }, expect.any(AbortSignal))
+    expect(renderer!.root.findAllByProps({ 'data-arkme-confirm-dialog': 'true' })).toHaveLength(0)
     expect(onMembershipChanged).toHaveBeenCalledOnce()
     expect(onMembershipChanged).toHaveBeenCalledWith({
       sourceRef: settingsSource.sourceRef,
@@ -1037,6 +1039,48 @@ describe('group settings menu', () => {
       kind: settingsSource.kind,
       displayName: settingsSource.displayName,
     })
+  })
+
+  it('shows server conflict message inside the dissolve dialog when dissolve fails', async () => {
+    const settingsSource = { ...source, sourceRef: 'group-dissolve-conflict-ref' }
+    const onMembershipChanged = vi.fn()
+    const onError = vi.fn()
+    const conflictMessage = '当前群聊状态已变更，请刷新后重试'
+    mocks.callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'group.settings') return {
+        target: settingsSource, selfRole: 'owner', selfStatus: 'active', canRename: true,
+        canDissolve: true, canLeave: false, messageDnd: false,
+      }
+      if (operation === 'source.ai-polish.settings') return aiSettings
+      if (operation === 'group.dissolve') throw new Error(conflictMessage)
+      throw new Error(`unexpected ${operation}`)
+    })
+    await act(async () => { renderer = create(controls(source, { onMembershipChanged, onError })) })
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '群聊设置' }).props.onClick()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const dissolveButton = renderer!.root.findAllByProps({ role: 'menuitem' }).find(node =>
+      node.findAll(child => child.children.includes('解散群聊')).length > 0)!
+    await act(async () => {
+      dissolveButton.props.onClick()
+      await Promise.resolve()
+    })
+    const dissolveDialog = renderer!.root.findByProps({ 'data-arkme-confirm-dialog': 'true' })
+    const confirmDissolve = dissolveDialog.findAllByType('button').find(node => node.children.includes('确认解散'))!
+    await act(async () => {
+      confirmDissolve.props.onClick()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const remainingDialogs = renderer!.root.findAllByProps({ 'data-arkme-confirm-dialog': 'true' })
+    expect(remainingDialogs).toHaveLength(1)
+    expect(remainingDialogs[0]!.findByProps({ role: 'alert' }).children).toContain(conflictMessage)
+    expect(onError).toHaveBeenCalledWith(conflictMessage)
+    expect(onMembershipChanged).not.toHaveBeenCalled()
   })
 
   it('keeps the current group and menu when the settings read fails', async () => {

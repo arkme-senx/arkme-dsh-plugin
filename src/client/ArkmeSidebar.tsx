@@ -5995,7 +5995,9 @@ export function ArkmeSurface({
   useEffect(() => {
     if (active && authenticatedAccountKey) void viewportPersistence.hydrate()
   }, [active, authenticatedAccountKey, conversationKey, viewportPersistence])
-  useLayoutEffect(() => {
+  // Commit live-tail delta projections after paint (never in useLayoutEffect,
+  // which triggers React #185 SyncLane nested updates), matching line 2098.
+  useEffect(() => {
     if (!activeConversation || !authenticated || source === undefined || timelineStateKey !== conversationKey
       || !unifiedWindow) return
     const cached = conversationCacheRef.current.getTimeline(conversationKey)
@@ -11617,6 +11619,7 @@ export function ArkmeSurface({
             {...(selfProfile?.avatarRef.trim() ? { currentUserAvatarRef: selfProfile.avatarRef.trim() } : {})}
             {...(ui.extensionShareRef === undefined ? {} : { shareRef: ui.extensionShareRef })}
             {...(ui.extensionShareAction === undefined ? {} : { shareAction: ui.extensionShareAction })}
+            {...(ui.extensionSharePresentation === undefined ? {} : { initialSharePresentation: ui.extensionSharePresentation })}
             {...(ui.extensionDetailId === undefined ? {} : { initialExtensionId: ui.extensionDetailId })}
             {...(ui.extensionAuthorFilter === undefined ? {} : { initialAuthorFilter: ui.extensionAuthorFilter })}
             {...(ui.extensionMarketplaceIntent === undefined ? {} : { initialMarketplaceIntent: ui.extensionMarketplaceIntent })}
@@ -11894,6 +11897,7 @@ export function ArkmeSurface({
             subscribedStickerPacks={subscribedStickerPacks}
             stickerPackItemsById={stickerPackItemsById}
             itemsRef={displayItemsRef}
+            hideSyncWindow={hideSyncWindow}
             bodyRef={bodyRef}
             composerRef={composerRef}
             textareaRef={textareaRef}

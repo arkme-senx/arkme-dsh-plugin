@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({ callArkme: vi.fn() }))
 vi.mock('../src/client/api.js', () => ({ callArkme: mocks.callArkme }))
 import { UnifiedModelPicker } from '../src/client/UnifiedModelPicker.js'
 import { ArkoModelMenu } from '../src/client/ArkoModelMenu.js'
+import { connectArkmeLocale } from '../src/client/locale.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { unifiedModelStore } from '../src/client/use-unified-models.js'
 import type { ModelChoice } from '../src/model-directory.js'
@@ -390,6 +391,52 @@ it('retains the explicit recording generation action when using the unchanged mo
   expect(button('确认并生成').disabled).toBe(false)
   await click('确认并生成')
   expect(apply).toHaveBeenCalledExactlyOnceWith(other, undefined)
+})
+
+it('disambiguates same-name Arko models with vision vs text-only capability badges', async () => {
+  const visionSpec = { protocolVersion: 1 as const, maxImages: 9, maxImageBytes: 2048, maxTotalBytes: 8192, mimeTypes: ['image/png'] }
+  const select = vi.fn(async () => true)
+  await act(async () => root.render(<ArkoModelMenu anchor={document.createElement('button')} catalog={{
+    defaultRouteKey: 'dashscope/deepseek-v4.1-flash',
+    effectiveRouteKey: 'dashscope/deepseek-v4.1-flash',
+    selectionSource: 'default',
+    options: [
+      { routeKey: 'dashscope/deepseek-v4.1-flash', supplierCode: 'dashscope', displayName: 'DeepSeek V4.1 Flash', provider: 'dashscope', description: '', recommended: false, selected: true },
+      { routeKey: 'deepseek/deepseek-flash', supplierCode: 'deepseek', displayName: 'DeepSeek V4.1 Flash', provider: 'deepseek', description: '', recommended: true, selected: false, imageInput: visionSpec },
+    ],
+  }} busy={false} error="" onSelect={select} onClose={() => {}}/>))
+  const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+  expect(options).toHaveLength(2)
+  expect(options[0]!.querySelector('.arkme-unified-model-supplier')?.textContent).toBe('百炼')
+  expect(options[0]!.querySelector('[data-arkme-model-vision="text-only"]')?.textContent).toBe('仅文本')
+  expect(options[1]!.querySelector('.arkme-unified-model-supplier')?.textContent).toBe('DeepSeek')
+  expect(options[1]!.querySelector('[data-arkme-model-vision="supported"]')?.textContent).toBe('支持图片')
+})
+
+it('does not show vision capability badges on recording models without image metadata', async () => {
+  await act(async () => root.render(<UnifiedModelPicker scene="recording-summary" scopeLabel="录音" models={[other]} currentId={other.id} onApply={async () => true} onClose={() => {}}/>))
+  expect(document.querySelector('[data-arkme-model-vision]')).toBeNull()
+})
+
+it('renders Arko vision capability badges in English locale', async () => {
+  const stopLocale = connectArkmeLocale({ getLocale: () => ({ active: 'en' }), subscribe: () => () => {} })
+  try {
+    const visionSpec = { protocolVersion: 1 as const, maxImages: 9, maxImageBytes: 2048, maxTotalBytes: 8192, mimeTypes: ['image/png'] }
+    await act(async () => root.render(<ArkoModelMenu anchor={document.createElement('button')} catalog={{
+      defaultRouteKey: 'dashscope/deepseek-v4.1-flash',
+      effectiveRouteKey: 'dashscope/deepseek-v4.1-flash',
+      selectionSource: 'default',
+      options: [
+        { routeKey: 'dashscope/deepseek-v4.1-flash', supplierCode: 'dashscope', displayName: 'DeepSeek V4.1 Flash', provider: 'dashscope', description: '', recommended: false, selected: true },
+        { routeKey: 'deepseek/deepseek-flash', supplierCode: 'deepseek', displayName: 'DeepSeek V4.1 Flash', provider: 'deepseek', description: '', recommended: true, selected: false, imageInput: visionSpec },
+      ],
+    }} busy={false} error="" onSelect={async () => true} onClose={() => {}}/>))
+    expect(document.querySelector('[data-arkme-model-vision="text-only"]')?.textContent).toBe('Text only')
+    expect(document.querySelector('[data-arkme-model-vision="supported"]')?.textContent).toBe('Supports images')
+  } finally {
+    stopLocale()
+    connectArkmeLocale({ getLocale: () => ({ active: 'zh' }), subscribe: () => () => {} })()
+  }
 })
 
 it('reuses a fresh catalog when reopened or focused and keeps manual retries available', async () => {

@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { IconWarningOutlineMedium, Toast } from '@deepseek-ai/dsh-client-ui-primitives'
+import { ARKME_DEEPLINK_ERROR_EVENT } from './arkme-deeplink-consumer.js'
 import { PRIVATE_CHAT_DEEPLINK_ERROR_EVENT } from './private-chat-deeplink.js'
 
-/** Surface private-chat deep-link open failures as a non-blocking toast. */
+/** Surface deep-link open failures as a non-blocking toast. */
 export function ArkmePrivateChatDeepLinkFeedback() {
   const [notice, setNotice] = useState<{ id: number; message: string }>()
   useEffect(() => {
@@ -14,7 +15,11 @@ export function ArkmePrivateChatDeepLinkFeedback() {
       setNotice({ id: seq, message: detail })
     }
     window.addEventListener(PRIVATE_CHAT_DEEPLINK_ERROR_EVENT, onError)
-    return () => { window.removeEventListener(PRIVATE_CHAT_DEEPLINK_ERROR_EVENT, onError) }
+    window.addEventListener(ARKME_DEEPLINK_ERROR_EVENT, onError)
+    return () => {
+      window.removeEventListener(PRIVATE_CHAT_DEEPLINK_ERROR_EVENT, onError)
+      window.removeEventListener(ARKME_DEEPLINK_ERROR_EVENT, onError)
+    }
   }, [])
   return notice === undefined ? null : <Toast key={notice.id} text={notice.message}
     anchor={document.body} icon={<IconWarningOutlineMedium />} onDone={() => { setNotice(undefined) }} />

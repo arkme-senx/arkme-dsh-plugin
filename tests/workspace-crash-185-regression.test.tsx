@@ -7,6 +7,7 @@ import { ArkmeEmojiPicker } from '../src/client/ArkmeEmojiPicker.js'
 import { ArkmeReadReceiptControl } from '../src/client/ArkmeReadReceiptControl.js'
 import { ArkmeReadReceiptPanel } from '../src/client/ArkmeReadReceiptPanel.js'
 import { StandaloneChunkErrorBoundary, isDynamicChunkLoadError } from '../src/client/StandaloneChunkErrorBoundary.js'
+import { readLastNavigationCache, readNavigationCache, writeNavigationCache } from '../src/client/navigation-cache.js'
 import { TeamConversationMessage } from '../src/client/TeamConversationMessage.js'
 import { WorkspaceCrashDiagnostics, WorkspaceNavigationTrace } from '../src/client/workspace-crash-diagnostics.js'
 import { ArkmeSurface } from '../src/client/ArkmeSidebar.js'
@@ -17,6 +18,8 @@ import { arkmeComposerDraftStore, arkmeSourceComposerDraftKey } from '../src/cli
 import { socialAccessStore } from '../src/client/social-access-store.js'
 import { emptyTeamReceipt, type TeamReceiptState, type TeamReceiptStore } from '../src/client/team-read-receipts.js'
 import { arkmeUi } from '../src/client/ui-controller.js'
+import { arkmeNotificationActivation } from '../src/client/notification-activation-store.js'
+import { arkmeDesktopNotifications } from '../src/client/desktop-notification-runtime.js'
 import { reactionPreview } from '../src/client/reaction-preview-store.js'
 import { callArkme } from '../src/client/api.js'
 import { CHAT_TIMELINE_SOURCES, type ArkmeUnifiedTimelineWindow } from '../src/unified-chat-timeline.js'
@@ -77,6 +80,8 @@ describe('workspace React #185 regression & error boundary classification', () =
     HTMLElement.prototype.scrollTo = () => {}
     HTMLDialogElement.prototype.close = function () { this.open = false }
     HTMLDialogElement.prototype.showModal = function () { this.open = true }
+    sessionStorage.clear()
+    localStorage.clear()
     host = document.createElement('div')
     document.body.append(host)
     root = createRoot(host)
@@ -85,6 +90,8 @@ describe('workspace React #185 regression & error boundary classification', () =
   afterEach(async () => {
     await act(async () => { root.unmount() })
     host.remove()
+    sessionStorage.clear()
+    localStorage.clear()
     reactionPreview.setScope(undefined)
     socialAccessStore.activate(undefined)
     arkmeChatTimelineDelta.publish([])
@@ -1628,6 +1635,151 @@ describe('workspace React #185 regression & error boundary classification', () =
     } finally {
       await act(async () => { enRoot.unmount() })
       enHost.remove()
+    }
+  })
+
+  it('reports shell crashes, clears only active account selection & pending replay intents on home recovery, and leaves auxiliary windows/chunk errors untouched', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const completeSpy = vi.spyOn(arkmeDesktopNotifications, 'completeActivationV2').mockResolvedValue(undefined)
+    const onReload = vi.fn()
+    const onRecoverHome = vi.fn()
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'prod', userId: 77 })
+    const poisonedSource: ArkmeSourceItem = {
+      sourceRef: 'poisoned-chat',
+      kind: 'group_chat',
+      displayName: '崩溃群聊',
+      activeAtMillis: 1,
+      unreadCount: 0,
+    }
+    const otherSource: ArkmeSourceItem = {
+      sourceRef: 'other-chat',
+      kind: 'group_chat',
+      displayName: '其他账号群聊',
+      activeAtMillis: 2,
+      unreadCount: 0,
+    }
+    writeNavigationCache({
+      version: 1, userId: 88, directory: 'root', selectedSourceRef: 'other-chat',
+      sources: { root: [otherSource] }, updatedAtMillis: 1,
+    })
+    writeNavigationCache({
+      version: 1, userId: 77, directory: 'root', selectedSourceRef: 'poisoned-chat',
+      sources: { root: [poisonedSource] }, updatedAtMillis: 2,
+    })
+    localStorage.setItem('dsh-arkme:team-workspace:v1:user:77', '{"keep":true}')
+    arkmeUi.selectSource(poisonedSource)
+    arkmeUi.openQuickLauncher('搜索残留')
+    expect(arkmeUi.getSnapshot().searchTarget?.query).toBe('搜索残留')
+    arkmeNotificationActivation.publish('act-crash-1', poisonedSource)
+
+    function DirectShellBoom() {
+      throw new Error('direct shell render crash')
+    }
+    function ChunkBoom() {
+      throw new TypeError('Failed to fetch dynamically imported module: https://app/chunk.js')
+    }
+
+    // Auxiliary window (no enableHomeRecovery) must not expose "恢复到首页" or wipe caches.
+    const auxHost = document.createElement('div')
+    document.body.append(auxHost)
+    const auxRoot = createRoot(auxHost)
+    try {
+      await act(async () => {
+        auxRoot.render(
+          <StandaloneChunkErrorBoundary locale="zh" onReload={onReload}>
+            <DirectShellBoom />
+          </StandaloneChunkErrorBoundary>,
+        )
+      })
+      const auxAlert = auxHost.querySelector('[data-arkme-workspace-error="runtime"]')!
+      expect(auxAlert.querySelector('[data-arkme-workspace-recover-home="true"]')).toBeNull()
+      expect(auxAlert.getAttribute('data-arkme-crash-loop')).toBeNull()
+      expect(readNavigationCache(77)?.selectedSourceRef).toBe('poisoned-chat')
+      expect(sessionStorage.getItem('arkme:workspace-crash-recovery:v1')).toBeNull()
+    } finally {
+      await act(async () => { auxRoot.unmount() })
+      auxHost.remove()
+    }
+
+    // Chunk load error even on main shell must not count as runtime crash loop or clear caches.
+    const chunkHost = document.createElement('div')
+    document.body.append(chunkHost)
+    const chunkRoot = createRoot(chunkHost)
+    try {
+      await act(async () => {
+        chunkRoot.render(
+          <StandaloneChunkErrorBoundary locale="zh" enableHomeRecovery onReload={onReload}>
+            <ChunkBoom />
+          </StandaloneChunkErrorBoundary>,
+        )
+      })
+      const chunkAlert = chunkHost.querySelector('[data-arkme-workspace-error="chunk"]')!
+      expect(chunkAlert.querySelector('[data-arkme-workspace-recover-home="true"]')).toBeNull()
+      expect(readNavigationCache(77)?.selectedSourceRef).toBe('poisoned-chat')
+      expect(sessionStorage.getItem('arkme:workspace-crash-recovery:v1')).toBeNull()
+    } finally {
+      await act(async () => { chunkRoot.unmount() })
+      chunkHost.remove()
+    }
+
+    // 1st main runtime crash reports sanitized stack and exposes "恢复到首页".
+    await act(async () => {
+      root.render(
+        <StandaloneChunkErrorBoundary locale="zh" enableHomeRecovery onReload={onReload} onRecoverHome={onRecoverHome}>
+          <DirectShellBoom />
+        </StandaloneChunkErrorBoundary>,
+      )
+    })
+    const firstAlert = host.querySelector('[data-arkme-workspace-error="runtime"]')!
+    expect(firstAlert.getAttribute('data-arkme-crash-loop')).toBeNull()
+    const crashReports = consoleErrorSpy.mock.calls
+      .filter(call => call[0] === '[ArkmeWorkspaceCrash]')
+      .map(call => JSON.parse(String(call[1])))
+    expect(crashReports.find(entry => entry.event === 'crash')).toMatchObject({ surface: 'shell' })
+
+    // Manual "恢复到首页" terminates pending notification activation, consumes search target,
+    // strips only account 77's selectedSourceRef, preserves account 88 & team cache, and routes home.
+    const recoverBtn = firstAlert.querySelector<HTMLButtonElement>('[data-arkme-workspace-recover-home="true"]')!
+    act(() => { recoverBtn.click() })
+    expect(onRecoverHome).toHaveBeenCalledTimes(1)
+    expect(completeSpy).toHaveBeenCalledWith('act-crash-1', 'failed')
+    expect(arkmeNotificationActivation.getSnapshot().source).toBeUndefined()
+    expect(arkmeUi.getSnapshot().searchTarget).toBeUndefined()
+    expect(readLastNavigationCache()).toBeUndefined()
+    expect(readNavigationCache(77)?.selectedSourceRef).toBeUndefined()
+    expect(readNavigationCache(77)?.sources.root).toEqual([poisonedSource])
+    expect(readNavigationCache(88)?.selectedSourceRef).toBe('other-chat')
+    expect(localStorage.getItem('dsh-arkme:team-workspace:v1:user:77')).toBe('{"keep":true}')
+    expect(arkmeUi.getSnapshot().mode).toBe('arko-home')
+
+    // Re-seed poisoned selection; 2nd main runtime crash within 30s triggers automatic crash-loop cleanup.
+    writeNavigationCache({
+      version: 1, userId: 77, directory: 'root', selectedSourceRef: 'poisoned-chat',
+      sources: { root: [poisonedSource] }, updatedAtMillis: 3,
+    })
+    arkmeNotificationActivation.publish('act-crash-2', poisonedSource)
+    const secondHost = document.createElement('div')
+    document.body.append(secondHost)
+    const secondRoot = createRoot(secondHost)
+    try {
+      await act(async () => {
+        secondRoot.render(
+          <StandaloneChunkErrorBoundary locale="zh" enableHomeRecovery onReload={onReload}>
+            <DirectShellBoom />
+          </StandaloneChunkErrorBoundary>,
+        )
+      })
+      const loopAlert = secondHost.querySelector('[data-arkme-workspace-error="runtime"]')!
+      expect(loopAlert.getAttribute('data-arkme-crash-loop')).toBe('true')
+      expect(loopAlert.textContent).toContain('检测到连续渲染异常')
+      expect(completeSpy).toHaveBeenCalledWith('act-crash-2', 'failed')
+      expect(readLastNavigationCache()).toBeUndefined()
+      expect(readNavigationCache(77)?.selectedSourceRef).toBeUndefined()
+      expect(readNavigationCache(88)?.selectedSourceRef).toBe('other-chat')
+      expect(localStorage.getItem('dsh-arkme:team-workspace:v1:user:77')).toBe('{"keep":true}')
+    } finally {
+      await act(async () => { secondRoot.unmount() })
+      secondHost.remove()
     }
   })
 })

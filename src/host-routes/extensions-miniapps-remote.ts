@@ -1287,6 +1287,15 @@ const shareRef = stringParam(params, 'shareRef')
 		const reader = marketReader()
 		return await (requestSignal === undefined ? reader.readSharedDetail(shareRef) : reader.readSharedDetail(shareRef, requestSignal))
   },
+  'extensions.share.resolve-target': async (ctx) => {
+const { params, requestSignal } = ctx
+const marketReader = () => resolveMarketReader(ctx)
+const shareRef = stringParam(params, 'shareRef')
+		const reader = marketReader()
+		return await (requestSignal === undefined
+			? reader.resolveSharedCatalogTarget(shareRef)
+			: reader.resolveSharedCatalogTarget(shareRef, requestSignal))
+  },
   'extensions.share.resolve': async (ctx) => {
 const { service, params, requestSignal } = ctx
 const marketReader = () => resolveMarketReader(ctx)

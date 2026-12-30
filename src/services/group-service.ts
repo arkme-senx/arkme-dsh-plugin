@@ -903,7 +903,10 @@ export class GroupService {
       { chat_session_uid: source.ownerRef, update_at: Date.now() },
       session,
       signal,
-      ...(source.groupDelegation ? [{ chatAccessRef: source.groupDelegation.accessRef, bypassCache: true }] as const : [] as const),
+      {
+        preserveHttpError: true,
+        ...(source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef, bypassCache: true } : {}),
+      },
     )
     this.runtime.invalidateMemberCache?.()
     await this.runtime.stateStore.clearConversationMembers?.(session.userId, source.ownerRef).catch(() => undefined)

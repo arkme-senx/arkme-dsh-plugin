@@ -108,7 +108,7 @@ import {
 } from './ArkmeExtensionDetailModal.js'
 import { callArkme } from './api.js'
 import { parseArkmeDesktopQuarantineStatus } from './desktop-quarantine-status.js'
-import { resolveExtensionSharePresentation } from './extension-share-presentation.js'
+import { resolveExtensionSharePresentation, type ExtensionSharePresentation } from './extension-share-presentation.js'
 import type { ArkmeExtensionShareAction } from './extension-share-deeplink.js'
 import { createArkmeSdk } from '../sdk/index.js'
 import { ArkmeExtensionPublishHistory } from './ArkmeExtensionPublishHistory.js'
@@ -926,6 +926,7 @@ export interface ArkmeMarketplaceProps {
   currentUserAvatarRef?: string | undefined
   shareRef?: string | undefined
   shareAction?: ArkmeExtensionShareAction | undefined
+  initialSharePresentation?: { shareRef: string; presentation: ExtensionSharePresentation } | undefined
   initialExtensionId?: string | undefined
   initialAuthorFilter?: MarketplaceAuthorFilter | undefined
   initialMarketplaceIntent?: ArkmeMarketplaceNavigationIntent | undefined
@@ -964,7 +965,7 @@ export function ArkmeMarketplace(props: ArkmeMarketplaceProps) {
 }
 
 function ArkmeMarketplaceFull({
-  currentSessionId, currentUserId, currentUserAvatarRef, shareRef, shareAction, initialExtensionId, initialAuthorFilter,
+  currentSessionId, currentUserId, currentUserAvatarRef, shareRef, shareAction, initialSharePresentation, initialExtensionId, initialAuthorFilter,
   initialMarketplaceIntent,
   onShareResolved, onShareExit, onClose,
   displayMode = 'dialog', onPrivateChatOpened, sortingEnabled = true, closeOnDetailClose = false,
@@ -1449,7 +1450,13 @@ function ArkmeMarketplaceFull({
     setDetailRequestedExtensionId(`share:${shareRef}`); setDetailBusy(true); setDetailError('')
     setTab('discover')
     void load('discover', 'initial', true)
-    void resolveExtensionSharePresentation(shareRef, controller.signal)
+    const preloaded = shareAction === undefined && initialSharePresentation?.shareRef === shareRef
+      ? initialSharePresentation.presentation
+      : undefined
+    const resolvePromise = preloaded !== undefined
+      ? Promise.resolve(preloaded)
+      : resolveExtensionSharePresentation(shareRef, controller.signal)
+    void resolvePromise
       .then(async presentation => {
         if (controller.signal.aborted) return
         if (presentation.kind === 'catalog') {
@@ -1490,7 +1497,7 @@ function ArkmeMarketplaceFull({
         }
       })
     return () => { controller.abort() }
-  }, [shareRef, shareAction])
+  }, [shareRef, shareAction, initialSharePresentation])
 
   const switchTab = (target: Tab) => {
     if (shareRef !== undefined) { setSharedDetail(undefined); onShareExit?.() }

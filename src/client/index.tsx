@@ -52,7 +52,7 @@ import {
 import { arkmeUi } from './ui-controller.js'
 import { WorkspaceCrashDiagnostics, WorkspaceNavigationTrace } from './workspace-crash-diagnostics.js'
 import type { ComponentProps } from 'react'
-import { observeExtensionShareDeepLinks } from './extension-share-deeplink.js'
+import { bindArkmeDeepLinks, emitArkmeDeepLinkError } from './arkme-deeplink-consumer.js'
 import { bindPrivateChatDeepLinks, emitPrivateChatDeepLinkError } from './private-chat-deeplink.js'
 import { ArkmePrivateChatDeepLinkFeedback } from './ArkmePrivateChatDeepLinkFeedback.js'
 import { deepSeekHarnessEmbedRequested, openEmbeddedDshSession } from './DeepSeekHarnessSurface.js'
@@ -174,12 +174,14 @@ export function apply(ctx: ClientContext): void {
 
 	if (deepSeekHarnessEmbedRequested()) return
 	if (typeof window !== 'undefined' && window.location !== undefined && window.history !== undefined) {
-		ctx.effect(() => observeExtensionShareDeepLinks(
-			window.location,
-			window.history,
-			window,
-			intent => { arkmeUi.openExtensionShare(intent.shareRef, intent.action) },
-		), 'dsh-arkme: extension share deep links')
+		ctx.effect(() => bindArkmeDeepLinks({
+			location: window.location,
+			history: window.history,
+			target: window,
+			authStore: arkmeAuthStore,
+			ui: arkmeUi,
+			onError: error => { emitArkmeDeepLinkError(error) },
+		}), 'dsh-arkme: extension share and miniapp deep links')
 		ctx.effect(() => bindPrivateChatDeepLinks({
 			location: window.location,
 			history: window.history,
@@ -440,6 +442,13 @@ export {
 } from './ArkmeMarketplace.js'
 export { ArkmeUnifiedMarketPage } from './ArkmeUnifiedMarketPage.js'
 export { ArkmeSharedExtensionDetail } from './ArkmeSharedExtensionDetail.js'
+export {
+	bindArkmeDeepLinks,
+	emitArkmeDeepLinkError,
+	parseArkmeHashDeepLink,
+	parseMiniAppHashDeepLink,
+	ARKME_DEEPLINK_ERROR_EVENT,
+} from './arkme-deeplink-consumer.js'
 export {
 	consumeExtensionShareDeepLink,
 	consumeExtensionShareDeepLinkIntent,

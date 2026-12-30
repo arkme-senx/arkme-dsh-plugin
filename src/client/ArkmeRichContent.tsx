@@ -631,8 +631,8 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
       const longImage = dimensions !== undefined && isLongGalleryImage(dimensions)
       const attempt = retryVersions.get(block.mediaRef) ?? 0
       const customMediaUrl = mediaUrl(block)
-      const thumbnailKey = block.thumbnailRef !== undefined ? `${block.mediaRef}\0${block.thumbnailRef}\0${String(attempt)}` : undefined
-      const useThumbnail = customMediaUrl === undefined && block.thumbnailRef !== undefined && !block.localFileRef
+      const thumbnailKey = block.kind === 'image' && block.thumbnailRef !== undefined ? `${block.mediaRef}\0${block.thumbnailRef}\0${String(attempt)}` : undefined
+      const useThumbnail = block.kind === 'image' && customMediaUrl === undefined && block.thumbnailRef !== undefined && !block.localFileRef
         && (thumbnailKey === undefined || !failedThumbnails.has(thumbnailKey))
       const resolvedUrl = customMediaUrl ?? (useThumbnail
         ? `${mediaRoute}?ref=${encodeURIComponent(block.thumbnailRef!)}` : undefined)

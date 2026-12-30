@@ -153,7 +153,8 @@ import { ArkmeComposerToolButton } from './ArkmeComposerToolButton.js'
 import { ArkmeComposerPlusIcon } from './ArkmeComposerToolIcon.js'
 import { ArkmeActionMenu } from './ArkmeDshMenu.js'
 import { ArkoImageDraftStrip, ArkoMessageImages, useArkoImageDraft } from './ArkoImageAttachments.js'
-import { ARKO_IMAGE_MIME_TYPES } from '../arko-image-contract.js'
+import { arkoImageInputError, ARKO_IMAGE_MIME_TYPES } from '../arko-image-contract.js'
+import { formatFloatingArkoError } from './arko/floating-companion-helpers.js'
 import { localFileBlock } from './file-send-tasks.js'
 import { ArkmeRichText } from './ArkmeRichText.js'
 import { arkmeEmojiPlainText, type ArkmeEmoji } from './arkme-emoji.js'
@@ -300,6 +301,11 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const pendingComposerFocusRef = useRef(false)
   const shortcutFocusOriginRef = useRef<HTMLElement | null>(null)
   const sendInFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const authSnapshot = useSyncExternalStore(
     arkmeAuthStore.subscribe,
     arkmeAuthStore.getSnapshot,
@@ -628,20 +634,32 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const selectingModel = arkoModelCache.isSelecting(accountKey)
   const [cancelling, setCancelling] = useState(false)
   const [modelAnchor, setModelAnchor] = useState<HTMLButtonElement | null>(null)
+  const modelButtonRef = useRef<HTMLButtonElement>(null)
   const modelDialogOpen = modelAnchor !== null
   const [modelError, setModelError] = useState('')
   const closeModelMenu = useCallback(() => setModelAnchor(null), [])
-  const refreshModelMenu = async () => {
+  const refreshModelMenu = useCallback(async () => {
     setModelError('')
     try { await refreshModelCatalog(true) }
     catch (caught) { setModelError(errorMessage(caught)) }
-  }
+  }, [refreshModelCatalog])
   const toggleModelMenu = (anchor: HTMLButtonElement) => {
     if (!modelDialogOpen) void refreshModelMenu()
     setModelAnchor(current => current === anchor ? null : anchor)
   }
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
-  const [error, setError] = useState('')
+  const [errorState, setErrorState] = useState<{ message: string; suggestModelSwitch: boolean }>({
+    message: '',
+    suggestModelSwitch: false,
+  })
+  const error = errorState.message
+  const setError = useCallback((message: string, options?: { suggestModelSwitch?: boolean }) => {
+    setErrorState({
+      message,
+      suggestModelSwitch: message !== '' && options?.suggestModelSwitch === true,
+    })
+  }, [])
+  const [dismissedImageValidationKey, setDismissedImageValidationKey] = useState('')
   const imageDraft = useArkoImageDraft(profileUserId, composerDraftKey, setError)
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   const addButtonRef = useRef<HTMLButtonElement>(null)
@@ -829,7 +847,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   useEffect(() => {
     if (!accountKey) return
     const controller = new AbortController()
-    setError(''); setHistoryError('')
+    setError(''); setHistoryError(''); setDismissedImageValidationKey('')
     void (async () => {
       let cached = arkoTimelineMemory.get(accountKey)
       if (!cached) {
@@ -1021,6 +1039,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   useEffect(() => {
     if (activeRun === undefined) return
     const controller = new AbortController()
+    const seenPollingNoticeKeys = new Set<string>()
+    const publishPollingNotice = (key: string, message: string) => {
+      if (seenPollingNoticeKeys.has(key)) return
+      seenPollingNoticeKeys.add(key)
+      setNotice(message)
+    }
     let consecutiveFailures = 0
     const finishRun = async (knownHistory?: ArkmeArkoMessagePage): Promise<void> => {
       const profileStartedAt = Date.now()
@@ -1080,8 +1104,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
             setScreenshotActions(prev => prev[key]?.actionUid === screenshotAction.actionUid ? prev : { ...prev, [key]: screenshotAction })
             setNotice('')
           } else if (status.status === 'waiting_tool') {
+            const actionUid = String((status.clientAction as { action_uid?: unknown } | undefined)?.action_uid ?? '')
             if (status.clientAction && status.clientAction.kind === 'client.appearance.theme_preview.v1') {
-              setNotice(tr('Arko 正在生成桌面外观主题预览…'))
+              publishPollingNotice(`${activeRun.runUid}:${assistantId}:theme_preview:${actionUid}`, tr('Arko 正在生成桌面外观主题预览…'))
               void handleArkoAppearanceClientAction({
                 sessionId: activeRun.sessionId,
                 assistantMsgId: assistantId,
@@ -1091,7 +1116,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
                 if (!controller.signal.aborted && ok) setNotice('')
               })
             } else if (status.clientAction && status.clientAction.kind === ARKO_CALL_START_CLIENT_ACTION_KIND) {
-              setNotice(tr('Arko 正在为你发起通话…'))
+              publishPollingNotice(`${activeRun.runUid}:${assistantId}:call_start:${actionUid}`, tr('Arko 正在为你发起通话…'))
               void handleArkoCallStartClientAction({
                 sessionId: activeRun.sessionId,
                 assistantMsgId: assistantId,
@@ -1099,10 +1124,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
                 clientAction: status.clientAction,
               }).then(ok => {
                 if (controller.signal.aborted) return
-                setNotice(ok ? '' : tr('发起通话未完成，请查看 Arko 回复或稍后重试'))
+                if (ok) setNotice('')
+                else publishPollingNotice(`${activeRun.runUid}:${assistantId}:call_start_failed:${actionUid}`, tr('发起通话未完成，请查看 Arko 回复或稍后重试'))
               })
             } else {
-              setNotice('当前任务需要 DSH 尚未支持的客户端操作，可以停止任务后换一种方式重试')
+              const actionKind = String((status.clientAction as { kind?: unknown } | undefined)?.kind ?? '')
+              publishPollingNotice(`${activeRun.runUid}:${assistantId}:unsupported:${actionKind}:${actionUid}`, '当前任务需要 DSH 尚未支持的客户端操作，可以停止任务后换一种方式重试')
             }
           }
           setMessages(current => current.map(item => item.assistantMsgId === activeRun.assistantMsgId ? {
@@ -1467,17 +1494,24 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       } else {
         await removeArkoPendingTurn(turn.userId,turn.clientTurnUid)
         setPendingTurn(current => current?.clientTurnUid === turn.clientTurnUid ? undefined : current)
-        setError(message)
+        const formatted = formatFloatingArkoError(caught, { hasImages: Boolean(turn.images?.length) })
+        const isContinuationError = Boolean(turn.replyToRunUid)
+          || (caught instanceof ArkmeClientError && caught.body.code === 'arko-image-continuation-unavailable')
+        setError(formatted.message, { suggestModelSwitch: !isContinuationError && formatted.suggestModelSettings })
+        if (!isContinuationError && accountKey !== undefined && caught instanceof ArkmeClientError
+          && (caught.body.code === 'arko-images-unavailable' || caught.body.code === 'arkme-code-1206')) {
+          void refreshModelCatalog(true).catch(() => undefined)
+        }
         setMessages(current => turn.images?.length
           ? current.filter(item => item.id !== turn.localUserMessageId && item.id !== turn.localAssistantMessageId)
           : current.map(item => item.id === turn.localAssistantMessageId ? {
-          ...item, role: 'assistant', text: message, status: 'error',
+          ...item, role: 'assistant', text: formatted.message, status: 'error',
         } : item))
       }
     } finally {
       if (stillCurrent() && !handedOffToPolling) setSending(false)
     }
-  }, [accountKey, activeRun, detailScope, discardingPending, homeMode, profileUserId, sending])
+  }, [accountKey, activeRun, detailScope, discardingPending, homeMode, profileUserId, refreshModelCatalog, sending, setError])
 
   const discardPendingTurn = useCallback(async (turn: ArkmeArkoPendingTurn) => {
     if (sending || activeRun !== undefined || discardingPending) return
@@ -1515,14 +1549,54 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const isRemoteDestination = isRemoteArkoDestination(destination)
   const isLegacyLocalFallback = executionMode === 'local' && catalog?.executionModesSupported !== true
   const isDesktopDestination = isRemoteDestination || isLegacyLocalFallback
+  const selectedModelOption = useMemo(
+    () => catalog?.selectionSource === 'unavailable'
+      ? undefined
+      : catalog?.options.find(option => option.routeKey === catalog.effectiveRouteKey),
+    [catalog],
+  )
+  const hasVisionModelOption = useMemo(
+    () => catalog?.options.some(option => option.imageInput !== undefined) === true,
+    [catalog],
+  )
+  const draftImageFiles = useMemo(
+    () => draftSnapshot.attachments.flatMap(attachment => attachment.localFile ? [attachment.localFile] : []),
+    [draftSnapshot.attachments],
+  )
+  const continuation = useMemo(() => latestContinuation(messages, session?.sessionId), [messages, session?.sessionId])
+  const imageDraftValidationError = useMemo(() => {
+    // Continuations validate against the original run's image capability on Host, never the new-task model catalog.
+    if (isDesktopDestination || continuation !== undefined || catalog === undefined || draftImageFiles.length === 0) return ''
+    return arkoImageInputError(selectedModelOption?.imageInput, draftImageFiles) ?? ''
+  }, [catalog, continuation, draftImageFiles, isDesktopDestination, selectedModelOption?.imageInput])
+  const imageValidationKey = imageDraftValidationError === ''
+    ? ''
+    : `${selectedModelOption?.routeKey ?? ''}|${draftImageFiles.map(file => file.fileRef).join(',')}|${imageDraftValidationError}`
+  const visibleImageValidationError = imageDraftValidationError !== '' && dismissedImageValidationKey !== imageValidationKey
+    ? imageDraftValidationError
+    : ''
+  const activeErrorMessage = error !== '' ? error : visibleImageValidationError
+  const activeErrorSuggestsModelSwitch = error !== ''
+    ? errorState.suggestModelSwitch
+    : visibleImageValidationError !== '' && selectedModelOption?.imageInput === undefined
   const sendDisabled = isDesktopDestination
     ? dictationBusy || localHandoffBusy || imageDraft.preparing !== '' || profileUserId === undefined || accountKey === undefined
-    : dictationBusy || loading || interactionLocked || clearing || selectingModel || catalog?.selectionSource === 'unavailable'
+    : dictationBusy || loading || interactionLocked || clearing || selectingModel || (continuation === undefined && catalog?.selectionSource === 'unavailable')
       || imageDraft.preparing !== ''
       || session === undefined || profileUserId === undefined
   const inputDisabled = isDesktopDestination
     ? localHandoffBusy || profileUserId === undefined || accountKey === undefined
     : loading || interactionLocked || session === undefined || profileUserId === undefined
+  const openModelMenu = useCallback(() => {
+    const anchor = modelButtonRef.current
+    if (!anchor || interactionLocked || clearing || selectingModel) return
+    if (!modelDialogOpen) void refreshModelMenu()
+    setModelAnchor(anchor)
+  }, [clearing, interactionLocked, modelDialogOpen, refreshModelMenu, selectingModel])
+  const dismissFeedbackError = useCallback(() => {
+    setError('')
+    if (imageValidationKey !== '') setDismissedImageValidationKey(imageValidationKey)
+  }, [imageValidationKey, setError])
 
   const insertEmoji = useCallback((emoji: ArkmeEmoji): boolean => {
     if (inputDisabled || composerDraftKey === undefined) return false
@@ -1677,19 +1751,63 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       return
     }
     if (attachments.length !== images.length) { setError('图片草稿无效，请重新添加图片'); return }
-    sendInFlightRef.current = true
-    setPreparingTurn(true)
-    cancelWindowRead()
-    pendingHistoryViewport.current = undefined
-    setHistoryWindow(undefined); setLocationTarget(undefined); historyViewRef.current = false; followTailRef.current = true
     const sendAccountKey = accountKey
     const targetSessionId = session.sessionId
+    const targetContinuation = latestContinuation(messages, targetSessionId)
+    sendInFlightRef.current = true
     let persistedTurnForRollback: ArkmeArkoPendingTurn | undefined
     let optimisticIdsForRollback: { user: string; assistant: string } | undefined
     let draftClearedForRollback = false
     let submittedToBackend = false
     try {
-      const continuation = latestContinuation(messages, targetSessionId)
+      setPreparingTurn(true)
+      // Only new tasks validate against the account model catalog. Continuations are checked by Host against the original run.
+      if (images.length > 0 && targetContinuation === undefined && sendAccountKey !== undefined) {
+        const cachedInvalid = catalog === undefined
+          ? undefined
+          : arkoImageInputError(selectedModelOption?.imageInput, images)
+        let effectiveCatalog = catalog
+        if (cachedInvalid !== undefined || effectiveCatalog === undefined) {
+          try {
+            await refreshModelCatalog(cachedInvalid !== undefined)
+          } catch (caught) {
+            if (mountedRef.current && accountKeyRef.current === sendAccountKey) setError(errorMessage(caught))
+            return
+          }
+          if (!mountedRef.current || accountKeyRef.current !== sendAccountKey || sessionIdRef.current !== targetSessionId) return
+          const latestDraft = arkmeComposerDraftStore.get(composerDraftKey)
+          const latestImages = latestDraft.attachments.flatMap(attachment => attachment.localFile ? [attachment.localFile] : [])
+          if (latestDraft.attachments.length !== latestImages.length
+            || latestImages.length !== images.length
+            || latestImages.some((file, index) => file.fileRef !== images[index]!.fileRef)) {
+            return
+          }
+          effectiveCatalog = arkoModelCache.get(sendAccountKey)
+          if (effectiveCatalog === undefined) return
+        }
+        if (effectiveCatalog.selectionSource === 'unavailable') {
+          setError('原模型已下线，请重新选择', { suggestModelSwitch: true })
+          setDismissedImageValidationKey('')
+          return
+        }
+        const effectiveOption = effectiveCatalog.options.find(option => option.routeKey === effectiveCatalog.effectiveRouteKey)
+        const invalidImageInput = arkoImageInputError(effectiveOption?.imageInput, images)
+        if (invalidImageInput !== undefined) {
+          setError(
+            effectiveCatalog === catalog && invalidImageInput === imageDraftValidationError ? '' : invalidImageInput,
+            { suggestModelSwitch: effectiveOption?.imageInput === undefined },
+          )
+          setDismissedImageValidationKey('')
+          return
+        }
+        if (cachedInvalid !== undefined) {
+          setError('')
+          setDismissedImageValidationKey('')
+        }
+      }
+      cancelWindowRead()
+      pendingHistoryViewport.current = undefined
+      setHistoryWindow(undefined); setLocationTarget(undefined); historyViewRef.current = false; followTailRef.current = true
       const createdAtMillis = Date.now()
       const clientTurnUid = crypto.randomUUID()
       const localUserMessageId = crypto.randomUUID()
@@ -1712,9 +1830,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         createdAtMillis,
         localUserMessageId,
         localAssistantMessageId,
-        ...(continuation === undefined ? {} : {
-          replyToRunUid: continuation.runUid,
-          replyToAssistantMsgId: continuation.assistantMsgId,
+        ...(targetContinuation === undefined ? {} : {
+          replyToRunUid: targetContinuation.runUid,
+          replyToAssistantMsgId: targetContinuation.assistantMsgId,
         }),
         thinkingMode: thinking.mode,
         executionMode: effectiveExecutionMode,
@@ -1917,20 +2035,23 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     accountKey,
     baselineCandidateMessages,
     cancelWindowRead,
-    catalog?.cloudWorkspaceSupported,
-    catalog?.executionModesSupported,
+    catalog,
     composerDraftKey,
     destination,
     executionMode,
     homeMode,
+    imageDraftValidationError,
     isWebMode,
     localHandoffBusy,
     localReady,
     messages,
     profileUserId,
+    refreshModelCatalog,
     scrollToBottom,
+    selectedModelOption?.imageInput,
     sendDisabled,
     session,
+    setError,
     submitTurn,
     thinking.mode,
     unifiedWorkrooms.snapshot.localDesktopName,
@@ -1942,6 +2063,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     setModelError('')
     try {
       const next = await arkoModelCache.select(accountKey, () => callArkme<ArkmeArkoModelCatalog>('arko.model.activate', { routeKey }))
+      setErrorState(current => current.suggestModelSwitch ? { message: '', suggestModelSwitch: false } : current)
+      setDismissedImageValidationKey('')
       setNotice(tr("已切换到 {v0}", { v0: selectedModelName(next) }))
       return true
     } catch (caught) {
@@ -2007,7 +2130,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     ? tr('告诉 {v0} 要在云电脑运行什么代码、表格或文档任务…', { v0: displayName })
     : tr("问问 {v0}...", { v0: displayName })
   const selectedModel = catalog === undefined && modelError === '' ? tr('正在加载模型…') : selectedModelName(catalog)
-  const continuation = useMemo(() => latestContinuation(messages, session?.sessionId), [messages, session?.sessionId])
   useEffect(() => {
     if (!pendingComposerFocusRef.current || loading || interactionLocked
       || session === undefined || profileUserId === undefined) return
@@ -2549,6 +2671,66 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
 
   const composerElement = <div data-arkme-arko-composer-seat style={{ position: 'relative', flex: 'none', boxSizing: 'border-box', paddingRight: isHomeInlineComposer ? 0 : 'calc(var(--dsh-scrollbar-width, 8px) + 2px)' }}>
     {messageActions.selecting && <div style={{ position: 'absolute', inset: 0, zIndex: 35, display: 'grid', background: arkmeTheme.layer2 }}>{messageActions.selectionBar}</div>}
+    {!messageActions.selecting && (notice !== '' || activeErrorMessage !== '') && (
+      <div
+        data-arkme-arko-feedback-bar="true"
+        style={{
+          boxSizing: 'border-box',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 6,
+          ...(isHomeInlineComposer
+            ? { padding: '0 0 8px', width: '100%', maxWidth: '100%' }
+            : homeModalOpen
+              ? { padding: '0 16px 8px', width: '100%' }
+              : {
+                  width: 'min(100%, calc(var(--dsh-composer-card-max-width, 952px) + 48px))',
+                  marginInline: 'auto',
+                  padding: '0 24px 8px',
+                }),
+        }}
+      >
+        {notice !== '' && <div role="status" data-arkme-arko-notice="true" style={{ ...styles.notice, ...styles.feedbackRow, width: '100%', margin: 0, boxSizing: 'border-box' }}>
+          <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{notice}</span>
+          <button
+            data-arkme-feedback="neutral"
+            type="button"
+            aria-label={tr('关闭提示')}
+            style={{ width: 24, height: 24, padding: 0, border: 0, borderRadius: 6, background: 'transparent', color: arkmeTheme.accent, display: 'grid', placeItems: 'center', cursor: 'pointer', flex: 'none' }}
+            onClick={() => { setNotice('') }}
+          >
+            <X size={14} aria-hidden />
+          </button>
+        </div>}
+        {activeErrorMessage !== '' && <div role="alert" data-arkme-arko-error="true" style={{ ...styles.error, ...styles.feedbackRow, width: '100%', margin: 0, boxSizing: 'border-box' }}>
+          <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{activeErrorMessage}</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+            {activeErrorSuggestsModelSwitch && !isDesktopDestination && (
+              <button
+                data-arkme-feedback="neutral"
+                data-arkme-arko-switch-model="true"
+                type="button"
+                style={styles.retryButton}
+                disabled={interactionLocked || clearing || selectingModel}
+                onClick={openModelMenu}
+              >
+                {hasVisionModelOption ? tr('切换支持图片的模型') : tr('切换模型')}
+              </button>
+            )}
+            <button
+              data-arkme-feedback="neutral"
+              data-arkme-arko-error-dismiss="true"
+              type="button"
+              aria-label={tr('关闭错误提示')}
+              style={{ width: 24, height: 24, padding: 0, border: 0, borderRadius: 6, background: 'transparent', color: colors.danger, display: 'grid', placeItems: 'center', cursor: 'pointer', flex: 'none' }}
+              onClick={dismissFeedbackError}
+            >
+              <X size={14} aria-hidden />
+            </button>
+          </span>
+        </div>}
+      </div>
+    )}
     <footer
       data-arkme-arko-composer
       data-arkme-home-inline-composer={isHomeInlineComposer ? 'true' : undefined}
@@ -2680,11 +2862,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           </span>}
         </div>
         {!isDesktopDestination && <button data-arkme-feedback="neutral"
+          ref={modelButtonRef}
           type="button"
           aria-label={tr("选择模型")}
           aria-haspopup="dialog"
           aria-expanded={modelDialogOpen}
-          title={selectedModel}
+          title={selectedModelOption ? `${selectedModel}（${selectedModelOption.imageInput ? tr('支持图片') : tr('仅文本')}）` : selectedModel}
           style={{ ...styles.modelTrigger, opacity: interactionLocked || clearing || selectingModel ? .55 : 1 }}
           disabled={interactionLocked || clearing || selectingModel}
           onClick={event => { toggleModelMenu(event.currentTarget) }}
@@ -2812,8 +2995,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         }
         bottomVisibility.measure()
       }}>
-      {notice !== '' && <div style={styles.notice}>{notice}</div>}
-      {error !== '' && <div style={styles.error}>{error}</div>}
       {showHomeLocalEnginePanel && <div style={{ width: 'min(780px, 100%)', margin: '0 auto 14px' }}>
         <ArkmeDshEnginePanel
           variant="inline"
@@ -3241,8 +3422,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
             onlineRemoteCount={onlineRemoteCount}
             onOpenDshEngine={switchToLocalDsh}
           />
-          {!homeModalOpen && notice !== '' && <div style={styles.notice}>{notice}</div>}
-          {!homeModalOpen && error !== '' && <div style={styles.error}>{error}</div>}
           <div
             data-arkme-home-composer-region
             style={{

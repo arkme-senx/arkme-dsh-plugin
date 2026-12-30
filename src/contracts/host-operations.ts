@@ -148,7 +148,7 @@ export type ArkmeChatClientEvent = {
 } | {
   type: 'projection-invalidated'
   revision: number
-  projection: 'chat_extensions' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'docs_notifications' | 'recording_favorites' | 'recording_day_changed' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
+  projection: 'chat_extensions' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'miniapp_team_data' | 'docs_notifications' | 'recording_favorites' | 'recording_day_changed' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
   /** Confirmed content-only writes may retain visible topic counts while revalidating. */
   retainTopicCounts?: boolean
   /** The connection reconcile event already owns the group interaction refresh. */
@@ -832,6 +832,7 @@ export type ArkmePluginOperation =
 	| 'extensions.share.rotate'
 	| 'extensions.share.detail'
 	| 'extensions.share.resolve'
+	| 'extensions.share.resolve-target'
   | 'extensions.installed-list'
   | 'extensions.quarantine.status'
   | 'extensions.quarantine.dismiss'
