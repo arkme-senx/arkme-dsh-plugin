@@ -1165,6 +1165,13 @@ export class ArkmeDesktopMiniAppRuntime {
   private static clearSingleCardPlan(session: DesktopMiniAppSessionInternal): void {
     if (session.openPlanMode === 'single_card') {
       session.openPlanMode = 'legacy'
+    } else if (session.openPlanMode === 'one_time_social') {
+      if (session.permissions.length > 0) {
+        session.openPlanMode = 'legacy'
+      } else {
+        session.singleCardBaseGrants = []
+        return
+      }
     }
     delete session.singleCardSummary
     delete session.singleCardUsesAI
@@ -4140,6 +4147,11 @@ export class ArkmeDesktopMiniAppRuntime {
             this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
           }
           if (prefetchedCloud.exists && !prefetchedCloud.revoked) {
+            const isFirstInstallFastPlan = session.openPlanMode === 'single_card'
+              || (session.openPlanMode === 'one_time_social' && session.permissions.length > 0)
+            if (isFirstInstallFastPlan) {
+              this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
+            }
             if (
               !ArkmeDesktopMiniAppRuntime.canSessionWriteOverCloudArtifact(
                 prefetchedCloud.authoritativePrior,

@@ -1943,6 +1943,161 @@ describe('Team Data Space Wave 2B', () => {
         r8cV2.rt.close()
       }
 
+      // R9-001: First-install single_card MUST NOT write `storage:team=all` when cloud already holds
+      // an active empty-grants record (user opted out of optional storage:team) or matching-baseline record.
+      const r9aManifest = makeValidManifest({
+        version: '1.0.0',
+        permissions: [
+          { scope: 'storage:team', required: false, default_range: 'all', reason: '可选团队共享' },
+        ],
+      })
+      const r9aCloud = makeCloudGrantStore()
+      const r9aKey = `dsh-preview-7-${SAMPLE_DST_EXT}\0${SAMPLE_DST_EXT}`
+      const r9aDevA = await openWithBundle(makeTempDir('tds-r9a-a-'), { version: '1.0.0', manifest: r9aManifest, appJs: 'console.log("r9a")', cloudStore: r9aCloud })
+      const r9aDevB = await openWithBundle(makeTempDir('tds-r9a-b-'), {
+        version: '1.0.0',
+        manifest: r9aManifest,
+        appJs: 'console.log("r9a")',
+        cloudStore: r9aCloud,
+        openPolicy: {
+          policy_version: 'v2',
+          mode: 'single_card',
+          reason: 'team_single_card',
+          redline_safe: true,
+        },
+      })
+      try {
+        // Device A turns OFF optional storage:team -> active cloud record with grants: []
+        await r9aDevA.rt.confirmGrants({ sessionId: r9aDevA.sessionId, grants: [] })
+        expect(r9aCloud.rows.get(r9aKey)?.grants).toEqual([])
+        const bBefore = r9aDevB.rt.getSessionSummary(r9aDevB.sessionId)!
+        expect(bBefore.openPlanMode).toBe('single_card')
+        expect(bBefore.singleCardBaseGrants).toEqual([{ scope: 'storage:team', range: 'all' }])
+        await expect(r9aDevB.rt.confirmGrants({
+          sessionId: r9aDevB.sessionId,
+          grants: bBefore.singleCardBaseGrants ?? [],
+          expectedGrantRevision: bBefore.grantRevision,
+        })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+        // Cloud MUST remain empty (storage:team stays OFF) and Dev B drops single_card -> legacy
+        expect(r9aCloud.rows.get(r9aKey)?.grants).toEqual([])
+        expect(r9aCloud.rows.get(r9aKey)?.grant_revision).toBe(1)
+        const bAfter = r9aDevB.rt.getSessionSummary(r9aDevB.sessionId)!
+        expect(bAfter.openPlanMode).toBe('legacy')
+        expect(bAfter.singleCardBaseGrants).toBeUndefined()
+        expect(bAfter.grantedPermissions).toEqual([])
+      } finally {
+        r9aDevA.rt.close()
+        r9aDevB.rt.close()
+      }
+
+      // R9-002: Public community one_time_social with permissions switches to legacy on 409 (preserving
+      // optional grants & allowing required grants to confirm), while zero-permission public notice stays one_time_social.
+      const r9bCases = [
+        {
+          label: 'optional-perm',
+          perms: [{ scope: 'storage:private', required: false, default_range: 'created_by_app', reason: '保存个人数据' }],
+          cloudGrants: [{ scope: 'storage:private', range: 'created_by_app' }],
+          expectLegacyAfter409: true,
+        },
+        {
+          label: 'required-perm',
+          perms: [{ scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '必需本地存储' }],
+          cloudGrants: [{ scope: 'storage:private', range: 'created_by_app' }],
+          expectLegacyAfter409: true,
+        },
+        {
+          label: 'zero-perm',
+          perms: [] as Array<{ scope: string; required: boolean; default_range: string; reason: string }>,
+          cloudGrants: [] as Array<{ scope: string; range: string }>,
+          expectLegacyAfter409: false,
+        },
+      ]
+      for (const tc of r9bCases) {
+        const tcCloud = makeCloudGrantStore()
+        const tcKey = `dsh-preview-7-${SAMPLE_DST_EXT}\0${SAMPLE_DST_EXT}`
+        const mV1 = { ...makeValidManifest({ version: '1.0.0', permissions: tc.perms }), team_data_mounts: undefined }
+        const mV2 = { ...makeValidManifest({ version: '2.0.0', permissions: tc.perms }), team_data_mounts: undefined }
+        const b1 = r8bSignBundle('1.0.0', mV1, `console.log("r9b-${tc.label}-v1")`)
+        const b2 = r8bSignBundle('2.0.0', mV2, `console.log("r9b-${tc.label}-v2")`)
+        const makeSocialRt = (bundle: typeof b1, dir: string, includePolicy: boolean) => new ArkmeDesktopMiniAppRuntime({
+          webPort: 4173,
+          environment: 'test',
+          cacheDirectory: dir,
+          currentUserId: async () => 7,
+          trustedSigningKeys: { [keyId]: rawPubKey },
+          fetchImpl: (async () => new Response(new Uint8Array(bundle.packed.zipBytes), { status: 200 })) as unknown as typeof fetch,
+          extensionPost: async <T>(p: string, body: Record<string, unknown>) => {
+            if (p === '/api/v1/extensions/resolve-install') {
+              return {
+                extension_id: SAMPLE_DST_EXT,
+                version: bundle.version,
+                artifact_kind: 'arkme-miniapp',
+                artifact_url: `https://cdn.example.test/${bundle.version}.zip`,
+                artifact_sha256: bundle.packed.artifactSha256,
+                manifest_sha256: bundle.packed.manifestSha256,
+                published_at: r8bPublishedAt,
+                signing_key_id: keyId,
+                signature: bundle.sig,
+                visibility: 'public',
+                first_party_official: false,
+                ...(includePolicy ? {
+                  open_policy: {
+                    policy_version: 'v2',
+                    mode: 'direct_auto',
+                    reason: 'public_l1_sandbox',
+                    redline_safe: true,
+                    auto_grants: tc.cloudGrants,
+                  },
+                } : {}),
+              } as T
+            }
+            return tcCloud.handle(p, body) as T
+          },
+        })
+        const rt1 = makeSocialRt(b1, makeTempDir(`tds-r9b-${tc.label}-1-`), false)
+        const rt2 = makeSocialRt(b2, makeTempDir(`tds-r9b-${tc.label}-2-`), true)
+        try {
+          const s1 = await rt1.openCloud({ extensionId: SAMPLE_DST_EXT })
+          await rt1.confirmGrants({ sessionId: s1.sessionId, grants: tc.cloudGrants as never, acknowledgePublicSocial: true })
+          const s2 = await rt2.openCloud({ extensionId: SAMPLE_DST_EXT })
+          expect(s2.openPlanMode).toBe('one_time_social')
+          if (tc.expectLegacyAfter409) {
+            await expect(rt2.confirmGrants({
+              sessionId: s2.sessionId,
+              grants: s2.singleCardBaseGrants ?? [],
+              acknowledgePublicSocial: true,
+              expectedGrantRevision: s2.grantRevision,
+            })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+            const s2After = rt2.getSessionSummary(s2.sessionId)!
+            expect(s2After.openPlanMode).toBe('legacy')
+            expect(s2After.singleCardBaseGrants).toBeUndefined()
+            expect(s2After.grantedPermissions).toEqual(tc.cloudGrants)
+            const confirmed = await rt2.confirmGrants({
+              sessionId: s2.sessionId,
+              grants: s2After.grantedPermissions,
+              acknowledgePublicSocial: true,
+              expectedGrantRevision: s2After.grantRevision,
+            })
+            expect(confirmed.grantsConfirmed).toBe(true)
+            expect(tcCloud.rows.get(tcKey)?.version).toBe('2.0.0')
+            expect(tcCloud.rows.get(tcKey)?.grants).toEqual(tc.cloudGrants)
+          } else {
+            // Zero-permission public notice completes cleanly without dropping one_time_social
+            const confirmed = await rt2.confirmGrants({
+              sessionId: s2.sessionId,
+              grants: s2.singleCardBaseGrants ?? [],
+              acknowledgePublicSocial: true,
+              expectedGrantRevision: s2.grantRevision,
+            })
+            expect(confirmed.grantsConfirmed).toBe(true)
+            expect(tcCloud.rows.get(tcKey)?.version).toBe('2.0.0')
+          }
+        } finally {
+          rt1.close()
+          rt2.close()
+        }
+      }
+
       // 2) Cold-reopened v1 (separate stale cache dir) toggles notification:send -> preflight sees cloud v2 mismatch -> MUST NOT write v1
       const r7bDirColdV1 = makeTempDir('tds-r7b-cold-v1-')
       const r7bSeedCold = await openWithBundle(r7bDirColdV1, { version: '1.0.0', manifest: r7bV1Manifest, appJs: 'console.log("r7b-v1")', cloudStore: makeCloudGrantStore() })
