@@ -30,17 +30,16 @@ it('preserves controlled keyword changes and busy-state disabling', () => {
   expect(renderer!.root.findByType('input').props.disabled).toBe(true)
 })
 
-it('shares both forwarding surfaces, with theme-aware contrast and native borders/focus', () => {
-  for (const file of ['ArkmeForwardTargetDialog', 'ArkmeMessageActions']) {
+it('shares one unified forwarding surface with theme-aware contrast and native borders/focus', () => {
+  const targetDialog = readFileSync('src/client/ArkmeForwardTargetDialog.tsx', 'utf8')
+  expect(targetDialog).toContain('<ArkmeForwardSearch')
+  expect(targetDialog).not.toMatch(/<input[^>]*aria-label="搜索转发对象"/)
+  expect(readFileSync('src/client/UnifiedForwardDialog.tsx', 'utf8')).toContain('<ArkmeForwardTargetDialog')
+  for (const file of ['ArkmeSidebar', 'TeamForwardDialog', 'ArkmeMessageActions', 'recordings/RecordingTranscriptForward']) {
     const source = readFileSync(`src/client/${file}.tsx`, 'utf8')
-    expect(source).toContain('<ArkmeForwardSearch')
+    expect(source).toContain('<UnifiedForwardDialog')
+    expect(source).not.toContain('<ArkmeForwardTargetDialog')
     expect(source).not.toMatch(/<input[^>]*aria-label="搜索转发对象"/)
-  }
-  for (const file of ['ArkmeSidebar', 'UnifiedForwardDialog']) {
-    expect(readFileSync(`src/client/${file}.tsx`, 'utf8')).toContain('<ArkmeForwardTargetDialog')
-  }
-  for (const file of ['ArkmeSidebar', 'TeamForwardDialog']) {
-    expect(readFileSync(`src/client/${file}.tsx`, 'utf8')).toContain('<UnifiedForwardDialog')
   }
   const css = readFileSync('src/client/redesign/arkme-redesign.css', 'utf8')
   const declarations = css.match(/\.arkme-forward-search\s*\{([^}]+)\}/)![1]!

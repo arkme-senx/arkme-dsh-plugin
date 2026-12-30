@@ -8,6 +8,7 @@ import { SecretValue } from '../secret-value.js'
 import type {
   ArkmeBotList,
   ArkmeBotManageProfile,
+  ArkmeBotProvider,
   ArkmeBotStatus,
   ArkmeBotSummary,
   ArkmeBotWebhookSecurity,
@@ -46,7 +47,7 @@ export interface ArkmeBotRefPayload {
   version: 2
   userId: number
   botId: string
-  provider: 'openclaw' | 'webhook'
+  provider: ArkmeBotProvider
   target: BotConversationTarget
   conversationListActivityAtMillis: number
 }
@@ -86,9 +87,9 @@ function numberValue(value: unknown): number {
 function booleanValue(value: unknown): boolean { return value === true }
 function listValue(value: unknown): unknown[] { return Array.isArray(value) ? value : [] }
 
-export function arkmeNormalizeBotProvider(value: unknown): 'openclaw' | 'webhook' | undefined {
+export function arkmeNormalizeBotProvider(value: unknown): ArkmeBotProvider | undefined {
   const normalized = stringValue(value).trim().toLowerCase()
-  if (normalized === 'openclaw' || normalized === 'webhook') return normalized
+  if (normalized === 'openclaw' || normalized === 'webhook' || normalized === 'persona') return normalized
   return undefined
 }
 
@@ -130,13 +131,13 @@ function botConversationTarget(data: Record<string, unknown>): BotConversationTa
   return { kind: 'unavailable', reason: 'missing' }
 }
 
-function botConversationCapabilities(target: BotConversationTarget, provider: 'openclaw' | 'webhook') {
+function botConversationCapabilities(target: BotConversationTarget, provider: ArkmeBotProvider) {
   const owner: BotConversationOwner | undefined = target.kind === 'subject'
     ? BOT_CONVERSATION_OWNER.subject
     : target.kind === 'chat' ? BOT_CONVERSATION_OWNER.chat : undefined
   return {
     directChatAvailable: owner !== undefined,
-    privateChatOutboundEnabled: owner !== undefined && provider === 'openclaw',
+    privateChatOutboundEnabled: owner !== undefined && (provider === 'openclaw' || provider === 'persona'),
     refreshOnRecordChanges: owner === BOT_CONVERSATION_OWNER.subject,
     conversationProjection: owner === BOT_CONVERSATION_OWNER.subject
       ? 'record' as const
@@ -387,12 +388,32 @@ export class BotService {
     this.deleteBotRef(botRef)
   }
 
-  async openBotChat(botRef: string, options: { signal?: AbortSignal } = {}): Promise<ArkmeSourceItem> {
+  async openBotChat(
+    botRef: string,
+    options: { signal?: AbortSignal; expectedChatSourceKey?: string } = {},
+  ): Promise<ArkmeSourceItem> {
     const session = await this.runtime.requireSession()
-    await this.openBotRef(botRef, session.userId)
-    const bot = (await this.listBots(options)).items.find(item => item.botRef === botRef)
-    if (bot === undefined) throw new ArkmePluginError('bot-ref-not-owned', '当前账号不存在该 OpenClaw Bot', false, 404)
-    const reference = await this.openBotRef(botRef, session.userId)
+    const initialReference = await this.openBotRef(botRef, session.userId)
+    const liveBots = (await this.listBots(options)).items
+    let bot = liveBots.find(item => item.botRef === botRef)
+    if (bot === undefined) {
+      for (const candidate of liveBots) {
+        const candidateRef = await this.openBotRef(candidate.botRef, session.userId).catch(() => undefined)
+        if (candidateRef?.botId === initialReference.botId) {
+          bot = candidate
+          break
+        }
+      }
+    }
+    if (bot === undefined) throw new ArkmePluginError('bot-ref-not-owned', '当前账号不存在该 Bot', false, 404)
+    if (bot.conversationAccessDenied === true) {
+      throw new ArkmePluginError('bot-conversation-access-denied', '当前 Bot 会话暂不可用，请刷新列表', false, 403)
+    }
+    const expectedChatSourceKey = options.expectedChatSourceKey?.trim()
+    if (expectedChatSourceKey !== undefined && expectedChatSourceKey !== '' && bot.chatSourceKey !== expectedChatSourceKey) {
+      throw new ArkmePluginError('bot-chat-session-changed', '当前 Bot 会话已变更，请刷新列表后重试', false, 409)
+    }
+    const reference = await this.openBotRef(bot.botRef, session.userId)
     if (reference.target.kind !== 'chat') {
       throw new ArkmePluginError('bot-chat-source-unavailable', '当前 Bot 不属于 Chat 私聊链路', false, 409)
     }
@@ -402,6 +423,12 @@ export class BotService {
     const chatSessionUid = stringValue(data.chat_session_uid).trim()
     if (chatSessionUid === '' || chatSessionUid !== reference.target.chatSessionUid) {
       throw new ArkmePluginError('bot-chat-source-unavailable', '当前 Bot 私聊会话确认不一致', false, 409)
+    }
+    if (expectedChatSourceKey !== undefined && expectedChatSourceKey !== '') {
+      const liveChatSourceKey = await this.source.chatDirectorySourceKey(session.userId, chatSessionUid)
+      if (liveChatSourceKey !== expectedChatSourceKey) {
+        throw new ArkmePluginError('bot-chat-session-changed', '当前 Bot 会话已变更，请刷新列表后重试', false, 409)
+      }
     }
     const source: ArkmeSourceItem = {
       sourceRef: await this.source.sealSourceRef(session.userId, 'private_chat', chatSessionUid, bot.name),
@@ -769,7 +796,7 @@ export class BotService {
   private sealBotRef(
     userId: number,
     botId: string,
-    provider: 'openclaw' | 'webhook',
+    provider: ArkmeBotProvider,
     target: BotConversationTarget | undefined,
     conversationListActivityAtMillis = 0,
   ): string {
@@ -818,7 +845,7 @@ export class BotService {
       const signature = createHmac('sha256', secret).update(`bot-directory-entry-v1:${userId}:${payload}`).digest('base64url')
       return [{
         ...bot,
-        privateChatOutboundEnabled: bot.directChatAvailable && bot.provider === 'openclaw',
+        privateChatOutboundEnabled: bot.directChatAvailable && (bot.provider === 'openclaw' || bot.provider === 'persona'),
         botRef: `arkme-bot-directory-entry-v1.${payload}.${signature}`,
       }]
     })

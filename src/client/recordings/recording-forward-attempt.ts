@@ -8,7 +8,7 @@ export interface RecordingForwardSender {
 export function recordingForwardTargetKey(target: ArkmeSourceItem): string {
   if (target.kind === 'private_chat' || target.kind === 'group_chat') return target.sourceKey ?? ''
   if (target.kind === 'topic') return target.topicHierarchyKey ?? ''
-  return target.kind === 'send_to_self' ? 'send_to_self' : ''
+  return target.kind === 'send_to_self' || target.kind === 'default_category' ? 'send_to_self' : ''
 }
 
 /** Retry identity and confirmed deliveries belong to the selected recording, across dialog mounts. */

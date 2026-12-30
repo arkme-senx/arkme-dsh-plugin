@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/unified-forward-target-directory.md (跨端对齐必读：统一转发目标目录、个人 Bot 规则与防漂移红线)
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { ArkmeSourceItem, ArkmeSourceList, ArkmeSourceSendResult } from '../types.js'
@@ -13,14 +14,25 @@ import { ArkmePinnedCorner } from './ArkmePinnedCorner.js'
 import { ArkmeRichText } from './ArkmeRichText.js'
 import { TeamGroupIdentityPicker, type TeamGroupIdentityContextState } from './TeamGroupControls.js'
 import { requireDirectMessageSendAllowed } from './direct-message-admission.js'
+import { arkmeChatDirectory } from './chat-directory-store.js'
 import { useUnifiedForwardDirectory } from './unified-forward-directory.js'
-import { forwardTargetKey, forwardTargetName, forwardTargetSubtitle, forwardTeamChildren, searchForwardRows, type ForwardTarget, type ForwardTargetRow } from './unified-forward-targets.js'
+import {
+  forwardTargetKey,
+  forwardTargetName,
+  forwardTargetSubtitle,
+  forwardTeamChildren,
+  searchForwardRows,
+  type ForwardTarget,
+  type ForwardTargetCapabilities,
+  type ForwardTargetRow,
+  type ResolvedForwardTarget,
+} from './unified-forward-targets.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeSelfPrivacyAuthority } from './self-privacy-authority.js'
 import { reconcileSelfPrivacyNetworkEpoch } from './self-privacy-coordinator.js'
 import { arkmeUi } from './ui-controller.js'
-import { refreshPublishedTeamMessages } from './team-messaging-events.js'
+import { openTeamMessages, refreshPublishedTeamMessages } from './team-messaging-events.js'
 import { tr } from './locale.js'
 import { useForwardTeamWorkspace } from './use-forward-team-workspace.js'
 import { mergeTeamWorkspaceRows, teamWorkspaceTarget } from './team-workspace-rows.js'
@@ -30,9 +42,49 @@ import { teamDirectoryPreferences, teamEntryHidden, teamEntryPinned } from './te
 export interface UnifiedForwardAttempt {
   readonly commentText: string | undefined
   hasAttempt(key: string): boolean
-  send(target: ForwardTarget, comment: string, signal: AbortSignal, representation?: TeamGroupIdentity, speakAsPersonal?: boolean): Promise<ArkmeSourceSendResult>
+  hasSent?(key: string): boolean
+  send(target: ResolvedForwardTarget, comment: string, signal: AbortSignal, representation?: TeamGroupIdentity, speakAsPersonal?: boolean): Promise<ArkmeSourceSendResult>
 }
 type ForwardIdentityIntent = { mode: 'personal' } | { mode: 'team'; jotmoId: string; fallback: TeamGroupIdentity }
+
+function isPersonalForwardSource(source: ArkmeSourceItem): boolean {
+  return source.kind === 'send_to_self' || source.kind === 'default_category' || source.kind === 'topic'
+}
+
+async function resolveForwardBotSource(
+  target: Extract<ForwardTarget, { kind: 'bot' }>,
+  signal: AbortSignal,
+): Promise<ArkmeSourceItem> {
+  const chatKey = target.bot.chatSourceKey?.trim() ?? ''
+  const displayName = target.bot.name.trim()
+  const normalize = (source: ArkmeSourceItem): ArkmeSourceItem => ({
+    ...source,
+    ...(chatKey !== '' && !source.sourceKey?.trim() ? { sourceKey: chatKey } : {}),
+    ...(displayName !== '' ? { displayName } : {}),
+  })
+  if (target.source !== undefined && target.source.sourceRef.trim() !== '') {
+    return normalize(target.source)
+  }
+  const cached = arkmeChatDirectory.getSnapshot().sources.find(
+    source => source.kind === 'private_chat' && chatKey !== '' && source.sourceKey?.trim() === chatKey,
+  )
+  if (cached !== undefined && cached.sourceRef.trim() !== '') {
+    return normalize(cached)
+  }
+  const opened = await callArkme<ArkmeSourceItem>(
+    'directory.bot.open-chat',
+    {
+      botRef: target.bot.botRef,
+      restoreVisibility: false,
+      ...(chatKey !== '' ? { expectedChatSourceKey: chatKey } : {}),
+    },
+    signal,
+  )
+  if (opened.kind !== 'private_chat' || opened.sourceRef.trim() === '') {
+    throw new Error(tr('当前 Bot 私聊会话暂不可用，请刷新后重试'))
+  }
+  return normalize(opened)
+}
 
 function resolveForwardTargetIdentity(
   intent: ForwardIdentityIntent | undefined,
@@ -67,6 +119,12 @@ function resolveForwardTargetIdentity(
 }
 
 export function ForwardTargetAvatar({ target, size = 38 }: { target: ForwardTarget; size?: number }) {
+  if (target.kind === 'bot') {
+    return <ArkmeUserAvatar avatarRef={target.bot.avatarRef} size={size} label={forwardTargetName(target)} senderKind="bot" />
+  }
+  if (target.kind === 'source' && target.bot !== undefined) {
+    return <ArkmeUserAvatar avatarRef={target.bot.avatarRef} size={size} label={target.bot.name.trim() || target.source.displayName || 'Bot'} senderKind="bot" />
+  }
   return target.kind === 'source' ? <ArkmeDirectorySourceAvatar source={target.source} size={size}/>
     : target.conversation.side === 'team' && target.conversation.visitor
       ? <ArkmeUserAvatar avatarRef={target.conversation.visitor.imageRef} imageKey={target.conversation.visitor.imageKey} {...(target.conversation.visitor.avatarFallback ? { fallback: target.conversation.visitor.avatarFallback } : {})} imagePort={teamAvatarImages} size={size} label={target.conversation.visitor.nickname}/>
@@ -74,13 +132,33 @@ export function ForwardTargetAvatar({ target, size = 38 }: { target: ForwardTarg
 }
 
 /** Shared directory, navigation, selection and feedback for both source owners. */
-export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previewSubtitle, onClose, onComplete, groupIdentity = false, fixed = false, preflightSelection = true }: {
+export function openResolvedForwardTarget(
+  target: ResolvedForwardTarget,
+  openSource: (source: ArkmeSourceItem) => void = source => arkmeUi.selectSource(source),
+): void {
+  if (target.kind === 'team') {
+    openTeamMessages({ kind: 'conversation', conversation: target.conversation })
+    return
+  }
+  if (target.bot !== undefined) {
+    arkmeUi.openBotConversation(target.bot)
+    return
+  }
+  openSource(target.source)
+}
+
+export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previewSubtitle, previewContent, headerNotice, capabilities, maxCommentLength, submitLabel, busySubmitLabel, onTargetResult, onErrorNotice, onClose, onComplete, groupIdentity = false, fixed = false, preflightSelection = true }: {
   accountKey: string; attempt: UnifiedForwardAttempt; previewTitle: string; previewSubtitle: string;
-  onClose(): void; onComplete(targets: readonly ForwardTarget[]): void; groupIdentity?: boolean; fixed?: boolean;
+  previewContent?: ReactNode; headerNotice?: ReactNode; capabilities?: ForwardTargetCapabilities;
+  maxCommentLength?: number; submitLabel?: string; busySubmitLabel?: string;
+  onTargetResult?: (target: ResolvedForwardTarget, result: ArkmeSourceSendResult) => void;
+  onErrorNotice?: (message: string) => void;
+  onClose(): void; onComplete(targets: readonly ResolvedForwardTarget[]): void; groupIdentity?: boolean; fixed?: boolean;
   /** Ordinary forwarding chooses locally and checks the phone guard at send. */
   preflightSelection?: boolean;
 }) {
-  const directory = useUnifiedForwardDirectory(accountKey)
+  const allowSelfAndTopics = capabilities?.allowSelfAndTopics !== false
+  const directory = useUnifiedForwardDirectory(accountKey, capabilities)
   const [folder, setFolder] = useState<{ kind: 'self' } | { kind: 'team'; key: string }>(), [topics, setTopics] = useState<ArkmeSourceItem[]>([])
   const [topicLoading, setTopicLoading] = useState(false), [topicCursor, setTopicCursor] = useState<string>()
   const [selected, setSelected] = useState(new Map<string, ForwardTarget>()), [keyword, setKeyword] = useState(''), [comment, setComment] = useState(attempt.commentText ?? '')
@@ -88,6 +166,25 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
   const [identities, setIdentities] = useState<Record<string, ForwardIdentityIntent | undefined>>({})
   const [identityContexts, setIdentityContexts] = useState<Record<string, { sourceRef: string; state: TeamGroupIdentityContextState | undefined } | undefined>>({})
   const alive = useRef(false), busy = useRef(false), controller = useRef(new AbortController()), topicRequest = useRef<AbortController>()
+  const sentDeliverablesRef = useRef(new Map<string, ResolvedForwardTarget>())
+  const resolvedBotSourcesRef = useRef(new Map<string, ArkmeSourceItem>())
+  const personalInvalidationRef = useRef(0)
+  const isKeySent = (key: string) => attempt.hasSent?.(key) === true || sentDeliverablesRef.current.has(key)
+  const clearUnsentPersonalSelection = () => {
+    personalInvalidationRef.current += 1
+    setSelected(previous => {
+      let changed = false
+      const next = new Map<string, ForwardTarget>()
+      for (const [key, target] of previous) {
+        if (target.kind === 'source' && isPersonalForwardSource(target.source) && !isKeySent(key)) {
+          changed = true
+          continue
+        }
+        next.set(key, target)
+      }
+      return changed ? next : previous
+    })
+  }
   const folderRef = useRef(folder)
   folderRef.current = folder
   const selfVerifiedPrivacyRevisionRef = useRef<number>()
@@ -95,6 +192,8 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
   const loadTopicsRef = useRef<(cursor?: string, restartAttempt?: number, forceRefresh?: boolean) => Promise<void>>(async () => {})
   useEffect(() => {
     alive.current = true; if (controller.current.signal.aborted) controller.current = new AbortController()
+    sentDeliverablesRef.current.clear()
+    resolvedBotSourcesRef.current.clear()
     const stop = arkmeAuthStore.subscribe(() => { if (!current()) { controller.current.abort(); onClose() } })
     let lastPrivacyRevision = arkmeUi.getSelfPrivacyRevision()
     const stopPrivacy = arkmeUi.subscribe(() => {
@@ -104,20 +203,25 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
       const selfTriggered = selfVerifiedPrivacyRevisionRef.current === nextPrivacyRevision
       if (selfTriggered) selfVerifiedPrivacyRevisionRef.current = undefined
       if (!current()) return
+      if (!selfTriggered) personalInvalidationRef.current += 1
       setSelected(previous => {
         let changed = false
         const next = new Map<string, ForwardTarget>()
         for (const [key, target] of previous) {
-          if (target.kind === 'source'
-            && ['send_to_self', 'default_category', 'topic'].includes(target.source.kind)
-            && target.source.latestPreview !== undefined) {
-            const stripped: ArkmeSourceItem = { ...target.source }
-            delete stripped.latestPreview
-            next.set(key, { ...target, source: stripped })
-            changed = true
-          } else {
-            next.set(key, target)
+          if (target.kind === 'source' && isPersonalForwardSource(target.source)) {
+            if (!selfTriggered && !isKeySent(key)) {
+              changed = true
+              continue
+            }
+            if (target.source.latestPreview !== undefined) {
+              const stripped: ArkmeSourceItem = { ...target.source }
+              delete stripped.latestPreview
+              next.set(key, { ...target, source: stripped })
+              changed = true
+              continue
+            }
           }
+          next.set(key, target)
         }
         return changed ? next : previous
       })
@@ -147,6 +251,7 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
       }, request.signal)
       if (!current() || request.signal.aborted) return
       if (arkmeUi.getSelfPrivacyRevision() !== readPrivacyRevision) {
+        clearUnsentPersonalSelection()
         setTopics([])
         setTopicCursor(undefined)
         if (restartAttempt < 2) {
@@ -168,6 +273,7 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
           selfVerifiedPrivacyRevisionRef.current = undefined
         }
         if (!verification.accepted || (verification.epochChanged && !isFirstPage)) {
+          clearUnsentPersonalSelection()
           setTopics([])
           setTopicCursor(undefined)
           if (restartAttempt < 2) {
@@ -178,11 +284,13 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
           return
         }
         if (verification.epochChanged) {
+          clearUnsentPersonalSelection()
           setTopics([])
           setTopicCursor(undefined)
         }
       } else if (arkmeSelfPrivacyAuthority.hasEstablishedEpoch(accountKey)
         || arkmeSelfPrivacyAuthority.isUnverified(accountKey)) {
+        clearUnsentPersonalSelection()
         setTopics([])
         setTopicCursor(undefined)
         if (restartAttempt < 2) {
@@ -194,13 +302,21 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
       }
       if (page.hasMore && (!page.nextCursor || page.nextCursor === cursor)) throw new Error(tr('目标列表分页暂不可用，请刷新后重试'))
       const pageItems = cursor === undefined ? page.items : page.items.filter(item => item.kind === 'topic')
-      setTopics(previous => [...new Map([...(cursor ? previous : []), ...pageItems.filter(arkmeSourceAllowsUserWrite)].map(source => [forwardTargetKey({ kind: 'source', source }), source])).values()])
+      setTopics(previous => {
+        const merged = new Map<string, ArkmeSourceItem>()
+        for (const source of [...(cursor ? previous : []), ...pageItems.filter(arkmeSourceAllowsUserWrite)]) {
+          const itemKey = forwardTargetKey({ kind: 'source', source })
+          if (!merged.has(itemKey)) merged.set(itemKey, source)
+        }
+        return [...merged.values()]
+      })
       setTopicCursor(page.hasMore ? page.nextCursor : undefined)
     } catch (reason) {
       if (!current() || request.signal.aborted) return
       const code = (reason as { body?: { code?: string }; code?: string } | undefined)?.body?.code
         ?? (reason as { code?: string } | undefined)?.code ?? ''
       if (/privacy|self-feed-read-stale/.test(code)) {
+        clearUnsentPersonalSelection()
         setTopics([])
         setTopicCursor(undefined)
         if (cursor !== undefined && restartAttempt < 2) {
@@ -233,66 +349,201 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
   const workspaceError = activeWorkspace?.error ?? ''
   const rawRows: ForwardTargetRow[] = folder?.kind === 'self' ? topics.map(source => ({ kind: 'target', target: { kind: 'source', source }, pinned: source.isPinned === true, activeAtMillis: source.activeAtMillis }))
     : group ? childrenFor(group) : directory.rows
-  const rows = searchForwardRows(rawRows, keyword, directory.preferences, childrenFor)
+  const searchableHiddenRows = folder ? [] : (directory.searchableHiddenRows ?? [])
+  const rows = searchForwardRows(rawRows, keyword, directory.preferences, childrenFor, searchableHiddenRows)
   const liveTargets = directory.rows.flatMap(row => row.kind === 'target' ? [row.target] : childrenFor(row.group).flatMap(child => child.kind === 'target' ? [child.target] : []))
+    .concat((directory.searchableHiddenRows ?? []).flatMap(row => row.kind === 'target' ? [row.target] : []))
     .concat(topics.map(source => ({ kind: 'source' as const, source })))
   const latest = new Map(liveTargets.map(target => [forwardTargetKey(target), target]))
   const latestTargets = useRef(latest)
   latestTargets.current = latest
-  const availableKeys = JSON.stringify([...latest.keys()])
+  const botTargetIdentity = (target: Extract<ForwardTarget, { kind: 'bot' }>): string =>
+    target.bot.directoryKey?.trim() || target.bot.chatSourceKey?.trim() || target.bot.botRef
+  const availableKeys = JSON.stringify([...latest.entries()].map(([key, target]) => (
+    target.kind === 'bot' ? `${key}|bot|${botTargetIdentity(target)}` : `${key}|${target.kind}`
+  )))
   useEffect(() => {
+    if (!allowSelfAndTopics && folderRef.current?.kind === 'self') {
+      topicRequest.current?.abort()
+      setFolder(undefined)
+      setTopics([])
+      setTopicCursor(undefined)
+    }
+    for (const cachedKey of [...resolvedBotSourcesRef.current.keys()]) {
+      const live = latestTargets.current.get(cachedKey)
+      if (!live || live.kind !== 'bot') resolvedBotSourcesRef.current.delete(cachedKey)
+    }
     setSelected(previous => {
-      const next = new Map([...previous].filter(([key]) => latestTargets.current.has(key) || attempt.hasAttempt(key)))
+      const next = new Map([...previous].filter(([key, target]) => {
+        if (target.kind === 'source' && isPersonalForwardSource(target.source) && !isKeySent(key)) {
+          if (!allowSelfAndTopics) return false
+          // Selected personal topics survive folder navigation / page-1 refresh and are
+          // evicted immediately by clearUnsentPersonalSelection() on privacy invalidation.
+          if (target.source.kind === 'topic') return true
+          return latestTargets.current.has(key)
+        }
+        if (target.kind === 'bot' && !isKeySent(key)) {
+          const live = latestTargets.current.get(key)
+          return live !== undefined && live.kind === 'bot' && botTargetIdentity(live) === botTargetIdentity(target)
+        }
+        return latestTargets.current.has(key) || attempt.hasAttempt(key)
+      }))
       return next.size === previous.size ? previous : next
     })
-  }, [availableKeys, attempt])
+  }, [allowSelfAndTopics, availableKeys, attempt])
   const toggle = async (target: ForwardTarget) => {
     if (!current() || busy.current) return
     const key = forwardTargetKey(target)
+    if (isKeySent(key)) return
     if (selected.has(key)) { setSelected(previous => { const next = new Map(previous); next.delete(key); return next }); return }
-    if (selected.size >= 5) { setError(tr('最多选择 5 个转发对象')); return }
-    try { if (preflightSelection && target.kind === 'source' && target.source.directMessageAdmissionApplicable === true && !attempt.hasAttempt(key)) await requireDirectMessageSendAllowed(target.source, controller.current.signal)
+    if (selected.size >= 5) {
+      const limitMessage = tr('最多选择 5 个转发对象')
+      setError(limitMessage)
+      onErrorNotice?.(limitMessage)
+      return
+    }
+    try {
+      if (preflightSelection && target.kind === 'source' && target.source.directMessageAdmissionApplicable === true && !attempt.hasAttempt(key)) await requireDirectMessageSendAllowed(target.source, controller.current.signal)
       if (target.kind === 'team' && (target.conversation.blocked || !target.conversation.channel.enabled) && !attempt.hasAttempt(key)) throw new Error(tr('该团队对话暂时不能发送'))
       if (current() && !busy.current && latestTargets.current.has(key)) setSelected(previous => previous.size >= 5 ? previous : new Map(previous).set(key, latestTargets.current.get(key)!))
-    } catch (reason) { if (current()) setError(reason instanceof Error ? reason.message : tr('发送失败')) }
+    } catch (reason) {
+      if (current()) {
+        const message = reason instanceof Error ? reason.message : tr('发送失败')
+        setError(message)
+        onErrorNotice?.(message)
+      }
+    }
   }
   const send = async () => {
     if (!current() || busy.current || !selected.size) return
+    const pendingEntries = [...selected].filter(([key]) => !isKeySent(key))
+    if (pendingEntries.length === 0) return
+    const startPrivacyRevision = arkmeUi.getSelfPrivacyRevision()
+    const startPersonalInvalidation = personalInvalidationRef.current
     busy.current = true; setSending(true); setError(''); let complete = true
+    const succeededKeys: string[] = []
+    let failedCount = 0
+    let lastFailureMessage = ''
     try {
       for (const [key, previous] of selected) {
         if (!current()) return
         try {
-          const target = latest.get(key)
-          if (!target && !attempt.hasAttempt(key)) throw new Error(tr('该转发对象已不可用，请重新选择'))
+          if (isKeySent(key)) {
+            if (!sentDeliverablesRef.current.has(key) && previous.kind !== 'bot') {
+              sentDeliverablesRef.current.set(key, previous)
+            }
+            succeededKeys.push(key)
+            continue
+          }
+          const target = latestTargets.current.get(key)
+          const isPersonalTarget = (target ?? previous).kind === 'source'
+            && isPersonalForwardSource(((target ?? previous) as Extract<ForwardTarget, { kind: 'source' }>).source)
+          if (isPersonalTarget) {
+            if (arkmeUi.getSelfPrivacyRevision() !== startPrivacyRevision
+              || personalInvalidationRef.current !== startPersonalInvalidation
+              || !allowSelfAndTopics) {
+              throw new Error(tr('该转发对象已不可用，请重新选择'))
+            }
+            if (previous.kind === 'source' && previous.source.kind !== 'topic' && !target) {
+              throw new Error(tr('该转发对象已不可用，请重新选择'))
+            }
+          } else if (previous.kind === 'bot' || target?.kind === 'bot') {
+            if (!target || target.kind !== 'bot'
+              || (previous.kind === 'bot' && botTargetIdentity(target) !== botTargetIdentity(previous))) {
+              resolvedBotSourcesRef.current.delete(key)
+              throw new Error(tr('该转发对象已不可用，请重新选择'))
+            }
+          } else if (!target && !attempt.hasAttempt(key)) {
+            throw new Error(tr('该转发对象已不可用，请重新选择'))
+          }
           const chosen = target ?? previous
           if (chosen.kind === 'source' && !attempt.hasAttempt(key)) await requireDirectMessageSendAllowed(chosen.source, controller.current.signal)
           if (chosen.kind === 'team' && (chosen.conversation.blocked || !chosen.conversation.channel.enabled) && !attempt.hasAttempt(key)) throw new Error(tr('该团队对话暂时不能发送'))
-          const targetSourceRef = chosen.kind === 'source' ? chosen.source.sourceRef : undefined
+          let deliverable: ResolvedForwardTarget
+          if (chosen.kind === 'bot') {
+            const cachedBotSource = resolvedBotSourcesRef.current.get(key)
+            const resolvedSource = cachedBotSource ?? await resolveForwardBotSource(chosen, controller.current.signal)
+            if (!current()) return
+            const liveAfterResolve = latestTargets.current.get(key)
+            if (!liveAfterResolve || liveAfterResolve.kind !== 'bot'
+              || botTargetIdentity(liveAfterResolve) !== botTargetIdentity(chosen)) {
+              resolvedBotSourcesRef.current.delete(key)
+              throw new Error(tr('该转发对象已不可用，请重新选择'))
+            }
+            resolvedBotSourcesRef.current.set(key, resolvedSource)
+            deliverable = { kind: 'source', source: resolvedSource, bot: liveAfterResolve.bot }
+          } else {
+            deliverable = chosen
+          }
+          const targetSourceRef = deliverable.kind === 'source' ? deliverable.source.sourceRef : undefined
           const intent = identities[key]
           const ctxEntry = identityContexts[key]
           const ctxState = targetSourceRef !== undefined && ctxEntry?.sourceRef === targetSourceRef ? ctxEntry.state : undefined
-          const isDelegatedGroup = chosen.kind === 'source' && chosen.source.kind === 'group_chat' && chosen.source.accessKind === 'team_delegation'
+          const isDelegatedGroup = deliverable.kind === 'source' && deliverable.source.kind === 'group_chat' && deliverable.source.accessKind === 'team_delegation'
           const resolved = resolveForwardTargetIdentity(intent, ctxState, isDelegatedGroup, attempt.hasAttempt(key))
-          const receipt = await attempt.send(chosen, comment, controller.current.signal, resolved.identity, resolved.speakAsPersonal)
+          const receipt = await attempt.send(deliverable, comment, controller.current.signal, resolved.identity, resolved.speakAsPersonal)
           if (!current()) return
-          if (chosen.kind === 'team') refreshPublishedTeamMessages(accountKey, chosen.conversation.key)
+          if (deliverable.kind === 'team') refreshPublishedTeamMessages(accountKey, deliverable.conversation.key)
+          onTargetResult?.(deliverable, receipt)
+          if (!receipt.warningText) {
+            sentDeliverablesRef.current.set(key, deliverable)
+            succeededKeys.push(key)
+          } else {
+            complete = false
+            failedCount += 1
+            lastFailureMessage = receipt.warningText
+          }
           setResults(value => new Map(value).set(key, receipt.warningText || tr('已转发')))
-          if (receipt.warningText) complete = false
-        } catch (reason) { complete = false; if (current()) { const message = reason instanceof Error ? reason.message : tr('转发结果尚未确认，请使用原请求重试'); setError(message); setResults(value => new Map(value).set(key, message)) } }
+        } catch (reason) {
+          complete = false
+          failedCount += 1
+          if (current()) {
+            const message = reason instanceof Error ? reason.message : tr('转发结果尚未确认，请使用原请求重试')
+            lastFailureMessage = message
+            setError(message)
+            onErrorNotice?.(message)
+            setResults(value => new Map(value).set(key, message))
+          }
+        }
       }
-      if (complete && current()) onComplete([...selected.values()])
+      if (!current()) return
+      if (complete) {
+        onComplete([...sentDeliverablesRef.current.values()])
+      } else {
+        if (succeededKeys.length > 0) {
+          const sentKeySet = new Set(succeededKeys)
+          setSelected(previous => {
+            const next = new Map([...previous].filter(([key]) => !sentKeySet.has(key)))
+            return next.size === previous.size ? previous : next
+          })
+          if (failedCount > 0) {
+            const summary = tr('已转发 {v0} 个目标，{v1} 个失败，可重试', {
+              v0: String(sentDeliverablesRef.current.size),
+              v1: String(failedCount),
+            })
+            const partialMessage = lastFailureMessage ? `${summary}：${lastFailureMessage}` : summary
+            setError(partialMessage)
+            onErrorNotice?.(partialMessage)
+          }
+        }
+      }
     } finally { busy.current = false; if (current()) setSending(false) }
   }
-  const avatars: ReactNode = selected.size ? <>{[...selected.values()].map(target => <ForwardTargetAvatar key={forwardTargetKey(target)} target={latest.get(forwardTargetKey(target)) ?? target} size={26}/>)}</> : undefined
+  const hasPendingSelection = [...selected.keys()].some(key => !isKeySent(key))
+  const avatars: ReactNode = selected.size && hasPendingSelection ? <>{[...selected.values()].map(target => <ForwardTargetAvatar key={forwardTargetKey(target)} target={latest.get(forwardTargetKey(target)) ?? target} size={26}/>)}</> : undefined
   const renderedRows = rows.map(row => row.kind === 'folder' ? <li key={`folder:${row.group.key}`}><button type="button" style={styles.forwardTargetRow} disabled={sending} aria-label={tr('展开团队 {v0}', { v0: row.group.channel.name })} onClick={() => { setFolder({ kind: 'team', key: row.group.key }); setKeyword('') }}>
         {row.pinned && <ArkmePinnedCorner/>}<span style={styles.forwardTargetCheck} aria-hidden>›</span><ArkmeTeamChannelAvatar channel={row.group.channel} size={38}/><span style={styles.forwardTargetText}><span style={styles.forwardTargetName}>{row.group.channel.name}</span><span style={styles.forwardTargetMeta}>{tr('选择具体团队会话')}</span></span><span aria-hidden>›</span>
-      </button></li> : <li key={forwardTargetKey(row.target)}><div style={{ display: 'flex', alignItems: 'center' }}><button data-arkme-feedback="neutral" type="button" style={{ ...styles.forwardTargetRow, ...(selected.has(forwardTargetKey(row.target)) ? styles.forwardTargetRowSelected : {}) }} disabled={sending} aria-pressed={selected.has(forwardTargetKey(row.target))} onClick={() => { void toggle(row.target) }}>
-        {row.pinned && <ArkmePinnedCorner/>}<span style={{ ...styles.forwardTargetCheck, ...(selected.has(forwardTargetKey(row.target)) ? styles.forwardTargetCheckSelected : {}) }} aria-hidden>✓</span><ForwardTargetAvatar target={row.target}/><span style={styles.forwardTargetText}><span style={styles.forwardTargetName}><ArkmeRichText text={forwardTargetName(row.target)} presentation="preview"/></span><span style={styles.forwardTargetMeta}><ArkmeRichText text={results.get(forwardTargetKey(row.target)) || forwardTargetSubtitle(row.target)} presentation="preview"/></span></span>
-      </button>{!folder && row.target.kind === 'source' && row.target.source.kind === 'send_to_self' && <button type="button" disabled={sending} aria-label={tr('选择本人主题')} onClick={() => { setFolder({ kind: 'self' }); setTopics([]); setTopicCursor(undefined); setKeyword(''); void loadTopics() }}>›</button>}</div></li>)
-  if (!folder && !keyword.trim() && !rawRows.some(row => row.kind === 'target' && row.target.kind === 'source' && row.target.source.kind === 'send_to_self')) renderedRows.unshift(<li key="self"><div aria-disabled="true" aria-label={tr('发给自己暂不可用')} style={{ ...styles.forwardTargetRow, cursor: 'default' }}><span style={styles.forwardTargetCheck} aria-hidden/><ArkmeDirectorySourceAvatar source={{ kind: 'send_to_self' }} size={38}/><span style={styles.forwardTargetText}><span style={styles.forwardTargetName}>{tr('发给自己')}</span><span style={styles.forwardTargetMeta}>{tr('默认分类')}</span></span></div></li>)
+      </button></li> : (() => {
+      const key = forwardTargetKey(row.target)
+      const sent = isKeySent(key)
+      const pressed = !sent && selected.has(key)
+      return <li key={key}><div style={{ display: 'flex', alignItems: 'center' }}><button data-arkme-feedback="neutral" type="button" style={{ ...styles.forwardTargetRow, ...(pressed ? styles.forwardTargetRowSelected : {}) }} disabled={sending || sent} aria-pressed={pressed} onClick={() => { void toggle(row.target) }}>
+        {row.pinned && <ArkmePinnedCorner/>}<span style={{ ...styles.forwardTargetCheck, ...(pressed ? styles.forwardTargetCheckSelected : {}) }} aria-hidden>✓</span><ForwardTargetAvatar target={row.target}/><span style={styles.forwardTargetText}><span style={styles.forwardTargetName}><ArkmeRichText text={forwardTargetName(row.target)} presentation="preview"/></span><span style={styles.forwardTargetMeta}><ArkmeRichText text={results.get(key) || (sent ? tr('已转发') : forwardTargetSubtitle(row.target))} presentation="preview"/></span></span>
+      </button>{!folder && allowSelfAndTopics && row.target.kind === 'source' && row.target.source.kind === 'send_to_self' && <button type="button" disabled={sending} aria-label={tr('选择本人主题')} onClick={() => { setFolder({ kind: 'self' }); setKeyword(''); void loadTopics() }}>›</button>}</div></li>
+    })())
+  if (allowSelfAndTopics && !folder && !keyword.trim() && !rawRows.some(row => row.kind === 'target' && row.target.kind === 'source' && row.target.source.kind === 'send_to_self')) renderedRows.unshift(<li key="self"><div aria-disabled="true" aria-label={tr('发给自己暂不可用')} style={{ ...styles.forwardTargetRow, cursor: 'default' }}><span style={styles.forwardTargetCheck} aria-hidden/><ArkmeDirectorySourceAvatar source={{ kind: 'send_to_self' }} size={38}/><span style={styles.forwardTargetText}><span style={styles.forwardTargetName}>{tr('发给自己')}</span><span style={styles.forwardTargetMeta}>{tr('默认分类')}</span></span></div></li>)
   const dialog = <ArkmeForwardTargetDialog fixed={fixed} keyword={keyword} busy={sending} onClose={onClose} onKeywordChange={setKeyword}
-    previewTitle={previewTitle} previewSubtitle={previewSubtitle} selectedAvatars={avatars} comment={attempt.commentText ?? comment} commentFrozen={attempt.commentText !== undefined}
+    previewTitle={previewTitle} previewSubtitle={previewSubtitle} previewContent={previewContent} headerNotice={headerNotice} selectedAvatars={avatars} comment={attempt.commentText ?? comment} commentFrozen={attempt.commentText !== undefined} maxCommentLength={maxCommentLength} submitLabel={submitLabel} busySubmitLabel={busySubmitLabel}
     onCommentChange={setComment} error={error} onSubmit={() => { void send() }}
     navigation={folder ? <button data-arkme-feedback="neutral" type="button" style={styles.forwardTargetBack} disabled={sending} aria-label={tr('返回转发对象')} onClick={() => { topicRequest.current?.abort(); setFolder(undefined); setKeyword('') }}><span aria-hidden>←</span>{tr('返回转发对象')}</button> : undefined}
     identityControls={[...selected].flatMap(([key, staleTarget]) => {

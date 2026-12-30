@@ -46,8 +46,6 @@ import { isGroupAiPolishMembershipRequired } from '../group-ai-polish-access.js'
 import { ArkmeComposerTargetAttachments } from './ArkmeComposerTargetAttachments.js'
 import { ArkmeExtensionParentPreview } from './ArkmeExtensionParentPreview.js'
 import { ArkmeDictationButton } from './ArkmeDictationButton.js'
-import {forwardTargetStyles} from './forward-target-styles.js'
-import {ArkmeForwardTargetDialog} from './ArkmeForwardTargetDialog.js'
 import { useWorldPublishHost } from './WorldPublishHost.js'
 import { openWorldPublish } from './world-publish-entry.js'
 import { registerLocalSnapshotForward, type LocalForwardPreview } from './local-snapshot-forward.js'
@@ -158,7 +156,6 @@ import { ArkmeCalendarNavigationStatus } from './ArkmeCalendarNavigationStatus.j
 import { ArkmeChatCalendar } from './ArkmeChatCalendar.js'
 import type { ConversationCalendarInteractionState } from './conversation-calendar.js'
 import { arkmeConversationTargetRow, arkmeConversationTargetAnchor } from './conversation-viewport.js'
-import { ArkmeForwardSearch } from './ArkmeForwardSearch.js'
 import { ArkmeRightPanelHeader } from './ArkmeRightPanelHeader.js'
 import { compareTimelineMessages } from './timeline-message-order.js'
 import { mergeTimelineSendRows, unifiedTimelineMessageSequence, unifiedTimelineSendOverlay } from './unified-timeline-send-overlay.js'
@@ -166,11 +163,10 @@ import { ArkmeLivePhotoBadge } from './ArkmeLivePhotoBadge.js'
 import { selfTopicDirectory } from './self-topic-directory-cache.js'
 import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
 import { ArkmeBotIdentityStyles, ArkmeBotSenderName } from './ArkmeBotIdentity.js'
-import { ArkmePinnedCorner } from './ArkmePinnedCorner.js'
 import { ArkmeMembershipBadge } from './ArkmeMembershipBadge.js'
-import { useForwardTargetDirectory } from './forward-target-directory.js'
 import { ArkmeForwardSuccessBanner } from './ArkmeForwardSuccessBanner.js'
-import { UnifiedForwardDialog } from './UnifiedForwardDialog.js'
+import { ForwardTargetAvatar, openResolvedForwardTarget, UnifiedForwardDialog, type UnifiedForwardAttempt } from './UnifiedForwardDialog.js'
+import { forwardTargetKey, type ResolvedForwardTarget } from './unified-forward-targets.js'
 import { SourceForwardAttempt } from './source-forward-attempt.js'
 import { ArkmeRecordDeletionDialog } from './ArkmeRecordDeletionDialog.js'
 import { recordMutationFeedback, topicMutationBelongs } from './record-mutation-feedback.js'
@@ -747,10 +743,7 @@ const colors = {
 }
 
 const MESSAGE_ACTION_REQUEST_TIMEOUT_MS = 12_000
-const MESSAGE_FORWARD_REQUEST_TIMEOUT_MS = 30_000
 const MESSAGE_ACTION_NOTICE_MS = 1_800
-const FORWARD_TARGET_LIMIT = 80
-const MAX_FORWARD_TARGET_SELECTION = 5
 
 
 const styles: Record<string, CSSProperties> = {
@@ -902,7 +895,6 @@ const styles: Record<string, CSSProperties> = {
   composerExtensionTargetFile: { width: 42, height: 34, display: 'grid', placeItems: 'center', overflow: 'hidden', borderRadius: 5, background: arkmeTheme.elevated, textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   composerExtensionTargetImage: { width: '100%', height: '100%', display: 'block', objectFit: 'cover' },
   selectBar: { ...messageSelectionStyles.selectBar, position: 'absolute', inset: 0, zIndex: 35 },
-  ...forwardTargetStyles,
   copyLinkDetailPanel: {
     position: 'absolute', top: ARKME_CONVERSATION_HEADER_HEIGHT, right: 0, bottom: 0, zIndex: 10,
     minWidth: 0, boxSizing: 'border-box', display: 'flex', flexDirection: 'column',
@@ -1144,54 +1136,37 @@ export async function arkmeCopyTextToClipboard(value: string, signal?: AbortSign
   }
 }
 
-function arkmeForwardTargetKey(source: ArkmeSourceItem): string {
-  return source.kind === 'send_to_self' ? 'send_to_self' : arkmeSourceIdentityKey(source)
-}
-
-export function arkmeForwardableTargetSources(
-  rootSources: readonly ArkmeSourceItem[],
-  selfTarget?: ArkmeSourceItem,
-  selectedTargetKeys: readonly string[] = [],
-): ArkmeSourceItem[] {
-  const targets = new Map<string, ArkmeSourceItem>()
-  const addChatTarget = (source: ArkmeSourceItem | undefined) => {
-    if (source === undefined || targets.has(arkmeForwardTargetKey(source))) return
-    if (source.kind !== 'private_chat' && source.kind !== 'group_chat') return
-    targets.set(arkmeForwardTargetKey(source), source)
-  }
-  const addSendToSelfRoot = (source: ArkmeSourceItem | undefined) => {
-    if (source === undefined || source.kind !== 'send_to_self' || targets.has(arkmeForwardTargetKey(source))) return
-    targets.set(arkmeForwardTargetKey(source), source)
-  }
-  addSendToSelfRoot(selfTarget)
-  for (const source of rootSources) addChatTarget(source)
-  return [...targets.values()].sort((left, right) => {
-    if (left.kind === 'send_to_self') return right.kind === 'send_to_self' ? 0 : -1
-    if (right.kind === 'send_to_self') return 1
-    return Number(right.isPinned === true) - Number(left.isPinned === true)
-      || right.activeAtMillis - left.activeAtMillis
-  }).filter((target, index) => index < FORWARD_TARGET_LIMIT || selectedTargetKeys.includes(arkmeForwardTargetKey(target)))
-}
-
-export function arkmeForwardTargetVisibleSources(
-  targets: readonly ArkmeSourceItem[],
-  keyword: string,
-): ArkmeSourceItem[] {
-  const normalizedKeyword = keyword.trim().toLowerCase()
-  if (normalizedKeyword === '') return targets.filter(arkmeSourceAllowsUserWrite)
-  return targets.filter(arkmeSourceAllowsUserWrite).filter(target => {
-    const haystack = `${target.displayName} ${arkmeForwardTargetMeta(target)}`.toLowerCase()
-    return haystack.includes(normalizedKeyword)
-  })
-}
-
-function arkmeForwardTargetMeta(source: ArkmeSourceItem): string {
-  switch (source.kind) {
-    case 'private_chat': return '私聊'
-    case 'group_chat': return '群聊'
-    case 'send_to_self': return '默认分类'
-    case 'default_category': return '默认分类'
-    case 'topic': return '主题'
+function createNativeUnifiedForwardAttempt(
+  delivery: NativeForwardDelivery,
+  requestSignal: AbortSignal,
+): UnifiedForwardAttempt {
+  const attempted = new Set<string>()
+  const sent = new Set<string>()
+  return {
+    get commentText() { return delivery.comment },
+    hasAttempt: key => attempted.has(key),
+    hasSent: key => sent.has(key),
+    async send(target, comment, signal) {
+      if (target.kind !== 'source') throw new Error('该转发对象暂不支持此内容')
+      const key = forwardTargetKey(target)
+      attempted.add(key)
+      const combined = new AbortController()
+      const abort = () => { combined.abort() }
+      if (signal.aborted || requestSignal.aborted) {
+        combined.abort()
+      } else {
+        signal.addEventListener('abort', abort, { once: true })
+        requestSignal.addEventListener('abort', abort, { once: true })
+      }
+      try {
+        const result = await delivery.send(target.source, comment, combined.signal)
+        if (!result.warningText) sent.add(key)
+        return result
+      } finally {
+        signal.removeEventListener('abort', abort)
+        requestSignal.removeEventListener('abort', abort)
+      }
+    },
   }
 }
 
@@ -2606,6 +2581,7 @@ export function ArkmeSurface({
   type NativeForwardRequest = {
     preview: LocalForwardPreview
     delivery: NativeForwardDelivery
+    attempt: UnifiedForwardAttempt
     signal: AbortSignal
     finish(result: NativeForwardResult): void
   }
@@ -2614,16 +2590,9 @@ export function ArkmeSurface({
     native?: NativeForwardRequest
     sourceAttempt?: SourceForwardAttempt
     sourceKey: string
-    itemUids: string[]
     items: ArkmeTimelineItem[]
-    selectedTargetKeys: string[]
-    representations?:Record<string,TeamGroupIdentity>
-    keyword: string
-    commentText: string
-    sendError: string
   }>()
   const forwardPickerOpen = forwardTargetPicker !== undefined
-  const forwardDirectory = useForwardTargetDirectory(authenticatedAccountKey, forwardPickerOpen && !forwardTargetPicker?.sourceAttempt)
   const needsChatDirectory = activeConversation && detailState?.kind === 'success'
   const chatDirectory = useSyncExternalStore(
     needsChatDirectory ? arkmeChatDirectory.subscribe : NOOP_SUBSCRIBE,
@@ -2632,7 +2601,7 @@ export function ArkmeSurface({
   )
   const [forwardSuccessFeedback, setForwardSuccessFeedback] = useState<{
     message: string
-    targets: ArkmeSourceItem[]
+    targets: ResolvedForwardTarget[]
   }>()
   const [memberProfile, setMemberProfile] = useState<MemberActionTarget>()
   const [memberEventProfile, setMemberEventProfile] = useState<{ scope:string; event:ArkmeMemberEvent }>()
@@ -3046,7 +3015,6 @@ export function ArkmeSurface({
   const copyLinkDetailScopeRef = useRef({ sending: false })
   const forwardPickerScopeRef = useRef<AbortController>()
   const forwardPickerOriginRef = useRef<'native' | 'chat' | 'personal'>()
-  const forwardSubmissionScopeRef = useRef({ sending: false, commands:new Map<string,{fingerprint:string;recordUid:string;relationUid:string;sendAtMillis:number}>() })
   const copyLinkRefreshTimerRef = useRef<number>()
   const lastReadAckRef = useRef<{ queue: ConversationReadAckQueue; sequence: number; failed: boolean }>()
   useEffect(() => {
@@ -3103,7 +3071,6 @@ export function ArkmeSurface({
     copyLinkDetailRequestRef.current?.abort()
     copyLinkDetailRequestRef.current = undefined
     copyLinkDetailScopeRef.current = { sending: false }
-    forwardSubmissionScopeRef.current = { sending: false, commands:new Map() }
     forwardPickerScopeRef.current?.abort()
     forwardPickerScopeRef.current = undefined
     forwardPickerOriginRef.current = undefined
@@ -5945,7 +5912,6 @@ export function ArkmeSurface({
     copyLinkDetailRequestRef.current?.abort()
     copyLinkDetailRequestRef.current = undefined
     copyLinkDetailScopeRef.current = { sending: false }
-    forwardSubmissionScopeRef.current = { sending: false, commands:new Map() }
     forwardPickerScopeRef.current?.abort()
     forwardPickerScopeRef.current = undefined
     forwardPickerOriginRef.current = undefined
@@ -8800,58 +8766,6 @@ export function ArkmeSurface({
     && selectedMessageItems.every(item => arkmeTimelineMessageActionRef(item) !== '')
   const selectedMessagesSupportSnapshotBatch = selectedMessagesWithinBatchLimit && selectedMessagesHaveSnapshots
   const selectedMessagesCanAskDsh = selectedMessagesSupportSnapshotBatch && selectedMessageItems.every(item => item.quickNoteDetailsSupported !== false)
-  const forwardTargets = useMemo(() => arkmeForwardableTargetSources(
-    forwardDirectory.chats, forwardDirectory.self, forwardTargetPicker?.selectedTargetKeys,
-  ), [forwardDirectory.chats, forwardDirectory.self, forwardTargetPicker?.selectedTargetKeys])
-  const forwardTargetsRef = useRef(forwardTargets)
-  forwardTargetsRef.current = forwardTargets
-  useEffect(() => {
-    setForwardTargetPicker(current => {
-      if (current === undefined) return current
-      const keys = current.selectedTargetKeys.filter(key => forwardTargets.some(target => arkmeForwardTargetKey(target) === key))
-      return keys.length === current.selectedTargetKeys.length ? current : { ...current, selectedTargetKeys: keys }
-    })
-  }, [forwardTargets])
-  const forwardVisibleTargets = useMemo(
-    () => forwardTargetPicker === undefined
-      ? []
-      : arkmeForwardTargetVisibleSources(forwardTargets, forwardTargetPicker.keyword),
-    [forwardTargetPicker, forwardTargets],
-  )
-  const forwardSelectedTargets = useMemo(
-    () => forwardTargetPicker === undefined
-      ? []
-      : forwardTargetPicker.selectedTargetKeys
-        .map(key => forwardTargets.find(target => arkmeForwardTargetKey(target) === key))
-        .filter((target): target is ArkmeSourceItem => target !== undefined),
-    [forwardTargetPicker, forwardTargets],
-  )
-  const forwardSelfTarget = forwardVisibleTargets.find(target => target.kind === 'send_to_self')
-  const renderForwardTargetButton = (target: ArkmeSourceItem) => {
-    const selected = forwardTargetPicker?.selectedTargetKeys.includes(arkmeForwardTargetKey(target)) === true
-    return (
-      <button data-arkme-feedback="neutral"
-        type="button"
-        style={{ ...styles.forwardTargetRow, ...(selected ? styles.forwardTargetRowSelected : {}) }}
-        aria-pressed={selected}
-        onClick={() => { toggleForwardTarget(target) }}
-      >
-        {target.isPinned === true && <ArkmePinnedCorner />}
-        <span
-          style={{ ...styles.forwardTargetCheck, ...(selected ? styles.forwardTargetCheckSelected : {}) }}
-          aria-hidden
-        >✓</span>
-        <ArkmeDirectorySourceAvatar source={target} size={38} />
-        <span style={styles.forwardTargetText}>
-          <span style={styles.forwardTargetName}><ArkmeRichText text={target.displayName} presentation="preview" /></span>
-          <span style={styles.forwardTargetMeta}><ArkmeRichText text={target.latestPreview?.trim() || arkmeForwardTargetMeta(target)} presentation="preview" /></span>
-        </span>
-        <span style={styles.forwardTargetTime}>
-          {arkmeForwardTargetTimeLabel(target.activeAtMillis)}
-        </span>
-      </button>
-    )
-  }
   const forwardPickerMessageItems = forwardTargetPicker?.items ?? []
   const messageMenuItem = useMemo(
     () => messageMenu === undefined
@@ -8961,7 +8875,7 @@ export function ArkmeSurface({
       conversationExportAbortRef.current = undefined
     })
   }, [])
-  const showForwardSuccessFeedback = useCallback((targets: readonly ArkmeSourceItem[], successCount: number, failureCount: number) => {
+  const showForwardSuccessFeedback = useCallback((targets: readonly ResolvedForwardTarget[], successCount: number, failureCount: number) => {
     if (forwardSuccessTimerRef.current !== undefined) {
       window.clearTimeout(forwardSuccessTimerRef.current)
       forwardSuccessTimerRef.current = undefined
@@ -9888,12 +9802,7 @@ export function ArkmeSurface({
     setForwardTargetPicker({
       sourceAttempt: new SourceForwardAttempt(source.sourceRef, forwardableItems.map(arkmeTimelineMessageActionRef), auth?.userId ?? 0, (command, signal) => callArkme<ArkmeSourceSendResult>('source.forward-messages', { ...command }, signal)),
       sourceKey,
-      itemUids: forwardableItems.map(item => item.itemUid),
       items: [...forwardableItems],
-      selectedTargetKeys: [],
-      keyword: '',
-      commentText: '',
-      sendError: '',
     })
     forwardPickerScopeRef.current?.abort()
     const controller = new AbortController()
@@ -9906,155 +9815,6 @@ export function ArkmeSurface({
     forwardPickerScopeRef.current = undefined
     forwardPickerOriginRef.current = undefined
   }, [forwardPickerOpen])
-  const toggleForwardTarget = useCallback((target: ArkmeSourceItem) => {
-    if (forwardTargetPicker === undefined || messageActionBusy === 'forward') return
-    const request = forwardPickerScopeRef.current
-    const isCurrent = () => request !== undefined && !request.signal.aborted
-      && forwardPickerScopeRef.current === request
-      && arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) === authenticatedAccountKey
-    const selected = forwardTargetPicker.selectedTargetKeys.includes(arkmeForwardTargetKey(target))
-    if (!isCurrent()) return
-    if (!selected && forwardTargetPicker.selectedTargetKeys.length >= MAX_FORWARD_TARGET_SELECTION) {
-      showMessageActionStatus(tr("最多选择 {v0} 个转发对象", { v0: String(MAX_FORWARD_TARGET_SELECTION) }))
-      return
-    }
-    setForwardTargetPicker(current => {
-      if (current === undefined || current.items !== forwardTargetPicker.items) return current
-      const key = arkmeForwardTargetKey(target)
-      if (!forwardTargetsRef.current.some(item => arkmeForwardTargetKey(item) === key)) return current
-      if (!selected && (current.selectedTargetKeys.includes(key) || current.selectedTargetKeys.length >= MAX_FORWARD_TARGET_SELECTION)) return current
-      return { ...current, selectedTargetKeys: selected
-        ? current.selectedTargetKeys.filter(value => value !== key)
-        : [...current.selectedTargetKeys, key] }
-    })
-  }, [authenticatedAccountKey, forwardTargetPicker, forwardTargets, messageActionBusy, showMessageActionStatus])
-  const forwardMessageItems = useCallback(async (
-    itemsToForward: readonly ArkmeTimelineItem[],
-    targetSources: readonly ArkmeSourceItem[],
-    commentText = '',
-  ) => {
-    const native = forwardTargetPicker?.native
-    if ((!native && (source === undefined || itemsToForward.length === 0)) || messageActionBusy !== undefined || forwardSubmissionScopeRef.current.sending) return
-    const sourceRef = source?.sourceRef
-    const sourceKey = conversationKey
-    const actionRefs = itemsToForward.map(arkmeTimelineMessageActionRef).filter(value => value !== '')
-    if ((!native && actionRefs.length === 0) || targetSources.length === 0) return
-    const submissionScope = forwardSubmissionScopeRef.current
-    submissionScope.sending = true
-    const isCurrent = () => forwardSubmissionScopeRef.current === submissionScope
-      && arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) === authenticatedAccountKey
-      && (native ? nativeForwardRequestRef.current === native && !native.signal.aborted : activeSourceKeyRef.current === sourceKey)
-    const normalizedCommentText = commentText.trim()
-    const controller = new AbortController()
-    const timeout = window.setTimeout(() => {
-      controller.abort()
-    }, MESSAGE_FORWARD_REQUEST_TIMEOUT_MS)
-    const cancelNative = () => controller.abort()
-    native?.signal.addEventListener('abort', cancelNative, { once: true })
-    setMessageActionBusy('forward')
-    showMessageActionStatus('转发中', false)
-    setError('')
-    setForwardTargetPicker(current => current === undefined ? current : { ...current, sendError: '' })
-    try {
-      const results = await Promise.allSettled(targetSources.map(async targetSource => {
-        await requireDirectMessageSendAllowed(targetSource, controller.signal)
-        if (!isCurrent()) controller.abort()
-        controller.signal.throwIfAborted()
-        const representation=forwardTargetPicker?.representations?.[arkmeForwardTargetKey(targetSource)]?.selection
-        const speakAsPersonal=targetSource.accessKind==='team_delegation'&&representation===undefined
-        const fingerprint=JSON.stringify([sourceRef,actionRefs,targetSource.sourceRef,normalizedCommentText,representation??null,speakAsPersonal])
-        let command=submissionScope.commands.get(targetSource.sourceRef)
-        if(!command||command.fingerprint!==fingerprint){command={fingerprint,recordUid:crypto.randomUUID(),relationUid:crypto.randomUUID(),sendAtMillis:Date.now()};submissionScope.commands.set(targetSource.sourceRef,command)}
-        return {
-          targetSource,
-          result: native ? await native.delivery.send(targetSource, normalizedCommentText, controller.signal) : await callArkme<ArkmeSourceSendResult>('source.forward-messages', {
-            sourceRef,
-            targetSourceRef: targetSource.sourceRef,
-            actionRefs,
-            recordUid: command.recordUid,
-            relationUid: command.relationUid,
-            sendAtMillis:command.sendAtMillis,
-            ...(representation?{representation}:{}),
-            ...(speakAsPersonal?{speakAsPersonal:true}:{}),
-            ...(normalizedCommentText === '' ? {} : { commentText: normalizedCommentText }),
-          }, controller.signal),
-        }
-      }))
-      if (!isCurrent()) return
-      let successCount = 0
-      let failureCount = 0
-      let warningText = ''
-      let needsTimelineRefresh = false
-      for (const outcome of results) {
-        if (outcome.status === 'rejected') {
-          failureCount += 1
-          continue
-        }
-        successCount += 1
-        const { targetSource, result } = outcome.value
-        if ((result.warningText ?? '') !== '') warningText = result.warningText ?? ''
-        if (arkmeSourceIdentityKey(targetSource) === sourceKey) needsTimelineRefresh = true
-      }
-      if (successCount === 0) {
-        const firstFailureMessage = results
-          .find((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected')
-          ?.reason
-        const message = controller.signal.aborted ? '转发失败，请稍后重试' : errorMessage(firstFailureMessage) || '发送失败，请重试'
-        setForwardTargetPicker(current => current === undefined ? current : { ...current, sendError: message })
-        showMessageActionStatus(message)
-        return
-      }
-      const successfulTargets = results
-        .filter((outcome): outcome is PromiseFulfilledResult<{ targetSource: ArkmeSourceItem; result: ArkmeSourceSendResult }> => outcome.status === 'fulfilled')
-        .map(outcome => outcome.value.targetSource)
-      if (native) {
-        const retryTargets = results.flatMap((outcome, index) => outcome.status === 'rejected' || outcome.value.result.warningText
-          ? [arkmeForwardTargetKey(targetSources[index]!)] : [])
-        if (retryTargets.length) {
-          const message = warningText || `已转发 ${successCount} 个目标，${failureCount} 个失败，可重试`
-          setForwardTargetPicker(current => current?.native === native ? { ...current, selectedTargetKeys: retryTargets, sendError: message } : current)
-          return
-        }
-        native.finish({ completed: true })
-        setForwardTargetPicker(undefined)
-        return
-      }
-      exitMessageSelectMode()
-      setForwardTargetPicker(undefined)
-      closeMessageMenu()
-      showForwardSuccessFeedback(successfulTargets, successCount, failureCount)
-      showMessageActionStatus(warningText)
-      if (needsTimelineRefresh) await loadTimeline()
-    } catch (caught) {
-      if (isCurrent()) {
-        const message = controller.signal.aborted ? '转发失败，请稍后重试' : errorMessage(caught) || '转发失败，请稍后重试'
-        setForwardTargetPicker(current => current === undefined ? current : { ...current, sendError: message })
-        showMessageActionStatus(message)
-      }
-    } finally {
-      window.clearTimeout(timeout)
-      native?.signal.removeEventListener('abort', cancelNative)
-      submissionScope.sending = false
-      if (forwardSubmissionScopeRef.current === submissionScope) setMessageActionBusy(undefined)
-    }
-  }, [authenticatedAccountKey, closeMessageMenu, conversationKey, exitMessageSelectMode, forwardTargetPicker, loadTimeline, messageActionBusy, showForwardSuccessFeedback, showMessageActionStatus, source])
-  const confirmForwardTargets = useCallback(async () => {
-    if (forwardTargetPicker === undefined) return
-    if (!forwardTargetPicker.native && forwardTargetPicker.items.length === 0) {
-      setForwardTargetPicker({ ...forwardTargetPicker, sendError: '请选择要转发的快记' })
-      showMessageActionStatus('请选择要转发的快记')
-      return
-    }
-    const targets = forwardTargetPicker.selectedTargetKeys
-      .map(key => forwardTargets.find(item => arkmeForwardTargetKey(item) === key))
-      .filter((item): item is ArkmeSourceItem => item !== undefined)
-    if (targets.length === 0) {
-      setForwardTargetPicker({ ...forwardTargetPicker, sendError: '请选择转发对象' })
-      showMessageActionStatus('请选择转发对象')
-      return
-    }
-    await forwardMessageItems(forwardPickerMessageItems, targets, forwardTargetPicker.commentText)
-  }, [forwardMessageItems, forwardPickerMessageItems, forwardTargetPicker, forwardTargets, showMessageActionStatus])
   useEffect(() => {
     if (typeof window === 'undefined') return
     const host = window as NativeCopyLinkWindow
@@ -10074,7 +9834,7 @@ export function ArkmeSurface({
         const { snapshot, userId } = content
         if (host[NATIVE_FORWARD_ENTRY] !== entry || !isNativeForwardCaller(host, caller) || signal.aborted) throw new Error('DSH 对话已切换，请重新选择')
         if (!authenticatedAccountKey || authenticatedUserId !== userId || arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) !== authenticatedAccountKey) throw new Error('账号已变化，请重新选择')
-        if (nativeForwardRequestRef.current || forwardPickerScopeRef.current || forwardSubmissionScopeRef.current.sending) throw new Error('请先完成当前转发')
+        if (nativeForwardRequestRef.current || forwardPickerScopeRef.current) throw new Error('请先完成当前转发')
         if (!snapshot.sessionId || !snapshot.messages.length || snapshot.messages.length > 100) throw new Error('请选择 1 至 100 条消息')
         const frozen = structuredClone(snapshot)
         return await new Promise<NativeForwardResult>(resolve => {
@@ -10086,6 +9846,7 @@ export function ArkmeSurface({
           const request: NativeForwardRequest = {
             preview: nativeForwardPreview(frozen), signal,
             delivery: content.delivery,
+            attempt: createNativeUnifiedForwardAttempt(content.delivery, signal),
             finish(result) {
               if (finished) return
               finished = true
@@ -10098,7 +9859,7 @@ export function ArkmeSurface({
           signal.addEventListener('abort', cancel, { once: true })
           forwardPickerScopeRef.current = new AbortController()
           forwardPickerOriginRef.current = 'native'
-          setForwardTargetPicker({ native: request, sourceKey: '', items: [], itemUids: [], selectedTargetKeys: [], keyword: '', commentText: content.delivery.comment ?? '', sendError: '' })
+          setForwardTargetPicker({ native: request, sourceKey: '', items: [] })
         })
       },
     }
@@ -10110,11 +9871,11 @@ export function ArkmeSurface({
   }, [authenticatedAccountKey, authenticatedUserId])
   useEffect(() => registerLocalSnapshotForward((content, signal) => {
     if (signal.aborted || !authenticatedAccountKey || authenticatedUserId !== content.userId || arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) !== authenticatedAccountKey) throw new Error('账号已变化，请重新选择')
-    if (nativeForwardRequestRef.current || forwardPickerScopeRef.current || forwardSubmissionScopeRef.current.sending) throw new Error('请先完成当前转发')
+    if (nativeForwardRequestRef.current || forwardPickerScopeRef.current) throw new Error('请先完成当前转发')
     return new Promise<NativeForwardResult>(resolve => {
       let finished = false
       const cancel = () => { request.finish({ completed: false }); setForwardTargetPicker(current => current?.native === request ? undefined : current) }
-      const request: NativeForwardRequest = { preview: content.preview, signal, delivery: content.delivery, finish(result) {
+      const request: NativeForwardRequest = { preview: content.preview, signal, delivery: content.delivery, attempt: createNativeUnifiedForwardAttempt(content.delivery, signal), finish(result) {
         if (finished) return
         finished = true; signal.removeEventListener('abort', cancel)
         if (nativeForwardRequestRef.current === request) nativeForwardRequestRef.current = undefined
@@ -10124,7 +9885,7 @@ export function ArkmeSurface({
       signal.addEventListener('abort', cancel, { once: true })
       forwardPickerScopeRef.current = new AbortController()
       forwardPickerOriginRef.current = 'native'
-      setForwardTargetPicker({ native: request, sourceKey: '', items: [], itemUids: [], selectedTargetKeys: [], keyword: '', commentText: content.delivery.comment ?? '', sendError: '' })
+      setForwardTargetPicker({ native: request, sourceKey: '', items: [] })
     })
   }), [authenticatedAccountKey, authenticatedUserId])
   useEffect(() => {
@@ -11034,55 +10795,38 @@ export function ArkmeSurface({
 
   const directRecordingNotice = ui.mode !== 'recordings' || !active ? <ArkmeDirectRecordingStatus floating /> : null
 
-  const forwardDialogContent=forwardTargetPicker?.sourceAttempt && authenticatedAccountKey && activeConversation ? <UnifiedForwardDialog
+  const forwardDialog = forwardTargetPicker?.sourceAttempt && authenticatedAccountKey && activeConversation ? <UnifiedForwardDialog
     key={forwardTargetPicker.sourceKey} accountKey={authenticatedAccountKey} attempt={forwardTargetPicker.sourceAttempt} groupIdentity
     preflightSelection={false}
     previewTitle={arkmeForwardPreviewTitle(forwardPickerMessageItems, source)} previewSubtitle={arkmeForwardPreviewSubtitle(forwardPickerMessageItems)}
     onClose={() => setForwardTargetPicker(undefined)} onComplete={targets => {
       exitMessageSelectMode(); setForwardTargetPicker(undefined); closeMessageMenu()
-      showForwardSuccessFeedback(targets.flatMap(target => target.kind === 'source' ? [target.source] : []), targets.length, 0)
+      showForwardSuccessFeedback(targets, targets.length, 0)
       showMessageActionStatus('')
       arkmeUi.chatChanged()
       if (targets.some(target => target.kind === 'source' && arkmeSourceIdentityKey(target.source) === conversationKey)) void loadTimeline()
     }}/>
-    : forwardTargetPicker!==undefined&&(activeConversation||forwardTargetPicker.native!==undefined)?<ArkmeForwardTargetDialog
-    fixed={forwardTargetPicker.native!==undefined} keyword={forwardTargetPicker.keyword} busy={messageActionBusy==='forward'}
-    onClose={()=>{if(messageActionBusy!=='forward')setForwardTargetPicker(undefined)}}
-    onKeywordChange={keyword=>setForwardTargetPicker(current=>current?{...current,keyword}:current)}
-    previewTitle={forwardTargetPicker.native?.preview.title??arkmeForwardPreviewTitle(forwardPickerMessageItems,source)}
-    previewSubtitle={forwardTargetPicker.native?.preview.subtitle??arkmeForwardPreviewSubtitle(forwardPickerMessageItems)}
-    previewContent={forwardTargetPicker.native?.preview.quote ? <div data-arkme-selected-forward-preview style={{ margin: '8px 2px', padding: '6px 10px', borderLeft: `2px solid ${arkmeTheme.accent}`, background: arkmeTheme.extensionSource, borderRadius: 4 }}>
+    : forwardTargetPicker?.native && authenticatedAccountKey ? <UnifiedForwardDialog
+    fixed
+    accountKey={authenticatedAccountKey}
+    attempt={forwardTargetPicker.native.attempt}
+    capabilities={{ allowTeamConversations: false }}
+    preflightSelection={false}
+    previewTitle={forwardTargetPicker.native.preview.title}
+    previewSubtitle={forwardTargetPicker.native.preview.subtitle}
+    previewContent={forwardTargetPicker.native.preview.quote ? <div data-arkme-selected-forward-preview style={{ margin: '8px 2px', padding: '6px 10px', borderLeft: `2px solid ${arkmeTheme.accent}`, background: arkmeTheme.extensionSource, borderRadius: 4 }}>
       <div style={{ whiteSpace: 'pre-wrap', color: arkmeTheme.secondary, fontSize: 11 }}>{forwardTargetPicker.native.preview.title}</div>
       <blockquote style={{ margin: '5px 0 0', maxHeight: 100, overflowY: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 13 }}>{forwardTargetPicker.native.preview.quote.text}</blockquote>
       <div style={{ marginTop: 5, fontSize: 11, color: arkmeTheme.tertiary }}>仅发送选中文字与附言，原文访问权限不变。</div>
     </div> : undefined}
-    identityControls={!forwardTargetPicker.native&&authenticatedAccountKey?forwardSelectedTargets.filter(target=>target.kind==='group_chat').map(target=><div key={target.sourceRef} style={{display:'flex',alignItems:'center',gap:8}}><span>{target.displayName}</span><TeamGroupIdentityPicker accountKey={authenticatedAccountKey} sourceRef={target.sourceRef} value={forwardTargetPicker.representations?.[arkmeForwardTargetKey(target)]} disabled={messageActionBusy==='forward'} onSelect={value=>setForwardTargetPicker(current=>{if(!current)return current;const representations={...current.representations};const key=arkmeForwardTargetKey(target);if(value)representations[key]=value;else delete representations[key];return {...current,representations}})}/></div>):undefined}
-    selectedAvatars={forwardSelectedTargets.length?<>{forwardSelectedTargets.slice(0,6).map(target=><ArkmeDirectorySourceAvatar key={target.sourceRef} source={target} size={26}/>)}</>:undefined}
-    comment={forwardTargetPicker.native?.delivery.comment??forwardTargetPicker.commentText} commentFrozen={forwardTargetPicker.native?.delivery.comment!==undefined}
-    onCommentChange={commentText=>setForwardTargetPicker(current=>current?{...current,commentText}:current)} error={forwardTargetPicker.sendError}
-    onSubmit={()=>{void confirmForwardTargets()}}>
-              <ul style={styles.forwardTargetList} aria-label={tr("转发对象列表")}>
-                {(forwardSelfTarget !== undefined || forwardTargetPicker.keyword.trim() === '') && <li key="send_to_self">
-                  {forwardSelfTarget !== undefined ? renderForwardTargetButton(forwardSelfTarget) : <div
-                    aria-disabled="true" aria-label={tr("发给自己暂不可用")} style={{ ...styles.forwardTargetRow, cursor: 'default' }}>
-                    <span style={styles.forwardTargetCheck} aria-hidden />
-                    <ArkmeDirectorySourceAvatar source={{ kind: 'send_to_self' }} size={38} />
-                    <span style={styles.forwardTargetText}>
-                      <span style={styles.forwardTargetName}>{tr("发给自己")}</span>
-                      <span style={styles.forwardTargetMeta}>{tr("默认分类")}</span>
-                    </span>
-                  </div>}
-                </li>}
-                {forwardVisibleTargets.filter(target => target.kind !== 'send_to_self').map(target =>
-                  <li key={arkmeForwardTargetKey(target)}>{renderForwardTargetButton(target)}</li>)}
-                {forwardVisibleTargets.length === 0 && <li role="status" style={styles.forwardTargetStatus}>
-                  {forwardDirectory.loading ? '正在加载转发对象...' : '暂无可转发对象'}
-                </li>}
-              </ul>
-              {forwardDirectory.error !== '' && <div role="alert" style={styles.forwardTargetStatus}>{forwardDirectory.error}</div>}
-  </ArkmeForwardTargetDialog>:null
-
-  const forwardDialog = forwardTargetPicker?.native && forwardDialogContent ? createPortal(forwardDialogContent, document.body) : forwardDialogContent
+    onClose={() => setForwardTargetPicker(undefined)}
+    onComplete={targets => {
+      const native = forwardTargetPicker.native
+      native?.finish({ completed: true })
+      setForwardTargetPicker(undefined)
+      arkmeUi.chatChanged()
+      if (targets.some(target => target.kind === 'source' && arkmeSourceIdentityKey(target.source) === conversationKey)) void loadTimeline()
+    }}/> : null
   const retainedCallPage = authView === 'content' && <ArkmeRetainedCallPage
     key={`calls:${auth?.status}:${auth?.environment}:${auth?.userId}`}
     active={active && ui.mode === 'calls'}
@@ -11825,7 +11569,7 @@ export function ArkmeSurface({
             && <ArkmeOfficialAuthorGuide />}
           {activeConversation && forwardSuccessFeedback !== undefined && <ArkmeForwardSuccessBanner
             message={forwardSuccessFeedback.message}
-            avatars={forwardSuccessFeedback.targets.slice(0, 4).map(target => <ArkmeDirectorySourceAvatar key={target.sourceRef} source={target} size={30} />)}
+            avatars={forwardSuccessFeedback.targets.slice(0, 4).map(target => <ForwardTargetAvatar key={forwardTargetKey(target)} target={target} size={30} />)}
             onOpen={() => {
               if (forwardSuccessTimerRef.current !== undefined) {
                 window.clearTimeout(forwardSuccessTimerRef.current)
@@ -11833,7 +11577,7 @@ export function ArkmeSurface({
               }
               const target = forwardSuccessFeedback.targets[0]
               setForwardSuccessFeedback(undefined)
-              if (target !== undefined) activateSource(target)
+              if (target !== undefined) openResolvedForwardTarget(target, activateSource)
             }} />}
           {((activeSelectMode === undefined && askDsh.status) || messageActionStatus) && <div role="status" aria-live="polite" style={styles.messageActionToast}>{(activeSelectMode === undefined && askDsh.status) || messageActionStatus}</div>}
           {/* The mounted composer and its info row own the selection overlay's height. */}

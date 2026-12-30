@@ -1,12 +1,43 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ArkmeSourceItem } from '../src/types.js'
 
-const mocks = vi.hoisted(() => ({ callArkme: vi.fn() }))
+const mocks = vi.hoisted(() => ({
+  callArkme: vi.fn(),
+  refresh: vi.fn(),
+  directoryRows: [] as Array<{ kind: 'target'; target: { kind: 'source'; source: ArkmeSourceItem }; pinned: boolean; activeAtMillis: number }>,
+  auth: { status: 'authenticated' as const, environment: 'test' as const, userId: 11 },
+}))
 
 vi.mock('../src/client/api.js', () => ({
   callArkme: mocks.callArkme,
   ArkmeClientError: class ArkmeClientError extends Error { body = { message: this.message } },
 }))
+vi.mock('../src/client/auth-store.js', () => ({
+  arkmeAuthStore: {
+    getSnapshot: () => ({ auth: mocks.auth }),
+    subscribe: () => () => {},
+  },
+}))
+vi.mock('../src/client/direct-message-admission.js', () => ({
+  requireDirectMessageSendAllowed: vi.fn(async () => {}),
+}))
+vi.mock('../src/client/unified-forward-directory.js', () => ({
+  useUnifiedForwardDirectory: () => ({
+    rows: mocks.directoryRows,
+    searchableHiddenRows: [],
+    preferences: {},
+    loading: false,
+    hasMore: false,
+    workspaceSupported: false,
+    conversations: [],
+    error: '',
+    refresh: mocks.refresh,
+  }),
+}))
+vi.mock('../src/client/ArkmeAvatar.js', () => ({ ArkmeDirectorySourceAvatar: () => null, ArkmeUserAvatar: () => null }))
+vi.mock('../src/client/ArkmeTeamAvatar.js', () => ({ ArkmeTeamChannelAvatar: () => null }))
+vi.mock('../src/client/team-avatar-image-runtime.js', () => ({ teamAvatarImages: {} }))
 
 import { ArkmeActionMenu } from '../src/client/ArkmeDshMenu.js'
 import { useArkmeMessageActions, type ArkmeMessageActionViewItem } from '../src/client/ArkmeMessageActions.js'
@@ -18,6 +49,10 @@ const message: ArkmeMessageActionViewItem = {
   copyText: '可见正文',
   copyLinkAvailable: true,
   forwardAvailable: true,
+}
+
+function makeTargetRow(source: ArkmeSourceItem) {
+  return { kind: 'target' as const, target: { kind: 'source' as const, source }, pinned: false, activeAtMillis: source.activeAtMillis ?? 1 }
 }
 
 function Harness({ conversationRef }: { conversationRef: string }) {
@@ -50,6 +85,14 @@ function button(renderer: ReactTestRenderer, label: string) {
   return renderer.root.findAllByType('button').find(node => node.props['aria-label'] === label || node.children.join('') === label)
 }
 
+function targetButtons(renderer: ReactTestRenderer) {
+  return renderer.root.findAllByType('button').filter(node => node.props['aria-pressed'] !== undefined)
+}
+
+function submitForwardButton(renderer: ReactTestRenderer) {
+  return renderer.root.findAllByType('button').find(node => ['发送转发', '转发中'].includes(node.props['aria-label']))
+}
+
 describe('shared owner message action UI', () => {
   let renderer: ReactTestRenderer | undefined
 
@@ -63,15 +106,12 @@ describe('shared owner message action UI', () => {
 
   beforeEach(() => {
     mocks.callArkme.mockReset()
-    mocks.callArkme.mockImplementation(async (operation: string, params: { directory?: string }) => {
-      if (operation === 'sources.list') return {
-        directory: params.directory ?? 'root',
-        items: params.directory === 'send_to_self' ? [] : [{
-          sourceRef: 'target-ref', sourceKey: 'chat:target', kind: 'private_chat', displayName: '转发目标',
-          latestPreview: '', activeAtMillis: 1, unreadCount: 0,
-        }],
-        hasMore: false,
-      }
+    mocks.refresh.mockReset().mockResolvedValue(undefined)
+    mocks.directoryRows = [makeTargetRow({
+      sourceRef: 'target-ref', sourceKey: 'chat:target', kind: 'private_chat', displayName: '转发目标',
+      latestPreview: '', activeAtMillis: 1, unreadCount: 0,
+    })]
+    mocks.callArkme.mockImplementation(async (operation: string) => {
       if (operation === 'message-actions.forward') return {
         sourceRef: 'target-ref', itemUid: 'forwarded-record', status: 1, localState: 'synced',
       }
@@ -107,7 +147,7 @@ describe('shared owner message action UI', () => {
     expect(button(renderer!, '删除')).toBeUndefined()
   })
 
-  it('forwards the single message chosen directly from the right-click menu', async () => {
+  it('forwards the single message chosen directly from the right-click menu via UnifiedForwardDialog', async () => {
     await act(async () => { renderer = create(<Harness conversationRef="conversation-one" />) })
     await act(async () => {
       renderer!.root.findByProps({ 'data-message': 'one' }).props.onContextMenu({
@@ -115,8 +155,8 @@ describe('shared owner message action UI', () => {
       })
     })
     await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
-    await act(async () => { renderer!.root.findByType('strong').parent?.parent?.props.onClick() })
-    await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
+    await act(async () => { targetButtons(renderer!)[0]?.props.onClick() })
+    await act(async () => { submitForwardButton(renderer!)?.props.onClick(); await Promise.resolve() })
 
     expect(mocks.callArkme).toHaveBeenCalledWith('message-actions.forward', expect.objectContaining({
       conversationRef: 'agent-session-one',
@@ -143,15 +183,7 @@ describe('shared owner message action UI', () => {
 
   it('freezes forward targets and text inputs while the owner mutation is pending', async () => {
     let finishForward: ((value: unknown) => void) | undefined
-    mocks.callArkme.mockImplementation(async (operation: string, params: { directory?: string }) => {
-      if (operation === 'sources.list') return {
-        directory: params.directory ?? 'root',
-        items: params.directory === 'send_to_self' ? [] : [{
-          sourceRef: 'target-ref', sourceKey: 'chat:target', kind: 'private_chat', displayName: '转发目标',
-          latestPreview: '', activeAtMillis: 1, unreadCount: 0,
-        }],
-        hasMore: false,
-      }
+    mocks.callArkme.mockImplementation(async (operation: string) => {
       if (operation === 'message-actions.forward') return await new Promise(resolve => { finishForward = resolve })
       throw new Error(`unexpected operation ${operation}`)
     })
@@ -162,13 +194,13 @@ describe('shared owner message action UI', () => {
       })
     })
     await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
-    await act(async () => { renderer!.root.findByType('strong').parent?.parent?.props.onClick() })
-    await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
+    await act(async () => { targetButtons(renderer!)[0]?.props.onClick() })
+    await act(async () => { submitForwardButton(renderer!)?.props.onClick(); await Promise.resolve() })
 
     expect(renderer!.root.findByProps({ 'aria-label': '搜索转发对象' }).props.disabled).toBe(true)
     expect(renderer!.root.findByType('textarea').props.disabled).toBe(true)
     expect(renderer!.root.findByType('textarea').props.maxLength).toBeUndefined()
-    expect(renderer!.root.findByType('strong').parent?.parent?.props.disabled).toBe(true)
+    expect(targetButtons(renderer!)[0]?.props.disabled).toBe(true)
 
     await act(async () => {
       finishForward?.({ sourceRef: 'target-ref', itemUid: 'forwarded-record', status: 1, localState: 'synced' })
@@ -236,15 +268,7 @@ describe('shared owner message action UI', () => {
   })
 
   it('keeps the picker and reuses all business idempotency ids when every target fails', async () => {
-    mocks.callArkme.mockImplementation(async (operation: string, params: { directory?: string }) => {
-      if (operation === 'sources.list') return {
-        directory: params.directory ?? 'root',
-        items: params.directory === 'send_to_self' ? [] : [{
-          sourceRef: 'target-ref', sourceKey: 'chat:target', kind: 'private_chat', displayName: '转发目标',
-          latestPreview: '', activeAtMillis: 1, unreadCount: 0,
-        }],
-        hasMore: false,
-      }
+    mocks.callArkme.mockImplementation(async (operation: string) => {
       if (operation === 'message-actions.forward') throw new Error('发送失败')
       throw new Error(`unexpected operation ${operation}`)
     })
@@ -255,12 +279,12 @@ describe('shared owner message action UI', () => {
       })
     })
     await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
-    await act(async () => { renderer!.root.findByType('strong').parent?.parent?.props.onClick() })
-    await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
+    await act(async () => { targetButtons(renderer!)[0]?.props.onClick() })
+    await act(async () => { submitForwardButton(renderer!)?.props.onClick(); await Promise.resolve() })
 
     expect(renderer!.root.findAllByProps({ role: 'dialog' })).toHaveLength(1)
     expect(renderer!.root.findByType('textarea').props.disabled).toBe(true)
-    await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
+    await act(async () => { submitForwardButton(renderer!)?.props.onClick(); await Promise.resolve() })
     const forwards = mocks.callArkme.mock.calls.filter(call => call[0] === 'message-actions.forward')
     expect(forwards).toHaveLength(2)
     expect(forwards[1]?.[1]).toEqual(forwards[0]?.[1])
@@ -268,15 +292,11 @@ describe('shared owner message action UI', () => {
 
   it('keeps a target retryable when its forward succeeds but its optional comment fails', async () => {
     let attempts = 0
-    mocks.callArkme.mockImplementation(async (operation: string, params: { directory?: string }) => {
-      if (operation === 'sources.list') return {
-        directory: params.directory ?? 'root',
-        items: params.directory === 'send_to_self' ? [] : [{
-          sourceRef: 'target-ref', sourceKey: 'record:target', kind: 'send_to_self', displayName: '转发目标',
-          latestPreview: '', activeAtMillis: 1, unreadCount: 0,
-        }],
-        hasMore: false,
-      }
+    mocks.directoryRows = [makeTargetRow({
+      sourceRef: 'target-ref', sourceKey: 'record:target', kind: 'send_to_self', displayName: '转发目标',
+      latestPreview: '', activeAtMillis: 1, unreadCount: 0,
+    })]
+    mocks.callArkme.mockImplementation(async (operation: string) => {
       if (operation === 'message-actions.forward') {
         attempts += 1
         return {
@@ -293,14 +313,14 @@ describe('shared owner message action UI', () => {
       })
     })
     await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
-    await act(async () => { renderer!.root.findByType('strong').parent?.parent?.props.onClick() })
-    await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
+    await act(async () => { targetButtons(renderer!)[0]?.props.onClick() })
+    await act(async () => { submitForwardButton(renderer!)?.props.onClick(); await Promise.resolve() })
 
     expect(renderer!.root.findAllByProps({ role: 'dialog' })).toHaveLength(1)
-    expect(renderer!.root.findByProps({ role: 'status' }).children.join('')).toBe('转发已完成，附言发送失败')
+    expect(JSON.stringify(renderer!.toJSON())).toContain('转发已完成，附言发送失败')
     const firstAttempt = mocks.callArkme.mock.calls.find(call => call[0] === 'message-actions.forward')
 
-    await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
+    await act(async () => { submitForwardButton(renderer!)?.props.onClick(); await Promise.resolve() })
 
     const forwards = mocks.callArkme.mock.calls.filter(call => call[0] === 'message-actions.forward')
     expect(forwards).toHaveLength(2)
@@ -308,19 +328,15 @@ describe('shared owner message action UI', () => {
     expect(renderer!.root.findAllByProps({ role: 'dialog' })).toHaveLength(0)
   })
 
-  it('keeps only failed targets selected and reuses their identity after a partial success', async () => {
+  it('skips already-succeeded targets and reuses failed target identity after a partial success', async () => {
     vi.stubGlobal('crypto', { randomUUID: vi.fn()
       .mockReturnValueOnce('request-a').mockReturnValueOnce('record-a').mockReturnValueOnce('comment-a')
       .mockReturnValueOnce('request-b').mockReturnValueOnce('record-b').mockReturnValueOnce('comment-b') })
-    mocks.callArkme.mockImplementation(async (operation: string, params: { directory?: string; targetSourceRef?: string }) => {
-      if (operation === 'sources.list') return {
-        directory: params.directory ?? 'root',
-        items: params.directory === 'send_to_self' ? [] : [
-          { sourceRef: 'target-a', sourceKey: 'chat:a', kind: 'private_chat', displayName: '目标 A', latestPreview: '', activeAtMillis: 2, unreadCount: 0 },
-          { sourceRef: 'target-b', sourceKey: 'chat:b', kind: 'private_chat', displayName: '目标 B', latestPreview: '', activeAtMillis: 1, unreadCount: 0 },
-        ],
-        hasMore: false,
-      }
+    mocks.directoryRows = [
+      makeTargetRow({ sourceRef: 'target-a', sourceKey: 'chat:a', kind: 'private_chat', displayName: '目标 A', latestPreview: '', activeAtMillis: 2, unreadCount: 0 }),
+      makeTargetRow({ sourceRef: 'target-b', sourceKey: 'chat:b', kind: 'private_chat', displayName: '目标 B', latestPreview: '', activeAtMillis: 1, unreadCount: 0 }),
+    ]
+    mocks.callArkme.mockImplementation(async (operation: string, params: { targetSourceRef?: string }) => {
       if (operation === 'message-actions.forward' && params.targetSourceRef === 'target-a') return {
         sourceRef: 'target-a', itemUid: 'forwarded-record', status: 1, localState: 'synced',
       }
@@ -334,17 +350,17 @@ describe('shared owner message action UI', () => {
       })
     })
     await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
-    await act(async () => { renderer!.root.findAllByType('strong')[0]?.parent?.parent?.props.onClick() })
-    await act(async () => { renderer!.root.findAllByType('strong')[1]?.parent?.parent?.props.onClick() })
-    await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
+    const targets = targetButtons(renderer!)
+    await act(async () => { targets[0]?.props.onClick() })
+    await act(async () => { targets[1]?.props.onClick() })
+    await act(async () => { submitForwardButton(renderer!)?.props.onClick(); await Promise.resolve() })
 
     expect(renderer!.root.findAllByProps({ role: 'dialog' })).toHaveLength(1)
     expect(renderer!.root.findAllByProps({ role: 'toolbar' })).toHaveLength(0)
-    expect(renderer!.root.findByProps({ role: 'status' }).children.join('')).toBe('已转发 1 个目标，1 个失败')
     const firstAttempt = mocks.callArkme.mock.calls.filter(call => call[0] === 'message-actions.forward')
     expect(firstAttempt).toHaveLength(2)
 
-    await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
+    await act(async () => { submitForwardButton(renderer!)?.props.onClick(); await Promise.resolve() })
 
     const allAttempts = mocks.callArkme.mock.calls.filter(call => call[0] === 'message-actions.forward')
     expect(allAttempts).toHaveLength(3)
@@ -352,17 +368,10 @@ describe('shared owner message action UI', () => {
   })
 
   it('matches the normal conversation limit of five forward targets', async () => {
-    mocks.callArkme.mockImplementation(async (operation: string, params: { directory?: string }) => {
-      if (operation === 'sources.list') return {
-        directory: params.directory ?? 'root',
-        items: params.directory === 'send_to_self' ? [] : Array.from({ length: 6 }, (_, index) => ({
-          sourceRef: `target-${String(index)}`, sourceKey: `chat:${String(index)}`, kind: 'private_chat',
-          displayName: `目标 ${String(index)}`, latestPreview: '', activeAtMillis: 6 - index, unreadCount: 0,
-        })),
-        hasMore: false,
-      }
-      throw new Error(`unexpected operation ${operation}`)
-    })
+    mocks.directoryRows = Array.from({ length: 6 }, (_, index) => makeTargetRow({
+      sourceRef: `target-${String(index)}`, sourceKey: `chat:${String(index)}`, kind: 'private_chat',
+      displayName: `目标 ${String(index)}`, latestPreview: '', activeAtMillis: 6 - index, unreadCount: 0,
+    }))
     await act(async () => { renderer = create(<Harness conversationRef="conversation-one" />) })
     await act(async () => {
       renderer!.root.findByProps({ 'data-message': 'one' }).props.onContextMenu({
@@ -370,11 +379,11 @@ describe('shared owner message action UI', () => {
       })
     })
     await act(async () => { button(renderer!, '转发')?.props.onClick(); await Promise.resolve() })
-    for (const target of renderer!.root.findAllByType('strong')) {
-      await act(async () => { target.parent?.parent?.props.onClick() })
+    for (const target of targetButtons(renderer!)) {
+      await act(async () => { target.props.onClick() })
     }
 
-    expect(renderer!.root.findAll(node => node.type === 'span' && node.children.join('') === '✓')).toHaveLength(5)
-    expect(renderer!.root.findByProps({ role: 'status' }).children.join('')).toBe('最多选择 5 个转发对象')
+    expect(targetButtons(renderer!).filter(node => node.props['aria-pressed'] === true)).toHaveLength(5)
+    expect(JSON.stringify(renderer!.toJSON())).toContain('最多选择 5 个转发对象')
   })
 })

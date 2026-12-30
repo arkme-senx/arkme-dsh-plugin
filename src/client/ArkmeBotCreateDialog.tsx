@@ -7,7 +7,7 @@ import { PencilSimpleIcon } from '@phosphor-icons/react/dist/csr/PencilSimple'
 import { RobotIcon } from '@phosphor-icons/react/dist/csr/Robot'
 import { WebhooksLogoIcon } from '@phosphor-icons/react/dist/csr/WebhooksLogo'
 import type {
-  ArkmeBotProvider,
+  ArkmeBotCreateProvider,
   ArkmeBotSummary,
   ArkmePluginResponse,
   ArkmeUploadedAsset,
@@ -88,7 +88,7 @@ const styles: Record<string, CSSProperties> = {
   hiddenInput: { display: 'none' },
 }
 
-const providerCopy: Record<ArkmeBotProvider, { title: string; hint: string }> = {
+const providerCopy: Record<ArkmeBotCreateProvider, { title: string; hint: string }> = {
   openclaw: {
     title: 'OpenClaw',
     hint: '连接本地 OpenClaw，在桌面运行 Bot。',
@@ -135,7 +135,7 @@ export async function uploadBotAvatar(file: File): Promise<string> {
 }
 
 function ProviderOption({ provider, selected, disabled, onSelect }: {
-  provider: ArkmeBotProvider
+  provider: ArkmeBotCreateProvider
   selected: boolean
   disabled: boolean
   onSelect(): void
@@ -165,7 +165,7 @@ export function ArkmeBotCreateDialog({ onClose, onBotCreated, onBusyChange }: {
   useArkmeLocale()
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
-  const [provider, setProvider] = useState<ArkmeBotProvider>('openclaw')
+  const [provider, setProvider] = useState<ArkmeBotCreateProvider>('openclaw')
   const [avatarFile, setAvatarFile] = useState<File>()
   const [avatarPreview, setAvatarPreview] = useState('')
   const [avatarPreviewFailed, setAvatarPreviewFailed] = useState(false)
@@ -174,7 +174,7 @@ export function ArkmeBotCreateDialog({ onClose, onBotCreated, onBusyChange }: {
   const [error, setError] = useState('')
   const nameInput = useRef<HTMLInputElement>(null)
   const avatarInput = useRef<HTMLInputElement>(null)
-  const createRequest = useRef<{ uid: string; name: string; description: string; provider: ArkmeBotProvider; avatarFile: File | undefined; avatar: string }>()
+  const createRequest = useRef<{ uid: string; name: string; description: string; provider: ArkmeBotCreateProvider; avatarFile: File | undefined; avatar: string }>()
   const submitting = useRef(false)
   const busy = busyLabel !== ''
   const canSubmit = !busy && !created && name.trim() !== ''

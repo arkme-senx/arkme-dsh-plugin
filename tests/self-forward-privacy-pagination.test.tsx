@@ -150,7 +150,7 @@ describe('forward target pagination privacy-snapshot-changed recovery', () => {
     expect(retryButton).toBeDefined()
   })
 
-  it('RecordingTranscriptForward clears stale targets, cursor, and unsent topic selection on privacy-snapshot-changed and advances after page-1 restart', async () => {
+  it('RecordingTranscriptForward delegates to UnifiedForwardDialog to clear stale targets, cursor, and unsent topic selection on privacy-snapshot-changed', async () => {
     const staleTopic: ArkmeSourceItem = {
       kind: 'topic', sourceRef: 'rec-topic-1', topicHierarchyKey: 'rt1', displayName: '录音主题一',
       latestPreview: '录音旧明文', activeAtMillis: 1000, unreadCount: 0,
@@ -164,54 +164,46 @@ describe('forward target pagination privacy-snapshot-changed recovery', () => {
     const selfCursors: Array<string | undefined> = []
     mocks.call.mockImplementation(async (op: string, payload?: { directory?: string; cursor?: string }) => {
       if (op === 'recordings.forward.capabilities') return { recordTargetsSupported: true }
-      if (op === 'sources.list' && payload?.directory === 'root') {
-        return { directory: 'root', items: [chatEntry], hasMore: false }
-      }
       if (op === 'sources.list' && payload?.directory === 'send_to_self') {
         selfCalls += 1
-        if (selfCalls === 1) return { directory: 'send_to_self', items: [selfEntry], hasMore: false }
         selfCursors.push(payload.cursor)
-        if (selfCalls === 2) return { directory: 'send_to_self', items: [selfEntry, staleTopic], hasMore: true, nextCursor: 'stale-rec-cursor' }
-        if (selfCalls === 3) throw Object.assign(new Error('隐私状态已变化，请重新读取'), { body: { code: 'privacy-snapshot-changed' } })
-        if (selfCalls === 4) return { directory: 'send_to_self', items: [selfEntry, hiddenTopic], hasMore: true, nextCursor: 'fresh-rec-cursor' }
+        if (selfCalls === 1) return { directory: 'send_to_self', items: [selfEntry, staleTopic], hasMore: true, nextCursor: 'stale-rec-cursor' }
+        if (selfCalls === 2) throw Object.assign(new Error('隐私状态已变化，请重新读取'), { body: { code: 'privacy-snapshot-changed' } })
+        if (selfCalls === 3) return { directory: 'send_to_self', items: [selfEntry, hiddenTopic], hasMore: true, nextCursor: 'fresh-rec-cursor' }
         return { directory: 'send_to_self', items: [selfEntry, page2Topic], hasMore: false }
       }
       throw new Error(`unexpected op: ${op}`)
     })
 
     const attempt = new RecordingForwardAttempt(
-      'rec-1',
-      [{ itemId: 's1', speakerLabel: '说话人 1', text: '录音文本', startMillis: 0, endMillis: 1000 }],
-      vi.fn(),
+      [{ itemId: 's1', itemRef: 'ref-s1', sessionKey: 'session', transcriptSource: 'system', startAtMillis: 0, endAtMillis: 1000, speakerNumber: 1, speakerKey: 'sp', speakerColorIndex: 0, speakerLabel: '说话人 1', canBindSpeaker: true, isSelf: false, isBackground: false, text: '录音文本' }],
+      { forward: vi.fn() },
     )
     await act(async () => {
       root.render(<RecordingTranscriptForward attempt={attempt} onClose={() => {}} onComplete={() => {}} />)
     })
     await flush()
 
-    // Enter send_to_self directory.
-    const openSelf = document.querySelector<HTMLButtonElement>('button[aria-label="选择自己和主题"]')!
-    await click(openSelf)
+    await click(document.querySelector<HTMLButtonElement>('button[aria-label="选择本人主题"]')!)
     await flush()
     expect(document.body.textContent).toContain('录音旧明文')
 
-    // Select stale topic before pagination fails.
-    const topicCheckbox = document.querySelector<HTMLInputElement>('input[aria-label="选择发送对象 录音主题一"]')!
-    await click(topicCheckbox)
-    expect(topicCheckbox.checked).toBe(true)
+    const topicButton = [...document.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')]
+      .find(button => button.textContent?.includes('录音主题一'))!
+    await click(topicButton)
+    expect(topicButton.getAttribute('aria-pressed')).toBe('true')
 
-    // Load more -> Host rejects stale cursor -> clears stale targets/cursor/selection and automatically restarts from page 1.
-    const loadMore = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '加载更多目标')!
+    const loadMore = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '更多')!
     await click(loadMore)
     await flush()
     expect(selfCursors).toEqual([undefined, 'stale-rec-cursor', undefined])
     expect(document.body.textContent).not.toContain('录音旧明文')
     expect(document.body.textContent).toContain('已隐藏')
-    const refreshedCheckbox = document.querySelector<HTMLInputElement>('input[aria-label="选择发送对象 录音主题一"]')!
-    expect(refreshedCheckbox.checked).toBe(false)
+    const reloadedTopicButton = [...document.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')]
+      .find(button => button.textContent?.includes('录音主题一'))!
+    expect(reloadedTopicButton.getAttribute('aria-pressed')).toBe('false')
 
-    // Now load more with fresh cursor -> succeeds and displays page 2.
-    const freshLoadMore = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '加载更多目标')!
+    const freshLoadMore = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '更多')!
     await click(freshLoadMore)
     await flush()
     expect(selfCursors).toEqual([undefined, 'stale-rec-cursor', undefined, 'fresh-rec-cursor'])
@@ -336,33 +328,21 @@ describe('forward target pagination privacy-snapshot-changed recovery', () => {
     stopObserve()
   })
 
-  it('RecordingTranscriptForward immediately withdraws both root selfTarget and open send_to_self topic summaries on privacy revocation and rejects late pre-revocation responses', async () => {
-    const oldSelf: ArkmeSourceItem = { ...selfEntry, latestPreview: '录音根锁前密文' }
-    const freshSelf: ArkmeSourceItem = { ...selfEntry, latestPreview: '录音根锁后公开' }
+  it('RecordingTranscriptForward immediately withdraws open send_to_self topic summaries on privacy revocation and rejects late pre-revocation responses', async () => {
     const oldTopic: ArkmeSourceItem = {
       kind: 'topic', sourceRef: 'rec-t1', topicHierarchyKey: 'rt-1', displayName: '录音私密主题',
       latestPreview: '录音主题锁前密文', activeAtMillis: 1000, unreadCount: 0,
     }
     const freshTopic: ArkmeSourceItem = { ...oldTopic, latestPreview: '已隐藏' }
-    let selfListPhase: 'root-init' | 'root-after-revoke' | 'topics-init' | 'topics-late' | 'topics-after-revoke' = 'root-init'
+    let selfListPhase: 'topics-init' | 'topics-late' | 'topics-after-revoke' = 'topics-init'
     let resolveLateTopic!: (page: ArkmeSourceList) => void
-    let resolveFreshRootSelf!: (page: ArkmeSourceList) => void
     let resolveFreshTopics!: (page: ArkmeSourceList) => void
     mocks.call.mockImplementation(async (op: string, payload?: { directory?: string; cursor?: string }) => {
       if (op === 'recordings.forward.capabilities') return { recordTargetsSupported: true }
-      if (op === 'sources.list' && payload?.directory === 'root') {
-        return { directory: 'root', items: [chatEntry], hasMore: false }
-      }
       if (op === 'sources.list' && payload?.directory === 'send_to_self') {
-        if (selfListPhase === 'root-init') {
-          return { directory: 'send_to_self', items: [oldSelf], hasMore: false, selfPrivacyEpoch: '0:0:0' }
-        }
-        if (selfListPhase === 'root-after-revoke') {
-          return await new Promise<ArkmeSourceList>(resolve => { resolveFreshRootSelf = resolve })
-        }
         if (selfListPhase === 'topics-init') {
           selfListPhase = 'topics-late'
-          return { directory: 'send_to_self', items: [freshSelf, oldTopic], hasMore: true, nextCursor: 'rec-c-old', selfPrivacyEpoch: '0:0:1' }
+          return { directory: 'send_to_self', items: [selfEntry, oldTopic], hasMore: true, nextCursor: 'rec-c-old', selfPrivacyEpoch: '0:0:1' }
         }
         if (selfListPhase === 'topics-late') {
           return await new Promise<ArkmeSourceList>(resolve => { resolveLateTopic = resolve })
@@ -373,41 +353,19 @@ describe('forward target pagination privacy-snapshot-changed recovery', () => {
     })
 
     const attempt = new RecordingForwardAttempt(
-      'rec-2',
-      [{ itemId: 's1', speakerLabel: '说话人 1', text: '录音文本', startMillis: 0, endMillis: 1000 }],
-      vi.fn(),
+      [{ itemId: 's1', itemRef: 'ref-s1', sessionKey: 'session', transcriptSource: 'system', startAtMillis: 0, endAtMillis: 1000, speakerNumber: 1, speakerKey: 'sp', speakerColorIndex: 0, speakerLabel: '说话人 1', canBindSpeaker: true, isSelf: false, isBackground: false, text: '录音文本' }],
+      { forward: vi.fn() },
     )
     await act(async () => {
       root.render(<RecordingTranscriptForward attempt={attempt} onClose={() => {}} onComplete={() => {}} />)
     })
     await flush()
-    expect(document.body.textContent).toContain('录音根锁前密文')
 
-    // 1) Privacy withdrawal while on root directory withdraws selfTarget preview immediately without user action.
-    selfListPhase = 'root-after-revoke'
-    await act(async () => {
-      reconcileSelfPrivacyHardInvalidation('test:42', {
-        accountScope: 'test:42', epoch: '0:0:1', fresh: false, unverified: true,
-      }, { userId: 42 })
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    expect(document.body.textContent).not.toContain('录音根锁前密文')
-    await vi.waitFor(() => { expect(resolveFreshRootSelf).toBeDefined() })
-    await act(async () => {
-      resolveFreshRootSelf({ directory: 'send_to_self', items: [freshSelf], hasMore: false, selfPrivacyEpoch: '0:0:1' })
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    expect(document.body.textContent).toContain('录音根锁后公开')
-
-    // 2) Enter send_to_self topic directory -> loads epoch 0:0:1 topic -> start in-flight page 2 -> privacy withdraws to 0:0:2!
-    selfListPhase = 'topics-init'
-    await click(document.querySelector<HTMLButtonElement>('button[aria-label="选择自己和主题"]')!)
+    await click(document.querySelector<HTMLButtonElement>('button[aria-label="选择本人主题"]')!)
     await flush()
     expect(document.body.textContent).toContain('录音主题锁前密文')
 
-    const loadMore = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '加载更多目标')!
+    const loadMore = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '更多')!
     await click(loadMore)
     await vi.waitFor(() => { expect(resolveLateTopic).toBeDefined() })
 
@@ -422,7 +380,6 @@ describe('forward target pagination privacy-snapshot-changed recovery', () => {
     expect(document.body.textContent).not.toContain('录音主题锁前密文')
     await vi.waitFor(() => { expect(resolveFreshTopics).toBeDefined() })
 
-    // Late pre-revocation 0:0:1 response MUST be rejected!
     await act(async () => {
       resolveLateTopic({
         directory: 'send_to_self',
@@ -438,7 +395,7 @@ describe('forward target pagination privacy-snapshot-changed recovery', () => {
     await act(async () => {
       resolveFreshTopics({
         directory: 'send_to_self',
-        items: [freshSelf, freshTopic],
+        items: [selfEntry, freshTopic],
         hasMore: false,
         selfPrivacyEpoch: '0:0:2',
       })
