@@ -677,6 +677,21 @@ describe('MediaService video poster normalization, iOS JPEG companion, and refre
     }], undefined, ctx)
     await media.fetchMedia(ref)
     expect(requestedUrls.at(-1)).toBe(shorterPreferredJpeg)
+
+    // Re-projecting an already-expired different fallback WebP must not clobber the valid JPEG or its MIME type.
+    const expiredFallbackWebp = `https://jotmo-media.senguo.me/v/fallback.webp?auth_key=${nowSec - 60}-0-0-exp`
+    media.richContentBlocks({ record_uid: 'rec-video' }, 42, [{
+      file_asset_uid: 'v-stable',
+      file_name: 'stable.mp4',
+      file_kind: 3,
+      mime_type: 'video/mp4',
+      size: 100,
+      download_url: rawVideo,
+      preview_url: expiredFallbackWebp,
+    }], undefined, ctx)
+    const afterExpiredFallback = await media.fetchMedia(ref)
+    expect(afterExpiredFallback.descriptor.mimeType).toBe('image/jpeg')
+    expect(requestedUrls.at(-1)).toBe(shorterPreferredJpeg)
     media.dispose()
   })
 

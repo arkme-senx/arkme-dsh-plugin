@@ -1172,14 +1172,21 @@ export class MediaRefreshBroker {
     ) {
       const existingExp = ossSignedUrlExpiresAtMillis(existing.remoteUrl)
       const incomingExp = ossSignedUrlExpiresAtMillis(descriptor.remoteUrl)
+      const allowDifferentPosterOverride = descriptor.refreshTarget.videoVariant === 'poster'
+        && incomingExp !== undefined
+        && incomingExp > now + 30_000
       if (
-        sameRemoteMediaResource(existing.remoteUrl, descriptor.remoteUrl)
+        (!allowDifferentPosterOverride || sameRemoteMediaResource(existing.remoteUrl, descriptor.remoteUrl))
         && existingExp !== undefined
         && existingExp > now + 30_000
         && incomingExp !== undefined
         && incomingExp < existingExp
       ) {
-        nextDescriptor = { ...descriptor, remoteUrl: existing.remoteUrl }
+        nextDescriptor = {
+          ...descriptor,
+          remoteUrl: existing.remoteUrl,
+          ...(descriptor.refreshTarget.videoVariant === 'poster' ? { mimeType: existing.mimeType } : {}),
+        }
       }
     }
     const resolvedLifetimeMillis = lifetimeMillis ?? (stableKey === undefined ? 30 * 60_000 : 24 * 60 * 60_000)
