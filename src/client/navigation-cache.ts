@@ -334,6 +334,33 @@ export function clearLastNavigationCache(storage?: Storage): void {
   catch { /* Ignore unavailable browser storage. */ }
 }
 
+/** Clear the last-user pointer and strip persisted selectedSourceRef entries so crash recovery returns to Arko home. */
+export function clearNavigationSelectedSources(storage?: Storage): void {
+  const target = storageOrUndefined(storage)
+  clearLastNavigationCache(target)
+  if (target === undefined) return
+  try {
+    const keys: string[] = []
+    for (let index = 0; index < target.length; index += 1) {
+      const key = target.key(index)
+      if (key?.startsWith(CACHE_KEY_PREFIX) === true) keys.push(key)
+    }
+    for (const key of keys) {
+      const raw = target.getItem(key)
+      if (raw === null) continue
+      const parsed = parseCacheWithSanitizeFlag(raw)
+      if (parsed === undefined) {
+        target.removeItem(key)
+        continue
+      }
+      if (parsed.cache.selectedSourceRef === undefined) continue
+      const nextCache: ArkmeNavigationCache = { ...parsed.cache }
+      delete nextCache.selectedSourceRef
+      target.setItem(key, JSON.stringify(nextCache))
+    }
+  } catch { /* Ignore unavailable browser storage. */ }
+}
+
 /** Signed source/image references are valid only inside the Provider instance that issued them. */
 export function reconcileNavigationProviderInstance(instanceId: string, storage?: Storage): boolean {
   const normalized = instanceId.trim()

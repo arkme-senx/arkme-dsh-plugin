@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  cachedSelectedSource, clearLastNavigationCache, readLastNavigationCache,
+  cachedSelectedSource, clearLastNavigationCache, clearNavigationSelectedSources, readLastNavigationCache,
   forgetNavigationProviderInstance, readNavigationCache, reconcileNavigationProviderInstance, reconcileSelectedSource,
   writeNavigationCache, type ArkmeNavigationCache,
 } from '../src/client/navigation-cache.js'
@@ -108,6 +108,16 @@ describe('Arkme navigation cache', () => {
     clearLastNavigationCache(storage)
     expect(readLastNavigationCache(storage)).toBeUndefined()
     expect(readNavigationCache(10001, storage)).toEqual(cache)
+
+    // Re-save selection and verify clearNavigationSelectedSources strips selectedSourceRef
+    // while retaining the directory list cache.
+    writeNavigationCache(cache, storage)
+    storage.setItem('dsh-arkme:navigation:v1:user:corrupt', '{bad-json')
+    clearNavigationSelectedSources(storage)
+    expect(readLastNavigationCache(storage)).toBeUndefined()
+    expect(readNavigationCache(10001, storage)?.selectedSourceRef).toBeUndefined()
+    expect(readNavigationCache(10001, storage)?.sources.root).toEqual([source])
+    expect(storage.getItem('dsh-arkme:navigation:v1:user:corrupt')).toBeNull()
   })
 
   it('preserves opaque topic parent references', () => {

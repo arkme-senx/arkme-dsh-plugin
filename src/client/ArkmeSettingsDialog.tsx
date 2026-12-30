@@ -96,7 +96,7 @@ export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, w
           data-arkme-feedback="neutral" onClick={onClose} /></div>
         <div className="arkme-settings-dialog-content" ref={content}>
         {section === 'arkme-account' && <ArkmeSettingsSurface workBuddyGrant={workBuddyGrant} />}
-        {section === 'arkme-appearance' && <ArkmeAppearanceSettings onRequestCloseDialog={onClose} />}
+        {section === 'arkme-appearance' && <ArkmeAppearanceSettings preferences={preferences} onRequestCloseDialog={onClose} />}
         {section === 'arkme-models' && <ArkmeModelSettings initialTab={modelTab} onOpenUsageAndPoints={() => onSelect('arkme-usage')} />}
         {section === 'arkme-usage' && <ArkmeAccountUsageSettings />}
         {section === 'arkme-data' && <ArkmeDataManagementSettings />}

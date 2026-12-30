@@ -9,6 +9,9 @@ import { ShareNetwork } from '@phosphor-icons/react/dist/icons/ShareNetwork'
 import { Sparkle } from '@phosphor-icons/react/dist/icons/Sparkle'
 import { Sun } from '@phosphor-icons/react/dist/icons/Sun'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
+import { useDesktopPresentationSaveError } from './desktop-presentation-preferences.js'
 import {
   APPEARANCE_FONTS,
   APPEARANCE_PRESETS,
@@ -283,12 +286,38 @@ function defaultGradientFromPair(pair: AppearanceColorPair): AppearanceGradient 
   }
 }
 
+type AppearanceThemePreferences = Pick<Context, 'theme' | 'on'>
+type AppearancePreferenceMode = 'light' | 'dark' | 'system'
+
+function resolveThemeSnapshotMode(snapshot: unknown): 'light' | 'dark' {
+  if (snapshot && typeof snapshot === 'object') {
+    const candidate = snapshot as { resolved?: unknown; active?: { colorScheme?: unknown }; preference?: unknown }
+    if (candidate.resolved === 'light' || candidate.resolved === 'dark') return candidate.resolved
+    if (candidate.active?.colorScheme === 'light' || candidate.active?.colorScheme === 'dark') return candidate.active.colorScheme
+    if (candidate.preference === 'light' || candidate.preference === 'dark') return candidate.preference
+  }
+  return typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light'
+}
+
 export function ArkmeAppearanceSettings({
+  preferences,
   onRequestCloseDialog,
 }: {
+  preferences?: AppearanceThemePreferences
   onRequestCloseDialog?(): void
 }) {
   useArkmeLocale()
+  const saveError = useDesktopPresentationSaveError()
+  const [appAppearance, setAppAppearance] = useState<{ preference: AppearancePreferenceMode; resolved: 'light' | 'dark' } | undefined>(() => {
+    if (!preferences) return undefined
+    const snapshot = preferences.theme.getTheme()
+    return {
+      preference: snapshot.preference === 'light' || snapshot.preference === 'dark' || snapshot.preference === 'system'
+        ? snapshot.preference
+        : 'system',
+      resolved: resolveThemeSnapshotMode(snapshot),
+    }
+  })
   const auth = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot).auth
   const accountKey = auth?.userId !== undefined ? `${auth.environment}:${String(auth.userId)}` : undefined
   const storeSnap = useArkmeAppearanceTheme(accountKey)
@@ -316,8 +345,27 @@ export function ArkmeAppearanceSettings({
     : (chatTargets[0]?.chatUid ?? '')
 
   const [previewMode, setPreviewMode] = useState<'light' | 'dark'>(() =>
-    typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light',
+    appAppearance?.resolved
+      ?? (typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light'),
   )
+  useEffect(() => {
+    if (!preferences) {
+      setAppAppearance(undefined)
+      return
+    }
+    const sync = (snapshot: unknown) => {
+      const candidate = snapshot as { preference?: unknown } | null | undefined
+      const preference: AppearancePreferenceMode = candidate?.preference === 'light' || candidate?.preference === 'dark' || candidate?.preference === 'system'
+        ? candidate.preference
+        : 'system'
+      const resolved = resolveThemeSnapshotMode(snapshot)
+      setAppAppearance({ preference, resolved })
+      setPreviewMode(resolved)
+    }
+    sync(preferences.theme.getTheme())
+    const stop = preferences.on('theme/change', sync)
+    return () => { stop() }
+  }, [preferences])
   const [draftTheme, setDraftTheme] = useState<AppearanceTheme>(() => storeSnap.pendingCustomizeTheme ?? storeSnap.theme)
   const [draftLayout, setDraftLayout] = useState<MessageCardLayout>(() => storeSnap.cardLayout)
   const [shareOpen, setShareOpen] = useState(false)
@@ -439,6 +487,45 @@ export function ArkmeAppearanceSettings({
   const overridesList = Object.values(storeSnap.chatOverrides)
 
   return <div style={styles.root} data-arkme-owned="appearance-settings">
+    {preferences && <section style={styles.section} data-arkme-app-appearance="true">
+      <div style={styles.row}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <strong style={{ fontSize: 13.5, fontWeight: 650, color: arkmeTheme.text }}>{tr('应用外观')}</strong>
+          <span style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('立即生效，并与「通用设置 -> 外观」同步')}</span>
+        </div>
+        <div style={styles.segGroup} role="group" aria-label={tr('应用外观')}>
+          {([
+            ['light', '浅色', Sun],
+            ['dark', '深色', Moon],
+            ['system', '跟随系统', Laptop],
+          ] as const).map(([id, label, Icon]) => {
+            const active = appAppearance?.preference === id
+            return <button
+              key={id}
+              type="button"
+              data-arkme-feedback="neutral"
+              data-arkme-app-appearance-option={id}
+              aria-pressed={active}
+              style={{ ...styles.segBtn, display: 'inline-flex', alignItems: 'center', gap: 4, ...(active ? styles.segBtnActive : {}) }}
+              onClick={() => {
+                preferences.theme.setTheme(id)
+                const latest = preferences.theme.getTheme()
+                const preference: AppearancePreferenceMode = latest.preference === 'light' || latest.preference === 'dark' || latest.preference === 'system'
+                  ? latest.preference
+                  : 'system'
+                const resolved = resolveThemeSnapshotMode(latest)
+                setAppAppearance({ preference, resolved })
+                setPreviewMode(resolved)
+              }}
+            >
+              <Icon size={12} aria-hidden />
+              <span>{tr(label)}</span>
+            </button>
+          })}
+        </div>
+      </div>
+      {saveError && <p role="alert" style={{ margin: 0, fontSize: 12, color: arkmeTheme.danger }}>{tr(saveError)}</p>}
+    </section>}
     <section style={styles.heroCard}>
       <div style={styles.heroTop}>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -479,10 +566,17 @@ export function ArkmeAppearanceSettings({
               {tr('已自动校正 {v0} 处对比度', { v0: String(validated.adjustments.length) })}
             </span>}
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <div style={styles.segGroup} role="group" aria-label={tr('预览配色模式')}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 11.5, color: arkmeTheme.secondary }}>{tr('预览/编辑')}</span>
+            <div
+              style={styles.segGroup}
+              role="group"
+              aria-label={tr('预览配色模式')}
+              title={tr('仅切换预览与当前编辑的配色，不改变应用外观')}
+            >
               <button
                 type="button"
+                aria-pressed={previewMode === 'light'}
                 style={{ ...styles.segBtn, ...(previewMode === 'light' ? styles.segBtnActive : {}) }}
                 onClick={() => setPreviewMode('light')}
               >
@@ -491,6 +585,7 @@ export function ArkmeAppearanceSettings({
               </button>
               <button
                 type="button"
+                aria-pressed={previewMode === 'dark'}
                 style={{ ...styles.segBtn, ...(previewMode === 'dark' ? styles.segBtnActive : {}) }}
                 onClick={() => setPreviewMode('dark')}
               >

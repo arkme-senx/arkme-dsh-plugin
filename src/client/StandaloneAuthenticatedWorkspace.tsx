@@ -38,6 +38,7 @@ import { bindScreenshotAskDsh } from './screenshot-ask-dsh.js'
 import { arkmeUi } from './ui-controller.js'
 import { WORKBUDDY_AUTHORIZATION_OPEN, workBuddyAccountScope } from './workbuddy-authorization.js'
 import { WorkspaceCrashDiagnostics, WorkspaceNavigationTrace } from './workspace-crash-diagnostics.js'
+import { clearLastNavigationCache, clearNavigationSelectedSources } from './navigation-cache.js'
 import { callArkme } from './api.js'
 import { bindConversationWindows } from './conversation-window-sync.js'
 import { bindLongArticleWindowAccount } from './long-article-window.js'
@@ -246,20 +247,134 @@ export default function StandaloneAuthenticatedWorkspace({
       }}
     >
       <div data-slot="sidebar" style={{ minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
-        <ArkmePersistentSidebar {...sidebarProps} />
+        <WorkspaceCrashDiagnostics
+          trace={trace}
+          surface="sidebar"
+          isolate
+          fallback={reset => <div
+            role="alert"
+            data-arkme-panel-error="sidebar"
+            style={{
+              height: '100%',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 10,
+              padding: 16,
+              background: 'var(--dsw-specific-sidebar-fill, #f6f7f9)',
+              color: 'var(--dsw-alias-label-secondary, #5c6470)',
+              fontSize: 13,
+              textAlign: 'center',
+              boxSizing: 'border-box',
+            }}
+          >
+            <span>侧栏遇到临时渲染异常</span>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+              <button
+                type="button"
+                onClick={reset}
+                style={{
+                  height: 30,
+                  padding: '0 12px',
+                  border: 0,
+                  borderRadius: 8,
+                  background: 'var(--dsw-alias-button-primary-fill, #17191c)',
+                  color: 'var(--dsw-alias-label-primary-inverted, #ffffff)',
+                  fontFamily: 'inherit',
+                  fontSize: 12,
+                  cursor: 'pointer',
+                }}
+              >
+                重试侧栏
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  clearLastNavigationCache()
+                  clearNavigationSelectedSources()
+                  arkmeUi.showArkoHome({ resetVisit: true })
+                  reset()
+                }}
+                style={{
+                  height: 30,
+                  padding: '0 12px',
+                  border: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.12))',
+                  borderRadius: 8,
+                  background: 'var(--dsw-alias-bg-base, #ffffff)',
+                  color: 'var(--dsw-alias-label-primary, #17191c)',
+                  fontFamily: 'inherit',
+                  fontSize: 12,
+                  cursor: 'pointer',
+                }}
+              >
+                回到首页
+              </button>
+            </div>
+          </div>}
+        >
+          <ArkmePersistentSidebar {...sidebarProps} />
+        </WorkspaceCrashDiagnostics>
       </div>
       <div data-slot="main" style={{ minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
-        <WorkspaceCrashDiagnostics trace={trace}>
+        <WorkspaceCrashDiagnostics trace={trace} surface="main">
           <ArkmePersistentWorkspace {...workspaceProps} />
         </WorkspaceCrashDiagnostics>
       </div>
       <div data-slot="rightbar" style={{ width: 0, height: 0, overflow: 'hidden' }}>
-        <ArkmePersistentDetails {...detailsProps} />
+        <WorkspaceCrashDiagnostics trace={trace} surface="details" isolate fallback={() => null}>
+          <ArkmePersistentDetails {...detailsProps} />
+        </WorkspaceCrashDiagnostics>
       </div>
     </div>
 
     {!gateEnabled && <ArkmeWebLoginOverlay t={loginT} />}
-    <ArkmeSettingsHost preferences={preferences} />
+    <WorkspaceCrashDiagnostics
+      trace={trace}
+      surface="settings"
+      isolate
+      fallback={reset => <div
+        role="alert"
+        data-arkme-panel-error="settings"
+        style={{
+          position: 'fixed',
+          right: 20,
+          bottom: 20,
+          zIndex: 1200,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 10,
+          padding: '10px 14px',
+          borderRadius: 12,
+          border: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.12))',
+          background: 'var(--dsw-alias-bg-layer-2, #f3f4f6)',
+          color: 'var(--dsw-alias-label-primary, #17191c)',
+          boxShadow: 'var(--dsw-shadow-lv2, 0 4px 16px rgba(0,0,0,0.12))',
+          fontSize: 13,
+        }}
+      >
+        <span>设置面板遇到临时渲染异常</span>
+        <button
+          type="button"
+          onClick={reset}
+          style={{
+            height: 28,
+            padding: '0 10px',
+            border: 0,
+            borderRadius: 8,
+            background: 'var(--dsw-alias-button-primary-fill, #17191c)',
+            color: 'var(--dsw-alias-label-primary-inverted, #ffffff)',
+            fontFamily: 'inherit',
+            fontSize: 12,
+            cursor: 'pointer',
+          }}
+        >
+          关闭
+        </button>
+      </div>}
+    >
+      <ArkmeSettingsHost preferences={preferences} />
+    </WorkspaceCrashDiagnostics>
     <ArkmeSocialBindingDialog />
     {!webMode && <AppMigrationDialog />}
     <ArkmeWorkBuddyFeedback />

@@ -5995,7 +5995,9 @@ export function ArkmeSurface({
   useEffect(() => {
     if (active && authenticatedAccountKey) void viewportPersistence.hydrate()
   }, [active, authenticatedAccountKey, conversationKey, viewportPersistence])
-  useLayoutEffect(() => {
+  // Commit live-tail delta projections after paint (never in useLayoutEffect,
+  // which triggers React #185 SyncLane nested updates), matching line 2098.
+  useEffect(() => {
     if (!activeConversation || !authenticated || source === undefined || timelineStateKey !== conversationKey
       || !unifiedWindow) return
     const cached = conversationCacheRef.current.getTimeline(conversationKey)

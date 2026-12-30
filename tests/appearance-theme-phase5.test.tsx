@@ -547,4 +547,61 @@ describe('Phase 5 — Reactive Desktop CSS Engine, Persistence & UI Components',
     expect((sendCall!.params as { sourceRef: string; textContent: string }).sourceRef).toBe('src_chat_alice')
     expect((sendCall!.params as { sourceRef: string; textContent: string }).textContent).toContain('https://jiwo.cc/s/sid_theme_001#theme')
   })
+
+  it('switches real app appearance via preferences, stays synced with theme/change, and isolates preview toggle', () => {
+    let snapshot: { preference: 'light' | 'dark' | 'system'; resolved: 'light' | 'dark' } = {
+      preference: 'dark',
+      resolved: 'dark',
+    }
+    const listeners = new Set<(next: typeof snapshot) => void>()
+    const setTheme = vi.fn((next: 'light' | 'dark' | 'system') => {
+      snapshot = { preference: next, resolved: next === 'system' ? 'dark' : next }
+      for (const listener of listeners) listener(snapshot)
+    })
+    const preferences = {
+      theme: { getTheme: () => snapshot, setTheme },
+      on: (_event: string, listener: (next: typeof snapshot) => void) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    } as unknown as Parameters<typeof ArkmeAppearanceSettings>[0]['preferences']
+
+    const el = renderNode(<ArkmeAppearanceSettings preferences={preferences} />)
+    const appGroup = el.querySelector('[data-arkme-app-appearance="true"]')!
+    expect(appGroup).not.toBeNull()
+    const lightBtn = appGroup.querySelector<HTMLButtonElement>('[data-arkme-app-appearance-option="light"]')!
+    const darkBtn = appGroup.querySelector<HTMLButtonElement>('[data-arkme-app-appearance-option="dark"]')!
+    const previewGroup = el.querySelector('[aria-label="预览配色模式"]')!
+    const previewLightBtn = [...previewGroup.querySelectorAll<HTMLButtonElement>('button')].find(btn => btn.textContent?.includes('浅色'))!
+    const previewDarkBtn = [...previewGroup.querySelectorAll<HTMLButtonElement>('button')].find(btn => btn.textContent?.includes('深色'))!
+
+    expect(darkBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(previewDarkBtn.getAttribute('aria-pressed')).toBe('true')
+
+    // Preview toggle alone must NOT mutate global app appearance.
+    act(() => { previewLightBtn.click() })
+    expect(setTheme).not.toHaveBeenCalled()
+    expect(darkBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(previewLightBtn.getAttribute('aria-pressed')).toBe('true')
+
+    // Top-level app appearance toggle writes through preferences.theme and syncs preview mode.
+    act(() => { lightBtn.click() })
+    expect(setTheme).toHaveBeenCalledWith('light')
+    expect(lightBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(previewLightBtn.getAttribute('aria-pressed')).toBe('true')
+
+    // External update (e.g. General -> Appearance) syncs back cleanly.
+    act(() => {
+      snapshot = { preference: 'dark', resolved: 'dark' }
+      for (const listener of listeners) listener(snapshot)
+    })
+    expect(darkBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(previewDarkBtn.getAttribute('aria-pressed')).toBe('true')
+
+    // Rejected setTheme keeps prior active state instead of faking success.
+    setTheme.mockImplementationOnce(() => undefined)
+    act(() => { lightBtn.click() })
+    expect(darkBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(previewDarkBtn.getAttribute('aria-pressed')).toBe('true')
+  })
 })

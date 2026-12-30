@@ -1,4 +1,11 @@
-import { Component, type CSSProperties, type ReactNode } from 'react'
+import { Component, type CSSProperties, type ErrorInfo, type ReactNode } from 'react'
+import { clearLastNavigationCache, clearNavigationSelectedSources } from './navigation-cache.js'
+import { arkmeUi } from './ui-controller.js'
+import { WorkspaceNavigationTrace, reportWorkspaceCrash } from './workspace-crash-diagnostics.js'
+
+const CRASH_RECOVERY_STORAGE_KEY = 'arkme:workspace-crash-recovery:v1'
+const CRASH_LOOP_WINDOW_MILLIS = 30_000
+const CRASH_LOOP_THRESHOLD = 2
 
 const fallbackContainerStyle: CSSProperties = {
   width: '100%',
@@ -11,7 +18,7 @@ const fallbackContainerStyle: CSSProperties = {
 }
 
 const errorCardStyle: CSSProperties = {
-  width: 'min(400px, calc(100% - 32px))',
+  width: 'min(420px, calc(100% - 32px))',
   padding: '24px 22px',
   borderRadius: 16,
   border: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.10))',
@@ -21,8 +28,16 @@ const errorCardStyle: CSSProperties = {
   boxSizing: 'border-box',
 }
 
-const errorButtonStyle: CSSProperties = {
+const errorButtonRowStyle: CSSProperties = {
   marginTop: 16,
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  gap: 10,
+  flexWrap: 'wrap',
+}
+
+const errorButtonStyle: CSSProperties = {
   height: 36,
   padding: '0 18px',
   border: 0,
@@ -33,6 +48,49 @@ const errorButtonStyle: CSSProperties = {
   fontSize: 13,
   fontWeight: 600,
   cursor: 'pointer',
+}
+
+const secondaryErrorButtonStyle: CSSProperties = {
+  height: 36,
+  padding: '0 16px',
+  border: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12))',
+  borderRadius: 10,
+  background: 'var(--dsw-alias-bg-base, #ffffff)',
+  color: 'var(--dsw-alias-label-primary, #17191c)',
+  fontFamily: 'inherit',
+  fontSize: 13,
+  fontWeight: 500,
+  cursor: 'pointer',
+}
+
+function recordCrashAttempt(storage?: Storage, now = Date.now()): boolean {
+  const target = storage ?? (() => {
+    try { return typeof window === 'undefined' ? undefined : window.sessionStorage }
+    catch { return undefined }
+  })()
+  if (!target) return false
+  let count = 1
+  try {
+    const raw = target.getItem(CRASH_RECOVERY_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as { count?: unknown; lastAtMillis?: unknown }
+      const prevCount = typeof parsed.count === 'number' && Number.isSafeInteger(parsed.count) && parsed.count > 0 ? parsed.count : 0
+      const prevAt = typeof parsed.lastAtMillis === 'number' && Number.isFinite(parsed.lastAtMillis) ? parsed.lastAtMillis : 0
+      if (prevAt > 0 && now >= prevAt && now - prevAt <= CRASH_LOOP_WINDOW_MILLIS) {
+        count = prevCount + 1
+      }
+    }
+    target.setItem(CRASH_RECOVERY_STORAGE_KEY, JSON.stringify({ count, lastAtMillis: now }))
+  } catch {
+    return false
+  }
+  return count >= CRASH_LOOP_THRESHOLD
+}
+
+function clearPoisonedNavigationAndGoHome(): void {
+  clearLastNavigationCache()
+  clearNavigationSelectedSources()
+  arkmeUi.showArkoHome({ resetVisit: true })
 }
 
 const DYNAMIC_CHUNK_ERROR_PATTERNS = [
@@ -61,34 +119,73 @@ export function isDynamicChunkLoadError(error: unknown, depth = 0): boolean {
 }
 
 export class StandaloneChunkErrorBoundary extends Component<
-  { locale?: 'zh' | 'en'; onReload?: () => void; children: ReactNode },
-  { failureKind: 'chunk' | 'runtime' | null }
+  {
+    locale?: 'zh' | 'en'
+    surface?: string
+    trace?: WorkspaceNavigationTrace
+    onReload?: () => void
+    onRecoverHome?: () => void
+    children: ReactNode
+  },
+  { failureKind: 'chunk' | 'runtime' | null; crashLoop: boolean }
 > {
-  override state: { failureKind: 'chunk' | 'runtime' | null } = { failureKind: null }
+  override state: { failureKind: 'chunk' | 'runtime' | null; crashLoop: boolean } = {
+    failureKind: null,
+    crashLoop: false,
+  }
+  private readonly fallbackTrace = new WorkspaceNavigationTrace()
 
   static getDerivedStateFromError(error: unknown): { failureKind: 'chunk' | 'runtime' } {
     return { failureKind: isDynamicChunkLoadError(error) ? 'chunk' : 'runtime' }
+  }
+
+  override componentDidCatch(error: unknown, info: ErrorInfo): void {
+    reportWorkspaceCrash(
+      error,
+      info,
+      this.props.trace ?? this.fallbackTrace,
+      { surface: this.props.surface ?? 'shell' },
+    )
+    const crashLoop = recordCrashAttempt()
+    if (crashLoop) {
+      clearPoisonedNavigationAndGoHome()
+      if (!this.state.crashLoop) this.setState({ crashLoop: true })
+    }
   }
 
   override render(): ReactNode {
     if (this.state.failureKind === null) return this.props.children
     const isChunkError = this.state.failureKind === 'chunk'
     const isEn = this.props.locale === 'en'
-    const reload = this.props.onReload ?? (() => { window.location.reload() })
+    const isCrashLoop = this.state.crashLoop
+    const performReload = this.props.onReload ?? (() => { window.location.reload() })
+    const reload = () => {
+      if (isCrashLoop) clearPoisonedNavigationAndGoHome()
+      performReload()
+    }
+    const recoverHome = () => {
+      clearPoisonedNavigationAndGoHome()
+      ;(this.props.onRecoverHome ?? performReload)()
+    }
     const title = isChunkError
       ? (isEn ? 'Failed to load Arkme workspace' : '工作台模块加载失败')
       : (isEn ? 'Arkme workspace encountered a rendering error' : '工作台页面渲染异常')
-    const detail = isChunkError
+    const detail = isCrashLoop
       ? (isEn
-        ? 'The application may have been updated or your network connection was interrupted.'
-        : '服务可能刚完成更新或网络短暂波动，请刷新页面重试。')
-      : (isEn
-        ? 'A temporary rendering issue occurred. Please reload to recover.'
-        : '页面遇到临时渲染异常，请刷新页面恢复。')
+        ? 'Repeated crashes were detected. Reloading will clear the previous conversation and return to Arko Home.'
+        : '检测到连续渲染异常，已清除上次打开的会话。刷新页面将恢复到 Arko 首页。')
+      : isChunkError
+        ? (isEn
+          ? 'The application may have been updated or your network connection was interrupted.'
+          : '服务可能刚完成更新或网络短暂波动，请刷新页面重试。')
+        : (isEn
+          ? 'A temporary rendering issue occurred. Please reload to recover.'
+          : '页面遇到临时渲染异常，请刷新页面恢复。')
     return <div style={fallbackContainerStyle}>
       <section
         role="alert"
         data-arkme-workspace-error={this.state.failureKind}
+        data-arkme-crash-loop={isCrashLoop ? 'true' : undefined}
         data-arkme-chunk-error={isChunkError ? 'true' : undefined}
         style={errorCardStyle}
       >
@@ -98,13 +195,23 @@ export class StandaloneChunkErrorBoundary extends Component<
         <p style={{ margin: '8px 0 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary, #5c6470)' }}>
           {detail}
         </p>
-        <button
-          type="button"
-          style={errorButtonStyle}
-          onClick={reload}
-        >
-          {isEn ? 'Reload' : '刷新页面'}
-        </button>
+        <div style={errorButtonRowStyle}>
+          <button
+            type="button"
+            style={errorButtonStyle}
+            onClick={reload}
+          >
+            {isEn ? 'Reload' : '刷新页面'}
+          </button>
+          <button
+            type="button"
+            data-arkme-workspace-recover-home="true"
+            style={secondaryErrorButtonStyle}
+            onClick={recoverHome}
+          >
+            {isEn ? 'Return Home' : '恢复到首页'}
+          </button>
+        </div>
       </section>
     </div>
   }
