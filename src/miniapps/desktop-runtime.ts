@@ -2027,12 +2027,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const port = await this.ensureIsolatedServer()
     const userId = (await this.options.currentUserId()) ?? 0
     const webSha256 = resolved.artifact_sha256!.toLowerCase()
-    const hasTeamDataMounts = Array.isArray(manifest.team_data_mounts) && manifest.team_data_mounts.length > 0
-    // Bind team_data_mounts installations cryptographically to the verified artifact so older
-    // windows / standalone / DSH / other machines can never share or ride on a newer version's grant.
-    const installationId = hasTeamDataMounts
-      ? `dsh-tds-${userId}-${extensionId}-${sha256Hex(Buffer.from(`${version}:${webSha256}:${resolved.manifest_sha256!.toLowerCase()}`, 'utf8')).slice(0, 16)}`
-      : `dsh-preview-${userId}-${extensionId}`
+    const installationId = `dsh-preview-${userId}-${extensionId}`
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
     const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
     const launchParams = sanitizeLaunchParams(input.launchParams)

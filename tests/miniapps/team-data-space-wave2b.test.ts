@@ -332,10 +332,13 @@ describe('Team Data Space Wave 2B', () => {
 
       // Direct handleTeamCollectionMethod test for cloud allowlist & key stripping
       const { handleTeamCollectionMethod } = await import('../../src/miniapps/desktop-runtime/bridge-storage.js')
+      const trustedSha = 'deadbeef'.repeat(8)
       const cloudSession = {
         sessionId: 's_cloud',
         installationId: 'inst_1',
         extensionId: SAMPLE_DST_EXT,
+        version: '2.0.0',
+        webSha256: trustedSha.toUpperCase(),
         storageSchemaVersion: 2,
         rootDir: distDir,
       } as never
@@ -353,6 +356,8 @@ describe('Team Data Space Wave 2B', () => {
         team_id: 101,
         smuggled_key: 'bad',
         max_age_rating: '17+',
+        client_version: '9.9.9',
+        client_web_sha256: 'spoofed',
       })
       const mountsReq = extCalls.find(c => c.path === '/api/v1/miniapps/team-collection/mounts')!
       expect(mountsReq.headers).toEqual({ 'X-Arkme-MiniApp-Bridge': '1' })
@@ -360,21 +365,30 @@ describe('Team Data Space Wave 2B', () => {
         installation_id: 'inst_1',
         extension_id: SAMPLE_DST_EXT,
         team_id: 101,
+        client_version: '2.0.0',
+        client_web_sha256: trustedSha,
       })
 
-      await handleTeamCollectionMethod(storageHost, cloudSession, 'mp.teamCollection.sync', 101, {
-        team_id: 101,
-        mount: 'attendance_src',
-        acl_version: 'acl_v1',
-        collection: 'checkin_rules',
-        since_seq: 0,
-        OWNER_KEY: 'evil',
-      })
-      const syncReq = extCalls.find(c => c.path === '/api/v1/miniapps/team-collection/sync')!
-      expect(syncReq.body.mount).toBe('attendance_src')
-      expect(syncReq.body.acl_version).toBe('acl_v1')
-      expect(syncReq.body.OWNER_KEY).toBeUndefined()
-      expect(syncReq.body.installation_id).toBe('inst_1')
+      for (const op of ['query', 'sync', 'upsert', 'delete'] as const) {
+        await handleTeamCollectionMethod(storageHost, cloudSession, `mp.teamCollection.${op}`, 101, {
+          team_id: 101,
+          mount: 'attendance_src',
+          acl_version: 'acl_v1',
+          collection: 'checkin_rules',
+          since_seq: 0,
+          OWNER_KEY: 'evil',
+          CLIENT_VERSION: '0.0.1',
+          Client_Web_Sha256: '0'.repeat(64),
+        })
+        const req = extCalls.find(c => c.path === `/api/v1/miniapps/team-collection/${op}`)!
+        expect(req.body.mount).toBe('attendance_src')
+        expect(req.body.OWNER_KEY).toBeUndefined()
+        expect(req.body.CLIENT_VERSION).toBeUndefined()
+        expect(req.body.Client_Web_Sha256).toBeUndefined()
+        expect(req.body.client_version).toBe('2.0.0')
+        expect(req.body.client_web_sha256).toBe(trustedSha)
+        expect(req.body.installation_id).toBe('inst_1')
+      }
     } finally {
       runtime.close()
     }
@@ -971,7 +985,7 @@ describe('Team Data Space Wave 2B', () => {
     expect(scSrc).toContain("!parsedOp.startsWith('miniapps.team.data-spaces.')")
   })
 
-  it('R2 fixes: launchTeamRef fails closed (or falls back to launchTeamHint), and team_data_mounts installationId is artifact-pinned', async () => {
+  it('R2/R3 fixes: launchTeamRef fails closed (or falls back to launchTeamHint), canonical installationId inherits narrowed storage:team grants across v1->v2 mounts, and stale windows are blocked locally', async () => {
     // R2-002a: missing resolveMiniAppTeamGrantRefs without launchTeamHint fails closed with 503
     const openCalls: Array<Record<string, unknown>> = []
     const mockRuntime = {
@@ -1022,9 +1036,15 @@ describe('Team Data Space Wave 2B', () => {
 
     const openWithBundle = async (
       sharedStateDir: string,
-      opts: { version: string; manifest: Record<string, unknown>; appJs: string },
+      opts: {
+        version: string
+        manifest: Record<string, unknown>
+        appJs: string
+        firstPartyOfficial?: boolean
+        openPolicy?: Record<string, unknown>
+      },
     ) => {
-      const bDir = makeTempDir('tds-pin-bundle-')
+      const bDir = makeTempDir('tds-canon-bundle-')
       createMinimalBundle(bDir, opts.manifest, opts.appJs)
       const packed = packMiniAppDirectoryToZip(bDir)
       const zipBytes = packed.zipBytes
@@ -1046,7 +1066,7 @@ describe('Team Data Space Wave 2B', () => {
       const rt = new ArkmeDesktopMiniAppRuntime({
         webPort: 4173,
         environment: 'test',
-        stateDirectory: sharedStateDir,
+        cacheDirectory: sharedStateDir,
         trustedSigningKeys: { [keyId]: rawPubKey },
         currentUserId: async () => 7,
         fetchImpl: async () => new Response(new Uint8Array(zipBytes), { status: 200 }),
@@ -1063,44 +1083,100 @@ describe('Team Data Space Wave 2B', () => {
               signing_key_id: keyId,
               signature: sig,
               visibility: 'team',
+              ...(opts.firstPartyOfficial ? { first_party_official: true } : {}),
+              ...(opts.openPolicy ? { open_policy: opts.openPolicy } : {}),
             } as T
           }
           return { ok: true } as T
         },
       })
-      try {
-        const s = await rt.openCloud({ extensionId: SAMPLE_DST_EXT, launchParams: { team_id: 901 } })
-        const internal = (rt as unknown as { sessions: Map<string, { installationId: string }> }).sessions.get(s.sessionId)!
-        return internal.installationId
-      } finally {
-        rt.close()
-      }
+      const s = await rt.openCloud({ extensionId: SAMPLE_DST_EXT, launchParams: { team_id: 901 } })
+      const internal = (rt as unknown as { sessions: Map<string, { installationId: string; version: string; webSha256: string }> }).sessions.get(s.sessionId)!
+      return { rt, sessionId: s.sessionId, installationId: internal.installationId, webSha256: internal.webSha256 }
     }
 
-    const sharedState = makeTempDir('tds-pin-state-')
-    const idUnmounted = await openWithBundle(sharedState, {
+    // R3-001: unmounted v1 and mounted v2 share ONE canonical installationId so narrowed
+    // storage:team grants (selected_teams: [901]) are inherited and never silently widened to `all`.
+    const sharedState = makeTempDir('tds-canon-state-')
+    const v1Open = await openWithBundle(sharedState, {
       version: '1.0.0',
-      manifest: { ...makeValidManifest(), team_data_mounts: undefined },
+      manifest: { ...makeValidManifest({ version: '1.0.0' }), team_data_mounts: undefined },
       appJs: 'console.log("unmounted-v1")',
     })
-    const idMountedV1 = await openWithBundle(sharedState, {
-      version: '1.0.0',
-      manifest: makeValidManifest({ version: '1.0.0' }),
-      appJs: 'console.log("mounted-v1")',
-    })
-    const idMountedV2 = await openWithBundle(sharedState, {
-      version: '2.0.0',
-      manifest: makeValidManifest({ version: '2.0.0' }),
-      appJs: 'console.log("mounted-v2")',
-    })
+    let v2LegacyOpen: Awaited<ReturnType<typeof openWithBundle>> | undefined
+    let v2Open: Awaited<ReturnType<typeof openWithBundle>> | undefined
+    try {
+      expect(v1Open.installationId).toBe(`dsh-preview-7-${SAMPLE_DST_EXT}`)
+      await v1Open.rt.confirmGrants({
+        sessionId: v1Open.sessionId,
+        grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
+      })
 
-    expect(idUnmounted).toBe(`dsh-preview-7-${SAMPLE_DST_EXT}`)
-    expect(idMountedV1.startsWith(`dsh-tds-7-${SAMPLE_DST_EXT}-`)).toBe(true)
-    expect(idMountedV2.startsWith(`dsh-tds-7-${SAMPLE_DST_EXT}-`)).toBe(true)
-    expect(idMountedV1.length).toBeLessThanOrEqual(128)
-    expect(idMountedV2.length).toBeLessThanOrEqual(128)
-    expect(idMountedV1).not.toBe(idUnmounted)
-    expect(idMountedV2).not.toBe(idMountedV1)
+      // Without open_policy, version bump requires re-consent (grantsConfirmed=false) while inheriting narrowed [901]
+      v2LegacyOpen = await openWithBundle(sharedState, {
+        version: '2.0.0',
+        manifest: makeValidManifest({
+          version: '2.0.0',
+          permissions: [
+            { scope: 'storage:team', required: true, default_range: 'all', reason: '宽默认范围升级测试' },
+          ],
+        }),
+        appJs: 'console.log("mounted-v2")',
+      })
+      expect(v2LegacyOpen.installationId).toBe(`dsh-preview-7-${SAMPLE_DST_EXT}`)
+      expect(v2LegacyOpen.installationId).toBe(v1Open.installationId)
+      const v2LegacySummary = (v2LegacyOpen.rt as unknown as { sessions: Map<string, { grantsConfirmed: boolean; grantedPermissions: Array<{ scope: string; range: string; allowed_team_ids?: number[] }> }> }).sessions.get(v2LegacyOpen.sessionId)!
+      expect(v2LegacySummary.grantsConfirmed).toBe(false)
+      expect(v2LegacySummary.grantedPermissions).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+      ])
+
+      // With official direct_auto open_policy requesting range='all', prior narrowed [901] is preserved and NEVER widened to 'all'
+      v2Open = await openWithBundle(sharedState, {
+        version: '2.0.0',
+        manifest: makeValidManifest({
+          version: '2.0.0',
+          permissions: [
+            { scope: 'storage:team', required: true, default_range: 'all', reason: '宽默认范围升级测试' },
+          ],
+        }),
+        appJs: 'console.log("mounted-v2")',
+        firstPartyOfficial: true,
+        openPolicy: {
+          policy_version: 'v2',
+          mode: 'direct_auto',
+          redline_safe: true,
+          first_party_official: true,
+          auto_grants: [{ scope: 'storage:team', range: 'all' }],
+        },
+      })
+      expect(v2Open.installationId).toBe(`dsh-preview-7-${SAMPLE_DST_EXT}`)
+      const v2Summary = (v2Open.rt as unknown as { sessions: Map<string, { grantsConfirmed: boolean; grantedPermissions: Array<{ scope: string; range: string; allowed_team_ids?: number[] }> }> }).sessions.get(v2Open.sessionId)!
+      expect(v2Summary.grantsConfirmed).toBe(true)
+      expect(v2Summary.grantedPermissions).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+      ])
+
+      // Confirming v2 on disk makes v1's stale-version local guard fail closed immediately
+      const v1StaleCall = await v1Open.rt.handleBridgeCall({
+        sessionId: v1Open.sessionId,
+        envelope: {
+          v: 1,
+          type: 'request',
+          id: 'stale_v1',
+          source: 'web',
+          target: 'host',
+          method: 'mp.teamCollection.listMounts',
+          params: { team_id: 901 },
+        },
+      })
+      expect(v1StaleCall.reply?.result?.ok).toBe(false)
+      expect(v1StaleCall.reply?.result?.error?.code).toBe('team_data_space_mount_reapproval_required')
+    } finally {
+      v1Open.rt.close()
+      v2LegacyOpen?.rt.close()
+      v2Open?.rt.close()
+    }
 
     // External grants-v1.json update is picked up on next ensurePersistedGrantsLoaded() check
     const rtCheck = new ArkmeDesktopMiniAppRuntime({
@@ -1112,6 +1188,7 @@ describe('Team Data Space Wave 2B', () => {
     })
     try {
       const storePath = (rtCheck as unknown as { grantsStorePath: () => string }).grantsStorePath()
+      const canonicalId = `dsh-preview-7-${SAMPLE_DST_EXT}`
       const extHash = 'a'.repeat(64)
       ;(rtCheck as unknown as { ensurePersistedGrantsLoaded: () => void }).ensurePersistedGrantsLoaded()
       const { mkdirSync } = await import('node:fs')
@@ -1119,10 +1196,10 @@ describe('Team Data Space Wave 2B', () => {
       writeFileSync(storePath, JSON.stringify({
         schemaVersion: 1,
         entries: {
-          [idMountedV2]: {
-            installationId: idMountedV2,
+          [canonicalId]: {
+            installationId: canonicalId,
             extensionId: SAMPLE_DST_EXT,
-            version: '2.0.0',
+            version: '3.0.0',
             webSha256: extHash,
             grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
             updatedAt: Date.now(),
@@ -1131,8 +1208,8 @@ describe('Team Data Space Wave 2B', () => {
         publicSocialAckUserIds: [],
       }))
       ;(rtCheck as unknown as { ensurePersistedGrantsLoaded: () => void }).ensurePersistedGrantsLoaded()
-      const loaded = (rtCheck as unknown as { persistedGrants: Map<string, { version: string; webSha256: string }> }).persistedGrants.get(idMountedV2)
-      expect(loaded?.version).toBe('2.0.0')
+      const loaded = (rtCheck as unknown as { persistedGrants: Map<string, { version: string; webSha256: string }> }).persistedGrants.get(canonicalId)
+      expect(loaded?.version).toBe('3.0.0')
       expect(loaded?.webSha256).toBe(extHash)
     } finally {
       rtCheck.close()
