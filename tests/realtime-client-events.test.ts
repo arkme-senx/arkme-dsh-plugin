@@ -25,6 +25,7 @@ import {
 import type { ArkmeAuthSnapshot, ArkmeBotSummary, ArkmeChatClientEvent } from '../src/types.js'
 import {subscribeTeamMessageChanges,subscribeTeamWorkspaceChanges} from '../src/client/team-messaging-events.js'
 import { subscribeLoginDeviceChanges } from '../src/client/login-device-events.js'
+import { subscribeMiniAppHostEvents } from '../src/client/miniapp-window.js'
 import { recordingRealtimeSignals } from '../src/client/recordings/recording-realtime-signal.js'
 import { useProfileRevision } from '../src/client/profile-change-store.js'
 
@@ -987,6 +988,43 @@ it('official hints refresh only the official owner and reconnect reconciles it e
     expect(invalidate).toHaveBeenCalledWith('test:42')
     expect(invalidateMiniApp).toHaveBeenCalledWith('test:42')
   } finally { await act(async () => renderer.unmount()) }
+})
+
+it('miniapp_team_data requires matching Host accountScope, compensates gapped reconcile once, and skips gapless resume', async () => {
+  let socket!: { onmessage: ((event: MessageEvent<string>) => void) | null }
+  class FakeWebSocket { onopen = null; onmessage = null; constructor() { socket = this }; close() {} }
+  vi.stubGlobal('WebSocket', FakeWebSocket)
+  const invalidateOfficial = vi.spyOn(officialNotifications, 'invalidate').mockImplementation(() => {})
+  const invalidateMiniApp = vi.spyOn(miniAppNotifications, 'invalidate').mockImplementation(() => {})
+  const records = vi.spyOn(arkmeInterwovenInvalidation, 'invalidate')
+  const received: unknown[] = []
+  const stopHostEvents = subscribeMiniAppHostEvents((ev) => {
+    if (ev.type === 'team-data-changed') received.push(ev)
+  })
+  vi.spyOn(clientApi, 'callArkme').mockResolvedValue({ items: [], hasMore: false })
+  function Harness() { useArkmeRealtimeClientEvents({ status: 'authenticated', userId: 42, environment: 'test' }, 1, false); return null }
+  let renderer!: ReactTestRenderer
+  try {
+    await act(async () => { renderer = create(createElement(Harness)) })
+    records.mockClear(); invalidateOfficial.mockClear(); invalidateMiniApp.mockClear()
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'projection-invalidated', projection: 'miniapp_team_data', revision: 1 }) } as MessageEvent<string>) })
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'projection-invalidated', projection: 'miniapp_team_data', revision: 2, accountScope: 'test:99' }) } as MessageEvent<string>) })
+    expect(received).toEqual([])
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'projection-invalidated', projection: 'miniapp_team_data', revision: 4, accountScope: 'test:42' }) } as MessageEvent<string>) })
+    expect(received).toEqual([{ type: 'team-data-changed', accountKey: 'test:42' }])
+    expect(invalidateOfficial).not.toHaveBeenCalled()
+    expect(invalidateMiniApp).not.toHaveBeenCalled()
+    expect(records).not.toHaveBeenCalled()
+    received.length = 0
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'reconcile', revision: 5, connected: true, resumed: true, refresh: 'none' }) } as MessageEvent<string>) })
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'reconcile', revision: 6, connected: true, refresh: 'if-stale' }) } as MessageEvent<string>) })
+    expect(received).toEqual([])
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'reconcile', revision: 7, connected: true, refresh: 'none' }) } as MessageEvent<string>) })
+    expect(received).toEqual([{ type: 'team-data-changed', accountKey: 'test:42' }])
+  } finally {
+    stopHostEvents()
+    await act(async () => renderer.unmount())
+  }
 })
 
 it('mark hints refresh only visible marks, preserving bodies, quote sources and directory', async () => {

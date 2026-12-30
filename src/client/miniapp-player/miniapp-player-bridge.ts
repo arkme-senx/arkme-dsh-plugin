@@ -14,6 +14,7 @@ import { miniAppNotifications } from '../miniapp-notification-store.js'
 import { triggerSafeMiniAppSaveImage } from '../miniapp-save-image.js'
 import {
   publishMiniAppHostEvent,
+  subscribeMiniAppHostEvents,
   type MiniAppWindowCommand,
 } from '../miniapp-window.js'
 import type { MiniAppPlayerShellGeometry, MiniAppPlayerSizeMode } from '../miniapp-player-layout.js'
@@ -53,6 +54,7 @@ export interface UseMiniAppBridgeAndInputOptions {
   iframeReadyRef: MutableRefObject<boolean>
   iframeReadyState: boolean
   setIframeReadyState: Dispatch<SetStateAction<boolean>>
+  reloadSeq?: number
   setActiveSession: Dispatch<SetStateAction<DesktopMiniAppSessionSummary>>
   setSelectedGrants: Dispatch<SetStateAction<Record<string, SelectedGrantEntry>>>
   setTitle: Dispatch<SetStateAction<string>>
@@ -170,6 +172,7 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
     iframeReadyRef,
     iframeReadyState,
     setIframeReadyState,
+    reloadSeq = 0,
     setActiveSession,
     setSelectedGrants,
     setTitle,
@@ -632,6 +635,10 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
     if (!data || typeof data !== 'object' || data.sessionId !== activeSession.sessionId) return
 
     if (data.__arkme_miniapp_bridge_req__ === true) {
+      if (!teamEventChannelReadyRef.current) {
+        teamEventChannelReadyRef.current = true
+        teamEventReadyCallbackRef.current?.()
+      }
       const envelope = (data.envelope && typeof data.envelope === 'object' ? data.envelope : {}) as Record<string, unknown>
       const method = typeof envelope.method === 'string' ? envelope.method : (typeof envelope.type === 'string' ? envelope.type : 'unknown')
       const startedAt = typeof data.startedAt === 'number' ? data.startedAt : Date.now()
@@ -1178,7 +1185,102 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
     return () => controller.abort()
   }, [conversationReadingDate, activeSession.sessionId, activeSession.conversationChatReadAuthorized, iframeReadyState])
 
+  const teamEventChannelReadyRef = useRef(false)
+  const teamEventReadyCallbackRef = useRef<(() => void) | null>(null)
   const hasStoragePrivateGrant = activeSession.grantedPermissions.some((g) => g.scope === 'storage:private')
+  const declaresTeamDataScope = activeSession.permissions.some(
+    (p) => p.scope === 'storage:team' || p.scope === 'hardware:team',
+  )
+
+  useEffect(() => {
+    teamEventChannelReadyRef.current = false
+  }, [activeSession.sessionId, reloadSeq])
+
+  // Gate every coalesced team_collection batch directly against Host effective grants.
+  // Eliminates cached auth flags, cross-version/auto-grant broadcast gaps, and form mutations.
+  useEffect(() => {
+    if (!activeSession.grantsConfirmed || !declaresTeamDataScope || activeSession.privacyTier === 'strict_isolated') return
+    const scope = resolvedAccountKey.trim()
+    if (!scope || scope === 'default') return
+    const observedSessionId = activeSession.sessionId
+    const controller = new AbortController()
+    let checkSeq = 0
+    let pendingTeamData = false
+    let checking = false
+    let dirty = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+
+    const scheduleDispatch = () => {
+      if (!teamEventChannelReadyRef.current && !iframeReadyRef.current) {
+        pendingTeamData = true
+        return
+      }
+      if (timer !== undefined) return
+      timer = setTimeout(() => {
+        timer = undefined
+        if (checking) {
+          dirty = true
+          return
+        }
+        if (!teamEventChannelReadyRef.current && !iframeReadyRef.current) {
+          pendingTeamData = true
+          return
+        }
+        checking = true
+        checkSeq += 1
+        void callArkme<DesktopMiniAppBridgeCallResult>(
+          'miniapps.desktop.bridge',
+          {
+            sessionId: observedSessionId,
+            envelope: { v: 1, type: 'request', id: `team-event-check-${checkSeq}`, source: 'web', target: 'host', method: '__bridge.capabilities.get', params: {} },
+          },
+          controller.signal,
+        ).then((res) => {
+          if (controller.signal.aborted || activeSessionIdRef.current !== observedSessionId) return
+          const result = res.reply?.result && typeof res.reply.result === 'object' ? res.reply.result as Record<string, unknown> : undefined
+          const data = result?.ok !== false && result?.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined
+          const rawGrants = data?.grants
+          const allowed = data?.privacy_tier !== 'strict_isolated' && Array.isArray(rawGrants) && rawGrants.some((g) => (
+            Boolean(g && typeof g === 'object' && ((g as { scope?: unknown }).scope === 'storage:team' || (g as { scope?: unknown }).scope === 'hardware:team'))
+          ))
+          if (!allowed) return
+          if (!teamEventChannelReadyRef.current && !iframeReadyRef.current) {
+            pendingTeamData = true
+            return
+          }
+          postReplyToIframe({
+            v: 1, type: 'event', source: 'host', target: 'web',
+            event: 'data.changed',
+            payload: { category: 'team_collection', entity_uids: [] },
+          }, observedSessionId)
+        }).catch(() => undefined).finally(() => {
+          checking = false
+          if (dirty && !controller.signal.aborted) {
+            dirty = false
+            scheduleDispatch()
+          }
+        })
+      }, 100)
+    }
+
+    teamEventReadyCallbackRef.current = () => {
+      if (pendingTeamData) {
+        pendingTeamData = false
+        scheduleDispatch()
+      }
+    }
+    const unsubscribe = subscribeMiniAppHostEvents((ev) => {
+      if (ev.type === 'team-data-changed' && ev.accountKey === scope) scheduleDispatch()
+    })
+    return () => {
+      controller.abort()
+      unsubscribe()
+      teamEventReadyCallbackRef.current = null
+      pendingTeamData = false
+      dirty = false
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [activeSession.sessionId, activeSession.grantsConfirmed, activeSession.privacyTier, declaresTeamDataScope, resolvedAccountKey, reloadSeq])
 
   useEffect(() => {
     if (!activeSession.grantsConfirmed || !hasStoragePrivateGrant || !PUBLISHED_MINIAPP_ID_RE.test(activeSession.extensionId)) return

@@ -73,6 +73,10 @@ export type MiniAppHostBroadcastEvent =
       extensionId?: string
       action?: 'installed' | 'uninstalled' | 'dismissed' | 'restored'
     }
+  | {
+      type: 'team-data-changed'
+      accountKey: string
+    }
 
 export type DesktopMiniAppOpenConversationContext =
   | { kind: 'direct'; sourceRef: string; titleHint?: string }
