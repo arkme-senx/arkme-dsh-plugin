@@ -869,12 +869,23 @@ export function evaluateDesktopMiniAppOpenPolicy(input: {
   const mergeWithPriorOptOuts = (candidateAuto: DesktopMiniAppGrantInput[]): DesktopMiniAppGrantInput[] | null => {
     if (!priorSaved || priorSaved.extensionId !== extensionId) return candidateAuto
     const prevDeclared = new Set(priorSaved.declaredScopes ?? [])
-    if (prevDeclared.size === 0) return null
     const prevByScope = new Map(priorSaved.grants.map((g) => [g.scope, cloneWireGrant(g)]))
     const candByScope = new Map(candidateAuto.map((g) => [g.scope, cloneWireGrant(g)]))
     const merged: DesktopMiniAppGrantInput[] = []
     for (const p of normalizedPermissions) {
       if (isStrictIsolated && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(p.scope)) continue
+      if (prevDeclared.size === 0) {
+        // Cloud-only or incomplete scope history: preserve granted ranges without widening,
+        // require explicit consent for ungranted required scopes, and leave ungranted optional
+        // scopes off so cross-device opt-outs are never undone silently.
+        const prev = prevByScope.get(p.scope)
+        if (prev) {
+          merged.push(prev)
+        } else if (p.required && p.scope !== 'pipeline:run' && p.scope !== 'notification:send') {
+          return null
+        }
+        continue
+      }
       if (prevDeclared.has(p.scope)) {
         const prev = prevByScope.get(p.scope)
         if (prev) {

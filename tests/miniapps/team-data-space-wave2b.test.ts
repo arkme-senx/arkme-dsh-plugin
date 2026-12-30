@@ -360,13 +360,15 @@ describe('Team Data Space Wave 2B', () => {
         client_web_sha256: 'spoofed',
       })
       const mountsReq = extCalls.find(c => c.path === '/api/v1/miniapps/team-collection/mounts')!
-      expect(mountsReq.headers).toEqual({ 'X-Arkme-MiniApp-Bridge': '1' })
+      expect(mountsReq.headers).toEqual({
+        'X-Arkme-MiniApp-Bridge': '1',
+        'X-Arkme-MiniApp-Version': '2.0.0',
+        'X-Arkme-MiniApp-Web-SHA256': trustedSha,
+      })
       expect(mountsReq.body).toEqual({
         installation_id: 'inst_1',
         extension_id: SAMPLE_DST_EXT,
         team_id: 101,
-        client_version: '2.0.0',
-        client_web_sha256: trustedSha,
       })
 
       for (const op of ['query', 'sync', 'upsert', 'delete'] as const) {
@@ -381,12 +383,17 @@ describe('Team Data Space Wave 2B', () => {
           Client_Web_Sha256: '0'.repeat(64),
         })
         const req = extCalls.find(c => c.path === `/api/v1/miniapps/team-collection/${op}`)!
+        expect(req.headers).toEqual({
+          'X-Arkme-MiniApp-Bridge': '1',
+          'X-Arkme-MiniApp-Version': '2.0.0',
+          'X-Arkme-MiniApp-Web-SHA256': trustedSha,
+        })
         expect(req.body.mount).toBe('attendance_src')
         expect(req.body.OWNER_KEY).toBeUndefined()
         expect(req.body.CLIENT_VERSION).toBeUndefined()
         expect(req.body.Client_Web_Sha256).toBeUndefined()
-        expect(req.body.client_version).toBe('2.0.0')
-        expect(req.body.client_web_sha256).toBe(trustedSha)
+        expect(req.body.client_version).toBeUndefined()
+        expect(req.body.client_web_sha256).toBeUndefined()
         expect(req.body.installation_id).toBe('inst_1')
       }
     } finally {
@@ -926,20 +933,32 @@ describe('Team Data Space Wave 2B', () => {
       expect(attest.reply?.result?.ok).toBe(false)
       expect(attest.reply?.result?.error?.code).toBe('location_unavailable')
 
-      // attendanceRemind allowlist & validation via handleTeamCollectionMethod
+      // attendanceRemind allowlist & validation + host-exclusive identity headers (R4-001)
+      const remindSha = 'cafebabe'.repeat(8)
+      const remindCallsWithHeaders: Array<{ path: string; body: Record<string, unknown>; headers?: Record<string, string> }> = []
       await handleTeamCollectionMethod(
         {
-          options: { extensionPost: async <T>(p: string, body: Record<string, unknown>) => { remindCalls.push({ path: p, body }); return { sent: true } as T } },
+          options: {
+            extensionPost: async <T>(p: string, body: Record<string, unknown>, _sig?: AbortSignal, opts?: { headers?: Record<string, string> }) => {
+              remindCallsWithHeaders.push({ path: p, body, ...(opts?.headers ? { headers: opts.headers } : {}) })
+              return { sent: true } as T
+            },
+          },
           sessions: new Map(),
           localTeamCollections: new Map(),
         },
-        { sessionId: 'sc', installationId: 'ic', extensionId: SAMPLE_DST_EXT, userId: 1, storageSchemaVersion: 1, rootDir: locDir } as never,
+        { sessionId: 'sc', installationId: 'ic', extensionId: SAMPLE_DST_EXT, userId: 1, version: '2.1.0', webSha256: remindSha.toUpperCase(), storageSchemaVersion: 1, rootDir: locDir } as never,
         'mp.teamCollection.attendanceRemind',
         101,
-        { team_id: 101, target_user_id: 2, date: '2026-12-30', slot: 'in', kind: 'punch', extra: 'drop' },
+        { team_id: 101, target_user_id: 2, date: '2026-12-30', slot: 'in', kind: 'punch', extra: 'drop', client_version: '9.9.9', client_web_sha256: 'bad' },
       )
-      expect(remindCalls[0]).toEqual({
+      expect(remindCallsWithHeaders[0]).toEqual({
         path: '/api/v1/miniapps/team-collection/attendance/remind',
+        headers: {
+          'X-Arkme-MiniApp-Bridge': '1',
+          'X-Arkme-MiniApp-Version': '2.1.0',
+          'X-Arkme-MiniApp-Web-SHA256': remindSha,
+        },
         body: {
           installation_id: 'ic',
           extension_id: SAMPLE_DST_EXT,
@@ -1034,6 +1053,70 @@ describe('Team Data Space Wave 2B', () => {
     const rawPubKey = pubDer.subarray(pubDer.length - 32).toString('base64')
     const keyId = 'test-tds-pin-key'
 
+    type MockCloudGrantRow = {
+      grant_revision: number
+      revoked: boolean
+      version: string
+      web_sha256: string
+      grants: Array<Record<string, unknown>>
+    }
+    const makeCloudGrantStore = () => {
+      const rows = new Map<string, MockCloudGrantRow>()
+      const calls: Array<{ path: string; body: Record<string, unknown> }> = []
+      let getOverride: ((body: Record<string, unknown>) => unknown) | undefined
+      const handle = (p: string, body: Record<string, unknown>): unknown => {
+        calls.push({ path: p, body })
+        const key = `${String(body.installation_id ?? '')}\0${String(body.extension_id ?? '')}`
+        if (p === '/api/v1/miniapps/grants/get') {
+          if (getOverride) return getOverride(body)
+          const row = rows.get(key)
+          if (!row) {
+            throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+          }
+          return { ...row, grants: row.grants.map(g => ({ ...g })) }
+        }
+        if (p === '/api/v1/miniapps/grants/upsert') {
+          const prev = rows.get(key)
+          const nextRev = prev ? prev.grant_revision + 1 : 1
+          rows.set(key, {
+            grant_revision: nextRev,
+            revoked: false,
+            version: String(body.version ?? ''),
+            web_sha256: String(body.web_sha256 ?? '').toLowerCase(),
+            grants: Array.isArray(body.grants) ? (body.grants as Array<Record<string, unknown>>).map(g => ({ ...g })) : [],
+          })
+          return { ok: true, grant_revision: nextRev }
+        }
+        if (p === '/api/v1/miniapps/grants/upsert-conditional') {
+          const expected = Number(body.expected_grant_revision)
+          const prev = rows.get(key)
+          if (expected === -1) {
+            if (prev) throw Object.assign(new Error('grant_conflict'), { code: 'grant_conflict', upstreamStatus: 409 })
+          } else {
+            if (!prev || prev.revoked || prev.grant_revision !== expected) {
+              throw Object.assign(new Error('grant_conflict'), { code: 'grant_conflict', upstreamStatus: 409 })
+            }
+          }
+          const nextRev = prev ? prev.grant_revision + 1 : 1
+          rows.set(key, {
+            grant_revision: nextRev,
+            revoked: false,
+            version: String(body.version ?? ''),
+            web_sha256: String(body.web_sha256 ?? '').toLowerCase(),
+            grants: Array.isArray(body.grants) ? (body.grants as Array<Record<string, unknown>>).map(g => ({ ...g })) : [],
+          })
+          return { ok: true, grant_revision: nextRev }
+        }
+        return { ok: true }
+      }
+      return {
+        rows,
+        calls,
+        handle,
+        setGetOverride: (fn: ((body: Record<string, unknown>) => unknown) | undefined) => { getOverride = fn },
+      }
+    }
+
     const openWithBundle = async (
       sharedStateDir: string,
       opts: {
@@ -1042,6 +1125,7 @@ describe('Team Data Space Wave 2B', () => {
         appJs: string
         firstPartyOfficial?: boolean
         openPolicy?: Record<string, unknown>
+        cloudStore: ReturnType<typeof makeCloudGrantStore>
       },
     ) => {
       const bDir = makeTempDir('tds-canon-bundle-')
@@ -1070,7 +1154,7 @@ describe('Team Data Space Wave 2B', () => {
         trustedSigningKeys: { [keyId]: rawPubKey },
         currentUserId: async () => 7,
         fetchImpl: async () => new Response(new Uint8Array(zipBytes), { status: 200 }),
-        extensionPost: async <T>(p: string) => {
+        extensionPost: async <T>(p: string, body: Record<string, unknown>) => {
           if (p === '/api/v1/extensions/resolve-install') {
             return {
               extension_id: SAMPLE_DST_EXT,
@@ -1087,21 +1171,23 @@ describe('Team Data Space Wave 2B', () => {
               ...(opts.openPolicy ? { open_policy: opts.openPolicy } : {}),
             } as T
           }
-          return { ok: true } as T
+          return opts.cloudStore.handle(p, body) as T
         },
       })
       const s = await rt.openCloud({ extensionId: SAMPLE_DST_EXT, launchParams: { team_id: 901 } })
-      const internal = (rt as unknown as { sessions: Map<string, { installationId: string; version: string; webSha256: string }> }).sessions.get(s.sessionId)!
-      return { rt, sessionId: s.sessionId, installationId: internal.installationId, webSha256: internal.webSha256 }
+      const internal = (rt as unknown as { sessions: Map<string, { installationId: string; version: string; webSha256: string; grantsConfirmed: boolean; openPlanMode?: string; grantedPermissions: Array<{ scope: string; range: string; allowed_team_ids?: number[] }> }> }).sessions.get(s.sessionId)!
+      return { rt, sessionId: s.sessionId, installationId: internal.installationId, webSha256: internal.webSha256, summary: internal }
     }
 
     // R3-001: unmounted v1 and mounted v2 share ONE canonical installationId so narrowed
     // storage:team grants (selected_teams: [901]) are inherited and never silently widened to `all`.
     const sharedState = makeTempDir('tds-canon-state-')
+    const sharedCloud = makeCloudGrantStore()
     const v1Open = await openWithBundle(sharedState, {
       version: '1.0.0',
       manifest: { ...makeValidManifest({ version: '1.0.0' }), team_data_mounts: undefined },
       appJs: 'console.log("unmounted-v1")',
+      cloudStore: sharedCloud,
     })
     let v2LegacyOpen: Awaited<ReturnType<typeof openWithBundle>> | undefined
     let v2Open: Awaited<ReturnType<typeof openWithBundle>> | undefined
@@ -1122,12 +1208,12 @@ describe('Team Data Space Wave 2B', () => {
           ],
         }),
         appJs: 'console.log("mounted-v2")',
+        cloudStore: sharedCloud,
       })
       expect(v2LegacyOpen.installationId).toBe(`dsh-preview-7-${SAMPLE_DST_EXT}`)
       expect(v2LegacyOpen.installationId).toBe(v1Open.installationId)
-      const v2LegacySummary = (v2LegacyOpen.rt as unknown as { sessions: Map<string, { grantsConfirmed: boolean; grantedPermissions: Array<{ scope: string; range: string; allowed_team_ids?: number[] }> }> }).sessions.get(v2LegacyOpen.sessionId)!
-      expect(v2LegacySummary.grantsConfirmed).toBe(false)
-      expect(v2LegacySummary.grantedPermissions).toEqual([
+      expect(v2LegacyOpen.summary.grantsConfirmed).toBe(false)
+      expect(v2LegacyOpen.summary.grantedPermissions).toEqual([
         { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
       ])
 
@@ -1149,11 +1235,11 @@ describe('Team Data Space Wave 2B', () => {
           first_party_official: true,
           auto_grants: [{ scope: 'storage:team', range: 'all' }],
         },
+        cloudStore: sharedCloud,
       })
       expect(v2Open.installationId).toBe(`dsh-preview-7-${SAMPLE_DST_EXT}`)
-      const v2Summary = (v2Open.rt as unknown as { sessions: Map<string, { grantsConfirmed: boolean; grantedPermissions: Array<{ scope: string; range: string; allowed_team_ids?: number[] }> }> }).sessions.get(v2Open.sessionId)!
-      expect(v2Summary.grantsConfirmed).toBe(true)
-      expect(v2Summary.grantedPermissions).toEqual([
+      expect(v2Open.summary.grantsConfirmed).toBe(true)
+      expect(v2Open.summary.grantedPermissions).toEqual([
         { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
       ])
 
@@ -1176,6 +1262,164 @@ describe('Team Data Space Wave 2B', () => {
       v1Open.rt.close()
       v2LegacyOpen?.rt.close()
       v2Open?.rt.close()
+    }
+
+    // R4-002 (1): Dual independent cache dirs sharing one cloud grant store.
+    // Device A narrows v1 to [901] (rev=1); Device B (empty cache) opens official mounted v2 requesting `all`.
+    const dualCloud = makeCloudGrantStore()
+    const deviceADir = makeTempDir('tds-r4-devA-')
+    const deviceBDir = makeTempDir('tds-r4-devB-')
+    const devA = await openWithBundle(deviceADir, {
+      version: '1.0.0',
+      manifest: { ...makeValidManifest({ version: '1.0.0' }), team_data_mounts: undefined },
+      appJs: 'console.log("devA-v1")',
+      cloudStore: dualCloud,
+    })
+    let devB: Awaited<ReturnType<typeof openWithBundle>> | undefined
+    try {
+      await devA.rt.confirmGrants({
+        sessionId: devA.sessionId,
+        grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
+      })
+      const key = `${devA.installationId}\0${SAMPLE_DST_EXT}`
+      expect(dualCloud.rows.get(key)?.grant_revision).toBe(1)
+
+      dualCloud.calls.length = 0
+      devB = await openWithBundle(deviceBDir, {
+        version: '2.0.0',
+        manifest: makeValidManifest({
+          version: '2.0.0',
+          permissions: [
+            { scope: 'storage:team', required: true, default_range: 'all', reason: '双设备升级测试' },
+          ],
+        }),
+        appJs: 'console.log("devB-v2")',
+        firstPartyOfficial: true,
+        openPolicy: {
+          policy_version: 'v2',
+          mode: 'direct_auto',
+          redline_safe: true,
+          first_party_official: true,
+          auto_grants: [{ scope: 'storage:team', range: 'all' }],
+        },
+        cloudStore: dualCloud,
+      })
+      expect(devB.summary.grantsConfirmed).toBe(true)
+      expect(devB.summary.grantedPermissions).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+      ])
+      expect(dualCloud.calls.some(c => c.path === '/api/v1/miniapps/grants/get')).toBe(true)
+      const casCall = dualCloud.calls.find(c => c.path === '/api/v1/miniapps/grants/upsert-conditional')!
+      expect(casCall.body.expected_grant_revision).toBe(1)
+      expect(casCall.body.grants).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+      ])
+      expect(dualCloud.rows.get(key)?.grant_revision).toBe(2)
+      expect(dualCloud.rows.get(key)?.grants).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+      ])
+    } finally {
+      devA.rt.close()
+      devB?.rt.close()
+    }
+
+    // R4-002 (2): Concurrent narrowing between /grants/get (rev=1) and /grants/upsert-conditional(expected=1)
+    // yields 409 grant_conflict -> Device B fails closed to explicit consent, cloud rev=2 stays intact.
+    const casCloud = makeCloudGrantStore()
+    const casKey = `dsh-preview-7-${SAMPLE_DST_EXT}\0${SAMPLE_DST_EXT}`
+    casCloud.rows.set(casKey, {
+      grant_revision: 1,
+      revoked: false,
+      version: '1.0.0',
+      web_sha256: 'b'.repeat(64),
+      grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
+    })
+    casCloud.setGetOverride(() => {
+      // Simulate Device A concurrently narrowing to [902] at rev=2 right after Device B reads rev=1
+      const snapshot = {
+        grant_revision: 1,
+        revoked: false,
+        version: '1.0.0',
+        web_sha256: 'b'.repeat(64),
+        grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
+      }
+      casCloud.rows.set(casKey, {
+        grant_revision: 2,
+        revoked: false,
+        version: '1.0.0',
+        web_sha256: 'b'.repeat(64),
+        grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [902] }],
+      })
+      return snapshot
+    })
+    const casConflictDev = await openWithBundle(makeTempDir('tds-r4-cas-'), {
+      version: '2.0.0',
+      manifest: makeValidManifest({
+        version: '2.0.0',
+        permissions: [{ scope: 'storage:team', required: true, default_range: 'all', reason: '并发冲突测试' }],
+      }),
+      appJs: 'console.log("cas-conflict")',
+      firstPartyOfficial: true,
+      openPolicy: {
+        policy_version: 'v2',
+        mode: 'direct_auto',
+        redline_safe: true,
+        first_party_official: true,
+        auto_grants: [{ scope: 'storage:team', range: 'all' }],
+      },
+      cloudStore: casCloud,
+    })
+    try {
+      expect(casConflictDev.summary.grantsConfirmed).toBe(false)
+      expect(casConflictDev.summary.openPlanMode).toBe('legacy')
+      expect(casCloud.rows.get(casKey)?.grant_revision).toBe(2)
+      expect(casCloud.rows.get(casKey)?.grants).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [902] },
+      ])
+    } finally {
+      casConflictDev.rt.close()
+    }
+
+    // R4-002 (3): Cloud unavailable (503) or revoked=true MUST fail closed (no auto-grant write).
+    for (const scenario of ['503', 'revoked'] as const) {
+      const failCloud = makeCloudGrantStore()
+      failCloud.setGetOverride(() => {
+        if (scenario === '503') {
+          throw Object.assign(new Error('service unavailable'), { upstreamStatus: 503 })
+        }
+        return {
+          grant_revision: 3,
+          revoked: true,
+          version: '1.0.0',
+          web_sha256: 'c'.repeat(64),
+          grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
+        }
+      })
+      const failDev = await openWithBundle(makeTempDir(`tds-r4-${scenario}-`), {
+        version: '2.0.0',
+        manifest: makeValidManifest({
+          version: '2.0.0',
+          permissions: [{ scope: 'storage:team', required: true, default_range: 'all', reason: 'FailClosed测试' }],
+        }),
+        appJs: `console.log("fail-${scenario}")`,
+        firstPartyOfficial: true,
+        openPolicy: {
+          policy_version: 'v2',
+          mode: 'direct_auto',
+          redline_safe: true,
+          first_party_official: true,
+          auto_grants: [{ scope: 'storage:team', range: 'all' }],
+        },
+        cloudStore: failCloud,
+      })
+      try {
+        expect(failDev.summary.grantsConfirmed).toBe(false)
+        expect(failDev.summary.openPlanMode).toBe('legacy')
+        expect(failCloud.calls.some(c => c.path === '/api/v1/miniapps/grants/upsert-conditional')).toBe(false)
+        expect(failCloud.calls.some(c => c.path === '/api/v1/miniapps/grants/upsert')).toBe(false)
+      } finally {
+        failDev.rt.close()
+      }
     }
 
     // External grants-v1.json update is picked up on next ensurePersistedGrantsLoaded() check

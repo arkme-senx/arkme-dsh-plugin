@@ -482,13 +482,12 @@ export async function handleTeamCollectionMethod(
     let payload: Record<string, unknown>
     if (method === 'mp.teamCollection.listMounts') {
       // Strict allowlist for `/api/v1/miniapps/team-collection/mounts`: only server-authenticated
-      // installation/extension/team and running artifact identity fields are sent.
+      // installation/extension/team fields are sent in JSON body; artifact identity rides in
+      // host-exclusive HTTP headers (`X-Arkme-MiniApp-Version`, `X-Arkme-MiniApp-Web-SHA256`).
       payload = {
         installation_id: session.installationId,
         extension_id: session.extensionId,
         team_id: teamId,
-        ...(session.version ? { client_version: session.version } : {}),
-        ...(session.webSha256 ? { client_web_sha256: session.webSha256.toLowerCase() } : {}),
       }
     } else if (method === 'mp.teamCollection.attendanceRemind') {
       const targetUserId = typeof params.target_user_id === 'number' && Number.isSafeInteger(params.target_user_id) && params.target_user_id > 0
@@ -551,17 +550,22 @@ export async function handleTeamCollectionMethod(
       payload.team_id = teamId
       payload.installation_id = session.installationId
       payload.extension_id = session.extensionId
-      if (session.version) payload.client_version = session.version
-      if (session.webSha256) payload.client_web_sha256 = session.webSha256.toLowerCase()
       if (spec.isWrite && typeof payload.client_schema_version !== 'number') {
         payload.client_schema_version = session.storageSchemaVersion
       }
+    }
+    const cleanVersion = typeof session.version === 'string' ? session.version.trim() : ''
+    const cleanWebSha256 = typeof session.webSha256 === 'string' ? session.webSha256.trim().toLowerCase() : ''
+    const headers: Record<string, string> = {
+      'X-Arkme-MiniApp-Bridge': '1',
+      ...(cleanVersion !== '' ? { 'X-Arkme-MiniApp-Version': cleanVersion } : {}),
+      ...(cleanWebSha256 !== '' ? { 'X-Arkme-MiniApp-Web-SHA256': cleanWebSha256 } : {}),
     }
     return await host.options.extensionPost(
       spec.path,
       payload,
       signal,
-      { headers: { 'X-Arkme-MiniApp-Bridge': '1' } },
+      { headers },
     )
   }
 

@@ -138,7 +138,10 @@ describe('Desktop conversation MiniApp runtime & sidebar fence', () => {
       if (apiPath === '/api/v1/miniapps/grants/list') {
         return { items: [] } as never
       }
-      if (apiPath === '/api/v1/miniapps/grants/upsert') {
+      if (apiPath === '/api/v1/miniapps/grants/get') {
+        throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+      }
+      if (apiPath === '/api/v1/miniapps/grants/upsert' || apiPath === '/api/v1/miniapps/grants/upsert-conditional') {
         grantUpsertCalls.push(body)
         return { ok: true } as never
       }
