@@ -785,24 +785,35 @@ if (!miniAppDesktopRuntime) {
         }
         if (Object.keys(filtered).length > 0) launchParams = filtered
       }
+      let launchTeamResolved = false
       if (launchTeamRef !== '') {
-        if (typeof service.resolveMiniAppTeamGrantRefs !== 'function') {
-          console.warn('[arkme-host-api] miniapps.desktop.open: resolveMiniAppTeamGrantRefs unavailable; omitting team_id for launchTeamRef')
-        } else {
+        if (typeof service.resolveMiniAppTeamGrantRefs === 'function') {
           try {
             const resolvedTeam = await service.resolveMiniAppTeamGrantRefs([launchTeamRef], requestSignal)
             const resolvedTeamId = resolvedTeam.teamIds[0]
             if (typeof resolvedTeamId === 'number' && Number.isSafeInteger(resolvedTeamId) && resolvedTeamId > 0) {
               launchParams = { ...(launchParams ?? {}), team_id: String(resolvedTeamId) }
+              launchTeamResolved = true
             }
           } catch (err) {
             console.warn(
-              '[arkme-host-api] miniapps.desktop.open: failed to resolve launchTeamRef; omitting team_id:',
+              '[arkme-host-api] miniapps.desktop.open: failed to resolve launchTeamRef:',
               err instanceof Error ? err.message : String(err),
             )
           }
+        } else {
+          console.warn('[arkme-host-api] miniapps.desktop.open: resolveMiniAppTeamGrantRefs unavailable for launchTeamRef')
         }
-      } else if (rawTeamHint !== undefined) {
+        if (!launchTeamResolved && rawTeamHint === undefined) {
+          throw new ArkmePluginError(
+            'miniapp-team-launch-resolve-failed',
+            '无法核验目标团队上下文，已取消打开，请稍后重试',
+            true,
+            503,
+          )
+        }
+      }
+      if (!launchTeamResolved && rawTeamHint !== undefined) {
         const rawTeamId = rawTeamHint.teamId
         const rawTeamJotmoId = typeof rawTeamHint.teamJotmoId === 'string' ? rawTeamHint.teamJotmoId.trim() : ''
         const rawExpectedEnv = rawTeamHint.expectedEnvironment

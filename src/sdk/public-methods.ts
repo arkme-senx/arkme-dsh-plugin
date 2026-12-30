@@ -814,6 +814,7 @@ export function groupOptionalSdkMethodsByCapability(): Partial<
 > {
   const grouped: Partial<Record<ArkmeSdkCapabilityKey, ArkmeSdkPublicMethod[]>> = {}
   for (const method of ARKME_SDK_PUBLIC_METHODS) {
+    if (ARKME_SDK_UNPUBLISHED_METHODS.has(method)) continue
     const required = ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS[method]
     if (!required) continue
     for (const key of required) {

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
@@ -967,8 +967,175 @@ describe('Team Data Space Wave 2B', () => {
     }
 
     // R1-010: standalone-core unattached gate excludes miniapps.team.data-spaces.*
-    const { readFileSync } = await import('node:fs')
     const scSrc = readFileSync(path.resolve(process.cwd(), 'src/standalone-core.ts'), 'utf8')
     expect(scSrc).toContain("!parsedOp.startsWith('miniapps.team.data-spaces.')")
+  })
+
+  it('R2 fixes: launchTeamRef fails closed (or falls back to launchTeamHint), and team_data_mounts installationId is artifact-pinned', async () => {
+    // R2-002a: missing resolveMiniAppTeamGrantRefs without launchTeamHint fails closed with 503
+    const openCalls: Array<Record<string, unknown>> = []
+    const mockRuntime = {
+      openCloud: async (input: Record<string, unknown>) => {
+        openCalls.push(input)
+        return { sessionId: 's_1', extensionId: SAMPLE_DST_EXT, grantedPermissions: [], permissions: [] }
+      },
+    }
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await expect(extensionsMiniAppsRemoteHostRoutes['miniapps.desktop.open']!({
+        params: { extensionId: SAMPLE_DST_EXT, launchTeamRef: 'teamref_opaque' },
+        service: {},
+        miniAppDesktopRuntime: mockRuntime,
+      } as unknown as HostRouteContext)).rejects.toMatchObject({
+        code: 'miniapp-team-launch-resolve-failed',
+        httpStatus: 503,
+      })
+      expect(openCalls).toEqual([])
+
+      // R2-002b: launchTeamRef failure falls back to launchTeamHint validation when provided
+      await extensionsMiniAppsRemoteHostRoutes['miniapps.desktop.open']!({
+        params: {
+          extensionId: SAMPLE_DST_EXT,
+          launchTeamRef: 'teamref_stale',
+          launchTeamHint: { teamId: 901 },
+        },
+        service: {
+          resolveMiniAppTeamGrantRefs: async () => { throw new Error('expired ref') },
+          resolveMiniAppDeepLinkTeamHint: async (hint: { teamId: number }) => ({ teamId: hint.teamId }),
+        },
+        miniAppDesktopRuntime: mockRuntime,
+      } as unknown as HostRouteContext)
+      expect(openCalls.length).toBe(1)
+      expect((openCalls[0]?.launchParams as Record<string, unknown>)?.team_id).toBe('901')
+    } finally {
+      warnSpy.mockRestore()
+    }
+
+    // R2-003 & R2-004: mounted cloud MiniApps get artifact-pinned dsh-tds-... installationId
+    // distinct across unmounted v1, mounted v1, and mounted v2 (plus grants-v1.json reload on external change)
+    const { generateKeyPairSync, sign } = await import('node:crypto')
+    const { packMiniAppDirectoryToZip } = await import('../../src/miniapps/publisher.js')
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+    const pubDer = publicKey.export({ type: 'spki', format: 'der' })
+    const rawPubKey = pubDer.subarray(pubDer.length - 32).toString('base64')
+    const keyId = 'test-tds-pin-key'
+
+    const openWithBundle = async (
+      sharedStateDir: string,
+      opts: { version: string; manifest: Record<string, unknown>; appJs: string },
+    ) => {
+      const bDir = makeTempDir('tds-pin-bundle-')
+      createMinimalBundle(bDir, opts.manifest, opts.appJs)
+      const packed = packMiniAppDirectoryToZip(bDir)
+      const zipBytes = packed.zipBytes
+      const artifactSha = packed.artifactSha256
+      const manifestSha = packed.manifestSha256
+      const publishedAt = 1700000000
+      const canonical = JSON.stringify({
+        format_version: 4,
+        artifact_kind: 'arkme-miniapp',
+        extension_id: SAMPLE_DST_EXT,
+        version: opts.version,
+        execution_model: 'arkme-miniapp-webview',
+        artifact_sha256: artifactSha,
+        manifest_sha256: manifestSha,
+        published_at: publishedAt,
+        signing_key_id: keyId,
+      })
+      const sig = sign(null, Buffer.from(canonical, 'utf8'), privateKey).toString('base64')
+      const rt = new ArkmeDesktopMiniAppRuntime({
+        webPort: 4173,
+        environment: 'test',
+        stateDirectory: sharedStateDir,
+        trustedSigningKeys: { [keyId]: rawPubKey },
+        currentUserId: async () => 7,
+        fetchImpl: async () => new Response(new Uint8Array(zipBytes), { status: 200 }),
+        extensionPost: async <T>(p: string) => {
+          if (p === '/api/v1/extensions/resolve-install') {
+            return {
+              extension_id: SAMPLE_DST_EXT,
+              version: opts.version,
+              artifact_kind: 'arkme-miniapp',
+              artifact_url: 'http://127.0.0.1/mock.zip',
+              artifact_sha256: artifactSha,
+              manifest_sha256: manifestSha,
+              published_at: publishedAt,
+              signing_key_id: keyId,
+              signature: sig,
+              visibility: 'team',
+            } as T
+          }
+          return { ok: true } as T
+        },
+      })
+      try {
+        const s = await rt.openCloud({ extensionId: SAMPLE_DST_EXT, launchParams: { team_id: 901 } })
+        const internal = (rt as unknown as { sessions: Map<string, { installationId: string }> }).sessions.get(s.sessionId)!
+        return internal.installationId
+      } finally {
+        rt.close()
+      }
+    }
+
+    const sharedState = makeTempDir('tds-pin-state-')
+    const idUnmounted = await openWithBundle(sharedState, {
+      version: '1.0.0',
+      manifest: { ...makeValidManifest(), team_data_mounts: undefined },
+      appJs: 'console.log("unmounted-v1")',
+    })
+    const idMountedV1 = await openWithBundle(sharedState, {
+      version: '1.0.0',
+      manifest: makeValidManifest({ version: '1.0.0' }),
+      appJs: 'console.log("mounted-v1")',
+    })
+    const idMountedV2 = await openWithBundle(sharedState, {
+      version: '2.0.0',
+      manifest: makeValidManifest({ version: '2.0.0' }),
+      appJs: 'console.log("mounted-v2")',
+    })
+
+    expect(idUnmounted).toBe(`dsh-preview-7-${SAMPLE_DST_EXT}`)
+    expect(idMountedV1.startsWith(`dsh-tds-7-${SAMPLE_DST_EXT}-`)).toBe(true)
+    expect(idMountedV2.startsWith(`dsh-tds-7-${SAMPLE_DST_EXT}-`)).toBe(true)
+    expect(idMountedV1.length).toBeLessThanOrEqual(128)
+    expect(idMountedV2.length).toBeLessThanOrEqual(128)
+    expect(idMountedV1).not.toBe(idUnmounted)
+    expect(idMountedV2).not.toBe(idMountedV1)
+
+    // External grants-v1.json update is picked up on next ensurePersistedGrantsLoaded() check
+    const rtCheck = new ArkmeDesktopMiniAppRuntime({
+      webPort: 4173,
+      environment: 'test',
+      cacheDirectory: sharedState,
+      currentUserId: async () => 7,
+      extensionPost: async <T>() => ({} as T),
+    })
+    try {
+      const storePath = (rtCheck as unknown as { grantsStorePath: () => string }).grantsStorePath()
+      const extHash = 'a'.repeat(64)
+      ;(rtCheck as unknown as { ensurePersistedGrantsLoaded: () => void }).ensurePersistedGrantsLoaded()
+      const { mkdirSync } = await import('node:fs')
+      mkdirSync(path.dirname(storePath), { recursive: true })
+      writeFileSync(storePath, JSON.stringify({
+        schemaVersion: 1,
+        entries: {
+          [idMountedV2]: {
+            installationId: idMountedV2,
+            extensionId: SAMPLE_DST_EXT,
+            version: '2.0.0',
+            webSha256: extHash,
+            grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
+            updatedAt: Date.now(),
+          },
+        },
+        publicSocialAckUserIds: [],
+      }))
+      ;(rtCheck as unknown as { ensurePersistedGrantsLoaded: () => void }).ensurePersistedGrantsLoaded()
+      const loaded = (rtCheck as unknown as { persistedGrants: Map<string, { version: string; webSha256: string }> }).persistedGrants.get(idMountedV2)
+      expect(loaded?.version).toBe('2.0.0')
+      expect(loaded?.webSha256).toBe(extHash)
+    } finally {
+      rtCheck.close()
+    }
   })
 })

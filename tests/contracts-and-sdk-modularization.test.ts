@@ -342,7 +342,7 @@ describe('contracts and SDK modularization', () => {
     const withTeamDataSpaces = JSON.parse(consumerPluginContract({
       ...baseCapabilities,
       features: { ...baseCapabilities.features, teamDataSpacesV1: true },
-    })) as { availableMethods: string[] }
+    })) as { availableMethods: string[]; optionalMethodsByCapability: Record<string, string[]> }
     for (const method of [
       'listTeamDataSpaces',
       'getTeamDataSpace',
@@ -352,6 +352,11 @@ describe('contracts and SDK modularization', () => {
       'revokeTeamDataSpaceBinding',
     ]) {
       expect(withTeamDataSpaces.availableMethods).not.toContain(method)
+    }
+    expect(withTeamDataSpaces.optionalMethodsByCapability.teamDataSpacesV1).toBeUndefined()
+    const advertisedOptional = new Set(Object.values(withTeamDataSpaces.optionalMethodsByCapability).flat())
+    for (const method of ARKME_SDK_UNPUBLISHED_METHODS) {
+      expect(advertisedOptional.has(method)).toBe(false)
     }
   })
 })

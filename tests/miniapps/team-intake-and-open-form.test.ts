@@ -801,13 +801,14 @@ describe('Controlled universal bridge mp.ui.openTaskForm({ code })', () => {
     ) as { launchParams?: Record<string, string> }
     expect(latestRes.launchParams).toEqual({ team_jotmo_id: 'core_dev' })
 
-    // F6: launchTeamRef resolution error logs a diagnostic warning and still fails closed without team_id
+    // R2-002: launchTeamRef resolution error MUST fail closed (never fall back to personal/global open without team_id)
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
       const failingService = {
         resolveMiniAppTeamGrantRefs: vi.fn(async () => { throw new Error('stale teamRef') }),
       }
-      await dispatchArkmeHostOperation(
+      const openCountBefore = capturedOpenCalls.length
+      await expect(dispatchArkmeHostOperation(
         failingService as never,
         'miniapps.desktop.open',
         {
@@ -829,11 +830,8 @@ describe('Controlled universal bridge mp.ui.openTaskForm({ code })', () => {
         undefined,
         undefined,
         fakeRuntime as never,
-      )
-      expect(capturedOpenCalls.at(-1)?.launchParams).toEqual({
-        team_jotmo_id: 'core_dev',
-        entry: 'team_detail',
-      })
+      )).rejects.toMatchObject({ code: 'miniapp-team-launch-resolve-failed', httpStatus: 503 })
+      expect(capturedOpenCalls.length).toBe(openCountBefore)
       expect(warnSpy).toHaveBeenCalledWith(
         expect.stringContaining('failed to resolve launchTeamRef'),
         'stale teamRef',

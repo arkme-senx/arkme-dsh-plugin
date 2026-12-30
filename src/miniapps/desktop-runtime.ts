@@ -12,7 +12,7 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-event-platform-desktop.md (跨端对齐必读：桌面端事件平台 16 项原语、event:* 权限隔离与原生确认门禁)
 // PARITY_SPEC: docs/feature-parity/device-security-system-miniapp.md (跨端对齐必读：官方系统小程序 trust_tier=system 验签、system_slug 解析、自动授权与 mp.systemAccount.* 安全门禁)
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import os from 'node:os'
@@ -245,6 +245,8 @@ export class ArkmeDesktopMiniAppRuntime {
   private readonly grantRevisions = new Map<string, number>()
   private readonly grantMutationQueue = new Map<string, Promise<void>>()
   private persistedGrantsLoaded = false
+  private persistedGrantsMtimeMs = -1
+  private persistedGrantsSize = -1
   private latestSessionId: string | undefined
   private readonly cacheDir: string
   private readonly bundleCacheOwnerLease: BundleCacheOwnerLease
@@ -706,11 +708,37 @@ export class ArkmeDesktopMiniAppRuntime {
   }
 
   private ensurePersistedGrantsLoaded(): void {
-    if (this.persistedGrantsLoaded) return
-    this.persistedGrantsLoaded = true
-    if (!this.persistGrantsToDisk) return
+    if (!this.persistGrantsToDisk) {
+      this.persistedGrantsLoaded = true
+      return
+    }
     const filePath = this.grantsStorePath()
-    if (!existsSync(filePath)) return
+    let stat: { mtimeMs: number; size: number } | undefined
+    try {
+      stat = statSync(filePath)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        if (this.persistedGrantsLoaded && this.persistedGrantsMtimeMs !== -1) {
+          this.persistedGrants.clear()
+        }
+        this.persistedGrantsLoaded = true
+        this.persistedGrantsMtimeMs = -1
+        this.persistedGrantsSize = -1
+        return
+      }
+      return
+    }
+    if (
+      this.persistedGrantsLoaded &&
+      stat.mtimeMs === this.persistedGrantsMtimeMs &&
+      stat.size === this.persistedGrantsSize
+    ) {
+      return
+    }
+    this.persistedGrantsLoaded = true
+    this.persistedGrantsMtimeMs = stat.mtimeMs
+    this.persistedGrantsSize = stat.size
+    this.persistedGrants.clear()
     try {
       const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
@@ -825,6 +853,9 @@ export class ArkmeDesktopMiniAppRuntime {
       })
       writeFileSync(tmpPath, payload, { mode: 0o600 })
       renameSync(tmpPath, filePath)
+      const stat = statSync(filePath)
+      this.persistedGrantsMtimeMs = stat.mtimeMs
+      this.persistedGrantsSize = stat.size
     } catch {
       // Non-fatal: in-memory grant cache still protects current process reopens
     }
@@ -1995,8 +2026,13 @@ export class ArkmeDesktopMiniAppRuntime {
     const entry = sanitizeRelativeEntryPath(typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry : 'index.html')
     const port = await this.ensureIsolatedServer()
     const userId = (await this.options.currentUserId()) ?? 0
-    const installationId = `dsh-preview-${userId}-${extensionId}`
     const webSha256 = resolved.artifact_sha256!.toLowerCase()
+    const hasTeamDataMounts = Array.isArray(manifest.team_data_mounts) && manifest.team_data_mounts.length > 0
+    // Bind team_data_mounts installations cryptographically to the verified artifact so older
+    // windows / standalone / DSH / other machines can never share or ride on a newer version's grant.
+    const installationId = hasTeamDataMounts
+      ? `dsh-tds-${userId}-${extensionId}-${sha256Hex(Buffer.from(`${version}:${webSha256}:${resolved.manifest_sha256!.toLowerCase()}`, 'utf8')).slice(0, 16)}`
+      : `dsh-preview-${userId}-${extensionId}`
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
     const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
     const launchParams = sanitizeLaunchParams(input.launchParams)
