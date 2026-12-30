@@ -14,7 +14,7 @@ import { ArkmePluginError, ArkmeService } from '../arkme-service.js'
 import { isArkmeBotAvatarRef } from '../bot-avatar-ref.js'
 import { ArkmePluginUpdateManager } from '../plugin-update.js'
 import type { ArkmeOutgoingCallFailureCode } from '../outgoing-call-contract.js'
-import type { ArkmeArrangementListStatus, ArkmeArrangementMutationIntent, ArkmeBotProvider, ArkmeBillingPaymentMethod, ArkmeBotMentionInput, ArkmeConversationMemberRecordMode, ArkmeDirectorySectionKind, ArkmeFavoriteStickerAddInput, ArkmeFavoriteStickerManageAction, ArkmeGroupAiPolishThreadMessage, ArkmeHumanMentionInput, ArkmeMessageReadReceiptQueryItem, ArkmeMessageReportType, ArkmePluginRequest, ArkmeRecordCursor, ArkmeRecordCaptureContext, ArkmeRecordLocationCapture, ArkmeRichSendInput, ArkmeTimelineCursor, ArkmeUserBanOwnerRecord, ArkmeUserBanOwnerSnapshot, ArkmeUserBanRecord, ArkmeUserBanSnapshot, ArkmeWorldPublishFileAsset } from '../types.js'
+import type { ArkmeArrangementListStatus, ArkmeArrangementMutationIntent, ArkmeBotCreateProvider, ArkmeBillingPaymentMethod, ArkmeBotMentionInput, ArkmeConversationMemberRecordMode, ArkmeDirectorySectionKind, ArkmeFavoriteStickerAddInput, ArkmeFavoriteStickerManageAction, ArkmeGroupAiPolishThreadMessage, ArkmeHumanMentionInput, ArkmeMessageReadReceiptQueryItem, ArkmeMessageReportType, ArkmePluginRequest, ArkmeRecordCursor, ArkmeRecordCaptureContext, ArkmeRecordLocationCapture, ArkmeRichSendInput, ArkmeTimelineCursor, ArkmeUserBanOwnerRecord, ArkmeUserBanOwnerSnapshot, ArkmeUserBanRecord, ArkmeUserBanSnapshot, ArkmeWorldPublishFileAsset } from '../types.js'
 import type { ArkmeCaptchaResult } from '../types.js'
 import { ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES, ARKME_WORLD_PUBLISH_MAX_IMAGES } from '../types.js'
 import type { ArkmeExtensionManager } from '../extensions/manager.js'
@@ -430,7 +430,7 @@ export function booleanParam(params: Record<string, unknown>, key: string): bool
   return params[key] === true
 }
 
-export function botProviderParam(params: Record<string, unknown>): ArkmeBotProvider {
+export function botProviderParam(params: Record<string, unknown>): ArkmeBotCreateProvider {
   const provider = stringParam(params, 'provider')
   if (provider !== 'openclaw' && provider !== 'webhook') {
     throw new ArkmePluginError('bot-provider-unsupported', 'Bot Provider 不受支持', false, 400)

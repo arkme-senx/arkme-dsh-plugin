@@ -86,7 +86,9 @@ export interface ArkmeBillingOrderSnapshot {
   creditedAtMillis?: number
 }
 
-export type ArkmeBotProvider = 'openclaw' | 'webhook'
+export type ArkmeBotCreateProvider = 'openclaw' | 'webhook'
+
+export type ArkmeBotProvider = ArkmeBotCreateProvider | 'persona'
 
 export type ArkmeBotStatus = 'online' | 'offline' | 'unknown'
 

@@ -226,7 +226,8 @@ export function ArkmeBotAvatarProfileCard(props: {
         size={88} label={tr('{v0} 的头像', { v0: name })} />
       <h3 style={cardStyles.name}>{name}</h3>
       <p style={cardStyles.meta}>{bot?.provider === 'openclaw' ? 'OpenClaw Bot'
-        : bot?.provider === 'webhook' ? 'Webhook Bot' : 'Bot'}</p>
+        : bot?.provider === 'webhook' ? 'Webhook Bot'
+          : bot?.provider === 'persona' ? '性格 Bot' : 'Bot'}</p>
       <p style={cardStyles.description}>{loading ? tr('正在加载 Bot 操作…') : bot === undefined ? tr('该 Bot 暂不可用')
         : bot.description?.trim() || tr('暂无简介')}</p>
       {resolution?.personal?.directChatAvailable === true && <button data-arkme-feedback="neutral"

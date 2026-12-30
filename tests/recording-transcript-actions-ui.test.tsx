@@ -1,8 +1,39 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ArkmeRecordingComparison, ArkmeRecordingDay, ArkmeRecordingWorkbenchItem } from '../src/types.js'
-const mocks = vi.hoisted(() => ({ call: vi.fn() }))
+import type { ArkmeRecordingComparison, ArkmeRecordingDay, ArkmeRecordingWorkbenchItem, ArkmeSourceItem } from '../src/types.js'
+const mocks = vi.hoisted(() => ({
+  call: vi.fn(),
+  refresh: vi.fn(),
+  forwardRows: [] as Array<{ kind: 'target'; target: { kind: 'source'; source: ArkmeSourceItem }; pinned: boolean; activeAtMillis: number }>,
+  forwardError: '',
+  authSnapshot: { auth: undefined as { status: 'authenticated'; environment: 'test'; userId: number } | undefined },
+}))
 vi.mock('../src/client/api.js', async original => ({ ...await original<typeof import('../src/client/api.js')>(), callArkme: mocks.call }))
+vi.mock('../src/client/auth-store.js', () => ({
+  arkmeAuthStore: {
+    getSnapshot: () => mocks.authSnapshot,
+    subscribe: () => () => {},
+  },
+}))
+vi.mock('../src/client/direct-message-admission.js', () => ({ requireDirectMessageSendAllowed: vi.fn(async () => {}) }))
+vi.mock('../src/client/unified-forward-directory.js', () => ({
+  useUnifiedForwardDirectory: (_accountKey: string, capabilities?: { allowSelfAndTopics?: boolean }) => ({
+    rows: capabilities?.allowSelfAndTopics === false
+      ? mocks.forwardRows.filter(row => row.target.source.kind !== 'send_to_self' && row.target.source.kind !== 'default_category' && row.target.source.kind !== 'topic')
+      : mocks.forwardRows,
+    searchableHiddenRows: [],
+    preferences: {},
+    loading: false,
+    hasMore: false,
+    workspaceSupported: false,
+    conversations: [],
+    error: mocks.forwardError,
+    refresh: mocks.refresh,
+  }),
+}))
+vi.mock('../src/client/ArkmeAvatar.js', () => ({ ArkmeDirectorySourceAvatar: () => null, ArkmeUserAvatar: () => null }))
+vi.mock('../src/client/ArkmeTeamAvatar.js', () => ({ ArkmeTeamChannelAvatar: () => null }))
+vi.mock('../src/client/team-avatar-image-runtime.js', () => ({ teamAvatarImages: {} }))
 vi.mock('react-dom',()=>({createPortal:(node:unknown)=>node}))
 import { prepareRecordingTranscriptComparison } from '../src/client/recordings/prepare-recording-transcript-comparison.js'
 import { RecordingTranscriptComparison } from '../src/client/recordings/RecordingTranscriptComparison.js'
@@ -20,7 +51,7 @@ const section = (items: ArkmeRecordingWorkbenchItem[]) => ({ items, dateStamp: 0
 const comparison = (): ArkmeRecordingComparison => ({ dateStamp: 0, system: section([item('system')]), doubao: section([]), candidateCount: 0, failedCount: 0, silentCount: 0 })
 let renderer: ReactTestRenderer
 beforeEach(() => {
-  vi.useFakeTimers(); mocks.call.mockReset(); arkmeUi.showRecordings()
+  vi.useFakeTimers(); mocks.call.mockReset(); mocks.authSnapshot = { auth: undefined }; arkmeUi.showRecordings()
   vi.stubGlobal('document', { activeElement: null, addEventListener() {}, removeEventListener() {} })
   vi.stubGlobal('HTMLElement', class {})
 })
@@ -191,76 +222,98 @@ describe('transcript comparison lifecycle', () => {
 })
 
 describe('transcript forwarding interaction', () => {
-  const target = (key: string) => ({ sourceKey: key, sourceRef: `target-${key}`, displayName: key, kind: 'private_chat', activeAtMillis: 0, unreadCount: 0 })
+  const target = (key: string, overrides: Partial<ArkmeSourceItem> = {}): ArkmeSourceItem => ({
+    sourceKey: key, sourceRef: `target-${key}`, displayName: key, kind: 'private_chat', activeAtMillis: 0, unreadCount: 0, ...overrides,
+  })
+  const rowOf = (source: ArkmeSourceItem) => ({ kind: 'target' as const, target: { kind: 'source' as const, source }, pinned: false, activeAtMillis: source.activeAtMillis ?? 0 })
   const attempt = () => createRecordingForwardAttempt([item('one')])
+  const nodeText = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (node && typeof node === 'object' && 'children' in node && Array.isArray((node as { children: unknown[] }).children)) {
+      return (node as { children: unknown[] }).children.map(nodeText).join('')
+    }
+    return ''
+  }
   const sendButton = () => renderer.root.findAllByType('button').find(button => ['发送录音', '正在转发'].includes(button.props['aria-label']))!
+  const targetButtons = () => renderer.root.findAllByType('button').filter(button => button.props['aria-pressed'] !== undefined)
+  const targetButton = (name: string) => targetButtons().find(button => nodeText(button).includes(name))!
 
-  it('composes the separate Record directory into the Chat root without inventing a self capability', async () => {
-    const self = { ...target('self'), kind: 'send_to_self', sourceRef: 'owner-self-ref', displayName: '发给自己' }
-    const topic = { ...target('topic'), kind: 'topic', topicHierarchyKey: 'topic-key', displayName: '主题' }
+  beforeEach(() => {
+    mocks.authSnapshot = { auth: { status: 'authenticated', environment: 'test', userId: 11 } }
+    mocks.refresh.mockReset().mockResolvedValue(undefined)
+    mocks.forwardRows = []
+    mocks.forwardError = ''
+  })
+
+  it('composes the separate Record directory into the unified directory without inventing a self capability', async () => {
+    const self = target('self', { kind: 'send_to_self', sourceRef: 'owner-self-ref', displayName: '发给自己' })
+    const topic = target('topic', { kind: 'topic', sourceKey: undefined, topicHierarchyKey: 'topic-key', displayName: '主题' })
+    mocks.forwardRows = [rowOf(self), rowOf(target('chat'))]
     mocks.call.mockImplementation(async (operation, params) => {
       if (operation === 'recordings.forward.capabilities') return { recordTargetsSupported: true }
-      if (operation === 'sources.list') return { items: params.directory === 'root' ? [target('chat')] : [self, topic], hasMore: false }
+      if (operation === 'sources.list' && params.directory === 'send_to_self') return { items: [self, topic], hasMore: false }
       return { recordUid: 'confirmed' }
     })
     await act(async () => { renderer = create(<RecordingTranscriptForward attempt={attempt()} onClose={() => {}} onComplete={() => {}} />) })
-    expect(renderer.root.findAllByProps({ type: 'checkbox' })).toHaveLength(2)
-    expect(renderer.root.findByProps({ 'aria-label': '选择自己和主题' }).props.disabled).toBe(false)
-    await act(async () => { renderer.root.findByProps({ 'aria-label': '选择发送对象 发给自己' }).props.onChange({ target: { checked: true } }) })
+    expect(targetButtons()).toHaveLength(2)
+    expect(renderer.root.findByProps({ 'aria-label': '选择本人主题' }).props.disabled).toBe(false)
+    await act(async () => { targetButton('发给自己').props.onClick() })
     await act(async () => { sendButton().props.onClick() })
     expect(mocks.call.mock.calls.find(([op]) => op === 'recordings.forward')?.[1]).toHaveProperty('targetSourceRef', 'owner-self-ref')
-    await act(async () => { renderer.root.findByProps({ 'aria-label': '选择自己和主题' }).props.onClick() })
-    expect(renderer.root.findByProps({ 'aria-label': '选择发送对象 主题' })).toBeTruthy()
+    await act(async () => { renderer.root.findByProps({ 'aria-label': '选择本人主题' }).props.onClick() })
+    expect(targetButton('主题')).toBeTruthy()
   })
 
-  it('keeps Chat usable when the independent self directory fails and retries it in place', async () => {
+  it('keeps Chat usable when the self capability check fails and retries it in place', async () => {
     let fail = true
-    mocks.call.mockImplementation(async (operation, params) => {
-      if (operation === 'recordings.forward.capabilities') return { recordTargetsSupported: true }
-      if (params.directory === 'send_to_self') {
+    mocks.forwardRows = [rowOf(target('self', { kind: 'send_to_self', displayName: '发给自己' })), rowOf(target('chat'))]
+    mocks.call.mockImplementation(async operation => {
+      if (operation === 'recordings.forward.capabilities') {
         if (fail) throw new Error('Record unavailable')
-        return { items: [{ ...target('self'), kind: 'send_to_self', displayName: '发给自己' }], hasMore: false }
+        return { recordTargetsSupported: true }
       }
-      return { items: [target('chat')], hasMore: false }
+      return { recordUid: 'confirmed' }
     })
     await act(async () => { renderer = create(<RecordingTranscriptForward attempt={attempt()} onClose={() => {}} onComplete={() => {}} />) })
-    expect(renderer.root.findByProps({ 'aria-label': '选择发送对象 chat' }).props.disabled).toBe(false)
-    expect(JSON.stringify(renderer.toJSON())).toContain('未能读取发给自己入口')
+    expect(targetButton('chat').props.disabled).toBe(false)
+    expect(targetButtons().some(b => nodeText(b).includes('发给自己'))).toBe(false)
+    expect(JSON.stringify(renderer.toJSON())).toContain('未能确认自己和主题的转发能力')
     fail = false
-    await act(async () => { renderer.root.findAllByType('button').find(button => button.children.includes('重试'))!.props.onClick() })
-    expect(renderer.root.findByProps({ 'aria-label': '选择发送对象 发给自己' }).props.disabled).toBe(false)
-    expect(JSON.stringify(renderer.toJSON())).not.toContain('未能读取发给自己入口')
+    await act(async () => { renderer.root.findByProps({ 'aria-label': '重新检查转发能力' }).props.onClick() })
+    expect(targetButton('发给自己').props.disabled).toBe(false)
+    expect(JSON.stringify(renderer.toJSON())).not.toContain('未能确认自己和主题的转发能力')
   })
 
   it('shows the preview and comment only after selection and limits selection to five targets', async () => {
+    mocks.forwardRows = Array.from({ length: 6 }, (_, i) => rowOf(target(`目标${String(i)}`)))
     mocks.call.mockImplementation(async operation => operation === 'recordings.forward.capabilities'
       ? { recordTargetsSupported: true }
-      : { items: Array.from({ length: 6 }, (_, i) => target(String(i))), hasMore: false })
+      : { recordUid: 'confirmed' })
     await act(async () => { renderer = create(<RecordingTranscriptForward attempt={attempt()} onClose={() => {}} onComplete={() => {}} />) })
-    expect(renderer.root.findAllByType('textarea')).toHaveLength(0)
-    for (let index = 0; index < 6; index++) await act(async () => { renderer.root.findAllByProps({ type: 'checkbox' })[index]!.props.onChange({ target: { checked: true } }) })
-    expect(renderer.root.findAllByProps({ type: 'checkbox' }).filter(box => box.props.checked)).toHaveLength(5)
-    expect(JSON.stringify(renderer.toJSON())).toContain('最多选择 5 个发送对象')
+    expect(targetButtons()).toHaveLength(6)
+    for (let index = 0; index < 6; index++) await act(async () => { targetButtons()[index]!.props.onClick() })
+    expect(targetButtons().filter(button => button.props['aria-pressed'] === true)).toHaveLength(5)
+    expect(JSON.stringify(renderer.toJSON())).toContain('最多选择 5 个转发对象')
     expect(renderer.root.findByProps({ 'aria-label': '录音转发预览' })).toBeTruthy()
     expect(renderer.root.findByType('textarea').props.placeholder).toBe('说点什么...')
-    await act(async () => { renderer.root.findAllByProps({ type: 'checkbox' })[0]!.props.onChange({ target: { checked: false } }) })
-    await act(async () => { renderer.root.findAllByProps({ type: 'checkbox' })[5]!.props.onChange({ target: { checked: true } }) })
-    expect(renderer.root.findAllByProps({ type: 'checkbox' })[5]!.props.checked).toBe(true)
+    await act(async () => { targetButtons()[0]!.props.onClick() })
+    await act(async () => { targetButtons()[5]!.props.onClick() })
+    expect(targetButtons()[5]!.props['aria-pressed']).toBe(true)
   })
 
   it('freezes the original comment and IDs across uncertain sends and reports a confirmed card warning', async () => {
     const draft = attempt(); const complete = vi.fn(); let fail = true
+    mocks.forwardRows = [rowOf(target('a'))]
     mocks.call.mockImplementation(async operation => {
       if (operation === 'recordings.forward.capabilities') return { recordTargetsSupported: true }
-      if (operation === 'sources.list') return { items: [target('a')], hasMore: false }
       if (fail) throw new Error('timeout')
       return { recordUid: 'confirmed', warningText: '录音已转发，附言发送失败' }
     })
     await act(async () => { renderer = create(<RecordingTranscriptForward attempt={draft} onClose={() => {}} onComplete={complete} />) })
-    await act(async () => { renderer.root.findByProps({ type: 'checkbox' }).props.onChange({ target: { checked: true } }) })
-    await act(async () => { renderer.root.findByType('textarea').props.onChange({ target: { value: '原始附言' } }) })
+    await act(async () => { targetButton('a').props.onClick() })
+    await act(async () => { renderer.root.findByType('textarea').props.onChange({ currentTarget: { value: '原始附言' }, target: { value: '原始附言' } }) })
     await act(async () => { sendButton().props.onClick() })
-    expect(renderer.root.findByType('textarea').props.readOnly).toBe(true)
+    expect(renderer.root.findByType('textarea').props.disabled).toBe(true)
     expect(complete).not.toHaveBeenCalled()
     fail = false
     await act(async () => { sendButton().props.onClick() })
@@ -272,14 +325,14 @@ describe('transcript forwarding interaction', () => {
 
   it('continues subsequent destinations after one target times out', async () => {
     const draft = attempt()
+    mocks.forwardRows = [rowOf(target('a')), rowOf(target('b'))]
     mocks.call.mockImplementation(async (operation, params, signal) => {
       if (operation === 'recordings.forward.capabilities') return { recordTargetsSupported: true }
-      if (operation === 'sources.list') return { items: [target('a'), target('b')], hasMore: false }
       if (params.targetSourceRef === 'target-a') return await new Promise((_, reject) => signal.addEventListener('abort', () => { reject(new Error('响应超时')) }))
       return { recordUid: 'confirmed' }
     })
     await act(async () => { renderer = create(<RecordingTranscriptForward attempt={draft} onClose={() => {}} onComplete={() => {}} />) })
-    await act(async () => { for (const checkbox of renderer.root.findAllByProps({ type: 'checkbox' })) checkbox.props.onChange({ target: { checked: true } }) })
+    for (const btn of targetButtons()) await act(async () => { btn.props.onClick() })
     await act(async () => { sendButton().props.onClick(); await vi.advanceTimersByTimeAsync(30_000) })
     expect(mocks.call.mock.calls.filter(([operation]) => operation === 'recordings.forward').map(([, params]) => params.targetSourceRef)).toEqual(['target-a', 'target-b'])
     expect(draft.hasSent('b')).toBe(true)
@@ -289,52 +342,47 @@ describe('transcript forwarding interaction', () => {
   it('keeps a renamed topic in the same delivery attempt when its capability ref rotates', async () => {
     const draft = attempt(); let renamed = false
     let confirm!: () => void
+    const topicRow = () => target('topic', { sourceKey: undefined, kind: 'topic', topicHierarchyKey: 'stable-topic', sourceRef: renamed ? 'new-topic-ref' : 'old-topic-ref' })
+    mocks.forwardRows = [rowOf(topicRow())]
     mocks.call.mockImplementation(async operation => {
       if (operation === 'recordings.forward.capabilities') return { recordTargetsSupported: true }
-      if (operation === 'sources.list') return { items: [{ ...target('topic'), sourceKey: undefined, kind: 'topic', topicHierarchyKey: 'stable-topic', sourceRef: renamed ? 'new-topic-ref' : 'old-topic-ref' }], hasMore: false }
       if (operation === 'recordings.forward') return new Promise(resolve => { confirm = () => resolve({ recordUid: 'confirmed' }) })
       return { recordUid: 'confirmed' }
     })
     await act(async () => { renderer = create(<RecordingTranscriptForward attempt={draft} onClose={() => {}} onComplete={() => {}} />) })
-    await act(async () => { renderer.root.findByProps({ type: 'checkbox' }).props.onChange({ target: { checked: true } }) })
+    await act(async () => { targetButton('topic').props.onClick() })
     await act(async () => { sendButton().props.onClick() })
     expect(mocks.call.mock.calls.filter(([operation]) => operation === 'recordings.forward')).toHaveLength(1)
-    // The owner has accepted the request; a later receipt must survive view teardown.
     await act(async () => { renderer.unmount(); confirm() })
     renamed = true
+    mocks.forwardRows = [rowOf(topicRow())]
     await act(async () => { renderer = create(<RecordingTranscriptForward attempt={draft} onClose={() => {}} onComplete={() => {}} />) })
-    expect(renderer.root.findByProps({ type: 'checkbox' }).props.disabled).toBe(true)
-    expect(renderer.root.findByProps({ type: 'checkbox' }).props.checked).toBe(true)
+    expect(targetButton('topic').props.disabled).toBe(true)
+    expect(targetButton('topic').props['aria-pressed']).toBe(false)
+    expect(nodeText(targetButton('topic'))).toContain('已转发')
     expect(mocks.call.mock.calls.filter(([operation]) => operation === 'recordings.forward')).toHaveLength(1)
   })
 
   it('can retry a failed Record capability check without closing or losing Chat selection', async () => {
     let failed = true
+    mocks.forwardRows = [rowOf(target('a'))]
     mocks.call.mockImplementation(async operation => {
       if (operation === 'recordings.forward.capabilities') { if (failed) throw new Error('offline'); return { recordTargetsSupported: true } }
-      return { items: [target('a')], hasMore: false }
+      return { recordUid: 'confirmed' }
     })
     await act(async () => { renderer = create(<RecordingTranscriptForward attempt={attempt()} onClose={() => {}} onComplete={() => {}} />) })
-    await act(async () => { renderer.root.findByProps({ type: 'checkbox' }).props.onChange({ target: { checked: true } }) })
+    await act(async () => { targetButton('a').props.onClick() })
     failed = false
     await act(async () => { renderer.root.findByProps({ 'aria-label': '重新检查转发能力' }).props.onClick() })
     expect(JSON.stringify(renderer.toJSON())).not.toContain('未能确认自己和主题的转发能力')
-    expect(renderer.root.findByProps({ type: 'checkbox' }).props.checked).toBe(true)
+    expect(targetButton('a').props['aria-pressed']).toBe(true)
   })
 
-  it('offers one self destination rather than two labels that create the same uncategorized record', async () => {
-    mocks.call.mockImplementation(async operation => operation === 'recordings.forward.capabilities'
-      ? { recordTargetsSupported: true }
-      : { items: [{ ...target('self'), kind: 'send_to_self' }, { ...target('uncategorized'), kind: 'default_category' }], hasMore: false })
-    await act(async () => { renderer = create(<RecordingTranscriptForward attempt={attempt()} onClose={() => {}} onComplete={() => {}} />) })
-    expect(renderer.root.findAllByProps({ type: 'checkbox' })).toHaveLength(1)
-  })
-
-  it('retains exact retry identity, skips successful destinations, and supports further target pages', async () => {
+  it('retains exact retry identity and skips successful destinations', async () => {
     const draft = attempt(); let bAttempts = 0
+    mocks.forwardRows = [rowOf(target('a')), rowOf(target('b'))]
     mocks.call.mockImplementation(async (operation, params) => {
       if (operation === 'recordings.forward.capabilities') throw new Error('record unavailable')
-      if (operation === 'sources.list') return { items: [target(params.cursor ? 'b' : 'a')], hasMore: !params.cursor, nextCursor: params.cursor ? undefined : 'page-2' }
       if (operation === 'recordings.forward') {
         if (params.targetSourceRef === 'target-b' && bAttempts++ === 0) throw new Error('响应超时')
         return { recordUid: 'confirmed' }
@@ -343,27 +391,25 @@ describe('transcript forwarding interaction', () => {
     })
     await act(async () => { renderer = create(<RecordingTranscriptForward attempt={draft} onClose={() => {}} onComplete={() => {}} />) })
     expect(JSON.stringify(renderer.toJSON())).toContain('未能确认自己和主题的转发能力')
-    await act(async () => { renderer.root.findAllByType('button').find(button => button.children.includes('加载更多目标'))!.props.onClick() })
-    await act(async () => { for (const checkbox of renderer.root.findAllByProps({ type: 'checkbox' })) checkbox.props.onChange({ target: { checked: true } }) })
+    for (const btn of targetButtons()) await act(async () => { btn.props.onClick() })
     await act(async () => { sendButton().props.onClick() })
     await act(async () => { sendButton().props.onClick() })
     const sends = mocks.call.mock.calls.filter(([operation]) => operation === 'recordings.forward').map(([, params]) => params)
     expect(sends.map(params => params.targetSourceRef)).toEqual(['target-a', 'target-b', 'target-b'])
     expect(sends[1]).toEqual(sends[2])
     expect(draft.hasSent('a')).toBe(true); expect(draft.hasSent('b')).toBe(true)
-    expect(sendButton().props.disabled).toBe(true)
   })
 
   it('guards reentry and lets a timed-out request be retried with the same IDs after reopening', async () => {
     const draft = attempt(); let pending = true
-    mocks.call.mockImplementation(async (operation, params, signal) => {
+    mocks.forwardRows = [rowOf(target('a'))]
+    mocks.call.mockImplementation(async (operation, _params, signal) => {
       if (operation === 'recordings.forward.capabilities') return { recordTargetsSupported: true }
-      if (operation === 'sources.list') return { items: [target('a')], hasMore: false }
       if (pending) return await new Promise((_, reject) => signal.addEventListener('abort', () => { reject(new Error('响应超时')) }))
       return { recordUid: 'confirmed' }
     })
     await act(async () => { renderer = create(<RecordingTranscriptForward attempt={draft} onClose={() => {}} onComplete={() => {}} />) })
-    await act(async () => { renderer.root.findByProps({ type: 'checkbox' }).props.onChange({ target: { checked: true } }) })
+    await act(async () => { targetButton('a').props.onClick() })
     const button = sendButton()
     await act(async () => { button.props.onClick(); button.props.onClick() })
     expect(mocks.call.mock.calls.filter(([operation]) => operation === 'recordings.forward')).toHaveLength(1)
@@ -372,7 +418,7 @@ describe('transcript forwarding interaction', () => {
     await act(async () => { renderer.unmount() })
     pending = false
     await act(async () => { renderer = create(<RecordingTranscriptForward attempt={draft} onClose={() => {}} onComplete={() => {}} />) })
-    await act(async () => { renderer.root.findByProps({ type: 'checkbox' }).props.onChange({ target: { checked: true } }) })
+    await act(async () => { targetButton('a').props.onClick() })
     await act(async () => { sendButton().props.onClick() })
     const sends = mocks.call.mock.calls.filter(([operation]) => operation === 'recordings.forward')
     expect(sends[0]?.[1]).toEqual(sends[1]?.[1])

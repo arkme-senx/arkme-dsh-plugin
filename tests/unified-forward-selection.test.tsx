@@ -82,7 +82,11 @@ it('preserves confirmed receipts and retries only the refused ordinary target wi
   await click(row('first')); await click(row('second')); await click(submit())
   expect(sender).toHaveBeenCalledTimes(2)
   expect(complete).not.toHaveBeenCalled()
-  expect(document.querySelectorAll('[aria-pressed="true"]')).toHaveLength(2)
+  expect(row('first').disabled).toBe(true)
+  expect(row('first').getAttribute('aria-pressed')).toBe('false')
+  expect(row('first').textContent).toContain('已转发')
+  expect(document.querySelectorAll('[aria-pressed="true"]')).toHaveLength(1)
+  expect(row('second').getAttribute('aria-pressed')).toBe('true')
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('拒收')
   const rejectedCommand = sender.mock.calls[1]![0]
   await click(submit())
