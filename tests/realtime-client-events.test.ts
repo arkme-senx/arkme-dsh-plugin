@@ -990,7 +990,7 @@ it('official hints refresh only the official owner and reconnect reconciles it e
   } finally { await act(async () => renderer.unmount()) }
 })
 
-it('miniapp_team_data projection invalidations publish scoped host events without touching records or notifications', async () => {
+it('miniapp_team_data requires matching Host accountScope, compensates gapped reconcile once, and skips gapless resume', async () => {
   let socket!: { onmessage: ((event: MessageEvent<string>) => void) | null }
   class FakeWebSocket { onopen = null; onmessage = null; constructor() { socket = this }; close() {} }
   vi.stubGlobal('WebSocket', FakeWebSocket)
@@ -1007,11 +1007,19 @@ it('miniapp_team_data projection invalidations publish scoped host events withou
   try {
     await act(async () => { renderer = create(createElement(Harness)) })
     records.mockClear(); invalidateOfficial.mockClear(); invalidateMiniApp.mockClear()
-    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'projection-invalidated', projection: 'miniapp_team_data', revision: 4 }) } as MessageEvent<string>) })
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'projection-invalidated', projection: 'miniapp_team_data', revision: 1 }) } as MessageEvent<string>) })
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'projection-invalidated', projection: 'miniapp_team_data', revision: 2, accountScope: 'test:99' }) } as MessageEvent<string>) })
+    expect(received).toEqual([])
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'projection-invalidated', projection: 'miniapp_team_data', revision: 4, accountScope: 'test:42' }) } as MessageEvent<string>) })
     expect(received).toEqual([{ type: 'team-data-changed', accountKey: 'test:42' }])
     expect(invalidateOfficial).not.toHaveBeenCalled()
     expect(invalidateMiniApp).not.toHaveBeenCalled()
     expect(records).not.toHaveBeenCalled()
+    received.length = 0
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'reconcile', revision: 5, connected: true, resumed: true, refresh: 'none' }) } as MessageEvent<string>) })
+    expect(received).toEqual([])
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'reconcile', revision: 6, connected: true, refresh: 'none' }) } as MessageEvent<string>) })
+    expect(received).toEqual([{ type: 'team-data-changed', accountKey: 'test:42' }])
   } finally {
     stopHostEvents()
     await act(async () => renderer.unmount())

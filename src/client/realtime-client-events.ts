@@ -459,6 +459,9 @@ export function useArkmeRealtimeClientEvents(
           void callArkme<ArkmeMessageSyncProgress>('chat.sync.status', {}).then(progress => { if (!stopped) arkmeMessageSync.apply(progress) }).catch(() => undefined)
           officialNotifications.invalidate(authenticatedAccountScope)
           miniAppNotifications.invalidate(authenticatedAccountScope)
+          if (!update.selfPrivacy || update.selfPrivacy.accountScope === authenticatedAccountScope) {
+            publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: authenticatedAccountScope })
+          }
           docsNotifications.invalidate(authenticatedAccountScope)
           favoriteChanges.publish(authenticatedAccountScope)
           if (ownsMessagePreparing) arkmeMessagePreparing.reset()
@@ -522,7 +525,11 @@ export function useArkmeRealtimeClientEvents(
         if (update.type === 'projection-invalidated' && update.projection === 'recording_day_changed') { recordingRealtimeSignals.wake(authenticatedAccountScope, 'recording_day_changed'); return }
         if (update.type === 'projection-invalidated' && update.projection === 'official_notification') { officialNotifications.invalidate(authenticatedAccountScope); return }
         if (update.type === 'projection-invalidated' && update.projection === 'miniapp_notifications') { miniAppNotifications.invalidate(authenticatedAccountScope); return }
-        if (update.type === 'projection-invalidated' && update.projection === 'miniapp_team_data') { publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: authenticatedAccountScope }); return }
+        if (update.type === 'projection-invalidated' && update.projection === 'miniapp_team_data') {
+          if (update.accountScope !== authenticatedAccountScope) return
+          publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: update.accountScope })
+          return
+        }
         if (update.type === 'projection-invalidated' && update.projection === 'docs_notifications') { docsNotifications.invalidate(authenticatedAccountScope); return }
         if (update.type === 'projection-invalidated' && update.projection === 'chat_extensions') { invalidateMessageQuoteSources(); return }
         if (update.type === 'projection-invalidated' && update.projection === 'message_annotations') { invalidateMessageMarks(); return }

@@ -1631,7 +1631,7 @@ it.each(['current','other-account','aborted','disposed'] as const)('fences minia
     projectionInvalidation: { eventUid: 'team-data-event', projection: 'miniapp_team_data', eventAtMillis: 1 },
   })
   await new Promise(resolve => setTimeout(resolve, 10))
-  if (scenario === 'current') expect(events).toEqual([expect.objectContaining({ type: 'projection-invalidated', projection: 'miniapp_team_data' })])
+  if (scenario === 'current') expect(events).toEqual([expect.objectContaining({ type: 'projection-invalidated', projection: 'miniapp_team_data', accountScope: 'test:42' })])
   else expect(events).toEqual([])
   service.dispose(); runtime.dispose()
 })
@@ -1663,7 +1663,7 @@ it('forwards a real miniapp_team_data SSE frame (t=25) through the receiving acc
       t: 25, event_uid: 'miniapp-team-data-sse', projection: 'miniapp_team_data', event_at: 1,
     })}\n\n`))
     await vi.waitFor(() => expect(events).toEqual([
-      expect.objectContaining({ type: 'projection-invalidated', projection: 'miniapp_team_data' }),
+      expect.objectContaining({ type: 'projection-invalidated', projection: 'miniapp_team_data', accountScope: 'test:42' }),
     ]))
     expect(events[0]).not.toHaveProperty('connectionUserId')
     expect(events[0]).not.toHaveProperty('connectionSignal')

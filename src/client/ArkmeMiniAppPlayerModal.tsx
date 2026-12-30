@@ -860,6 +860,7 @@ export function ArkmeMiniAppPlayerModal({
     iframeReadyRef,
     iframeReadyState,
     setIframeReadyState,
+    reloadSeq,
     setActiveSession,
     setSelectedGrants: grantsAndRules.setSelectedGrants,
     setTitle,

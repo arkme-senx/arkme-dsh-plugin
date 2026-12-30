@@ -546,9 +546,14 @@ export class ChatRealtimeService {
       return
     }
     if (notice.cause === 'projection-invalidation' && notice.projectionInvalidation?.projection === 'miniapp_team_data') {
-      void this.runtime.sessionStore.read().then(session => {
-        if (!this.disposed && session?.userId === notice.connectionUserId && !notice.connectionSignal?.aborted) {
-          this.emitChatClientEvent({ type: 'projection-invalidated', projection: 'miniapp_team_data', revision: this.nextChatClientRevision() })
+      void this.runtime.accountScopedSession().then(session => {
+        if (!this.disposed && session !== undefined && session.userId === notice.connectionUserId && !notice.connectionSignal?.aborted) {
+          this.emitChatClientEvent({
+            type: 'projection-invalidated',
+            projection: 'miniapp_team_data',
+            revision: this.nextChatClientRevision(),
+            accountScope: `${this.runtime.config.environment}:${session.userId}`,
+          })
         }
       }).catch(() => undefined)
       return

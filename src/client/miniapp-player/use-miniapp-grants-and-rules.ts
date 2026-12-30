@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type 
 import { callArkme } from '../api.js'
 import { arkmeAuthStore } from '../auth-store.js'
 import { handleMiniAppInstalledOrGranted } from '../common-groups-miniapp-config.js'
+import { publishMiniAppHostEvent } from '../miniapp-window.js'
 import { tr } from '../locale.js'
 import type {
   ArkmeMiniAppNotificationRule,
@@ -261,6 +262,19 @@ export function useMiniAppGrantsAndRules({
       setActiveSession(updated)
       setSelectedGrants(buildInitialSelectedGrants(updated))
       setSettingsTeamDirty(false)
+      const revokedTeamScopes = updated.permissions
+        .map((p) => p.scope)
+        .filter((s): s is 'storage:team' | 'hardware:team' =>
+          (s === 'storage:team' || s === 'hardware:team')
+          && (!updated.grantsConfirmed || !updated.grantedPermissions.some((g) => g.scope === s)))
+      if (revokedTeamScopes.length > 0 && resolvedAccountKey && resolvedAccountKey !== 'default') {
+        publishMiniAppHostEvent({
+          type: 'team-grants-changed',
+          accountKey: resolvedAccountKey,
+          extensionId: updated.extensionId,
+          revokedScopes: revokedTeamScopes,
+        })
+      }
       if (opts?.notifyInstalled) handleMiniAppInstalledOrGranted(updated.extensionId, resolvedAccountKey)
       if (opts?.refreshCapabilities) onRefreshCapabilities()
       return updated

@@ -54,6 +54,7 @@ export interface UseMiniAppBridgeAndInputOptions {
   iframeReadyRef: MutableRefObject<boolean>
   iframeReadyState: boolean
   setIframeReadyState: Dispatch<SetStateAction<boolean>>
+  reloadSeq?: number
   setActiveSession: Dispatch<SetStateAction<DesktopMiniAppSessionSummary>>
   setSelectedGrants: Dispatch<SetStateAction<Record<string, SelectedGrantEntry>>>
   setTitle: Dispatch<SetStateAction<string>>
@@ -171,6 +172,7 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
     iframeReadyRef,
     iframeReadyState,
     setIframeReadyState,
+    reloadSeq = 0,
     setActiveSession,
     setSelectedGrants,
     setTitle,
@@ -633,6 +635,10 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
     if (!data || typeof data !== 'object' || data.sessionId !== activeSession.sessionId) return
 
     if (data.__arkme_miniapp_bridge_req__ === true) {
+      if (!teamEventChannelReadyRef.current) {
+        teamEventChannelReadyRef.current = true
+        teamEventReadyCallbackRef.current?.()
+      }
       const envelope = (data.envelope && typeof data.envelope === 'object' ? data.envelope : {}) as Record<string, unknown>
       const method = typeof envelope.method === 'string' ? envelope.method : (typeof envelope.type === 'string' ? envelope.type : 'unknown')
       const startedAt = typeof data.startedAt === 'number' ? data.startedAt : Date.now()
@@ -1179,10 +1185,19 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
     return () => controller.abort()
   }, [conversationReadingDate, activeSession.sessionId, activeSession.conversationChatReadAuthorized, iframeReadyState])
 
+  const teamEventChannelReadyRef = useRef(false)
+  const teamEventReadyCallbackRef = useRef<(() => void) | null>(null)
   const hasStoragePrivateGrant = activeSession.grantedPermissions.some((g) => g.scope === 'storage:private')
-  const hasTeamDataGrant = activeSession.grantedPermissions.some(
-    (g) => g.scope === 'storage:team' || g.scope === 'hardware:team',
-  )
+  const teamGrantScopesKey = [...new Set(
+    activeSession.grantedPermissions
+      .map((g) => g.scope)
+      .filter((s): s is 'storage:team' | 'hardware:team' => s === 'storage:team' || s === 'hardware:team'),
+  )].sort().join(',')
+  const hasTeamDataGrant = teamGrantScopesKey !== ''
+
+  useEffect(() => {
+    teamEventChannelReadyRef.current = false
+  }, [activeSession.sessionId, reloadSeq])
 
   useEffect(() => {
     if (
@@ -1193,25 +1208,56 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
     const scope = resolvedAccountKey.trim()
     if (!scope || scope === 'default') return
     const observedSessionId = activeSession.sessionId
+    const observedExtensionId = activeSession.extensionId
+    const liveTeamScopes = new Set(teamGrantScopesKey.split(','))
+    let pendingTeamData = false
     let timer: ReturnType<typeof setTimeout> | undefined
-    const unsubscribe = subscribeMiniAppHostEvents((ev) => {
-      if (ev.type !== 'team-data-changed' || ev.accountKey !== scope) return
+    const scheduleDispatch = () => {
+      if (liveTeamScopes.size === 0) return
+      if (!teamEventChannelReadyRef.current && !iframeReadyRef.current) {
+        pendingTeamData = true
+        return
+      }
       if (timer !== undefined) return
       timer = setTimeout(() => {
         timer = undefined
-        if (!iframeReadyRef.current) return
+        if (liveTeamScopes.size === 0) return
+        if (!teamEventChannelReadyRef.current && !iframeReadyRef.current) {
+          pendingTeamData = true
+          return
+        }
         postReplyToIframe({
           v: 1, type: 'event', source: 'host', target: 'web',
           event: 'data.changed',
           payload: { category: 'team_collection', entity_uids: [] },
         }, observedSessionId)
       }, 100)
+    }
+    teamEventReadyCallbackRef.current = () => {
+      if (pendingTeamData && liveTeamScopes.size > 0) {
+        pendingTeamData = false
+        scheduleDispatch()
+      }
+    }
+    const unsubscribe = subscribeMiniAppHostEvents((ev) => {
+      if (ev.accountKey !== scope) return
+      if (ev.type === 'team-grants-changed' && ev.extensionId === observedExtensionId) {
+        for (const revoked of ev.revokedScopes) liveTeamScopes.delete(revoked)
+        if (liveTeamScopes.size === 0) {
+          pendingTeamData = false
+          if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+        }
+        return
+      }
+      if (ev.type === 'team-data-changed') scheduleDispatch()
     })
     return () => {
       unsubscribe()
+      teamEventReadyCallbackRef.current = null
+      pendingTeamData = false
       if (timer !== undefined) clearTimeout(timer)
     }
-  }, [activeSession.sessionId, activeSession.grantsConfirmed, activeSession.privacyTier, hasTeamDataGrant, resolvedAccountKey])
+  }, [activeSession.sessionId, activeSession.extensionId, activeSession.grantsConfirmed, activeSession.privacyTier, hasTeamDataGrant, teamGrantScopesKey, resolvedAccountKey, reloadSeq])
 
   useEffect(() => {
     if (!activeSession.grantsConfirmed || !hasStoragePrivateGrant || !PUBLISHED_MINIAPP_ID_RE.test(activeSession.extensionId)) return

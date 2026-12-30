@@ -699,7 +699,85 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
     expect(posted).toEqual([])
   })
 
-  it('does not forward team-data-changed when session lacks team grants or grants are unconfirmed', async () => {
+  it('buffers team-data-changed before first non-ready bridge request, flushes on capabilities query, and cancels on cross-window grant revocation', async () => {
+    vi.useFakeTimers()
+    mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
+      if (op === 'miniapps.desktop.bridge') {
+        const env = params.envelope as Record<string, unknown>
+        if (env.method === '__bridge.capabilities.get') {
+          return Promise.resolve({
+            reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: {}, error: null, meta: {} } },
+          })
+        }
+      }
+      return Promise.resolve({ changed: false, latest_seq: 0, active: false })
+    })
+
+    const session = makeSession({
+      sessionId: 'sess-team-no-ready',
+      permissions: [{ scope: 'storage:team', required: true, default_range: 'selected_teams', reason: '团队数据同步' }],
+      grantedPermissions: [{ scope: 'storage:team', range: 'selected_teams' }],
+    })
+    await act(async () => {
+      root.render(<ArkmeMiniAppPlayerModal session={session} accountKey="test:42" onClose={() => {}} />)
+    })
+    const iframe = document.querySelector('iframe')!
+    const { fakeWindow, posted } = attachMockIframeWindow(iframe)
+
+    // Arrive before iframe speaks at all (no ready handshake ever sent).
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(150)
+    })
+    expect(posted).toEqual([])
+
+    // Real Attendance boot calls __bridge.capabilities.get without mp.ready().
+    await act(async () => {
+      dispatchFromIframe(fakeWindow, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'request', id: 'cap-1', source: 'web', target: 'host', method: '__bridge.capabilities.get', params: {} },
+      })
+    })
+    await flushMicrotasks()
+    posted.length = 0
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120)
+    })
+    expect(posted).toEqual([{
+      targetOrigin: '*',
+      data: {
+        __arkme_miniapp_bridge_res__: true,
+        sessionId: session.sessionId,
+        reply: {
+          v: 1,
+          type: 'event',
+          source: 'host',
+          target: 'web',
+          event: 'data.changed',
+          payload: { category: 'team_collection', entity_uids: [] },
+        },
+      },
+    }])
+
+    // Cross-window revocation cancels queued dispatch and blocks future notifications.
+    posted.length = 0
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      publishMiniAppHostEvent({
+        type: 'team-grants-changed',
+        accountKey: 'test:42',
+        extensionId: session.extensionId,
+        revokedScopes: ['storage:team'],
+      })
+      await vi.advanceTimersByTimeAsync(200)
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    expect(posted).toEqual([])
+  })
+
+  it('does not forward team-data-changed when session lacks team grants or is strict_isolated', async () => {
     vi.useFakeTimers()
     mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
       if (op === 'miniapps.desktop.bridge') {
@@ -713,26 +791,39 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
       return Promise.resolve({ changed: false, latest_seq: 0, active: false })
     })
 
-    const privateOnly = makeSession({ sessionId: 'sess-private-only' })
-    await act(async () => {
-      root.render(<ArkmeMiniAppPlayerModal session={privateOnly} accountKey="test:42" onClose={() => {}} />)
-    })
-    const iframe = document.querySelector('iframe')!
-    const { fakeWindow, posted } = attachMockIframeWindow(iframe)
-    await act(async () => {
-      dispatchFromIframe(fakeWindow, {
-        __arkme_miniapp_bridge_req__: true,
-        sessionId: privateOnly.sessionId,
-        envelope: { v: 1, type: 'ready', source: 'web', target: 'host' },
+    for (const session of [
+      makeSession({ sessionId: 'sess-private-only' }),
+      makeSession({
+        sessionId: 'sess-strict-isolated',
+        privacyTier: 'strict_isolated',
+        permissions: [{ scope: 'storage:team', required: true, default_range: 'selected_teams', reason: '隔离测试' }],
+        grantedPermissions: [{ scope: 'storage:team', range: 'selected_teams' }],
+      }),
+    ]) {
+      await act(async () => {
+        root.render(<ArkmeMiniAppPlayerModal session={session} accountKey="test:42" onClose={() => {}} />)
       })
-    })
-    await flushMicrotasks()
-    posted.length = 0
+      const iframe = document.querySelector('iframe')!
+      const { fakeWindow, posted } = attachMockIframeWindow(iframe)
+      await act(async () => {
+        dispatchFromIframe(fakeWindow, {
+          __arkme_miniapp_bridge_req__: true,
+          sessionId: session.sessionId,
+          envelope: { v: 1, type: 'ready', source: 'web', target: 'host' },
+        })
+      })
+      await flushMicrotasks()
+      posted.length = 0
 
-    await act(async () => {
-      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
-      await vi.advanceTimersByTimeAsync(200)
-    })
-    expect(posted).toEqual([])
+      await act(async () => {
+        publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+        await vi.advanceTimersByTimeAsync(200)
+      })
+      expect(posted).toEqual([])
+      await act(async () => {
+        root.unmount()
+      })
+      root = createRoot(container)
+    }
   })
 })
