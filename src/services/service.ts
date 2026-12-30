@@ -1644,14 +1644,14 @@ export class ServiceRuntime {
     }
     const requestOptions = () => this.authenticatedRequestOptions(session, 'chat', 'write', remoteOptions)
     try {
-      return await this.post<T>(this.config.chatBaseUrl, path, body, session.accessToken, [200], signal, false, requestOptions())
+      return await this.post<T>(this.config.chatBaseUrl, path, body, session.accessToken, [200], signal, false, requestOptions(), remoteOptions.preserveHttpError)
     } catch (error) {
       if (!refreshOnUnauthorized || !(error instanceof ArkmePluginError)
         || !['auth-http-401', 'auth-http-403'].includes(error.code)) {
         throw error
       }
       session = await this.refreshAccessToken(session)
-      return await this.post<T>(this.config.chatBaseUrl, path, body, session.accessToken, [200], signal, false, requestOptions())
+      return await this.post<T>(this.config.chatBaseUrl, path, body, session.accessToken, [200], signal, false, requestOptions(), remoteOptions.preserveHttpError)
     }
   }
 
