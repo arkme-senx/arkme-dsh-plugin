@@ -81,7 +81,6 @@ export type MiniAppHostBroadcastEvent =
       type: 'team-grants-changed'
       accountKey: string
       extensionId: string
-      revokedScopes: Array<'storage:team' | 'hardware:team'>
     }
 
 export type DesktopMiniAppOpenConversationContext =

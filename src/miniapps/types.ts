@@ -4,7 +4,7 @@
 export const ARKME_MINIAPP_FORMAT = 'arkme-miniapp' as const
 export const ARKME_MINIAPP_FORMAT_VERSION = 1 as const
 export const ARKME_MINIAPP_SCHEME = 'arkme-mp' as const
-export const DESKTOP_MINIAPP_BRIDGE_VERSION = '2.13.0' as const
+export const DESKTOP_MINIAPP_BRIDGE_VERSION = '2.11.0' as const
 export const ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB = 'arkme-system-online-web' as const
 
 export type MiniAppPrivacyTier = 'standard' | 'strict_isolated'

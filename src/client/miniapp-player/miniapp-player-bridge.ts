@@ -1187,17 +1187,58 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
 
   const teamEventChannelReadyRef = useRef(false)
   const teamEventReadyCallbackRef = useRef<(() => void) | null>(null)
+  const teamGrantSyncSeqRef = useRef(0)
   const hasStoragePrivateGrant = activeSession.grantedPermissions.some((g) => g.scope === 'storage:private')
-  const teamGrantScopesKey = [...new Set(
-    activeSession.grantedPermissions
-      .map((g) => g.scope)
-      .filter((s): s is 'storage:team' | 'hardware:team' => s === 'storage:team' || s === 'hardware:team'),
-  )].sort().join(',')
-  const hasTeamDataGrant = teamGrantScopesKey !== ''
+  const declaresTeamDataScope = activeSession.permissions.some(
+    (p) => p.scope === 'storage:team' || p.scope === 'hardware:team',
+  )
+  const hasTeamDataGrant = activeSession.grantedPermissions.some(
+    (g) => g.scope === 'storage:team' || g.scope === 'hardware:team',
+  )
 
   useEffect(() => {
     teamEventChannelReadyRef.current = false
   }, [activeSession.sessionId, reloadSeq])
+
+  // Sync authoritative grants from Host when another window of the same MiniApp changes team permissions.
+  useEffect(() => {
+    if (!declaresTeamDataScope || activeSession.privacyTier === 'strict_isolated') return
+    const scope = resolvedAccountKey.trim()
+    if (!scope || scope === 'default') return
+    const observedSessionId = activeSession.sessionId
+    const observedExtensionId = activeSession.extensionId
+    const controller = new AbortController()
+    const unsubscribe = subscribeMiniAppHostEvents((ev) => {
+      if (ev.type !== 'team-grants-changed' || ev.accountKey !== scope || ev.extensionId !== observedExtensionId) return
+      teamGrantSyncSeqRef.current += 1
+      const seq = teamGrantSyncSeqRef.current
+      void callArkme<DesktopMiniAppBridgeCallResult>(
+        'miniapps.desktop.bridge',
+        {
+          sessionId: observedSessionId,
+          envelope: { v: 1, type: 'request', id: `team-grant-sync-${seq}`, source: 'web', target: 'host', method: '__bridge.capabilities.get', params: {} },
+        },
+        controller.signal,
+      ).then((res) => {
+        if (controller.signal.aborted || activeSessionIdRef.current !== observedSessionId || teamGrantSyncSeqRef.current !== seq) return
+        const result = res.reply?.result && typeof res.reply.result === 'object' ? res.reply.result as Record<string, unknown> : undefined
+        if (result?.ok === false) return
+        const data = result?.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined
+        const rawGrants = data?.grants
+        if (!Array.isArray(rawGrants)) return
+        const nextGrants = rawGrants.filter((g): g is DesktopMiniAppSessionSummary['grantedPermissions'][number] => (
+          Boolean(g && typeof g === 'object' && typeof (g as { scope?: unknown }).scope === 'string')
+        ))
+        const synced = { ...activeSessionRef.current, grantedPermissions: nextGrants }
+        activeSessionRef.current = synced
+        setActiveSession(synced)
+      }).catch(() => undefined)
+    })
+    return () => {
+      controller.abort()
+      unsubscribe()
+    }
+  }, [activeSession.sessionId, activeSession.extensionId, activeSession.privacyTier, declaresTeamDataScope, resolvedAccountKey])
 
   useEffect(() => {
     if (
@@ -1209,11 +1250,11 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
     if (!scope || scope === 'default') return
     const observedSessionId = activeSession.sessionId
     const observedExtensionId = activeSession.extensionId
-    const liveTeamScopes = new Set(teamGrantScopesKey.split(','))
+    let grantSyncPending = false
     let pendingTeamData = false
     let timer: ReturnType<typeof setTimeout> | undefined
     const scheduleDispatch = () => {
-      if (liveTeamScopes.size === 0) return
+      if (grantSyncPending) return
       if (!teamEventChannelReadyRef.current && !iframeReadyRef.current) {
         pendingTeamData = true
         return
@@ -1221,7 +1262,7 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
       if (timer !== undefined) return
       timer = setTimeout(() => {
         timer = undefined
-        if (liveTeamScopes.size === 0) return
+        if (grantSyncPending) return
         if (!teamEventChannelReadyRef.current && !iframeReadyRef.current) {
           pendingTeamData = true
           return
@@ -1234,7 +1275,7 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
       }, 100)
     }
     teamEventReadyCallbackRef.current = () => {
-      if (pendingTeamData && liveTeamScopes.size > 0) {
+      if (pendingTeamData && !grantSyncPending) {
         pendingTeamData = false
         scheduleDispatch()
       }
@@ -1242,11 +1283,9 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
     const unsubscribe = subscribeMiniAppHostEvents((ev) => {
       if (ev.accountKey !== scope) return
       if (ev.type === 'team-grants-changed' && ev.extensionId === observedExtensionId) {
-        for (const revoked of ev.revokedScopes) liveTeamScopes.delete(revoked)
-        if (liveTeamScopes.size === 0) {
-          pendingTeamData = false
-          if (timer !== undefined) { clearTimeout(timer); timer = undefined }
-        }
+        grantSyncPending = true
+        pendingTeamData = false
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined }
         return
       }
       if (ev.type === 'team-data-changed') scheduleDispatch()
@@ -1257,7 +1296,7 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
       pendingTeamData = false
       if (timer !== undefined) clearTimeout(timer)
     }
-  }, [activeSession.sessionId, activeSession.extensionId, activeSession.grantsConfirmed, activeSession.privacyTier, hasTeamDataGrant, teamGrantScopesKey, resolvedAccountKey, reloadSeq])
+  }, [activeSession.sessionId, activeSession.extensionId, activeSession.grantsConfirmed, activeSession.privacyTier, activeSession.grantedPermissions, hasTeamDataGrant, resolvedAccountKey, reloadSeq])
 
   useEffect(() => {
     if (!activeSession.grantsConfirmed || !hasStoragePrivateGrant || !PUBLISHED_MINIAPP_ID_RE.test(activeSession.extensionId)) return

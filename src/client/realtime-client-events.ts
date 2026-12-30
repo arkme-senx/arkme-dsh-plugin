@@ -389,6 +389,9 @@ export function useArkmeRealtimeClientEvents(
         // A subscription snapshot is not an upstream reconnect. Only a gap
         // or the Host's explicit reconcile invalidates already authorized Team content.
         const teamReconcile = update.type === 'reconcile' && (!update.resumed || localReconnectGap) && (update.refresh !== 'if-stale' || localReconnectGap)
+        if (teamReconcile && (!update.selfPrivacy || update.selfPrivacy.accountScope === authenticatedAccountScope)) {
+          publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: authenticatedAccountScope })
+        }
         if(teamReconcile||update.type==='team-invalidated'&&!update.change&&!update.receiptOnly)invalidateTeamWorkspace(authenticatedAccountScope)
         if (update.type === 'team-invalidated' || teamReconcile) invalidateTeamMessages(authenticatedAccountScope, update.type === 'team-invalidated' && update.receiptOnly === true,update.type==='team-invalidated'?update.change:undefined)
         if (update.type === 'team-invalidated') return
@@ -459,9 +462,6 @@ export function useArkmeRealtimeClientEvents(
           void callArkme<ArkmeMessageSyncProgress>('chat.sync.status', {}).then(progress => { if (!stopped) arkmeMessageSync.apply(progress) }).catch(() => undefined)
           officialNotifications.invalidate(authenticatedAccountScope)
           miniAppNotifications.invalidate(authenticatedAccountScope)
-          if (!update.selfPrivacy || update.selfPrivacy.accountScope === authenticatedAccountScope) {
-            publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: authenticatedAccountScope })
-          }
           docsNotifications.invalidate(authenticatedAccountScope)
           favoriteChanges.publish(authenticatedAccountScope)
           if (ownsMessagePreparing) arkmeMessagePreparing.reset()

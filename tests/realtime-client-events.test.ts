@@ -1017,8 +1017,9 @@ it('miniapp_team_data requires matching Host accountScope, compensates gapped re
     expect(records).not.toHaveBeenCalled()
     received.length = 0
     await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'reconcile', revision: 5, connected: true, resumed: true, refresh: 'none' }) } as MessageEvent<string>) })
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'reconcile', revision: 6, connected: true, refresh: 'if-stale' }) } as MessageEvent<string>) })
     expect(received).toEqual([])
-    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'reconcile', revision: 6, connected: true, refresh: 'none' }) } as MessageEvent<string>) })
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'reconcile', revision: 7, connected: true, refresh: 'none' }) } as MessageEvent<string>) })
     expect(received).toEqual([{ type: 'team-data-changed', accountKey: 'test:42' }])
   } finally {
     stopHostEvents()

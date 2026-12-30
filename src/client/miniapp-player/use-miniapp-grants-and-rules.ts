@@ -262,17 +262,12 @@ export function useMiniAppGrantsAndRules({
       setActiveSession(updated)
       setSelectedGrants(buildInitialSelectedGrants(updated))
       setSettingsTeamDirty(false)
-      const revokedTeamScopes = updated.permissions
-        .map((p) => p.scope)
-        .filter((s): s is 'storage:team' | 'hardware:team' =>
-          (s === 'storage:team' || s === 'hardware:team')
-          && (!updated.grantsConfirmed || !updated.grantedPermissions.some((g) => g.scope === s)))
-      if (revokedTeamScopes.length > 0 && resolvedAccountKey && resolvedAccountKey !== 'default') {
+      const touchesTeamScope = updated.permissions.some((p) => p.scope === 'storage:team' || p.scope === 'hardware:team')
+      if (touchesTeamScope && resolvedAccountKey && resolvedAccountKey !== 'default') {
         publishMiniAppHostEvent({
           type: 'team-grants-changed',
           accountKey: resolvedAccountKey,
           extensionId: updated.extensionId,
-          revokedScopes: revokedTeamScopes,
         })
       }
       if (opts?.notifyInstalled) handleMiniAppInstalledOrGranted(updated.extensionId, resolvedAccountKey)

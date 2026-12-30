@@ -699,14 +699,15 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
     expect(posted).toEqual([])
   })
 
-  it('buffers team-data-changed before first non-ready bridge request, flushes on capabilities query, and cancels on cross-window grant revocation', async () => {
+  it('buffers team-data-changed before first non-ready bridge request, flushes on capabilities query, syncs cross-window grant revoke/regrant across reload', async () => {
     vi.useFakeTimers()
+    let hostGrants: Array<{ scope: string; range: string }> = [{ scope: 'storage:team', range: 'selected_teams' }]
     mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
       if (op === 'miniapps.desktop.bridge') {
         const env = params.envelope as Record<string, unknown>
         if (env.method === '__bridge.capabilities.get') {
           return Promise.resolve({
-            reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: {}, error: null, meta: {} } },
+            reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: { grants: hostGrants }, error: null, meta: {} } },
           })
         }
       }
@@ -760,21 +761,78 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
       },
     }])
 
-    // Cross-window revocation cancels queued dispatch and blocks future notifications.
+    // Cross-window revocation syncs authoritative Host grants, cancels queued dispatch, and stays revoked after reload.
     posted.length = 0
+    hostGrants = []
     await act(async () => {
       publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
       publishMiniAppHostEvent({
         type: 'team-grants-changed',
         accountKey: 'test:42',
         extensionId: session.extensionId,
-        revokedScopes: ['storage:team'],
       })
+    })
+    await flushMicrotasks()
+    await act(async () => {
       await vi.advanceTimersByTimeAsync(200)
       publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
       await vi.advanceTimersByTimeAsync(200)
     })
     expect(posted).toEqual([])
+
+    // Simulate reload via refresh button and new capabilities query: must still stay revoked.
+    const reloadBtn = document.querySelector<HTMLButtonElement>('button[aria-label="刷新"], button[title="刷新"]')
+    if (reloadBtn) {
+      await act(async () => { reloadBtn.click() })
+      await flushMicrotasks()
+    }
+    const iframeAfterReload = document.querySelector('iframe')!
+    const reloaded = attachMockIframeWindow(iframeAfterReload)
+    await act(async () => {
+      dispatchFromIframe(reloaded.fakeWindow, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'request', id: 'cap-2', source: 'web', target: 'host', method: '__bridge.capabilities.get', params: {} },
+      })
+    })
+    await flushMicrotasks()
+    reloaded.posted.length = 0
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    expect(reloaded.posted).toEqual([])
+
+    // Cross-window re-grant restores authoritative Host grants and resumes delivery.
+    hostGrants = [{ scope: 'storage:team', range: 'selected_teams' }]
+    await act(async () => {
+      publishMiniAppHostEvent({
+        type: 'team-grants-changed',
+        accountKey: 'test:42',
+        extensionId: session.extensionId,
+      })
+    })
+    await flushMicrotasks()
+    reloaded.posted.length = 0
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(120)
+    })
+    expect(reloaded.posted).toEqual([{
+      targetOrigin: '*',
+      data: {
+        __arkme_miniapp_bridge_res__: true,
+        sessionId: session.sessionId,
+        reply: {
+          v: 1,
+          type: 'event',
+          source: 'host',
+          target: 'web',
+          event: 'data.changed',
+          payload: { category: 'team_collection', entity_uids: [] },
+        },
+      },
+    }])
   })
 
   it('does not forward team-data-changed when session lacks team grants or is strict_isolated', async () => {

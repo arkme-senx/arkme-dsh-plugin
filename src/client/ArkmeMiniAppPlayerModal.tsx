@@ -175,13 +175,21 @@ export function ArkmeMiniAppPlayerModal({
     arkmeAuthStore.getSnapshot,
     arkmeAuthStore.getSnapshot,
   )
+  const sessionAccountKeyRef = useRef<{ sessionId: string; key: string } | null>(null)
   const resolvedAccountKey = useMemo(() => {
     const explicit = accountKey?.trim()
-    if (explicit) return explicit
+    if (explicit) {
+      sessionAccountKeyRef.current = { sessionId: session.sessionId, key: explicit }
+      return explicit
+    }
+    if (sessionAccountKeyRef.current?.sessionId === session.sessionId) {
+      return sessionAccountKeyRef.current.key
+    }
     const auth = authSnapshot.auth
-    if (auth?.status === 'authenticated') return `${auth.environment}:${auth.userId}`
-    return 'default'
-  }, [accountKey, authSnapshot])
+    const key = auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : 'default'
+    sessionAccountKeyRef.current = { sessionId: session.sessionId, key }
+    return key
+  }, [accountKey, authSnapshot, session.sessionId])
 
   const [activeSession, setActiveSession] = useState<DesktopMiniAppSessionSummary>(session)
   const [title, setTitle] = useState(session.name)
