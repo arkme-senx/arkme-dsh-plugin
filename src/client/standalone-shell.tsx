@@ -13,6 +13,7 @@ import type { ArkmeSettingsPreferences } from './ArkmeSettingsDialog.js'
 import { ArkmeLogoutFailureToast } from './ArkmeLogoutFailureToast.js'
 import { ArkmeStartupAuthGate, startupAuthGateEnabled } from './ArkmeStartupAuthGate.js'
 import { StandaloneChunkErrorBoundary } from './StandaloneChunkErrorBoundary.js'
+import { createStandaloneNotificationCoordinator } from './standalone-notification-coordinator.js'
 import { installArkmeShellExtensionsBridge } from './arkme-shell-slots.js'
 import {
   installDesktopRuntimeRefreshBridge,
@@ -424,6 +425,15 @@ export function StandaloneApp({
   )
   const authenticated = authState.auth?.status === 'authenticated'
   const shouldMountWorkspace = !gateEnabled || authenticated
+  const notificationCoordinator = useMemo(
+    () => createStandaloneNotificationCoordinator({ loadWorkspace: loadAuthenticatedWorkspace }),
+    [],
+  )
+  // Keep desktop notification subscription & resolution outside StandaloneChunkErrorBoundary
+  // so crashing/unmounting the workspace never unregisters the host V2 consumer before recovery.
+  useEffect(() => (
+    shouldMountWorkspace ? notificationCoordinator.start() : undefined
+  ), [notificationCoordinator, shouldMountWorkspace])
 
   const loginT = useMemo(() => {
     const dict: Record<string, string> = locale === 'en' ? arkmeLoginEn : arkmeLoginZh
@@ -514,12 +524,17 @@ export function StandaloneApp({
     style={{ position: 'relative', width: '100vw', height: '100vh', overflow: 'hidden' }}
   >
     {shouldMountWorkspace
-      ? <StandaloneChunkErrorBoundary locale={locale} enableHomeRecovery>
+      ? <StandaloneChunkErrorBoundary
+        locale={locale}
+        enableHomeRecovery
+        onRecoverHomeAction={notificationCoordinator.recoverToHome}
+      >
         <Suspense fallback={workspaceFallback}>
           <LazyStandaloneAuthenticatedWorkspace
             preferences={preferences}
             loginT={loginT}
             gateEnabled={gateEnabled}
+            onRecoverHome={notificationCoordinator.recoverToHome}
           />
         </Suspense>
       </StandaloneChunkErrorBoundary>

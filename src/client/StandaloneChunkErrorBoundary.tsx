@@ -161,6 +161,7 @@ export class StandaloneChunkErrorBoundary extends Component<
     surface?: string
     trace?: WorkspaceNavigationTrace
     enableHomeRecovery?: boolean
+    onRecoverHomeAction?: () => Promise<void>
     onReload?: () => void
     onRecoverHome?: () => void
     children: ReactNode
@@ -190,7 +191,7 @@ export class StandaloneChunkErrorBoundary extends Component<
     if (this.props.enableHomeRecovery && !isChunkError) {
       const crashLoop = recordCrashAttempt()
       if (crashLoop) {
-        this.pendingRecovery ??= recoverWorkspaceToHome()
+        this.pendingRecovery ??= (this.props.onRecoverHomeAction ?? recoverWorkspaceToHome)()
         if (!this.state.crashLoop) this.setState({ crashLoop: true })
       }
     }
@@ -203,11 +204,12 @@ export class StandaloneChunkErrorBoundary extends Component<
     const canRecoverHome = Boolean(this.props.enableHomeRecovery) && !isChunkError
     const isCrashLoop = canRecoverHome && this.state.crashLoop
     const performReload = this.props.onReload ?? (() => { window.location.reload() })
+    const runHomeRecovery = () => (this.props.onRecoverHomeAction ?? recoverWorkspaceToHome)()
     const reload = () => {
       if (this.recovering) return
       if (isCrashLoop) {
         this.recovering = true
-        const task = this.pendingRecovery ?? recoverWorkspaceToHome()
+        const task = this.pendingRecovery ?? runHomeRecovery()
         if (this.props.onReload) performReload()
         else reloadAfter(task, performReload)
         return
@@ -217,7 +219,7 @@ export class StandaloneChunkErrorBoundary extends Component<
     const recoverHome = () => {
       if (this.recovering) return
       this.recovering = true
-      const task = recoverWorkspaceToHome()
+      const task = this.pendingRecovery ?? runHomeRecovery()
       if (this.props.onRecoverHome) this.props.onRecoverHome()
       else if (this.props.onReload) performReload()
       else reloadAfter(task, performReload)

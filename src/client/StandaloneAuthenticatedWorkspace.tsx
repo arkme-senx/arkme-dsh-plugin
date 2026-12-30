@@ -25,18 +25,15 @@ import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import {
   arkmeDesktopNotifications,
   type ArkmeDesktopNotificationActivation,
-  type ArkmeDesktopNotificationActivationOutcome,
 } from './desktop-notification-runtime.js'
 import { openEmbeddedDshSession } from './DeepSeekHarnessSurface.js'
 import { bindArkmeDeepLinks, emitArkmeDeepLinkError } from './arkme-deeplink-consumer.js'
 import { bindPrivateChatDeepLinks, emitPrivateChatDeepLinkError } from './private-chat-deeplink.js'
 import { ArkmePrivateChatDeepLinkFeedback } from './ArkmePrivateChatDeepLinkFeedback.js'
 import { installModalInteractions } from './modal-interactions.js'
-import { arkmeNotificationActivation, type ArkmeNotificationActivationSnapshot } from './notification-activation-store.js'
 import { installArkmeRedesignStyles } from './redesign/styles.js'
 import { bindScreenshotAskDsh } from './screenshot-ask-dsh.js'
 import { arkmeUi } from './ui-controller.js'
-import { WORKBUDDY_AUTHORIZATION_OPEN, workBuddyAccountScope } from './workbuddy-authorization.js'
 import { WorkspaceCrashDiagnostics, WorkspaceNavigationTrace } from './workspace-crash-diagnostics.js'
 import { recoverWorkspaceToHome } from './StandaloneChunkErrorBoundary.js'
 import { callArkme } from './api.js'
@@ -56,7 +53,7 @@ function useEmptySessions<T>(select: (state: typeof EMPTY_SESSIONS_STATE) => T):
   return select(EMPTY_SESSIONS_STATE)
 }
 
-async function resolveNotificationSource(
+export async function resolveStandaloneNotificationSource(
   activation: ArkmeDesktopNotificationActivation,
   signal: AbortSignal,
 ): Promise<{ source?: ArkmeSourceItem; lookup: 'cache' | 'page' | 'miss' }> {
@@ -80,16 +77,23 @@ async function resolveNotificationSource(
   return { lookup: 'miss' }
 }
 
+export function commitResolvedNotificationSource(source: ArkmeSourceItem): void {
+  arkmeChatDirectory.upsert(source)
+  arkmeUi.activateNotificationSource(source)
+}
+
 export interface StandaloneAuthenticatedWorkspaceProps {
   preferences: ArkmeSettingsPreferences
   loginT: TranslateNS<'arkme.login'>
   gateEnabled: boolean
+  onRecoverHome?: () => Promise<void> | void
 }
 
 export default function StandaloneAuthenticatedWorkspace({
   preferences,
   loginT,
   gateEnabled,
+  onRecoverHome,
 }: StandaloneAuthenticatedWorkspaceProps) {
   const [trace] = useState(() => new WorkspaceNavigationTrace())
   const webMode = isArkmeWebRuntimeMode()
@@ -138,59 +142,7 @@ export default function StandaloneAuthenticatedWorkspace({
     const stopMiniAppWindows = webMode ? () => undefined : bindMiniAppWindowMainHost()
     const stopAttachmentPreview = bindAttachmentPreviewAccount()
 
-    let disposed = false
-    let resolving: { activation: ArkmeDesktopNotificationActivation; controller: AbortController } | undefined
-    const complete = (activation: ArkmeDesktopNotificationActivation, outcome: ArkmeDesktopNotificationActivationOutcome) => {
-      if (activation.activationId !== undefined) {
-        void arkmeDesktopNotifications.completeActivationV2(activation.activationId, outcome)
-      }
-    }
-    const completeDisplaced = (displaced: ArkmeNotificationActivationSnapshot | undefined) => {
-      if (displaced?.source === undefined) return
-      complete({
-        ...(displaced.activationId === undefined ? {} : { activationId: displaced.activationId }),
-        sourceRef: displaced.source.sourceRef,
-        ...(displaced.source.sourceKey === undefined ? {} : { sourceKey: displaced.source.sourceKey }),
-      }, 'superseded')
-    }
-    const stopActivation = arkmeDesktopNotifications.onActivated(activation => {
-      if (activation.kind === 'workbuddy-grant') {
-        const current = activation.accountScope === workBuddyAccountScope()
-        if (current) document.dispatchEvent(new CustomEvent(WORKBUDDY_AUTHORIZATION_OPEN, {
-          detail: { accountScope: activation.accountScope, grantId: activation.grantId },
-        }))
-        void arkmeDesktopNotifications.completeActivationV2(activation.activationId, current ? 'resolved' : 'not-found')
-        return
-      }
-      if (resolving !== undefined) {
-        resolving.controller.abort()
-        complete(resolving.activation, 'superseded')
-        resolving = undefined
-      }
-      const request = new AbortController()
-      resolving = { activation, controller: request }
-      void resolveNotificationSource(activation, request.signal).then(result => {
-        if (disposed || resolving?.controller !== request) return
-        if (result.source === undefined) {
-          resolving = undefined
-          complete(activation, 'not-found')
-          return
-        }
-        arkmeChatDirectory.upsert(result.source)
-        arkmeUi.activateNotificationSource(result.source)
-        completeDisplaced(arkmeNotificationActivation.publish(activation.activationId, result.source))
-        resolving = undefined
-      }).catch(() => {
-        if (disposed || resolving?.controller !== request) return
-        resolving = undefined
-        complete(activation, request.signal.aborted ? 'superseded' : 'failed')
-      })
-    })
-
     return () => {
-      disposed = true
-      resolving?.controller.abort()
-      stopActivation()
       stopAttachmentPreview()
       stopMiniAppWindows()
       stopLongArticle()
@@ -291,7 +243,7 @@ export default function StandaloneAuthenticatedWorkspace({
               <button
                 type="button"
                 onClick={() => {
-                  void recoverWorkspaceToHome()
+                  void (onRecoverHome ? onRecoverHome() : recoverWorkspaceToHome())
                   reset()
                 }}
                 style={{
