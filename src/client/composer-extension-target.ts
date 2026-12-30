@@ -8,17 +8,8 @@ export interface ArkmeComposerExtensionTarget { item: ArkmeTimelineItem; quote?:
 // Host action refs encode the original text (maxTextLength allows 100,000
 // code units), so the signed reference can be much larger than its UI preview.
 const MAX_MESSAGE_ACTION_REF_LENGTH = 1_048_576
-const SAFE_DRAFT_MEDIA_ROUTE_RE = /^\/(?:[A-Za-z0-9_-]+\/)*api\/media\?ref=[A-Za-z0-9._~%-]+$/
 
-function safeDraftPosterUrl(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined
-  const trimmed = value.trim()
-  if (trimmed === '' || trimmed.length > 16_384) return undefined
-  return SAFE_DRAFT_MEDIA_ROUTE_RE.test(trimmed) ? trimmed : undefined
-}
-
-function projectDraftContentBlock(block: ArkmeContentBlock): ArkmeContentBlock {
-  const posterUrl = safeDraftPosterUrl(block.videoVariants?.posterUrl)
+function stripBlockMediaRefs(block: ArkmeContentBlock): ArkmeContentBlock {
   return {
     kind: block.kind,
     mediaRef: block.mediaRef,
@@ -26,17 +17,10 @@ function projectDraftContentBlock(block: ArkmeContentBlock): ArkmeContentBlock {
     mimeType: block.mimeType,
     size: block.size,
     sortOrder: block.sortOrder,
-    ...(typeof block.localFileRef === 'string' && block.localFileRef.trim() !== '' && block.localFileRef.length <= 16_384
-      ? { localFileRef: block.localFileRef }
-      : {}),
-    ...(typeof block.thumbnailRef === 'string' && block.thumbnailRef.trim() !== '' && block.thumbnailRef.length <= 16_384
-      ? { thumbnailRef: block.thumbnailRef }
-      : {}),
-    ...(posterUrl === undefined ? {} : { videoVariants: { posterUrl } }),
   }
 }
 
-/** Keep only the bounded preview and opaque action reference owned by a draft. */
+/** Keep only the bounded preview and opaque action reference owned by a draft (never persist video poster refs). */
 export function composerExtensionTarget(item: ArkmeTimelineItem, quote?: ArkmeMessageQuote, privacyEpoch?: string): ArkmeComposerExtensionTarget {
   const normalizedEpoch = typeof privacyEpoch === 'string' && privacyEpoch.trim() !== '' ? privacyEpoch.trim().slice(0, 128) : undefined
   return { ...(quote === undefined ? {} : { quote }), ...(normalizedEpoch === undefined ? {} : { privacyEpoch: normalizedEpoch }), item: {
@@ -51,7 +35,7 @@ export function composerExtensionTarget(item: ArkmeTimelineItem, quote?: ArkmeMe
     ...(item.recordVersion === undefined ? {} : { recordVersion: item.recordVersion }),
     ...(item.recordOwnerUserId === undefined ? {} : { recordOwnerUserId: item.recordOwnerUserId }),
     ...(item.sequence === undefined ? {} : { sequence: item.sequence }),
-    ...(item.contentBlocks === undefined ? {} : { contentBlocks: item.contentBlocks.slice(0, 3).map(projectDraftContentBlock) }),
+    ...(item.contentBlocks === undefined ? {} : { contentBlocks: item.contentBlocks.slice(0, 3).map(stripBlockMediaRefs) }),
   } }
 }
 
@@ -73,8 +57,6 @@ export function readComposerExtensionTarget(value: unknown): ArkmeComposerExtens
     || !item.contentBlocks.every((block: ArkmeContentBlock | null) => block !== null
       && ['image', 'video', 'audio', 'file'].includes(block.kind)
       && bounded(block.mediaRef, 16_384) && bounded(block.fileName, 256) && bounded(block.mimeType, 256)
-      && (block.localFileRef === undefined || bounded(block.localFileRef, 16_384))
-      && (block.thumbnailRef === undefined || bounded(block.thumbnailRef, 16_384))
       && Number.isFinite(block.size) && Number.isFinite(block.sortOrder)))) return undefined
   const rawEpoch = (value as Partial<ArkmeComposerExtensionTarget> | null)?.privacyEpoch
   const privacyEpoch = typeof rawEpoch === 'string' && rawEpoch.trim() !== '' && rawEpoch.trim().length <= 128
@@ -84,7 +66,11 @@ export function readComposerExtensionTarget(value: unknown): ArkmeComposerExtens
   return composerExtensionTarget(item, quote, privacyEpoch)
 }
 
-/** Resolve live authorized attachment blocks for a composer extension target, clearing media on recall/revocation/reset. */
+/**
+ * Resolve attachment blocks for a composer extension target.
+ * Live committed timeline/sync projections are the sole owner of video poster URLs/refs;
+ * persisted drafts never mount unconfirmed video posters after restart or cross-device deletion.
+ */
 export function resolveComposerExtensionTargetBlocks(
   targetItem: ArkmeTimelineItem,
   liveItems: readonly ArkmeTimelineItem[],
@@ -103,6 +89,7 @@ export function resolveComposerExtensionTargetBlocks(
     const unkeyed: ArkmeTimelineItem[] = []
     for (const item of [...(delta?.items ?? []), ...liveItems]) {
       if (item.itemUid !== targetItem.itemUid) continue
+      if (targetItem.sequence !== undefined && item.sequence !== undefined && item.sequence !== targetItem.sequence) continue
       const key = item.timelineItemKey
       if (key !== undefined && key !== '') {
         if (!keyed.has(key)) keyed.set(key, item)
@@ -131,5 +118,5 @@ export function resolveComposerExtensionTargetBlocks(
       : []
   }
   if (delta?.syncReset?.access === 'accessible') return []
-  return targetItem.contentBlocks ?? []
+  return (targetItem.contentBlocks ?? []).map(block => block.kind === 'video' ? stripBlockMediaRefs(block) : block)
 }

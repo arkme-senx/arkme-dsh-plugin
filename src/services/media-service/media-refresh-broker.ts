@@ -65,6 +65,18 @@ function isSafeVideoPosterCandidate(candidate: string, originalUrl: string): boo
   }
 }
 
+function sameRemoteMediaResource(left: string, right: string): boolean {
+  try {
+    const a = new URL(left)
+    const b = new URL(right)
+    return a.origin === b.origin
+      && a.pathname === b.pathname
+      && (a.searchParams.get('x-oss-process') ?? '') === (b.searchParams.get('x-oss-process') ?? '')
+  } catch {
+    return false
+  }
+}
+
 function videoPosterMimeType(candidate: string): string {
   try {
     const parsed = new URL(candidate)
@@ -1160,7 +1172,13 @@ export class MediaRefreshBroker {
     ) {
       const existingExp = ossSignedUrlExpiresAtMillis(existing.remoteUrl)
       const incomingExp = ossSignedUrlExpiresAtMillis(descriptor.remoteUrl)
-      if (existingExp !== undefined && existingExp > now + 30_000 && incomingExp !== undefined && incomingExp < existingExp) {
+      if (
+        sameRemoteMediaResource(existing.remoteUrl, descriptor.remoteUrl)
+        && existingExp !== undefined
+        && existingExp > now + 30_000
+        && incomingExp !== undefined
+        && incomingExp < existingExp
+      ) {
         nextDescriptor = { ...descriptor, remoteUrl: existing.remoteUrl }
       }
     }

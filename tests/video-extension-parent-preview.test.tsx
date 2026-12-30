@@ -295,7 +295,7 @@ describe('Composer extension target draft preservation and recall clearing (R1-0
     }
   })
 
-  it('preserves safe posterUrl, thumbnailRef, localFileRef, and timelineItemKey across draft round-trip and strips untrusted URLs', async () => {
+  it('strips video poster refs from persisted drafts while displaying live authorized posters and clearing on restart/recall/deletion (R3-001)', async () => {
     const sourceItem: ArkmeTimelineItem = {
       itemUid: 'msg-1',
       timelineItemKey: 'tl-key-1',
@@ -315,24 +315,49 @@ describe('Composer extension target draft preservation and recall clearing (R1-0
     const drafted = composerExtensionTarget(sourceItem)
     const restored = readComposerExtensionTarget(JSON.parse(JSON.stringify(drafted)))
     expect(restored?.item.timelineItemKey).toBe('tl-key-1')
-    expect(restored?.item.contentBlocks?.[0]).toMatchObject({
-      thumbnailRef: 'thumb-draft-ref',
-      videoVariants: { posterUrl: '/arkme-self/api/media?ref=poster-draft-ref' },
-    })
+    expect(restored?.item.contentBlocks?.[0]?.thumbnailRef).toBeUndefined()
+    expect(restored?.item.contentBlocks?.[0]?.videoVariants).toBeUndefined()
 
-    const untrusted = readComposerExtensionTarget({
+    // Even if a legacy persisted draft still contains stale poster fields, readComposerExtensionTarget strips them.
+    const legacyPoisoned = {
       ...drafted,
       item: {
         ...drafted.item,
         contentBlocks: [makeVideoBlock({
-          videoVariants: { posterUrl: 'https://evil.example/cover.jpg' },
+          thumbnailRef: 'stale-thumb-ref',
+          localFileRef: 'stale-local-ref',
+          videoVariants: { posterUrl: '/arkme-self/api/media?ref=stale-poster-ref' },
         })],
       },
-    })
-    expect(untrusted?.item.contentBlocks?.[0]?.videoVariants).toBeUndefined()
+    }
+    expect(readComposerExtensionTarget(legacyPoisoned)?.item.contentBlocks?.[0]?.thumbnailRef).toBeUndefined()
+    expect(readComposerExtensionTarget(legacyPoisoned)?.item.contentBlocks?.[0]?.localFileRef).toBeUndefined()
+    expect(readComposerExtensionTarget(legacyPoisoned)?.item.contentBlocks?.[0]?.videoVariants).toBeUndefined()
 
+    // Simulate client restart with fresh delta store and no live message (deletion tombstone already consumed):
+    // neither restored draft nor raw legacy draft may mount an <img> poster.
+    const restartedStore = new ArkmeChatTimelineDeltaStore()
+    const coldBlocks = resolveComposerExtensionTargetBlocks(
+      legacyPoisoned.item,
+      [],
+      restartedStore.getSnapshotForSource('chat:group-1'),
+    )
+    expect(coldBlocks[0]?.thumbnailRef).toBeUndefined()
+    expect(coldBlocks[0]?.videoVariants).toBeUndefined()
     await act(async () => {
-      renderer = create(<ArkmeComposerTargetAttachments blocks={restored!.item.contentBlocks ?? []} />)
+      renderer = create(<ArkmeComposerTargetAttachments blocks={coldBlocks} />)
+    })
+    expect(renderer!.root.findAllByType('img')).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-video-poster-fallback': 'true' })).toHaveLength(1)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-video-play-badge': 'true' })).toHaveLength(1)
+
+    // Once the live authorized timeline confirms the message exists, its poster renders normally.
+    const liveBlocks = resolveComposerExtensionTargetBlocks(restored!.item, [sourceItem], {
+      items: [],
+      removedItemKeys: [],
+    })
+    await act(async () => {
+      renderer!.update(<ArkmeComposerTargetAttachments blocks={liveBlocks} />)
     })
     expect(renderer!.root.findByType('img').props.src).toBe('/arkme-self/api/media?ref=poster-draft-ref')
     expect(renderer!.root.findAllByProps({ 'data-arkme-video-play-badge': 'true' })).toHaveLength(1)
@@ -408,6 +433,7 @@ describe('Composer extension target draft preservation and recall clearing (R1-0
     const firstInstance: ArkmeTimelineItem = {
       itemUid: 'shared-rec-uid',
       timelineItemKey: 'tl-inst-1',
+      sequence: 10,
       messageActionRef: 'act-1',
       senderName: '甲',
       isMe: false,
@@ -420,24 +446,29 @@ describe('Composer extension target draft preservation and recall clearing (R1-0
     const secondInstance: ArkmeTimelineItem = {
       ...firstInstance,
       timelineItemKey: 'tl-inst-2',
+      sequence: 20,
       messageActionRef: 'act-2',
       contentBlocks: [makeVideoBlock({ videoVariants: { posterUrl: '/arkme-self/api/media?ref=poster-inst-2' } })],
     }
     const secondDraft = composerExtensionTarget(secondInstance).item
 
     // Recall/update of first instance must not leak into or clear second instance's poster.
-    const resolved = resolveComposerExtensionTargetBlocks(secondDraft, [{ ...firstInstance, status: 2 }], {
+    const resolved = resolveComposerExtensionTargetBlocks(secondDraft, [secondInstance, { ...firstInstance, status: 2 }], {
       items: [{ ...firstInstance, status: 2 }],
       removedItemKeys: ['tl-inst-1'],
     })
     expect(resolved[0]?.videoVariants?.posterUrl).toBe('/arkme-self/api/media?ref=poster-inst-2')
 
-    // Legacy draft without timelineItemKey must not guess when two instances share itemUid.
+    // Legacy draft without timelineItemKey must not guess when two instances share itemUid (nor borrow another sequence).
     const { timelineItemKey: _omitted, ...legacyDraft } = secondDraft
-    expect(resolveComposerExtensionTargetBlocks(legacyDraft, [firstInstance, secondInstance], {
+    expect(resolveComposerExtensionTargetBlocks({ ...legacyDraft, sequence: undefined }, [firstInstance, secondInstance], {
       items: [],
       removedItemKeys: [],
-    })[0]?.videoVariants?.posterUrl).toBe('/arkme-self/api/media?ref=poster-inst-2')
+    })[0]?.videoVariants).toBeUndefined()
+    expect(resolveComposerExtensionTargetBlocks(legacyDraft, [firstInstance], {
+      items: [],
+      removedItemKeys: [],
+    })[0]?.videoVariants).toBeUndefined()
     // When only one candidate exists for a legacy draft, live status still applies.
     expect(resolveComposerExtensionTargetBlocks(legacyDraft, [{ ...secondInstance, status: 2 }], {
       items: [],
@@ -589,6 +620,63 @@ describe('MediaService video poster normalization, iOS JPEG companion, and refre
     const fetchedFallback = await media.fetchMedia(fallbackRef)
     expect(fetchedFallback.descriptor.mimeType).toBe('image/webp')
     expect(requestedUrls.at(-1)).toBe(fallbackWebp)
+    media.dispose()
+  })
+
+  it('replaces a longer-lived fallback WebP when a preferred JPEG poster arrives for the same stable ref, while preserving newer expiry for the same resource (R3-002)', async () => {
+    const requestedUrls: string[] = []
+    const fetchImpl = vi.fn(async (input: URL | string | Request) => {
+      const urlStr = input instanceof URL ? input.toString() : typeof input === 'string' ? input : input.url
+      requestedUrls.push(urlStr)
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/jpeg' } })
+    }) as typeof fetch
+
+    const media = createMediaFixture(fetchImpl)
+    const nowSec = Math.floor(Date.now() / 1000)
+    const longFallbackWebp = `https://jotmo-media.senguo.me/v/fallback.webp?auth_key=${nowSec + 7200}-0-0-fb`
+    const shorterPreferredJpeg = `https://jotmo-media.senguo.me/v/explicit.jpg?auth_key=${nowSec + 1800}-0-0-exp`
+    const evenShorterSameJpeg = `https://jotmo-media.senguo.me/v/explicit.jpg?auth_key=${nowSec + 900}-0-0-old`
+    const rawVideo = `https://jotmo-media.senguo.me/v/clip.mp4?auth_key=${nowSec + 3600}-0-0-vid`
+    const ctx = { kind: 'record' as const, recordUid: 'rec-video' }
+
+    const first = media.richContentBlocks({ record_uid: 'rec-video' }, 42, [{
+      file_asset_uid: 'v-stable',
+      file_name: 'stable.mp4',
+      file_kind: 3,
+      mime_type: 'video/mp4',
+      size: 100,
+      download_url: rawVideo,
+      preview_url: longFallbackWebp,
+    }], undefined, ctx)
+    const second = media.richContentBlocks({ record_uid: 'rec-video' }, 42, [{
+      file_asset_uid: 'v-stable',
+      file_name: 'stable.mp4',
+      file_kind: 3,
+      mime_type: 'video/mp4',
+      size: 100,
+      download_url: rawVideo,
+      preview_url: longFallbackWebp,
+      video_variants: { poster_url: shorterPreferredJpeg },
+    }], undefined, ctx)
+    expect(second[0]!.videoVariants!.posterUrl).toBe(first[0]!.videoVariants!.posterUrl)
+
+    const ref = new URL(`http://127.0.0.1${second[0]!.videoVariants!.posterUrl!}`).searchParams.get('ref')!
+    const fetchedPreferred = await media.fetchMedia(ref)
+    expect(fetchedPreferred.descriptor.mimeType).toBe('image/jpeg')
+    expect(requestedUrls.at(-1)).toBe(shorterPreferredJpeg)
+
+    // Re-issuing the exact same resource with an older expiry keeps the longer-lived signature.
+    media.richContentBlocks({ record_uid: 'rec-video' }, 42, [{
+      file_asset_uid: 'v-stable',
+      file_name: 'stable.mp4',
+      file_kind: 3,
+      mime_type: 'video/mp4',
+      size: 100,
+      download_url: rawVideo,
+      video_variants: { poster_url: evenShorterSameJpeg },
+    }], undefined, ctx)
+    await media.fetchMedia(ref)
+    expect(requestedUrls.at(-1)).toBe(shorterPreferredJpeg)
     media.dispose()
   })
 
