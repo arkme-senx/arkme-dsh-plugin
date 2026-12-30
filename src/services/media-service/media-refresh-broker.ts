@@ -45,6 +45,43 @@ import {
   type VideoVariantTag,
 } from './shared.js'
 
+const VIDEO_POSTER_EXCLUDED_EXT_RE = /\.(?:mp4|mov|m4v|webm|avi|mkv|flv|wmv|3gp|mpeg|mpg)$/i
+
+function isOssVideoSnapshotUrl(url: URL): boolean {
+  const processParam = url.searchParams.get('x-oss-process')?.toLowerCase() ?? ''
+  return processParam.includes('video/snapshot')
+}
+
+function isSafeVideoPosterCandidate(candidate: string, originalUrl: string): boolean {
+  if (candidate === '' || candidate === originalUrl) return false
+  try {
+    const parsed = new URL(candidate)
+    if (isOssVideoSnapshotUrl(parsed)) return true
+    return !VIDEO_POSTER_EXCLUDED_EXT_RE.test(parsed.pathname)
+  } catch {
+    return false
+  }
+}
+
+function videoPosterMimeType(candidate: string): string {
+  try {
+    const parsed = new URL(candidate)
+    if (isOssVideoSnapshotUrl(parsed)) {
+      const processParam = parsed.searchParams.get('x-oss-process')?.toLowerCase() ?? ''
+      if (processParam.includes(',f_png') || processParam.includes('/f_png')) return 'image/png'
+      if (processParam.includes(',f_webp') || processParam.includes('/f_webp')) return 'image/webp'
+      return 'image/jpeg'
+    }
+    const pathname = parsed.pathname.toLowerCase()
+    if (pathname.endsWith('.webp')) return 'image/webp'
+    if (pathname.endsWith('.png')) return 'image/png'
+    if (pathname.endsWith('.gif')) return 'image/gif'
+  } catch {
+    // Fall back to image/jpeg; safeHttpsUrl filters invalid URLs before issuing.
+  }
+  return 'image/jpeg'
+}
+
 interface PendingRecoveryItem {
   readonly userId: number
   readonly entry: PersistedMediaRefRecovery
@@ -1364,7 +1401,7 @@ export class MediaRefreshBroker {
       const declaredMimeType = stringValue(item.mime_type).trim().toLowerCase()
       const mimeType = arkmeNormalizedFileMimeType(declaredMimeType, fileName)
       const kind = this.mediaKind(fileKind, mimeType, fileName)
-      const thumbnailRef = kind === 'image'
+      const thumbnailRef = kind === 'image' || kind === 'video'
         ? this.issuePhotoThumbnail(source, viewerUserId, displayByAsset.get(stringValue(upload.preview_asset_uid)), stringValue(upload.attachment_uid), fileName, refreshContext, options)
         : undefined
       const parsedRenderRole = [1, 3].includes(Math.trunc(numberValue(item.render_role)))
@@ -1446,7 +1483,15 @@ export class MediaRefreshBroker {
         }
         const h264Url = trustedVariantRef(rawVariants.h264_url ?? rawVariants.h264Url, 'h264', 'video/mp4')
         const hevcUrl = trustedVariantRef(rawVariants.hevc_url ?? rawVariants.hevcUrl, 'hevc', 'video/mp4')
-        const posterUrl = trustedVariantRef(rawVariants.poster_url ?? rawVariants.posterUrl, 'poster', 'image/jpeg')
+        const rawPreviewUrl = stringValue(item.preview_url ?? item.previewUrl).trim()
+        const trustedPoster = (rawCandidate: unknown): string | undefined => {
+          const text = stringValue(rawCandidate).trim()
+          if (text === '') return undefined
+          return trustedVariantRef(text, 'poster', videoPosterMimeType(text))
+        }
+        const posterUrl = trustedPoster(rawVariants.poster_url)
+          ?? trustedPoster(rawVariants.posterUrl)
+          ?? (isSafeVideoPosterCandidate(rawPreviewUrl, originalUrl) ? trustedPoster(rawPreviewUrl) : undefined)
         if (h264Url !== undefined || hevcUrl !== undefined || posterUrl !== undefined) {
           videoVariants = {
             ...(h264Url === undefined ? {} : { h264Url }),

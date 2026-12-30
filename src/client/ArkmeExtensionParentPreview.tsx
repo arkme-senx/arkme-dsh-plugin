@@ -1,12 +1,13 @@
-import type { CSSProperties } from 'react'
+import { useContext, type CSSProperties } from 'react'
 import type { ArkmeTimelineExtensionParent } from '../types.js'
-import { useArkmeMediaUrl } from './media-access.js'
+import { ArkmeMediaAccessContext, useArkmeMediaUrl } from './media-access.js'
 import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import { createArkmeSdk } from '../sdk/index.js'
 import { ArkmeQuotePreview } from './ArkmeQuotePreview.js'
 import { ArkmeRichText } from './ArkmeRichText.js'
 import { arkmeEmojiPlainText } from './arkme-emoji.js'
 import { ArkmeLivePhotoBadge } from './ArkmeLivePhotoBadge.js'
+import { ArkmeVideoThumbnail } from './ArkmeVideoThumbnail.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { tr } from './locale.js'
 const ARKME_MESSAGE_AVATAR_SIZE = 34
@@ -22,6 +23,7 @@ const styles = {
   extensionParentText: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   extensionParentMedia: { display: 'flex', flex: 'none', gap: 4 },
   extensionParentImage: { width: 32, height: 32, display: 'block', objectFit: 'cover', borderRadius: 5, background: arkmeTheme.subtle },
+  extensionParentVideo: { width: 32, height: 32, borderRadius: 5 },
   extensionParentFile: { maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: arkmeTheme.secondary },
 } satisfies Record<string, CSSProperties>
 
@@ -31,6 +33,7 @@ export function ArkmeExtensionParentPreview({ parent, isMe, onSelect, inline = f
   isMe: boolean
   onSelect?: (() => void) | undefined
 }) {
+  const access = useContext(ArkmeMediaAccessContext)
   const mediaUrl = useArkmeMediaUrl()
   const placement = inline ? {} : isMe ? styles.extensionParentPreviewMe : styles.extensionParentPreviewOther
   if (parent.quote || parent.quoteState === 'unavailable') return <div style={{ ...styles.extensionParentPreview, ...placement, background: 'transparent' }}><ArkmeQuotePreview parent={parent} wholeMessageText={parent.textContent || parent.title} onOpen={onSelect} /></div>
@@ -45,7 +48,7 @@ export function ArkmeExtensionParentPreview({ parent, isMe, onSelect, inline = f
       ...placement,
       ...(onSelect === undefined ? {} : { cursor: 'pointer' }),
     }}
-    title={arkmeEmojiPlainText(text) || firstFile?.fileName}
+    title={arkmeEmojiPlainText(text) || visuals[0]?.fileName || firstFile?.fileName}
     role={onSelect === undefined ? undefined : 'button'}
     tabIndex={onSelect === undefined ? undefined : 0}
     onClick={onSelect}
@@ -55,21 +58,36 @@ export function ArkmeExtensionParentPreview({ parent, isMe, onSelect, inline = f
   >
     {text !== '' && <span style={styles.extensionParentText}><ArkmeRichText text={text} presentation="preview" /></span>}
     {visuals.length > 0 && <span style={styles.extensionParentMedia} aria-label={tr("原消息附件")}>
-      {visuals.map(block => block.kind === 'image'
-        ? <span key={block.mediaRef} style={{ position: 'relative', display: 'flex', alignSelf: 'center', flex: 'none' }}>
-          {renderAdmittedMediaImage({
-            src: mediaUrl(block) ?? (block.localFileRef === undefined
-              ? `/arkme-self/api/media?ref=${encodeURIComponent(block.mediaRef)}`
-              : createArkmeSdk().localFileUrl(block.localFileRef)),
-            alt: block.fileName,
-            draggable: false,
-            style: styles.extensionParentImage,
-          })}
-          {block.dynamicPhoto !== undefined && <span aria-label={tr("实况照片")} style={{ position: 'absolute', display: 'flex', left: 2, bottom: 2, pointerEvents: 'none' }}>
-            <ArkmeLivePhotoBadge variant="extension" />
-          </span>}
-        </span>
-        : <span key={block.mediaRef} style={styles.extensionParentFile}>{block.fileName || tr("视频")}</span>)}
+      {visuals.map(block => {
+        const key = block.mediaRef || block.attachmentUid || block.fileAssetUid || String(block.sortOrder)
+        if (block.kind === 'image') {
+          return <span key={key} style={{ position: 'relative', display: 'flex', alignSelf: 'center', flex: 'none' }}>
+            {renderAdmittedMediaImage({
+              src: mediaUrl(block) ?? (block.localFileRef === undefined
+                ? `/arkme-self/api/media?ref=${encodeURIComponent(block.mediaRef)}`
+                : createArkmeSdk().localFileUrl(block.localFileRef)),
+              alt: block.fileName,
+              draggable: false,
+              style: styles.extensionParentImage,
+            })}
+            {block.dynamicPhoto !== undefined && <span aria-label={tr("实况照片")} style={{ position: 'absolute', display: 'flex', left: 2, bottom: 2, pointerEvents: 'none' }}>
+              <ArkmeLivePhotoBadge variant="extension" />
+            </span>}
+          </span>
+        }
+        const videoSrc = access?.subscribeReadState
+          ? undefined
+          : (mediaUrl(block) ?? (block.localFileRef === undefined
+            ? (block.mediaRef.trim() !== '' ? createArkmeSdk().mediaUrl(block.mediaRef) : undefined)
+            : createArkmeSdk().localFileUrl(block.localFileRef)))
+        return <ArkmeVideoThumbnail
+          key={key}
+          block={block}
+          videoSrc={videoSrc}
+          style={styles.extensionParentVideo}
+          playBadgeSize={16}
+        />
+      })}
     </span>}
     {text === '' && visuals.length === 0 && firstFile !== undefined
       ? <span style={styles.extensionParentFile}>{firstFile.fileName || '附件'}</span>
