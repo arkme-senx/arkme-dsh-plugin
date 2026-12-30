@@ -472,9 +472,12 @@ const reader = marketReader()
       }, requestSignal)
   },
   'miniapps.desktop.latest': (ctx) => {
-const { miniAppDesktopRuntime } = ctx
-const latest = miniAppDesktopRuntime?.getLatestSession()
-      return latest ? sanitizeMiniAppSessionForRenderer(latest) : null
+const { params, miniAppDesktopRuntime } = ctx
+const requestedSessionId = stringParam(params, 'sessionId').trim()
+const target = requestedSessionId !== ''
+        ? miniAppDesktopRuntime?.getSessionSummary(requestedSessionId)
+        : miniAppDesktopRuntime?.getLatestSession()
+      return target ? sanitizeMiniAppSessionForRenderer(target) : null
   },
   'miniapps.desktop.grant-teams': async (ctx) => {
 const { service, params, requestSignal, miniAppDesktopRuntime } = ctx
@@ -676,13 +679,19 @@ if (!miniAppDesktopRuntime) {
       } catch (error) {
         if (error instanceof ArkmePluginError) throw error
         const message = error instanceof Error ? error.message : '小程序权限授权失败'
-        const isConflict = message.includes('其他窗口')
+        const errCode = (error as { code?: unknown } | null)?.code
+        const errStatus = Number(
+          (error as { status?: unknown; httpStatus?: unknown } | null)?.status
+          ?? (error as { httpStatus?: unknown } | null)?.httpStatus
+          ?? 0,
+        )
+        const isConflict = errCode === 'grant_conflict' || errStatus === 409 || message.includes('其他窗口') || message.includes('其他设备')
         throw new ArkmePluginError(
           isConflict ? 'miniapp-grant-conflict' : 'miniapp-grant-failed',
           message,
           false,
           isConflict ? 409 : 400,
-          { cause: error },
+          { cause: error, ...(isConflict ? { reason: 'grant_conflict' } : {}) },
         )
       }
   },

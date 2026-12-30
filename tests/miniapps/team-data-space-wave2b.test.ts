@@ -1510,6 +1510,175 @@ describe('Team Data Space Wave 2B', () => {
       r5Dev.rt.close()
     }
 
+    // R6-001a: Cold reopen single-scope notification toggle MUST merge onto fresh cloud grants ([901]),
+    // never writing stale local `storage:team=all` with the new cloud revision.
+    const r6aCloud = makeCloudGrantStore()
+    const r6aKey = `dsh-preview-7-${SAMPLE_DST_EXT}\0${SAMPLE_DST_EXT}`
+    const r6aDirA = makeTempDir('tds-r6a-devA-')
+    const r6aManifest = makeValidManifest({
+      version: '2.0.0',
+      permissions: [
+        { scope: 'storage:team', required: true, default_range: 'all', reason: '团队共享' },
+        { scope: 'notification:send', required: false, default_range: 'all', reason: '通知提醒' },
+      ],
+    })
+    const r6aFirst = await openWithBundle(r6aDirA, { version: '2.0.0', manifest: r6aManifest, appJs: 'console.log("r6a")', cloudStore: r6aCloud })
+    let r6aReopen: Awaited<ReturnType<typeof openWithBundle>> | undefined
+    try {
+      await r6aFirst.rt.confirmGrants({
+        sessionId: r6aFirst.sessionId,
+        grants: [{ scope: 'storage:team', range: 'all' }],
+      })
+      r6aFirst.rt.close()
+      // Device B narrows cloud to [901] at rev=2
+      r6aCloud.rows.set(r6aKey, {
+        grant_revision: 2,
+        revoked: false,
+        cas_protected: true,
+        version: '2.0.0',
+        web_sha256: r6aFirst.webSha256.toLowerCase(),
+        grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
+      })
+      // Device A cold-reopens from disk cache (cloudGrantRevision undefined, local cache still has `all`)
+      r6aReopen = await openWithBundle(r6aDirA, { version: '2.0.0', manifest: r6aManifest, appJs: 'console.log("r6a")', cloudStore: r6aCloud })
+      expect(r6aReopen.summary.grantsConfirmed).toBe(true)
+      const afterNotif = await r6aReopen.rt.confirmGrants({
+        sessionId: r6aReopen.sessionId,
+        toggle: { scope: 'notification:send', enabled: true },
+      })
+      expect(afterNotif.grantedPermissions).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+        { scope: 'notification:send', range: 'all' },
+      ])
+      expect(r6aCloud.rows.get(r6aKey)?.grant_revision).toBe(3)
+      expect(r6aCloud.rows.get(r6aKey)?.grants).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+        { scope: 'notification:send', range: 'all' },
+      ])
+    } finally {
+      r6aReopen?.rt.close()
+    }
+
+    // R6-001b: Full-form cold save against diverged cloud returns HTTP 409 (never 400),
+    // advances local grantRevision so retrying the stale form is blocked again.
+    const r6bCloud = makeCloudGrantStore()
+    const r6bKey = `dsh-preview-7-${SAMPLE_DST_EXT}\0${SAMPLE_DST_EXT}`
+    const r6bDirA = makeTempDir('tds-r6b-devA-')
+    const r6bManifest = makeValidManifest({
+      version: '2.0.0',
+      permissions: [{ scope: 'storage:team', required: true, default_range: 'all', reason: '整组冲突测试' }],
+    })
+    const r6bFirst = await openWithBundle(r6bDirA, { version: '2.0.0', manifest: r6bManifest, appJs: 'console.log("r6b")', cloudStore: r6bCloud })
+    let r6bReopen: Awaited<ReturnType<typeof openWithBundle>> | undefined
+    try {
+      await r6bFirst.rt.confirmGrants({
+        sessionId: r6bFirst.sessionId,
+        grants: [{ scope: 'storage:team', range: 'all' }],
+      })
+      r6bFirst.rt.close()
+      r6bCloud.rows.set(r6bKey, {
+        grant_revision: 2,
+        revoked: false,
+        cas_protected: true,
+        version: '2.0.0',
+        web_sha256: r6bFirst.webSha256.toLowerCase(),
+        grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
+      })
+      r6bReopen = await openWithBundle(r6bDirA, { version: '2.0.0', manifest: r6bManifest, appJs: 'console.log("r6b")', cloudStore: r6bCloud })
+      const staleFormRev = r6bReopen.rt.getSessionSummary(r6bReopen.sessionId)!.grantRevision!
+      await expect(extensionsMiniAppsRemoteHostRoutes['miniapps.desktop.grant']!({
+        params: {
+          sessionId: r6bReopen.sessionId,
+          grants: [{ scope: 'storage:team', range: 'all' }],
+          expectedGrantRevision: staleFormRev,
+        },
+        service: {},
+        miniAppDesktopRuntime: r6bReopen.rt,
+      } as unknown as HostRouteContext)).rejects.toMatchObject({ httpStatus: 409, reason: 'grant_conflict' })
+      // Cloud rev=2 untouched; local grantRevision advanced so submitting stale form again still gets 409
+      expect(r6bCloud.rows.get(r6bKey)?.grant_revision).toBe(2)
+      expect(r6bCloud.rows.get(r6bKey)?.grants).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+      ])
+      const afterConflictRev = r6bReopen.rt.getSessionSummary(r6bReopen.sessionId)!.grantRevision!
+      expect(afterConflictRev).toBeGreaterThan(staleFormRev)
+      await expect(extensionsMiniAppsRemoteHostRoutes['miniapps.desktop.grant']!({
+        params: {
+          sessionId: r6bReopen.sessionId,
+          grants: [{ scope: 'storage:team', range: 'all' }],
+          expectedGrantRevision: staleFormRev,
+        },
+        service: {},
+        miniAppDesktopRuntime: r6bReopen.rt,
+      } as unknown as HostRouteContext)).rejects.toMatchObject({ httpStatus: 409, reason: 'grant_conflict' })
+      expect(r6bCloud.rows.get(r6bKey)?.grants).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+      ])
+      // `miniapps.desktop.latest` with `{ sessionId }` returns the refreshed session summary
+      const latestRefreshed = await extensionsMiniAppsRemoteHostRoutes['miniapps.desktop.latest']!({
+        params: { sessionId: r6bReopen.sessionId },
+        service: {},
+        miniAppDesktopRuntime: r6bReopen.rt,
+      } as unknown as HostRouteContext) as { sessionId: string; grantRevision: number }
+      expect(latestRefreshed.sessionId).toBe(r6bReopen.sessionId)
+      expect(latestRefreshed.grantRevision).toBe(afterConflictRev)
+    } finally {
+      r6bReopen?.rt.close()
+    }
+
+    // R6-002: 409 refresh MUST preserve user's explicit opt-out of `activity:write` across
+    // current session, sibling window, and reopened local cache even when backend auto-fills it.
+    const r6cCloud = makeCloudGrantStore()
+    const r6cKey = `dsh-preview-7-${SAMPLE_DST_EXT}\0${SAMPLE_DST_EXT}`
+    const r6cDir = makeTempDir('tds-r6c-activity-')
+    const r6cManifest = makeValidManifest({
+      version: '2.0.0',
+      permissions: [
+        { scope: 'storage:team', required: true, default_range: 'all', reason: '团队共享' },
+        { scope: 'activity:write', required: false, default_range: 'all', reason: '操作足迹' },
+      ],
+    })
+    const r6cMain = await openWithBundle(r6cDir, { version: '2.0.0', manifest: r6cManifest, appJs: 'console.log("r6c")', cloudStore: r6cCloud })
+    let r6cReopen: Awaited<ReturnType<typeof openWithBundle>> | undefined
+    try {
+      await r6cMain.rt.confirmGrants({
+        sessionId: r6cMain.sessionId,
+        grants: [{ scope: 'storage:team', range: 'all' }],
+      })
+      const r6cSiblingOpen = await r6cMain.rt.openCloud({ extensionId: SAMPLE_DST_EXT, launchParams: { team_id: 901 } })
+      const r6cSiblingSummary = r6cMain.rt.getSessionSummary(r6cSiblingOpen.sessionId)!
+      expect(r6cSiblingSummary.grantedPermissions).toEqual([{ scope: 'storage:team', range: 'all' }])
+      // Backend returns rev=2 with [902] AND auto-filled baseline `activity:write`
+      r6cCloud.rows.set(r6cKey, {
+        grant_revision: 2,
+        revoked: false,
+        cas_protected: true,
+        version: '2.0.0',
+        web_sha256: r6cMain.webSha256.toLowerCase(),
+        grants: [
+          { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [902] },
+          { scope: 'activity:write', range: 'all' },
+        ],
+      })
+      await expect(r6cMain.rt.confirmGrants({
+        sessionId: r6cMain.sessionId,
+        grants: [{ scope: 'storage:team', range: 'all' }],
+      })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+      expect(r6cMain.summary.grantedPermissions).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [902] },
+      ])
+      expect(r6cMain.rt.getSessionSummary(r6cSiblingOpen.sessionId)?.grantedPermissions).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [902] },
+      ])
+      r6cReopen = await openWithBundle(r6cDir, { version: '2.0.0', manifest: r6cManifest, appJs: 'console.log("r6c")', cloudStore: r6cCloud })
+      expect(r6cReopen.summary.grantedPermissions).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [902] },
+      ])
+    } finally {
+      r6cMain.rt.close()
+      r6cReopen?.rt.close()
+    }
+
     // External grants-v1.json update is picked up on next ensurePersistedGrantsLoaded() check
     const rtCheck = new ArkmeDesktopMiniAppRuntime({
       webPort: 4173,
