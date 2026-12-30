@@ -662,6 +662,9 @@ export function apply(ctx: Context, config: Config): void {
     miniAppDesktopRuntime,
     (req, signal) => service.extractCreationContext(req, signal),
     service,
+    {
+      resolveTeamRefs: async (refs, signal) => await service.resolveMiniAppTeamGrantRefs(refs, signal),
+    },
   )
   if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, openApiMcpController)
   registerExternalAiGrantTool(ctx, service)

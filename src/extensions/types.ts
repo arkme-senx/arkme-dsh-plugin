@@ -29,6 +29,183 @@ export interface ArkmeMiniAppUnpublishResult {
   status: string
   updated_at: number
 }
+
+export interface ArkmeTeamDataSpaceCapabilities {
+  allow_hardware_attendance_merge?: boolean
+  allow_attendance_actions?: boolean
+  allow_native_wifi_bssid?: boolean
+  enterprise_quota?: boolean
+}
+
+export interface ArkmeTeamDataSpaceStats {
+  stored_schema_version: number
+  committed_seq: number
+  doc_count: number
+  total_bytes: number
+}
+
+export interface ArkmeTeamDataSpaceCollectionGrant {
+  read?: boolean
+  write?: boolean
+  delete?: boolean
+  actions?: string[]
+}
+
+/** Host-internal wire model from `jotmo-extension-publish` (NEVER send raw to renderer/tools/SDK). */
+export interface ArkmeTeamDataSpaceWire {
+  space_id: string
+  team_id?: number
+  team_epoch?: number
+  slug: string
+  display_name: string
+  description?: string
+  backing_namespace_key?: string
+  source_extension_id?: string
+  adopted_from_version?: string
+  schema_version: number
+  policy_revision: number
+  status: string
+  collection_names: string[]
+  collection_policies?: Record<string, Record<string, unknown>>
+  capabilities?: ArkmeTeamDataSpaceCapabilities
+  stats?: ArkmeTeamDataSpaceStats
+  created_by_user_id?: number
+  created_at: number
+  updated_at: number
+}
+
+/** Host-internal wire model from `jotmo-extension-publish` (NEVER send raw to renderer/tools/SDK). */
+export interface ArkmeTeamDataSpaceBindingWire {
+  binding_id: string
+  team_id?: number
+  team_epoch?: number
+  space_id: string
+  extension_id: string
+  mount_key: string
+  collection_grants: Record<string, ArkmeTeamDataSpaceCollectionGrant>
+  approved_version?: string
+  approved_manifest_sha256?: string
+  binding_revision: number
+  status: string
+  granted_by_user_id?: number
+  created_at: number
+  updated_at: number
+}
+
+export interface ArkmeTeamDataSpacesListWire {
+  team_id?: number
+  can_manage_team: boolean
+  items: ArkmeTeamDataSpaceWire[]
+  has_more: boolean
+  next_cursor?: string
+}
+
+export interface ArkmeTeamDataSpaceGetWire {
+  team_id?: number
+  can_manage_team: boolean
+  space: ArkmeTeamDataSpaceWire
+}
+
+export interface ArkmeTeamDataSpaceAdoptWire {
+  space: ArkmeTeamDataSpaceWire
+  created: boolean
+  already_adopted: boolean
+}
+
+export interface ArkmeTeamDataSpaceBindingGrantWire {
+  team_id?: number
+  created: boolean
+  binding: ArkmeTeamDataSpaceBindingWire
+}
+
+export interface ArkmeTeamDataSpaceBindingRevokeWire {
+  team_id?: number
+  revoked: boolean
+  binding: ArkmeTeamDataSpaceBindingWire
+}
+
+export interface ArkmeTeamDataSpaceBindingsListWire {
+  team_id?: number
+  can_manage_team: boolean
+  items: ArkmeTeamDataSpaceBindingWire[]
+  has_more: boolean
+  next_cursor?: string
+}
+
+/** Safe projected view exposed to Renderer UI, DSH Tools, and Public Arkme SDK (zero raw team_id / backing_namespace_key / user IDs). */
+export interface ArkmeTeamDataSpaceView {
+  space_id: string
+  team_ref: string
+  slug: string
+  display_name: string
+  description?: string
+  source_extension_id?: string
+  adopted_from_version?: string
+  schema_version: number
+  policy_revision: number
+  status: string
+  collection_names: string[]
+  capabilities?: ArkmeTeamDataSpaceCapabilities
+  stats?: ArkmeTeamDataSpaceStats
+  created_at: number
+  updated_at: number
+}
+
+/** Safe projected binding view exposed to Renderer UI, DSH Tools, and Public Arkme SDK (zero raw team_id / granted_by_user_id). */
+export interface ArkmeTeamDataSpaceBindingView {
+  binding_id: string
+  team_ref: string
+  space_id: string
+  extension_id: string
+  mount_key: string
+  collection_grants: Record<string, ArkmeTeamDataSpaceCollectionGrant>
+  approved_version?: string
+  approved_manifest_sha256?: string
+  binding_revision: number
+  status: string
+  created_at: number
+  updated_at: number
+}
+
+export interface ArkmeTeamDataSpacesListResult {
+  team_ref: string
+  can_manage_team: boolean
+  items: ArkmeTeamDataSpaceView[]
+  has_more: boolean
+  next_cursor?: string
+}
+
+export interface ArkmeTeamDataSpaceGetResult {
+  team_ref: string
+  can_manage_team: boolean
+  space: ArkmeTeamDataSpaceView
+}
+
+export interface ArkmeTeamDataSpaceAdoptResult {
+  space: ArkmeTeamDataSpaceView
+  created: boolean
+  already_adopted: boolean
+}
+
+export interface ArkmeTeamDataSpaceBindingGrantResult {
+  team_ref: string
+  created: boolean
+  binding: ArkmeTeamDataSpaceBindingView
+}
+
+export interface ArkmeTeamDataSpaceBindingRevokeResult {
+  team_ref: string
+  revoked: boolean
+  binding: ArkmeTeamDataSpaceBindingView
+}
+
+export interface ArkmeTeamDataSpaceBindingsListResult {
+  team_ref: string
+  can_manage_team: boolean
+  items: ArkmeTeamDataSpaceBindingView[]
+  has_more: boolean
+  next_cursor?: string
+}
 export type ArkmeExtensionChannel = 'stable' | 'beta'
 export type ArkmeNativeCapability =
   | 'runtime_dependencies'

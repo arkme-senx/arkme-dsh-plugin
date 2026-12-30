@@ -4,7 +4,7 @@
 export const ARKME_MINIAPP_FORMAT = 'arkme-miniapp' as const
 export const ARKME_MINIAPP_FORMAT_VERSION = 1 as const
 export const ARKME_MINIAPP_SCHEME = 'arkme-mp' as const
-export const DESKTOP_MINIAPP_BRIDGE_VERSION = '2.11.0' as const
+export const DESKTOP_MINIAPP_BRIDGE_VERSION = '2.15.0' as const
 export const ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB = 'arkme-system-online-web' as const
 
 export type MiniAppPrivacyTier = 'standard' | 'strict_isolated'
@@ -138,6 +138,18 @@ export interface MiniAppTeamStorageCollectionDecl {
 
 export interface MiniAppTeamStorageDecl {
   collections?: MiniAppTeamStorageCollectionDecl[]
+}
+
+export interface MiniAppTeamDataMountCollectionDecl {
+  name: string
+  access: 'read'
+}
+
+export interface MiniAppTeamDataMountDecl {
+  mount_key: string
+  label: string
+  suggested_slug?: string
+  collections: MiniAppTeamDataMountCollectionDecl[]
 }
 
 export type MiniAppConversationKind = 'direct' | 'group' | 'quick_note' | 'team_channel'
@@ -515,6 +527,7 @@ export interface MiniAppManifestV0 {
     schema_version: number
   }
   team_storage?: MiniAppTeamStorageDecl
+  team_data_mounts?: MiniAppTeamDataMountDecl[]
   room?: MiniAppRoomDecl
   conversation?: MiniAppConversationDecl
   permissions: MiniAppPermissionDeclaration[]
@@ -568,6 +581,20 @@ export type MiniAppBridgeErrorCode =
   | 'team_access_denied'
   | 'miniapp_team_write_forbidden'
   | 'miniapp_team_delete_forbidden'
+  | 'team_data_space_schema_locked'
+  | 'team_data_space_schema_incompatible'
+  | 'team_data_space_conflict'
+  | 'team_data_space_not_found'
+  | 'team_data_space_adopt_disabled'
+  | 'team_data_space_binding_not_found'
+  | 'team_data_space_binding_conflict'
+  | 'team_data_space_mount_read_only'
+  | 'team_data_space_mount_not_bound'
+  | 'team_data_space_mount_reapproval_required'
+  | 'team_data_space_mount_collection_denied'
+  | 'team_data_space_store_unavailable'
+  | 'resync_truncated'
+  | 'full_resync_required'
   | 'popup_blocked'
   | 'not_authority'
   | 'not_seated'

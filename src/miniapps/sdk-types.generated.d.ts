@@ -45,6 +45,20 @@ export type MiniAppErrorCode =
   | 'team_access_denied'
   | 'miniapp_team_write_forbidden'
   | 'miniapp_team_delete_forbidden'
+  | 'team_data_space_schema_locked'
+  | 'team_data_space_schema_incompatible'
+  | 'team_data_space_conflict'
+  | 'team_data_space_not_found'
+  | 'team_data_space_adopt_disabled'
+  | 'team_data_space_binding_not_found'
+  | 'team_data_space_binding_conflict'
+  | 'team_data_space_mount_read_only'
+  | 'team_data_space_mount_not_bound'
+  | 'team_data_space_mount_reapproval_required'
+  | 'team_data_space_mount_collection_denied'
+  | 'team_data_space_store_unavailable'
+  | 'resync_truncated'
+  | 'full_resync_required'
   | 'popup_blocked'
   | 'keyword_snapshot_expired'
 
@@ -675,11 +689,12 @@ export interface ArkmeMiniAppSDK {
   }
   /** Team-shared structured collections (requires storage:team, range=selected_teams|all; mutually exclusive with room:* and conversation:*). */
   teamCollection?: {
-    upsert(params: { team_id: number; items: CollectionUpsertItem[]; client_schema_version?: number }): Promise<CollectionWriteResult>
-    delete(params: { team_id: number; items: CollectionDeleteItem[]; client_schema_version?: number }): Promise<CollectionWriteResult>
-    query(params: { team_id: number; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }): Promise<{ stored_schema_version: number; latest_seq: number; items: CollectionDoc[]; has_more: boolean; next_cursor?: string }>
-    sync(params: { team_id: number; collection?: string; since_seq: number; limit?: number }): Promise<{ stored_schema_version: number; latest_seq: number; min_available_seq: number; items: CollectionDoc[]; has_more: boolean; full_resync_required: boolean }>
-    resync(params: { team_id: number; collection: string; limit?: number; anchor_seq?: number }): Promise<{ team_id: number; items: CollectionDoc[]; latest_seq: number }>
+    upsert(params: { team_id: number; mount?: string; items: CollectionUpsertItem[]; client_schema_version?: number }): Promise<CollectionWriteResult>
+    delete(params: { team_id: number; mount?: string; items: CollectionDeleteItem[]; client_schema_version?: number }): Promise<CollectionWriteResult>
+    query(params: { team_id: number; mount?: string; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }): Promise<{ stored_schema_version: number; latest_seq: number; acl_version?: string; items: CollectionDoc[]; has_more: boolean; next_cursor?: string }>
+    sync(params: { team_id: number; mount?: string; acl_version?: string; collection?: string; since_seq: number; limit?: number }): Promise<{ stored_schema_version: number; latest_seq: number; scanned_seq?: number; acl_version?: string; min_available_seq: number; items: CollectionDoc[]; has_more: boolean; full_resync_required: boolean }>
+    listMounts(params: { team_id: number }): Promise<{ team_id: number; mounts: Array<{ mount_key: string; label: string; suggested_slug?: string; status: 'bound' | 'unbound' | 'reapproval_required'; space_id?: string; space_slug?: string; space_display_name?: string; policy_revision?: number; binding_revision?: number; granted_collections: string[] }> }>
+    resync(params: { team_id: number; mount?: string; acl_version?: string; collection: string; limit?: number; anchor_seq?: number; stored_schema_version?: number }): Promise<{ team_id: number; items: CollectionDoc[]; latest_seq: number; scanned_seq: number; stored_schema_version: number; acl_version?: string }>
   }
   pipeline: {
     /** Manage background analysis pipelines declared in manifest.json#pipelines (requires pipeline:run + storage:private). */

@@ -1090,9 +1090,11 @@ ${strictFlagSnippet}${bootstrapSnippet}${bootEpochSnippet}${bootCacheSnippet}
         delete: function (p) { return call('mp.teamCollection.delete', p || {}); },
         query: function (p) { return call('mp.teamCollection.query', p || {}); },
         sync: function (p) { return call('mp.teamCollection.sync', p || {}); },
+        listMounts: function (p) { return call('mp.teamCollection.listMounts', p || {}); },
         resync: function (p) {
           var opts = p || {};
-          var teamId = typeof opts.team_id === 'number' && Number.isSafeInteger(opts.team_id) && opts.team_id > 0 ? opts.team_id : 0;
+          var rawTeamId = opts.team_id;
+          var teamId = typeof rawTeamId === 'number' && Number.isSafeInteger(rawTeamId) && rawTeamId > 0 ? rawTeamId : 0;
           var col = typeof opts.collection === 'string' ? opts.collection.trim() : '';
           if (!teamId) {
             return Promise.reject({ code: 'invalid_request', message: 'team_id is required for mp.teamCollection.resync()' });
@@ -1100,27 +1102,69 @@ ${strictFlagSnippet}${bootstrapSnippet}${bootEpochSnippet}${bootCacheSnippet}
           if (!col) {
             return Promise.reject({ code: 'invalid_request', message: 'collection is required for mp.teamCollection.resync()' });
           }
+          var mountKey = typeof opts.mount === 'string' ? opts.mount.trim() : '';
+          var initialAclVersion = typeof opts.acl_version === 'string' ? opts.acl_version.trim() : '';
           var limit = opts.limit || 100;
           var initialAnchor = typeof opts.anchor_seq === 'number' ? opts.anchor_seq : null;
+          var storedSchemaVersion = (typeof opts.stored_schema_version === 'number' && opts.stored_schema_version > 0) ? opts.stored_schema_version : 0;
+          var currentAclVersion = initialAclVersion;
+          function updateMeta(res) {
+            if (res && typeof res.stored_schema_version === 'number' && res.stored_schema_version > 0) {
+              storedSchemaVersion = res.stored_schema_version;
+            }
+            if (res && typeof res.acl_version === 'string' && res.acl_version.trim()) {
+              currentAclVersion = res.acl_version.trim();
+            }
+          }
+          function buildSyncParams(sinceSeq, reqLimit, aclVer) {
+            var s = { team_id: teamId, collection: col, since_seq: sinceSeq, limit: reqLimit };
+            if (mountKey) s.mount = mountKey;
+            if (aclVer) s.acl_version = aclVer;
+            return s;
+          }
           function runPass(attempt, explicitAnchor) {
             var byId = Object.create(null);
             var initPromise = explicitAnchor !== null
               ? Promise.resolve({ latest_seq: explicitAnchor })
-              : call('mp.teamCollection.sync', { team_id: teamId, collection: col, since_seq: 0, limit: 1 });
+              : call('mp.teamCollection.sync', buildSyncParams(0, 1, ''));
             return initPromise.then(function (headRes) {
               var anchor = (headRes && typeof headRes.latest_seq === 'number') ? headRes.latest_seq : 0;
+              updateMeta(headRes);
+              var seenCursors = Object.create(null);
+              var queryPages = 0;
+              var MAX_QUERY_PAGES = 200;
               function pullQuery(cursor) {
+                queryPages += 1;
+                if (queryPages > MAX_QUERY_PAGES) {
+                  return Promise.reject({ code: 'resync_truncated', message: 'team collection query exceeded max page cap during resync' });
+                }
                 var q = { team_id: teamId, collection: col, limit: limit };
+                if (mountKey) q.mount = mountKey;
                 if (cursor) q.cursor = cursor;
                 return call('mp.teamCollection.query', q).then(function (qRes) {
+                  updateMeta(qRes);
                   var items = (qRes && Array.isArray(qRes.items)) ? qRes.items : [];
                   for (var i = 0; i < items.length; i++) byId[items[i].doc_id] = items[i];
-                  if (qRes && qRes.has_more && qRes.next_cursor) return pullQuery(qRes.next_cursor);
+                  if (qRes && qRes.has_more) {
+                    var nextCursor = (typeof qRes.next_cursor === 'string') ? qRes.next_cursor.trim() : '';
+                    if (!nextCursor || seenCursors[nextCursor]) {
+                      return Promise.reject({ code: 'resync_truncated', message: 'team collection query returned empty or duplicate next_cursor while has_more=true' });
+                    }
+                    seenCursors[nextCursor] = true;
+                    return pullQuery(nextCursor);
+                  }
                   return anchor;
                 });
               }
+              var syncPages = 0;
+              var MAX_SYNC_PAGES = 200;
               function catchUp(sinceSeq) {
-                return call('mp.teamCollection.sync', { team_id: teamId, collection: col, since_seq: sinceSeq, limit: limit }).then(function (sRes) {
+                syncPages += 1;
+                if (syncPages > MAX_SYNC_PAGES) {
+                  return Promise.reject({ code: 'resync_truncated', message: 'team collection sync exceeded max page cap during resync' });
+                }
+                return call('mp.teamCollection.sync', buildSyncParams(sinceSeq, limit, currentAclVersion)).then(function (sRes) {
+                  updateMeta(sRes);
                   var latestAfterSync = (sRes && typeof sRes.latest_seq === 'number') ? sRes.latest_seq : null;
                   if (
                     (sRes && sRes.full_resync_required) ||
@@ -1133,16 +1177,25 @@ ${strictFlagSnippet}${bootstrapSnippet}${bootEpochSnippet}${bootCacheSnippet}
                   }
                   var items = (sRes && Array.isArray(sRes.items)) ? sRes.items : [];
                   var nextSince = sinceSeq;
+                  if (sRes && typeof sRes.scanned_seq === 'number' && sRes.scanned_seq > nextSince) {
+                    nextSince = sRes.scanned_seq;
+                  }
                   for (var i = 0; i < items.length; i++) {
                     var doc = items[i];
                     if (doc.deleted) delete byId[doc.doc_id]; else byId[doc.doc_id] = doc;
                     if (typeof doc.seq === 'number' && doc.seq > nextSince) nextSince = doc.seq;
                   }
-                  if (sRes && sRes.has_more && nextSince > sinceSeq) return catchUp(nextSince);
+                  if (sRes && sRes.has_more) {
+                    if (nextSince > sinceSeq) return catchUp(nextSince);
+                    return Promise.reject({ code: 'resync_truncated', message: 'team collection sync made no progress while has_more=true' });
+                  }
                   var finalSeq = (sRes && typeof sRes.latest_seq === 'number') ? sRes.latest_seq : nextSince;
+                  var finalScannedSeq = (sRes && typeof sRes.scanned_seq === 'number' && sRes.scanned_seq > 0) ? sRes.scanned_seq : finalSeq;
                   var list = [];
                   for (var k in byId) if (Object.prototype.hasOwnProperty.call(byId, k)) list.push(byId[k]);
-                  return { team_id: teamId, items: list, latest_seq: finalSeq };
+                  var out = { team_id: teamId, items: list, latest_seq: finalSeq, scanned_seq: finalScannedSeq, stored_schema_version: storedSchemaVersion };
+                  if (currentAclVersion) out.acl_version = currentAclVersion;
+                  return out;
                 });
               }
               return pullQuery('').then(function (a) { return catchUp(a); });

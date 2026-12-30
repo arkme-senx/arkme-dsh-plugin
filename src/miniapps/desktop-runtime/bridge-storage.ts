@@ -415,6 +415,20 @@ export function mapTeamCollectionError(error: unknown): { code: string; message:
       errCode === 'team_access_denied' ||
       errCode === 'miniapp_team_write_forbidden' ||
       errCode === 'miniapp_team_delete_forbidden' ||
+      errCode === 'team_data_space_schema_locked' ||
+      errCode === 'team_data_space_schema_incompatible' ||
+      errCode === 'team_data_space_conflict' ||
+      errCode === 'team_data_space_not_found' ||
+      errCode === 'team_data_space_adopt_disabled' ||
+      errCode === 'team_data_space_binding_not_found' ||
+      errCode === 'team_data_space_binding_conflict' ||
+      errCode === 'team_data_space_mount_read_only' ||
+      errCode === 'team_data_space_mount_not_bound' ||
+      errCode === 'team_data_space_mount_reapproval_required' ||
+      errCode === 'team_data_space_mount_collection_denied' ||
+      errCode === 'team_data_space_store_unavailable' ||
+      errCode === 'resync_truncated' ||
+      errCode === 'full_resync_required' ||
       errCode === 'version_conflict' ||
       errCode === 'quota_exceeded'
     ) {
@@ -454,20 +468,42 @@ export async function handleTeamCollectionMethod(
     'mp.teamCollection.delete': { action: 'delete', path: '/api/v1/miniapps/team-collection/delete', isWrite: true },
     'mp.teamCollection.query': { action: 'query', path: '/api/v1/miniapps/team-collection/query', isWrite: false },
     'mp.teamCollection.sync': { action: 'sync', path: '/api/v1/miniapps/team-collection/sync', isWrite: false },
+    'mp.teamCollection.listMounts': { action: 'mounts', path: '/api/v1/miniapps/team-collection/mounts', isWrite: false },
   }
   const spec = actionMap[method]
   if (!spec) {
     throw Object.assign(new Error(`不支持的 teamCollection 方法: ${method}`), { code: 'invalid_request' })
   }
   if (MINIAPP_ID_RE.test(session.extensionId)) {
-    const payload: Record<string, unknown> = {
-      ...params,
-      team_id: teamId,
-      installation_id: session.installationId,
-      extension_id: session.extensionId,
-    }
-    if (spec.isWrite && typeof payload.client_schema_version !== 'number') {
-      payload.client_schema_version = session.storageSchemaVersion
+    let payload: Record<string, unknown>
+    if (method === 'mp.teamCollection.listMounts') {
+      // Strict allowlist for `/api/v1/miniapps/team-collection/mounts`: only server-authenticated
+      // installation/extension/team fields are sent so unknown keys can never be smuggled.
+      payload = {
+        installation_id: session.installationId,
+        extension_id: session.extensionId,
+        team_id: teamId,
+      }
+    } else {
+      const reservedKeys = new Set([
+        'installation_id',
+        'extension_id',
+        'team_id',
+        'max_age_rating',
+        'client_bridge_version',
+        'owner_key',
+      ])
+      payload = {}
+      for (const [k, v] of Object.entries(params)) {
+        if (reservedKeys.has(k.trim().toLowerCase())) continue
+        payload[k] = v
+      }
+      payload.team_id = teamId
+      payload.installation_id = session.installationId
+      payload.extension_id = session.extensionId
+      if (spec.isWrite && typeof payload.client_schema_version !== 'number') {
+        payload.client_schema_version = session.storageSchemaVersion
+      }
     }
     return await host.options.extensionPost(
       spec.path,
@@ -475,6 +511,19 @@ export async function handleTeamCollectionMethod(
       signal,
       { headers: { 'X-Arkme-MiniApp-Bridge': '1' } },
     )
+  }
+
+  if (method === 'mp.teamCollection.listMounts') {
+    return {
+      team_id: teamId,
+      mounts: [],
+    }
+  }
+  if (typeof params.mount === 'string' && params.mount.trim() !== '') {
+    if (spec.isWrite) {
+      throw Object.assign(new Error('共享数据空间挂载为只读模式'), { code: 'team_data_space_mount_read_only' })
+    }
+    throw Object.assign(new Error('本地未上架预览未绑定共享数据空间挂载'), { code: 'team_data_space_mount_not_bound' })
   }
 
   // Unpublished local directory preview -> ephemeral in-memory team collection store isolated by (extensionId, team_id)

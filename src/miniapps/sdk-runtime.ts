@@ -911,10 +911,128 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       commitMigration: (params: { from_version: number; to_version: number }) => storageCommitMigration(client, params),
     },
     teamCollection: {
-      upsert: (params: { team_id: number; items: Array<Record<string, unknown>>; client_schema_version?: number }) => client.request('mp.teamCollection.upsert', params),
-      delete: (params: { team_id: number; items: Array<Record<string, unknown>>; client_schema_version?: number }) => client.request('mp.teamCollection.delete', params),
-      query: (params: { team_id: number; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }) => client.request('mp.teamCollection.query', params),
-      sync: (params: { team_id: number; collection?: string; since_seq: number; limit?: number }) => client.request('mp.teamCollection.sync', params),
+      upsert: (params: { team_id: number; mount?: string; items: Array<Record<string, unknown>>; client_schema_version?: number }) => client.request('mp.teamCollection.upsert', params),
+      delete: (params: { team_id: number; mount?: string; items: Array<Record<string, unknown>>; client_schema_version?: number }) => client.request('mp.teamCollection.delete', params),
+      query: (params: { team_id: number; mount?: string; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }) => client.request('mp.teamCollection.query', params),
+      sync: (params: { team_id: number; mount?: string; acl_version?: string; collection?: string; since_seq: number; limit?: number }) => client.request('mp.teamCollection.sync', params),
+      listMounts: (params: { team_id: number }) => client.request('mp.teamCollection.listMounts', params),
+      resync: async (params: { team_id: number; mount?: string; acl_version?: string; collection: string; limit?: number; anchor_seq?: number; stored_schema_version?: number }) => {
+        const teamId = typeof params.team_id === 'number' && Number.isSafeInteger(params.team_id) && params.team_id > 0 ? params.team_id : 0
+        const col = typeof params.collection === 'string' ? params.collection.trim() : ''
+        if (!teamId) throw new MiniAppSDKError('invalid_request', 'team_id is required for mp.teamCollection.resync()')
+        if (!col) throw new MiniAppSDKError('invalid_request', 'collection is required for mp.teamCollection.resync()')
+        const mountKey = typeof params.mount === 'string' ? params.mount.trim() : ''
+        const limit = params.limit || 100
+        const initialAnchor = typeof params.anchor_seq === 'number' ? params.anchor_seq : null
+        let storedSchemaVersion = typeof params.stored_schema_version === 'number' && params.stored_schema_version > 0 ? params.stored_schema_version : 0
+        let currentAclVersion = typeof params.acl_version === 'string' ? params.acl_version.trim() : ''
+        const updateMeta = (res: Record<string, unknown> | null | undefined) => {
+          if (res && typeof res.stored_schema_version === 'number' && res.stored_schema_version > 0) {
+            storedSchemaVersion = res.stored_schema_version
+          }
+          if (res && typeof res.acl_version === 'string' && res.acl_version.trim()) {
+            currentAclVersion = res.acl_version.trim()
+          }
+        }
+        const buildSyncParams = (sinceSeq: number, reqLimit: number, aclVer: string) => ({
+          team_id: teamId,
+          collection: col,
+          since_seq: sinceSeq,
+          limit: reqLimit,
+          ...(mountKey ? { mount: mountKey } : {}),
+          ...(aclVer ? { acl_version: aclVer } : {}),
+        })
+        const MAX_PAGES = 200
+        const runPass = async (attempt: number, explicitAnchor: number | null): Promise<{
+          team_id: number
+          items: Array<Record<string, unknown>>
+          latest_seq: number
+          scanned_seq: number
+          stored_schema_version: number
+          acl_version?: string
+        }> => {
+          const byId = new Map<string, Record<string, unknown>>()
+          const headRes = explicitAnchor !== null
+            ? { latest_seq: explicitAnchor }
+            : await client.request<Record<string, unknown>>('mp.teamCollection.sync', buildSyncParams(0, 1, ''))
+          const anchor = typeof headRes?.latest_seq === 'number' ? headRes.latest_seq : 0
+          updateMeta(headRes)
+          const seenCursors = new Set<string>()
+          let cursor = ''
+          for (let page = 0; ; page += 1) {
+            if (page >= MAX_PAGES) {
+              throw new MiniAppSDKError('resync_truncated', 'team collection query exceeded max page cap during resync')
+            }
+            const qRes = await client.request<Record<string, unknown>>('mp.teamCollection.query', {
+              team_id: teamId,
+              collection: col,
+              limit,
+              ...(mountKey ? { mount: mountKey } : {}),
+              ...(cursor ? { cursor } : {}),
+            })
+            updateMeta(qRes)
+            const items = Array.isArray(qRes?.items) ? (qRes.items as Array<Record<string, unknown>>) : []
+            for (const doc of items) {
+              if (typeof doc.doc_id === 'string') byId.set(doc.doc_id, doc)
+            }
+            if (qRes?.has_more === true) {
+              const nextCursor = typeof qRes.next_cursor === 'string' ? qRes.next_cursor.trim() : ''
+              if (!nextCursor || seenCursors.has(nextCursor)) {
+                throw new MiniAppSDKError('resync_truncated', 'team collection query returned empty or duplicate next_cursor while has_more=true')
+              }
+              seenCursors.add(nextCursor)
+              cursor = nextCursor
+              continue
+            }
+            break
+          }
+          let sinceSeq = anchor
+          for (let page = 0; ; page += 1) {
+            if (page >= MAX_PAGES) {
+              throw new MiniAppSDKError('resync_truncated', 'team collection sync exceeded max page cap during resync')
+            }
+            const sRes = await client.request<Record<string, unknown>>('mp.teamCollection.sync', buildSyncParams(sinceSeq, limit, currentAclVersion))
+            updateMeta(sRes)
+            const latestAfterSync = typeof sRes?.latest_seq === 'number' ? sRes.latest_seq : null
+            if (sRes?.full_resync_required === true || (latestAfterSync !== null && (latestAfterSync < anchor || latestAfterSync < sinceSeq))) {
+              if (attempt < 2) {
+                return await runPass(attempt + 1, latestAfterSync)
+              }
+              throw new MiniAppSDKError('full_resync_required', 'team collection reset during resync; please retry')
+            }
+            const items = Array.isArray(sRes?.items) ? (sRes.items as Array<Record<string, unknown>>) : []
+            let nextSince = sinceSeq
+            if (typeof sRes?.scanned_seq === 'number' && sRes.scanned_seq > nextSince) {
+              nextSince = sRes.scanned_seq
+            }
+            for (const doc of items) {
+              if (typeof doc.doc_id === 'string') {
+                if (doc.deleted === true) byId.delete(doc.doc_id)
+                else byId.set(doc.doc_id, doc)
+              }
+              if (typeof doc.seq === 'number' && doc.seq > nextSince) nextSince = doc.seq
+            }
+            if (sRes?.has_more === true) {
+              if (nextSince > sinceSeq) {
+                sinceSeq = nextSince
+                continue
+              }
+              throw new MiniAppSDKError('resync_truncated', 'team collection sync made no progress while has_more=true')
+            }
+            const finalSeq = typeof sRes?.latest_seq === 'number' ? sRes.latest_seq : nextSince
+            const finalScannedSeq = typeof sRes?.scanned_seq === 'number' && sRes.scanned_seq > 0 ? sRes.scanned_seq : finalSeq
+            return {
+              team_id: teamId,
+              items: [...byId.values()],
+              latest_seq: finalSeq,
+              scanned_seq: finalScannedSeq,
+              stored_schema_version: storedSchemaVersion,
+              ...(currentAclVersion ? { acl_version: currentAclVersion } : {}),
+            }
+          }
+        }
+        return await runPass(0, initialAnchor)
+      },
     },
     data: {
       arrangement: {

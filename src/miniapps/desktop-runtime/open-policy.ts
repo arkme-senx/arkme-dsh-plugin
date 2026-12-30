@@ -170,6 +170,7 @@ export const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.teamCollection.delete': 'storage:team',
   'mp.teamCollection.query': 'storage:team',
   'mp.teamCollection.sync': 'storage:team',
+  'mp.teamCollection.listMounts': 'storage:team',
   'mp.media.pickImage': 'media:pick',
   'mp.media.pickVideo': 'media:pick',
   'mp.media.takePhoto': 'media:camera',

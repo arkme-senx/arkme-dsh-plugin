@@ -1285,11 +1285,19 @@ export function buildAuditMockBridgeScript(params: {
       },
       sync: function (p) {
         var denied = requireScope('mp.teamCollection.sync', 'storage:team'); if (denied) return denied;
-        return okCall('mp.teamCollection.sync', { team_id: (p && p.team_id) || 1, stored_schema_version: 1, latest_seq: 0, min_available_seq: 1, items: [], has_more: false, full_resync_required: false });
+        var base = { team_id: (p && p.team_id) || 1, stored_schema_version: 1, latest_seq: 0, scanned_seq: 0, min_available_seq: 1, items: [], has_more: false, full_resync_required: false };
+        if (p && p.mount) base.acl_version = (p && p.acl_version) || 'audit_acl_v1';
+        return okCall('mp.teamCollection.sync', base);
+      },
+      listMounts: function (p) {
+        var denied = requireScope('mp.teamCollection.listMounts', 'storage:team'); if (denied) return denied;
+        return okCall('mp.teamCollection.listMounts', { team_id: (p && p.team_id) || 1, mounts: [] });
       },
       resync: function (p) {
         var denied = requireScope('mp.teamCollection.resync', 'storage:team'); if (denied) return denied;
-        return okCall('mp.teamCollection.resync', { team_id: (p && p.team_id) || 1, items: [], latest_seq: 0 });
+        var out = { team_id: (p && p.team_id) || 1, items: [], latest_seq: 0, scanned_seq: 0, stored_schema_version: 1 };
+        if (p && p.mount) out.acl_version = (p && p.acl_version) || 'audit_acl_v1';
+        return okCall('mp.teamCollection.resync', out);
       }
     },
     room: {

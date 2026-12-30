@@ -1428,6 +1428,7 @@ export class ArkmeDesktopMiniAppRuntime {
   async pullCloudBundle(input: {
     extensionId: string
     version?: string
+    teamId?: number
     destDir: string
     overwrite?: boolean
     signal?: AbortSignal
@@ -1463,11 +1464,13 @@ export class ArkmeDesktopMiniAppRuntime {
         signature?: string
         revoked?: boolean
       }
+      const pullTeamId = typeof input.teamId === 'number' && Number.isSafeInteger(input.teamId) && input.teamId > 0 ? input.teamId : undefined
       const resolved = await this.options.extensionPost<ResolveInstallPayload>(
         '/api/v1/extensions/resolve-install',
         {
           extension_id: extensionId,
           client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
+          ...(pullTeamId !== undefined ? { team_id: pullTeamId } : {}),
           ...(input.version?.trim() ? { version: input.version.trim() } : {}),
         },
         input.signal,
@@ -1827,6 +1830,11 @@ export class ArkmeDesktopMiniAppRuntime {
       platform_capabilities?: MiniAppPlatformCapability[]
       pending_capability_upgrades?: string[]
     }
+    const rawRequestTeamId = input.launchParams?.team_id
+    const numericRequestTeamId = typeof rawRequestTeamId === 'number'
+      ? rawRequestTeamId
+      : (typeof rawRequestTeamId === 'string' && /^\d+$/.test(rawRequestTeamId.trim()) ? Number(rawRequestTeamId.trim()) : NaN)
+    const parsedRequestTeamId = Number.isSafeInteger(numericRequestTeamId) && numericRequestTeamId > 0 ? numericRequestTeamId : undefined
     let resolved: ResolveInstallPayload
     try {
       resolved = await this.options.extensionPost<ResolveInstallPayload>(
@@ -1834,6 +1842,7 @@ export class ArkmeDesktopMiniAppRuntime {
         {
           ...(requestedExtensionId !== '' ? { extension_id: requestedExtensionId } : { system_slug: requestedSystemSlug }),
           client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
+          ...(parsedRequestTeamId !== undefined ? { team_id: parsedRequestTeamId } : {}),
           ...(input.version?.trim() ? { version: input.version.trim() } : {}),
           ...(input.shareRef?.trim() ? { share_ref: input.shareRef.trim() } : {}),
         },
@@ -2577,7 +2586,12 @@ export class ArkmeDesktopMiniAppRuntime {
     this.scheduleCachePruneAfterOpen(true)
 
     if (!input.skipBackgroundRefresh) {
-      this.refreshCloudInstallInBackground(env, userId, cached, input.expectedAccountEpoch)
+      const rawBgTeamId = input.launchParams?.team_id
+      const numBgTeamId = typeof rawBgTeamId === 'number'
+        ? rawBgTeamId
+        : (typeof rawBgTeamId === 'string' && /^\d+$/.test(rawBgTeamId.trim()) ? Number(rawBgTeamId.trim()) : NaN)
+      const bgTeamId = Number.isSafeInteger(numBgTeamId) && numBgTeamId > 0 ? numBgTeamId : undefined
+      this.refreshCloudInstallInBackground(env, userId, cached, input.expectedAccountEpoch, bgTeamId)
     }
     return summary
     } finally {
@@ -2590,6 +2604,7 @@ export class ArkmeDesktopMiniAppRuntime {
     userId: number,
     cached: DesktopResolvedCloudMeta,
     expectedAccountEpoch: number,
+    teamId?: number,
   ): void {
     const key = `${env}:${userId}:${cached.extensionId}`
     if (this.backgroundRefreshInFlight.has(key) || this.closed) return
@@ -2620,6 +2635,7 @@ export class ArkmeDesktopMiniAppRuntime {
           {
             extension_id: cached.extensionId,
             client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
+            ...(typeof teamId === 'number' && Number.isSafeInteger(teamId) && teamId > 0 ? { team_id: teamId } : {}),
           },
           this.cacheGcAbortController.signal,
         )
