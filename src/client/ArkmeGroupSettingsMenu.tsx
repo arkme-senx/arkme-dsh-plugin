@@ -452,7 +452,7 @@ export function GroupSettingsMenu(props: {
     { type: 'separator', id: 'leave-separator' },
     {
       id: 'leave', danger: true,
-      label: <span style={{ color: arkmeTheme.danger }}>{effective.canDissolve ? '解散群聊' : tr("退出群聊")}</span>,
+      label: <span style={{ color: arkmeTheme.danger }}>{effective.canDissolve ? tr('解散群聊') : tr("退出群聊")}</span>,
       icon: <span style={{ color: arkmeTheme.danger }}><ClientIcon src={icons.exit} size={16} /></span>,
       disabled: busy,
     },
@@ -524,7 +524,7 @@ export function GroupSettingsMenu(props: {
     {leaveConfirm && <ArkmeConfirmDialog
       titleId="arkme-group-leave-confirm-title"
       title={leaveConfirm.canDissolve ? tr('解散群聊') : tr('退出群聊')}
-      description={leaveConfirm.canDissolve ? tr('确定要解散群聊吗？') : tr('确定要退出群聊吗？')}
+      description={leaveConfirm.canDissolve ? tr('解散后将移出群内全部活跃成员及协作团队，且无法恢复，确定解散吗？') : tr('确定要退出群聊吗？')}
       confirmLabel={leaveConfirm.canDissolve ? tr('确认解散') : tr('确认退出')}
       busyLabel={tr('处理中…')}
       confirmTone="danger"

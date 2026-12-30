@@ -245,6 +245,29 @@ describe('GroupService', () => {
     expect(invalidate).toHaveBeenCalledWith(42, 'root')
   })
 
+  it.each([
+    ['HTTP 200 code 2002', 200, '当前群聊状态已变更，请刷新后重试'],
+    ['HTTP 409 code 2002', 409, '当前群聊状态已变更，请刷新后重试（服务错误码 2002）'],
+  ] as const)('surfaces server conflict message when dissolve returns %s without invalidating cache', async (_label, status, expectedMessage) => {
+    const { source, service } = fixture(async input => {
+      expect(new URL(String(input)).pathname).toBe('/api/v1/chats/dissolve')
+      return new Response(JSON.stringify({
+        code: 2002,
+        message: '当前群聊状态已变更，请刷新后重试',
+        data: null,
+      }), { status, headers: { 'Content-Type': 'application/json' } })
+    })
+    const sourceRef = await source.sealSourceRef(42, 'group_chat', 'group-1', '研发群')
+    const invalidate = vi.spyOn(source, 'invalidateSourceListCache')
+
+    await expect(service.dissolveGroup(sourceRef)).rejects.toMatchObject({
+      code: 'arkme-code-2002',
+      message: expectedMessage,
+      retryable: false,
+    })
+    expect(invalidate).not.toHaveBeenCalled()
+  })
+
   it('lists account-bound private-chat candidates and adds one idempotently', async () => {
     const calls: Array<{ path: string; body: Record<string, unknown> }> = []
     const { source, service } = fixture(async (input, init) => {
