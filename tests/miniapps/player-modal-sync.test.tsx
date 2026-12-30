@@ -780,13 +780,15 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
     })
     expect(posted).toEqual([])
 
-    // Simulate reload via refresh button and new capabilities query: must still stay revoked.
-    const reloadBtn = document.querySelector<HTMLButtonElement>('button[aria-label="刷新"], button[title="刷新"]')
-    if (reloadBtn) {
-      await act(async () => { reloadBtn.click() })
-      await flushMicrotasks()
-    }
+    // Simulate reload via the real refresh button (delayed / failed grant sync must stay fail-closed).
+    const reloadBtn = document.querySelector<HTMLButtonElement>('button[data-miniapp-refresh-btn="true"]')
+      ?? [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '刷新')
+      ?? null
+    expect(reloadBtn).not.toBeNull()
+    await act(async () => { reloadBtn!.click() })
+    await flushMicrotasks()
     const iframeAfterReload = document.querySelector('iframe')!
+    expect(iframeAfterReload).not.toBe(iframe)
     const reloaded = attachMockIframeWindow(iframeAfterReload)
     await act(async () => {
       dispatchFromIframe(reloaded.fakeWindow, {
@@ -819,6 +821,160 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
       await vi.advanceTimersByTimeAsync(120)
     })
     expect(reloaded.posted).toEqual([{
+      targetOrigin: '*',
+      data: {
+        __arkme_miniapp_bridge_res__: true,
+        sessionId: session.sessionId,
+        reply: {
+          v: 1,
+          type: 'event',
+          source: 'host',
+          target: 'web',
+          event: 'data.changed',
+          payload: { category: 'team_collection', entity_uids: [] },
+        },
+      },
+    }])
+  })
+
+  it('stays fail-closed across real reload while cross-window revocation sync is delayed, fails, or races a stale capabilities reply', async () => {
+    vi.useFakeTimers()
+    let mode: 'grant' | 'delay' | 'fail' = 'grant'
+    const deferredResolvers: Array<() => void> = []
+    let resolveStaleReady: (() => void) | undefined
+    mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
+      if (op === 'miniapps.desktop.bridge') {
+        const env = params.envelope as Record<string, unknown>
+        if (env.type === 'ready') {
+          return new Promise((resolve) => {
+            resolveStaleReady = () => resolve({
+              reply: {
+                v: 1, type: 'capabilities', source: 'host', target: 'web', method: 'capabilities.changed',
+                params: { grants: [{ scope: 'storage:team', range: 'selected_teams' }] },
+              },
+            })
+          })
+        }
+        if (env.method === '__bridge.capabilities.get') {
+          if (mode === 'fail') return Promise.reject(new Error('host unavailable'))
+          if (mode === 'delay') {
+            return new Promise((resolve) => {
+              deferredResolvers.push(() => resolve({
+                reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: { grants: [] }, error: null, meta: {} } },
+              }))
+            })
+          }
+          return Promise.resolve({
+            reply: { v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method, result: { ok: true, data: { grants: [{ scope: 'storage:team', range: 'selected_teams' }] }, error: null, meta: {} } },
+          })
+        }
+      }
+      return Promise.resolve({ changed: false, latest_seq: 0, active: false })
+    })
+
+    const session = makeSession({
+      sessionId: 'sess-team-fail-closed-reload',
+      permissions: [{ scope: 'storage:team', required: true, default_range: 'selected_teams', reason: '团队数据同步' }],
+      grantedPermissions: [{ scope: 'storage:team', range: 'selected_teams' }],
+    })
+    await act(async () => {
+      root.render(<ArkmeMiniAppPlayerModal session={session} accountKey="test:42" onClose={() => {}} />)
+    })
+    const iframe1 = document.querySelector('iframe')!
+    const win1 = attachMockIframeWindow(iframe1)
+
+    // Start an in-flight ready handshake BEFORE revocation.
+    await act(async () => {
+      dispatchFromIframe(win1.fakeWindow, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'ready', source: 'web', target: 'host' },
+      })
+    })
+    await flushMicrotasks()
+
+    // Case 1: Delayed revocation sync + stale pre-revocation ready reply + real reload click.
+    mode = 'delay'
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-grants-changed', accountKey: 'test:42', extensionId: session.extensionId })
+      // Even if the stale pre-revocation ready reply lands on the same iframe, capSyncSeq drops it.
+      resolveStaleReady?.()
+    })
+    await flushMicrotasks()
+    win1.posted.length = 0
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    expect(win1.posted).toEqual([])
+    const reloadBtn1 = document.querySelector<HTMLButtonElement>('button[data-miniapp-refresh-btn="true"]')
+      ?? [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '刷新')
+      ?? null
+    expect(reloadBtn1).not.toBeNull()
+    await act(async () => { reloadBtn1!.click() })
+    await flushMicrotasks()
+    const iframe2 = document.querySelector('iframe')!
+    expect(iframe2).not.toBe(iframe1)
+    const win2 = attachMockIframeWindow(iframe2)
+    await act(async () => {
+      dispatchFromIframe(win2.fakeWindow, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'request', id: 'cap-delayed', source: 'web', target: 'host', method: '__bridge.capabilities.get', params: {} },
+      })
+    })
+    await flushMicrotasks()
+    win2.posted.length = 0
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    expect(win2.posted).toEqual([])
+    deferredResolvers.splice(0).forEach((fn) => fn())
+    await flushMicrotasks()
+
+    // Case 2: Failed revocation sync + real reload click + new iframe first bridge request.
+    mode = 'fail'
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-grants-changed', accountKey: 'test:42', extensionId: session.extensionId })
+    })
+    await flushMicrotasks()
+    const reloadBtn2 = document.querySelector<HTMLButtonElement>('button[data-miniapp-refresh-btn="true"]')
+      ?? [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '刷新')
+      ?? null
+    expect(reloadBtn2).not.toBeNull()
+    await act(async () => { reloadBtn2!.click() })
+    await flushMicrotasks()
+    const iframe3 = document.querySelector('iframe')!
+    expect(iframe3).not.toBe(iframe2)
+    const win3 = attachMockIframeWindow(iframe3)
+    await act(async () => {
+      dispatchFromIframe(win3.fakeWindow, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'request', id: 'cap-fail', source: 'web', target: 'host', method: '__bridge.capabilities.get', params: {} },
+      })
+    })
+    await flushMicrotasks()
+    win3.posted.length = 0
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    expect(win3.posted).toEqual([])
+
+    // Case 3: Subsequent Host-confirmed re-grant resumes delivery.
+    mode = 'grant'
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-grants-changed', accountKey: 'test:42', extensionId: session.extensionId })
+    })
+    await flushMicrotasks()
+    win3.posted.length = 0
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(120)
+    })
+    expect(win3.posted).toEqual([{
       targetOrigin: '*',
       data: {
         __arkme_miniapp_bridge_res__: true,
