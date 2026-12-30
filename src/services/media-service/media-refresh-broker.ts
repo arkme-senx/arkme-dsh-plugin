@@ -45,6 +45,73 @@ import {
   type VideoVariantTag,
 } from './shared.js'
 
+const VIDEO_POSTER_EXCLUDED_EXT_RE = /\.(?:mp4|mov|m4v|webm|avi|mkv|flv|wmv|3gp|mpeg|mpg|ogv)$/i
+const MAX_VIDEO_THUMBNAIL_BYTES = 1024 * 1024
+const MAX_WEBP_SOURCE_THUMBNAIL_BYTES = 512 * 1024
+
+function isOssVideoSnapshotUrl(url: URL): boolean {
+  const processParam = url.searchParams.get('x-oss-process')?.toLowerCase() ?? ''
+  return processParam.includes('video/snapshot')
+}
+
+function isSafeVideoPosterCandidate(candidate: string, originalUrl: string): boolean {
+  if (candidate === '' || candidate === originalUrl) return false
+  try {
+    const parsed = new URL(candidate)
+    if (isOssVideoSnapshotUrl(parsed)) return true
+    return !VIDEO_POSTER_EXCLUDED_EXT_RE.test(parsed.pathname)
+  } catch {
+    return false
+  }
+}
+
+function sameRemoteMediaResource(left: string, right: string): boolean {
+  try {
+    const a = new URL(left)
+    const b = new URL(right)
+    return a.origin === b.origin
+      && a.pathname === b.pathname
+      && (a.searchParams.get('x-oss-process') ?? '') === (b.searchParams.get('x-oss-process') ?? '')
+  } catch {
+    return false
+  }
+}
+
+function videoPosterMimeType(candidate: string): string {
+  try {
+    const parsed = new URL(candidate)
+    if (isOssVideoSnapshotUrl(parsed)) {
+      const processParam = parsed.searchParams.get('x-oss-process')?.toLowerCase() ?? ''
+      if (processParam.includes(',f_png') || processParam.includes('/f_png')) return 'image/png'
+      if (processParam.includes(',f_webp') || processParam.includes('/f_webp')) return 'image/webp'
+      return 'image/jpeg'
+    }
+    const pathname = parsed.pathname.toLowerCase()
+    if (pathname.endsWith('.webp')) return 'image/webp'
+    if (pathname.endsWith('.png')) return 'image/png'
+    if (pathname.endsWith('.gif')) return 'image/gif'
+  } catch {
+    // Fall back to image/jpeg; safeHttpsUrl filters invalid URLs before issuing.
+  }
+  return 'image/jpeg'
+}
+
+function videoPosterCandidates(item: Record<string, unknown>, originalUrl: string): string[] {
+  const rawVariants = objectValue(item.video_variants ?? item.videoVariants)
+  const result: string[] = []
+  const add = (raw: unknown, checkSafePreview: boolean) => {
+    const candidate = stringValue(raw).trim()
+    if (candidate === '' || result.includes(candidate)) return
+    if (checkSafePreview && !isSafeVideoPosterCandidate(candidate, originalUrl)) return
+    result.push(candidate)
+  }
+  add(rawVariants.poster_url, false)
+  add(rawVariants.posterUrl, false)
+  add(item.preview_url, true)
+  add(item.previewUrl, true)
+  return result
+}
+
 interface PendingRecoveryItem {
   readonly userId: number
   readonly entry: PersistedMediaRefRecovery
@@ -393,21 +460,7 @@ export class MediaRefreshBroker {
     }
   }
 
-  private pickRefreshedItemUrl(
-    item: Record<string, unknown>,
-    preferPreview: boolean,
-    videoVariant?: VideoVariantTag,
-  ): string | undefined {
-    const rawVariants = objectValue(item.video_variants ?? item.videoVariants)
-    const candidates = videoVariant === 'h264'
-      ? [rawVariants.h264_url, rawVariants.h264Url, item.download_url]
-      : videoVariant === 'hevc'
-        ? [rawVariants.hevc_url, rawVariants.hevcUrl, rawVariants.h264_url, rawVariants.h264Url, item.download_url]
-        : videoVariant === 'poster'
-          ? [rawVariants.poster_url, rawVariants.posterUrl, item.preview_url]
-          : preferPreview
-            ? [item.preview_url, item.download_url]
-            : [item.download_url, item.preview_url]
+  private pickTrustedMediaUrl(candidates: readonly unknown[]): string | undefined {
     for (const candidate of candidates) {
       const safe = safeHttpsUrl(candidate)
       if (safe === undefined) continue
@@ -418,6 +471,25 @@ export class MediaRefreshBroker {
       }
     }
     return undefined
+  }
+
+  private pickRefreshedItemUrl(
+    item: Record<string, unknown>,
+    preferPreview: boolean,
+    videoVariant?: VideoVariantTag,
+  ): string | undefined {
+    const rawVariants = objectValue(item.video_variants ?? item.videoVariants)
+    const originalUrl = stringValue(item.download_url ?? item.downloadUrl).trim()
+    const candidates = videoVariant === 'h264'
+      ? [rawVariants.h264_url, rawVariants.h264Url, item.download_url]
+      : videoVariant === 'hevc'
+        ? [rawVariants.hevc_url, rawVariants.hevcUrl, rawVariants.h264_url, rawVariants.h264Url, item.download_url]
+        : videoVariant === 'poster'
+          ? videoPosterCandidates(item, originalUrl)
+          : preferPreview
+            ? [item.preview_url, item.download_url]
+            : [item.download_url, item.preview_url]
+    return this.pickTrustedMediaUrl(candidates)
   }
 
   private async fetchRefreshedDisplayItems(
@@ -531,6 +603,9 @@ export class MediaRefreshBroker {
     const nextUrl = this.pickRefreshedItemUrl(resolved, target.preferPreview, target.videoVariant)
     if (nextUrl !== undefined && descriptor.remoteUrl !== undefined) {
       descriptor.remoteUrl = nextUrl
+      if (target.videoVariant === 'poster') {
+        descriptor.mimeType = videoPosterMimeType(nextUrl)
+      }
     }
     return nextUrl
   }
@@ -554,6 +629,9 @@ export class MediaRefreshBroker {
       const siblingUrl = this.pickRefreshedItemUrl(siblingItem, candidate.refreshTarget.preferPreview, candidate.refreshTarget.videoVariant)
       if (siblingUrl !== undefined) {
         candidate.remoteUrl = siblingUrl
+        if (candidate.refreshTarget.videoVariant === 'poster') {
+          candidate.mimeType = videoPosterMimeType(siblingUrl)
+        }
         const nextGrantExp = Math.trunc(numberValue(siblingItem.grant_expires_at))
         if (candidate.controlledGrant && nextGrantExp > 0) {
           candidate.grantExpiresAtMillis = nextGrantExp
@@ -570,6 +648,9 @@ export class MediaRefreshBroker {
     const nextUrl = this.pickRefreshedItemUrl(matched, target.preferPreview, target.videoVariant)
     if (nextUrl !== undefined && descriptor.remoteUrl !== undefined) {
       descriptor.remoteUrl = nextUrl
+      if (target.videoVariant === 'poster') {
+        descriptor.mimeType = videoPosterMimeType(nextUrl)
+      }
     }
     return nextUrl
   }
@@ -1091,8 +1172,21 @@ export class MediaRefreshBroker {
     ) {
       const existingExp = ossSignedUrlExpiresAtMillis(existing.remoteUrl)
       const incomingExp = ossSignedUrlExpiresAtMillis(descriptor.remoteUrl)
-      if (existingExp !== undefined && existingExp > now + 30_000 && incomingExp !== undefined && incomingExp < existingExp) {
-        nextDescriptor = { ...descriptor, remoteUrl: existing.remoteUrl }
+      const allowDifferentPosterOverride = descriptor.refreshTarget.videoVariant === 'poster'
+        && incomingExp !== undefined
+        && incomingExp > now + 30_000
+      if (
+        (!allowDifferentPosterOverride || sameRemoteMediaResource(existing.remoteUrl, descriptor.remoteUrl))
+        && existingExp !== undefined
+        && existingExp > now + 30_000
+        && incomingExp !== undefined
+        && incomingExp < existingExp
+      ) {
+        nextDescriptor = {
+          ...descriptor,
+          remoteUrl: existing.remoteUrl,
+          ...(descriptor.refreshTarget.videoVariant === 'poster' ? { mimeType: existing.mimeType } : {}),
+        }
       }
     }
     const resolvedLifetimeMillis = lifetimeMillis ?? (stableKey === undefined ? 30 * 60_000 : 24 * 60 * 60_000)
@@ -1268,6 +1362,51 @@ export class MediaRefreshBroker {
     return this.issue(viewerUserId, { chatSource, sourceBound: true, purpose: 'thumbnail', mimeType, fileName, size }, identity, undefined, options)
   }
 
+  private issueVideoThumbnail(
+    source: ArkmeChatMediaSource | undefined,
+    viewerUserId: number,
+    item: Record<string, unknown> | undefined,
+    attachmentUid: string,
+    fileName: string,
+    refresh?: ArkmeMediaRefreshContext,
+    options?: { readonly background?: boolean },
+  ): string | undefined {
+    if (!item || !attachmentUid || item.preview_for_attachment_uid !== attachmentUid) return undefined
+    const mimeType = stringValue(item.mime_type).trim().toLowerCase()
+    if (mimeType !== 'image/webp' && mimeType !== 'image/jpeg') return undefined
+    const size = numberValue(item.size)
+    if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_VIDEO_THUMBNAIL_BYTES) return undefined
+    if (!source) {
+      const remoteUrl = stringValue(item.download_url ?? item.preview_url).trim()
+      if (!remoteUrl) return undefined
+      const previewAssetUid = stringValue(item.file_asset_uid).trim()
+      return this.issue(viewerUserId, {
+        remoteUrl,
+        mimeType,
+        fileName,
+        size,
+        ...(refresh !== undefined && previewAssetUid !== '' ? { refreshTarget: { ...refresh, fileAssetUid: previewAssetUid, preferPreview: false } } : {}),
+      }, `video-thumbnail:${previewAssetUid}`, undefined, options)
+    }
+    const attachment = stringValue(item.source_attachment_ref)
+    if (!attachment || !source.accessRef || !source.chatSessionUid || !source.relationUid || !source.recordUid
+      || !source.recordOwnerUserId || !source.audienceKey || !Number.isSafeInteger(source.version) || source.version < 1) return undefined
+    const chatSource = {
+      access_ref: source.accessRef,
+      chat_session_uid: source.chatSessionUid,
+      relation_uid: source.relationUid,
+      record_owner_user_id: source.recordOwnerUserId,
+      record_uid: source.recordUid,
+      version: source.version,
+      attachment,
+    }
+    // Keep the dedicated WebP fast path for <=512 KiB; route iOS JPEG (or larger WebP)
+    // companion covers through the existing per-read authorized source stream.
+    const purpose = mimeType === 'image/webp' && size <= MAX_WEBP_SOURCE_THUMBNAIL_BYTES ? 'thumbnail' as const : 'original' as const
+    const identity = JSON.stringify(['source-video-thumbnail', source.audienceKey, source.relationUid, source.recordUid, source.version, attachment])
+    return this.issue(viewerUserId, { chatSource, sourceBound: true, purpose, mimeType, fileName, size }, identity, undefined, options)
+  }
+
   forwardContentBlocks(files: unknown[], viewerUserId: number, options: { longArticle?: boolean; source?: ArkmeChatMediaSource | undefined } = {}, recordIdentity?: ArkmeRecordIdentity): ArkmeContentBlock[] {
     if (this.runtime.config.richMediaRenderEnabled === false) return []
     const displayItems = (options.longArticle ? files : files.slice(0, 32)).map(objectValue).flatMap((file, index) => {
@@ -1366,7 +1505,9 @@ export class MediaRefreshBroker {
       const kind = this.mediaKind(fileKind, mimeType, fileName)
       const thumbnailRef = kind === 'image'
         ? this.issuePhotoThumbnail(source, viewerUserId, displayByAsset.get(stringValue(upload.preview_asset_uid)), stringValue(upload.attachment_uid), fileName, refreshContext, options)
-        : undefined
+        : kind === 'video'
+          ? this.issueVideoThumbnail(source, viewerUserId, displayByAsset.get(stringValue(upload.preview_asset_uid)), stringValue(upload.attachment_uid), fileName, refreshContext, options)
+          : undefined
       const parsedRenderRole = [1, 3].includes(Math.trunc(numberValue(item.render_role)))
         ? Math.trunc(numberValue(item.render_role)) as 1 | 3
         : undefined
@@ -1446,7 +1587,10 @@ export class MediaRefreshBroker {
         }
         const h264Url = trustedVariantRef(rawVariants.h264_url ?? rawVariants.h264Url, 'h264', 'video/mp4')
         const hevcUrl = trustedVariantRef(rawVariants.hevc_url ?? rawVariants.hevcUrl, 'hevc', 'video/mp4')
-        const posterUrl = trustedVariantRef(rawVariants.poster_url ?? rawVariants.posterUrl, 'poster', 'image/jpeg')
+        const selectedPoster = this.pickTrustedMediaUrl(videoPosterCandidates(item, originalUrl))
+        const posterUrl = selectedPoster === undefined
+          ? undefined
+          : trustedVariantRef(selectedPoster, 'poster', videoPosterMimeType(selectedPoster))
         if (h264Url !== undefined || hevcUrl !== undefined || posterUrl !== undefined) {
           videoVariants = {
             ...(h264Url === undefined ? {} : { h264Url }),
