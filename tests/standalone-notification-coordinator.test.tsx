@@ -2,7 +2,58 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+
+const { workBuddyEvents, committedSources, workspaceLoadControl } = vi.hoisted(() => {
+  ;(globalThis as { __ARKME_SKIP_STANDALONE_AUTO_MOUNT__?: boolean }).__ARKME_SKIP_STANDALONE_AUTO_MOUNT__ = true
+  return {
+    workBuddyEvents: [] as Array<{ accountScope: string; grantId: string }>,
+    committedSources: [] as string[],
+    workspaceLoadControl: { wait: undefined as Promise<void> | undefined },
+  }
+})
+
+vi.mock('../src/client/api.js', async original => ({
+  ...await original<typeof import('../src/client/api.js')>(),
+  callArkme: vi.fn(async () => ({ status: 'logged-out', environment: 'prod', jiwoScanLoginEnabled: false, testLoginEnabled: false, captchaId: '' })),
+}))
+
+vi.mock('../src/client/StandaloneAuthenticatedWorkspace.js', async () => {
+  const React = await import('react')
+  const MockWorkspace = ({ onWorkspaceReady }: { onWorkspaceReady?: () => (() => void) | void }) => {
+    React.useEffect(() => {
+      const listener = (event: Event) => {
+        workBuddyEvents.push((event as CustomEvent<{ accountScope: string; grantId: string }>).detail)
+      }
+      document.addEventListener('arkme:workbuddy-authorization-open', listener)
+      return () => { document.removeEventListener('arkme:workbuddy-authorization-open', listener) }
+    }, [])
+    React.useEffect(() => onWorkspaceReady?.(), [onWorkspaceReady])
+    return React.createElement('div', { 'data-mock-workspace': 'true' })
+  }
+  return {
+    default: MockWorkspace,
+    resolveStandaloneNotificationSource: async (activation: { sourceRef: string; sourceKey?: string }) => {
+      if (workspaceLoadControl.wait) await workspaceLoadControl.wait
+      return {
+        lookup: 'cache' as const,
+        source: {
+          sourceRef: activation.sourceRef,
+          sourceKey: activation.sourceKey,
+          kind: 'group_chat' as const,
+          displayName: 'Mock 会话',
+          activeAtMillis: 1,
+          unreadCount: 0,
+        },
+      }
+    },
+    commitResolvedNotificationSource: (source: { sourceRef: string }) => {
+      committedSources.push(source.sourceRef)
+    },
+  }
+})
+
 import { StandaloneChunkErrorBoundary } from '../src/client/StandaloneChunkErrorBoundary.js'
+import { StandaloneApp, createStandalonePreferences } from '../src/client/standalone-shell.js'
 import { ArkmeDesktopNotificationRuntime } from '../src/client/desktop-notification-runtime.js'
 import { ArkmeNotificationActivationStore } from '../src/client/notification-activation-store.js'
 import { createStandaloneNotificationCoordinator } from '../src/client/standalone-notification-coordinator.js'
@@ -54,6 +105,8 @@ function createHostV2Harness(initialPending: HostActivation[]) {
 
   const bridge = {
     version: 2 as const,
+    show: async () => ({ shown: true }),
+    onActivated: () => () => undefined,
     onActivationV2(cb: (activation: HostActivation) => void) {
       const consumerId = `consumer-${++nextConsumerSeq}`
       activeConsumerId = consumerId
@@ -109,6 +162,7 @@ afterEach(async () => {
   await act(async () => { root.unmount() })
   host.remove()
   delete (window as unknown as { arkmeDesktop?: unknown }).arkmeDesktop
+  delete window.arkmeDesktopNotifications
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -361,5 +415,91 @@ it('buffers WorkBuddy and chat notifications until workspace is ready and valida
     stopSwitchReady()
   } finally {
     stopSwitch()
+  }
+})
+
+it('preserves workspace readiness across same-page logout and relogin in real StandaloneApp', async () => {
+  workBuddyEvents.length = 0
+  committedSources.length = 0
+  workspaceLoadControl.wait = undefined
+  const harness = createHostV2Harness([])
+  ;(window as unknown as { arkmeDesktop?: unknown }).arkmeDesktop = {
+    startupAuthGate: true,
+  }
+  window.arkmeDesktopNotifications = harness.bridge as never
+  const { preferences, localePort, dispose } = createStandalonePreferences()
+  try {
+    // 1. Initial mount (workspace chunk loads & mounts).
+    await act(async () => {
+      root.render(<StandaloneApp preferences={preferences} localePort={localePort} />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+    expect(host.querySelector('[data-mock-workspace="true"]')).not.toBeNull()
+    expect(harness.getActiveConsumerId()).toBe('consumer-1')
+
+    // 2. Logout unmounts workspace and unregisters host V2 consumer.
+    await act(async () => {
+      arkmeAuthStore.setAuth({ status: 'logged-out', environment: 'prod' })
+      await Promise.resolve()
+    })
+    expect(host.querySelector('[data-mock-workspace="true"]')).toBeNull()
+    expect(harness.getActiveConsumerId()).toBeUndefined()
+
+    // Queue a WorkBuddy notification while logged out so host replays it synchronously on relogin.
+    harness.push({ kind: 'workbuddy-grant', activationId: 'act-wb-relogin', accountScope: 'prod:77', grantId: 'grant-relogin' })
+
+    // 3. Same-page relogin: cached workspace mounts in the SAME React commit as parent start().
+    await act(async () => {
+      arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'prod', userId: 77 })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(host.querySelector('[data-mock-workspace="true"]')).not.toBeNull()
+    expect(harness.getActiveConsumerId()).toBe('consumer-2')
+    expect(workBuddyEvents).toEqual([{ accountScope: 'prod:77', grantId: 'grant-relogin' }])
+    expect(harness.acceptedCompletions).toEqual([{ id: 'act-wb-relogin', outcome: 'resolved' }])
+
+    // 4. Subsequent chat notification after relogin must resolve and commit immediately (not stay buffered).
+    await act(async () => {
+      harness.push({ kind: 'chat-source', activationId: 'act-chat-relogin', sourceRef: 'src-relogin', sourceKey: 'chat:relogin' })
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(committedSources).toEqual(['src-relogin'])
+  } finally {
+    dispose()
+  }
+})
+
+it('flushes buffered notifications when markWorkspaceReady runs before start (child-before-parent commit order)', async () => {
+  const harness = createHostV2Harness([
+    { kind: 'workbuddy-grant', activationId: 'act-wb-order', accountScope: 'prod:77', grantId: 'grant-order' },
+    { kind: 'chat-source', activationId: 'act-chat-order', sourceRef: poisonedSource.sourceRef, sourceKey: poisonedSource.sourceKey },
+  ])
+  const commitSpy = vi.fn()
+  const dispatched: unknown[] = []
+  const coordinator = createStandaloneNotificationCoordinator({
+    loadWorkspace: async () => ({
+      resolveStandaloneNotificationSource: async () => ({ source: poisonedSource, lookup: 'cache' as const }),
+      commitResolvedNotificationSource: commitSpy,
+    }),
+    notifications: new ArkmeDesktopNotificationRuntime(() => harness.bridge as never),
+    activationStore: new ArkmeNotificationActivationStore(),
+    ui: arkmeUi,
+    dispatchEvent: event => { dispatched.push(event); return true },
+  })
+  const stopReady = coordinator.markWorkspaceReady()
+  const stop = coordinator.start()
+  try {
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(dispatched).toHaveLength(1)
+    expect(harness.acceptedCompletions).toEqual([{ id: 'act-wb-order', outcome: 'resolved' }])
+    expect(commitSpy).toHaveBeenCalledWith(poisonedSource)
+  } finally {
+    stopReady()
+    stop()
   }
 })

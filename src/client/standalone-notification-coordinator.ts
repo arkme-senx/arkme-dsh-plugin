@@ -223,9 +223,8 @@ export function createStandaloneNotificationCoordinator(options: {
     startChatResolution(activation)
   }
 
-  const markWorkspaceReady = (): (() => void) => {
-    if (!active || crashRecoveryMode) return () => undefined
-    workspaceReady = true
+  const flushPending = (): void => {
+    if (!active || !workspaceReady || crashRecoveryMode) return
     const queuedWorkBuddy = pendingWorkBuddyActivation
     pendingWorkBuddyActivation = undefined
     if (queuedWorkBuddy !== undefined) {
@@ -236,6 +235,11 @@ export function createStandaloneNotificationCoordinator(options: {
     if (queuedChat !== undefined) {
       startChatResolution(queuedChat)
     }
+  }
+
+  const markWorkspaceReady = (): (() => void) => {
+    workspaceReady = true
+    flushPending()
     return () => {
       workspaceReady = false
     }
@@ -243,12 +247,11 @@ export function createStandaloneNotificationCoordinator(options: {
 
   const start = (): (() => void) => {
     active = true
-    workspaceReady = false
     crashRecoveryMode = false
     const stopActivation = notifications.onActivated(handleActivation)
+    flushPending()
     return () => {
       active = false
-      workspaceReady = false
       crashRecoveryMode = false
       generation += 1
       pendingChatActivation = undefined
