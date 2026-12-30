@@ -545,6 +545,14 @@ export class ChatRealtimeService {
       }).catch(() => undefined)
       return
     }
+    if (notice.cause === 'projection-invalidation' && notice.projectionInvalidation?.projection === 'miniapp_team_data') {
+      void this.runtime.sessionStore.read().then(session => {
+        if (!this.disposed && session?.userId === notice.connectionUserId && !notice.connectionSignal?.aborted) {
+          this.emitChatClientEvent({ type: 'projection-invalidated', projection: 'miniapp_team_data', revision: this.nextChatClientRevision() })
+        }
+      }).catch(() => undefined)
+      return
+    }
     if (notice.cause === 'projection-invalidation' && notice.projectionInvalidation?.projection === 'docs_notifications') {
       void this.runtime.sessionStore.read().then(session => {
         if (!session || notice.connectionSignal?.aborted || (notice.connectionUserId !== undefined && notice.connectionUserId !== session.userId)) return

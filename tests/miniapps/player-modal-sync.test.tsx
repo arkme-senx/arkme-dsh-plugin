@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ArkmeMiniAppPlayerModal } from '../../src/client/ArkmeMiniAppPlayerModal.js'
+import { publishMiniAppHostEvent } from '../../src/client/miniapp-window.js'
 import type { DesktopMiniAppSessionSummary } from '../../src/miniapps/desktop-runtime.js'
 
 const mocks = vi.hoisted(() => ({
@@ -615,5 +616,123 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
         { scope: 'event:manage', range: 'all' },
       ],
     })
+  })
+
+  it.each(['storage:team', 'hardware:team'] as const)('forwards team-data-changed as data.changed (team_collection) for %s, coalesces bursts, isolates accounts, and unsubscribes on unmount', async (scope) => {
+    vi.useFakeTimers()
+    mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
+      if (op === 'miniapps.desktop.bridge') {
+        const env = params.envelope as Record<string, unknown>
+        if (env.type === 'ready') {
+          return Promise.resolve({
+            reply: { v: 1, type: 'capabilities', source: 'host', target: 'web', method: 'capabilities.changed', params: {} },
+          })
+        }
+      }
+      return Promise.resolve({ changed: false, latest_seq: 0, active: false })
+    })
+
+    const session = makeSession({
+      sessionId: `sess-team-${scope.replace(':', '-')}`,
+      permissions: [{ scope, required: true, default_range: 'selected_teams', reason: '团队数据同步' }],
+      grantedPermissions: [{ scope, range: 'selected_teams' }],
+    })
+
+    await act(async () => {
+      root.render(<ArkmeMiniAppPlayerModal session={session} accountKey="test:42" onClose={() => {}} />)
+    })
+    const iframe = document.querySelector('iframe')!
+    expect(iframe).toBeTruthy()
+    const { fakeWindow, posted } = attachMockIframeWindow(iframe)
+
+    await act(async () => {
+      dispatchFromIframe(fakeWindow, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'ready', source: 'web', target: 'host' },
+      })
+    })
+    await flushMicrotasks()
+    posted.length = 0
+
+    // Different account must be ignored.
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:99' })
+      await vi.advanceTimersByTimeAsync(150)
+    })
+    expect(posted).toEqual([])
+
+    // Burst for the matching account coalesces into a single data.changed event.
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(120)
+    })
+    expect(posted).toEqual([{
+      targetOrigin: '*',
+      data: {
+        __arkme_miniapp_bridge_res__: true,
+        sessionId: session.sessionId,
+        reply: {
+          v: 1,
+          type: 'event',
+          source: 'host',
+          target: 'web',
+          event: 'data.changed',
+          payload: { category: 'team_collection', entity_uids: [] },
+        },
+      },
+    }])
+
+    // Unmount must unsubscribe and clear any pending coalesce timer.
+    posted.length = 0
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      root.unmount()
+    })
+    root = createRoot(container)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200)
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    expect(posted).toEqual([])
+  })
+
+  it('does not forward team-data-changed when session lacks team grants or grants are unconfirmed', async () => {
+    vi.useFakeTimers()
+    mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
+      if (op === 'miniapps.desktop.bridge') {
+        const env = params.envelope as Record<string, unknown>
+        if (env.type === 'ready') {
+          return Promise.resolve({
+            reply: { v: 1, type: 'capabilities', source: 'host', target: 'web', method: 'capabilities.changed', params: {} },
+          })
+        }
+      }
+      return Promise.resolve({ changed: false, latest_seq: 0, active: false })
+    })
+
+    const privateOnly = makeSession({ sessionId: 'sess-private-only' })
+    await act(async () => {
+      root.render(<ArkmeMiniAppPlayerModal session={privateOnly} accountKey="test:42" onClose={() => {}} />)
+    })
+    const iframe = document.querySelector('iframe')!
+    const { fakeWindow, posted } = attachMockIframeWindow(iframe)
+    await act(async () => {
+      dispatchFromIframe(fakeWindow, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: privateOnly.sessionId,
+        envelope: { v: 1, type: 'ready', source: 'web', target: 'host' },
+      })
+    })
+    await flushMicrotasks()
+    posted.length = 0
+
+    await act(async () => {
+      publishMiniAppHostEvent({ type: 'team-data-changed', accountKey: 'test:42' })
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    expect(posted).toEqual([])
   })
 })

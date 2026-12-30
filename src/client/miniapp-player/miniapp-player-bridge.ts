@@ -14,6 +14,7 @@ import { miniAppNotifications } from '../miniapp-notification-store.js'
 import { triggerSafeMiniAppSaveImage } from '../miniapp-save-image.js'
 import {
   publishMiniAppHostEvent,
+  subscribeMiniAppHostEvents,
   type MiniAppWindowCommand,
 } from '../miniapp-window.js'
 import type { MiniAppPlayerShellGeometry, MiniAppPlayerSizeMode } from '../miniapp-player-layout.js'
@@ -1179,6 +1180,38 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
   }, [conversationReadingDate, activeSession.sessionId, activeSession.conversationChatReadAuthorized, iframeReadyState])
 
   const hasStoragePrivateGrant = activeSession.grantedPermissions.some((g) => g.scope === 'storage:private')
+  const hasTeamDataGrant = activeSession.grantedPermissions.some(
+    (g) => g.scope === 'storage:team' || g.scope === 'hardware:team',
+  )
+
+  useEffect(() => {
+    if (
+      !activeSession.grantsConfirmed
+      || !hasTeamDataGrant
+      || activeSession.privacyTier === 'strict_isolated'
+    ) return
+    const scope = resolvedAccountKey.trim()
+    if (!scope || scope === 'default') return
+    const observedSessionId = activeSession.sessionId
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const unsubscribe = subscribeMiniAppHostEvents((ev) => {
+      if (ev.type !== 'team-data-changed' || ev.accountKey !== scope) return
+      if (timer !== undefined) return
+      timer = setTimeout(() => {
+        timer = undefined
+        if (!iframeReadyRef.current) return
+        postReplyToIframe({
+          v: 1, type: 'event', source: 'host', target: 'web',
+          event: 'data.changed',
+          payload: { category: 'team_collection', entity_uids: [] },
+        }, observedSessionId)
+      }, 100)
+    })
+    return () => {
+      unsubscribe()
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [activeSession.sessionId, activeSession.grantsConfirmed, activeSession.privacyTier, hasTeamDataGrant, resolvedAccountKey])
 
   useEffect(() => {
     if (!activeSession.grantsConfirmed || !hasStoragePrivateGrant || !PUBLISHED_MINIAPP_ID_RE.test(activeSession.extensionId)) return

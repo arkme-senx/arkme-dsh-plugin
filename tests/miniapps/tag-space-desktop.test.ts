@@ -119,8 +119,8 @@ afterEach(async () => {
 })
 
 describe('Desktop Tag Space v1.1.0 & tag:manage bridge', () => {
-  it('advertises bridge 2.11.0 and validates tag:manage manifest constraints', () => {
-    expect(DESKTOP_MINIAPP_BRIDGE_VERSION).toBe('2.11.0')
+  it('advertises bridge 2.13.0 and validates tag:manage manifest constraints', () => {
+    expect(DESKTOP_MINIAPP_BRIDGE_VERSION).toBe('2.13.0')
     expect(resolveTagSpaceMiniAppExtensionId('prod:11')).toBe(OFFICIAL_TAG_SPACE_PROD_ID)
     expect(resolveTagSpaceMiniAppExtensionId('test:11')).toBe(OFFICIAL_TAG_SPACE_TEST_ID)
     expect(isOfficialTagSpaceMiniAppId(OFFICIAL_TAG_SPACE_PROD_ID, 'prod')).toBe(true)
