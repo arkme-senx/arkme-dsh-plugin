@@ -12,6 +12,7 @@ import {
 import {
   DEFAULT_CACHE_MAX_BYTES,
   DEFAULT_CACHE_MAX_ENTRIES,
+  isValidSystemMiniAppId,
   MAX_ZIP_EXTRACTED_BYTES,
   MAX_ZIP_FILES,
   MINIAPP_ID_RE,
@@ -22,7 +23,7 @@ import {
 export { DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRIES }
 
 /** Strict allowlist matching only cloud/system unpacked bundle directories created in `cacheDir`. */
-export const CACHE_BUNDLE_DIR_RE = /^(?:sys-[a-z0-9][a-z0-9_-]{1,63}-)?mp-[0-9a-f]{32}-[0-9A-Za-z._-]+-[a-f0-9]{12}$/
+export const CACHE_BUNDLE_DIR_RE = /^(?:mp-[0-9a-f]{32}|sys-[a-z0-9][a-z0-9_-]{1,63}(?:-mp-[0-9a-f]{32})?)-[0-9A-Za-z._-]+-[a-f0-9]{12}$/
 export const CACHE_VERSION_RE = /^[0-9A-Za-z._-]+$/
 export const CACHE_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/
 
@@ -615,8 +616,18 @@ export function verifyMiniAppResolutionSignature(
     officialKeys?: ReadonlyMap<string, string>
   },
 ): { trustTier: 'community' | 'official' | 'system'; systemSlug?: string } {
+  const rawTrustTier = typeof resolution.trust_tier === 'string' ? resolution.trust_tier.trim() : ''
+  const rawSystemSlug = typeof resolution.system_slug === 'string' ? resolution.system_slug.trim() : ''
+  if (rawTrustTier === 'system' && rawSystemSlug === '') {
+    throw new Error('系统小程序签名信封缺少 system_slug')
+  }
+  const isSystemEnvelope = rawTrustTier === 'system' && rawSystemSlug !== ''
+  const isOfficialEnvelope = !isSystemEnvelope && rawTrustTier === 'official'
+  const isValidExtensionId = isSystemEnvelope
+    ? isValidSystemMiniAppId(resolution.extension_id, rawSystemSlug)
+    : MINIAPP_ID_RE.test(resolution.extension_id)
   if (
-    !MINIAPP_ID_RE.test(resolution.extension_id) ||
+    !isValidExtensionId ||
     resolution.version.trim() === '' ||
     !SHA256_RE.test(resolution.artifact_sha256) ||
     !SHA256_RE.test(resolution.manifest_sha256) ||
@@ -627,13 +638,6 @@ export function verifyMiniAppResolutionSignature(
   ) {
     throw new Error('小程序签名信封字段不完整或格式无效')
   }
-  const rawTrustTier = typeof resolution.trust_tier === 'string' ? resolution.trust_tier.trim() : ''
-  const rawSystemSlug = typeof resolution.system_slug === 'string' ? resolution.system_slug.trim() : ''
-  if (rawTrustTier === 'system' && rawSystemSlug === '') {
-    throw new Error('系统小程序签名信封缺少 system_slug')
-  }
-  const isSystemEnvelope = rawTrustTier === 'system' && rawSystemSlug !== ''
-  const isOfficialEnvelope = !isSystemEnvelope && rawTrustTier === 'official'
   const rawExecutionModel = typeof resolution.execution_model === 'string' && resolution.execution_model.trim() !== ''
     ? resolution.execution_model.trim()
     : 'arkme-miniapp-webview'

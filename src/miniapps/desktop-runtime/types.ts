@@ -31,6 +31,13 @@ export const DEFAULT_CACHE_MAX_BYTES = 256 * 1024 * 1024
 export const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 export const SYSTEM_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/
 
+export function isValidSystemMiniAppId(extensionId: string, systemSlug: string): boolean {
+  const cleanId = extensionId.trim()
+  const cleanSlug = systemSlug.trim()
+  if (MINIAPP_ID_RE.test(cleanId)) return true
+  return SYSTEM_SLUG_RE.test(cleanSlug) && cleanId === `sys-${cleanSlug}`
+}
+
 export function stableCanonicalJson(value: unknown): string {
   if (value === null || value === undefined || typeof value !== 'object') {
     return JSON.stringify(value)

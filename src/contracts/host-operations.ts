@@ -832,6 +832,7 @@ export type ArkmePluginOperation =
 	| 'extensions.share.rotate'
 	| 'extensions.share.detail'
 	| 'extensions.share.resolve'
+	| 'extensions.share.resolve-target'
   | 'extensions.installed-list'
   | 'extensions.quarantine.status'
   | 'extensions.quarantine.dismiss'

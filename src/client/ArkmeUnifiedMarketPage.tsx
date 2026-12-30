@@ -179,6 +179,7 @@ import {
 } from './ArkmeUnifiedMarketCards.js'
 import { ArkmeUnifiedMarketMusicBar } from './ArkmeUnifiedMarketMusicBar.js'
 import type { ArkmeExtensionShareAction } from './extension-share-deeplink.js'
+import type { ExtensionSharePresentation } from './extension-share-presentation.js'
 import { tr, useArkmeLocale } from './locale.js'
 import type { MarketplaceSort } from './marketplace-sort-preference.js'
 import { nextExtensionPublishMutation, type ExtensionPublishMutation } from './my-extension-model.js'
@@ -221,6 +222,7 @@ export interface ArkmeUnifiedMarketPageProps {
   currentUserAvatarRef?: string | undefined
   shareRef?: string | undefined
   shareAction?: ArkmeExtensionShareAction | undefined
+  initialSharePresentation?: { shareRef: string; presentation: ExtensionSharePresentation } | undefined
   initialExtensionId?: string | undefined
   initialAuthorFilter?: MarketplaceAuthorFilter | undefined
   initialMarketplaceIntent?: ArkmeMarketplaceNavigationIntent | undefined
@@ -689,6 +691,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     currentUserAvatarRef,
     shareRef,
     shareAction,
+    initialSharePresentation,
     initialExtensionId,
     initialAuthorFilter,
     initialMarketplaceIntent,
@@ -2054,6 +2057,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
           {...(currentUserAvatarRef === undefined ? {} : { currentUserAvatarRef })}
           {...(shareRef === undefined ? {} : { shareRef })}
           {...(shareAction === undefined ? {} : { shareAction })}
+          {...(initialSharePresentation === undefined ? {} : { initialSharePresentation })}
           {...(initialExtensionId === undefined ? {} : { initialExtensionId })}
           {...(initialAuthorFilter === undefined ? {} : { initialAuthorFilter })}
           {...(initialMarketplaceIntent === undefined ? {} : { initialMarketplaceIntent })}

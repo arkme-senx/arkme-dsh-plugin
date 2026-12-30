@@ -11,6 +11,7 @@ import type { ArkmeBotSummary, ArkmeSourceItem } from '../types.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
 import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import type { ArkmeExtensionShareAction } from './extension-share-deeplink.js'
+import type { ExtensionSharePresentation } from './extension-share-presentation.js'
 import {
   buildStatisticsMiniAppLaunchParams,
   resolveStatisticsMiniAppExtensionId,
@@ -112,6 +113,7 @@ export interface ArkmeUiState {
   searchTarget?: { revision: number; query: string }
   extensionShareRef?: string
   extensionShareAction?: ArkmeExtensionShareAction
+  extensionSharePresentation?: { shareRef: string; presentation: ExtensionSharePresentation }
   extensionDetailId?: string
   extensionAuthorFilter?: ArkmeExtensionAuthorFilter
   extensionMarketplaceIntent?: ArkmeMarketplaceNavigationIntent
@@ -170,6 +172,7 @@ export interface ArkmeMiniAppOpenRequest {
   extensionId?: string
   systemSlug?: string
   version?: string
+  shareRef?: string
   launchParams?: Record<string, string>
   conversationContext?:
     | { kind: 'direct'; sourceRef: string; titleHint?: string }
@@ -294,6 +297,7 @@ export class ArkmeUiController {
     const systemSlug = request.systemSlug?.trim() ?? ''
     if (extensionId === '' && systemSlug === '') throw new TypeError('小程序 ID 或系统组件标识不能为空')
     const version = request.version?.trim()
+    const shareRef = request.shareRef?.trim()
     const launchTeamRef = request.launchTeamRef?.trim()
     const launchTeamHint = request.launchTeamHint
     const launchSource = request.launchSource?.trim()
@@ -311,6 +315,7 @@ export class ArkmeUiController {
         ...(extensionId ? { extensionId } : {}),
         ...(systemSlug ? { systemSlug } : {}),
         ...(version ? { version } : {}),
+        ...(shareRef ? { shareRef } : {}),
         ...(request.launchParams === undefined ? {} : { launchParams: { ...request.launchParams } }),
         ...(request.conversationContext === undefined ? {} : { conversationContext: { ...request.conversationContext } }),
         ...(request.singleInstance === true ? { singleInstance: true } : {}),
@@ -709,7 +714,7 @@ export class ArkmeUiController {
   showExtensions(): void {
     this.leaveContacts()
     const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
-    const { extensionShareRef: _extensionShareRef, extensionShareAction: _extensionShareAction, extensionDetailId: _extensionDetailId, extensionAuthorFilter: _extensionAuthorFilter, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...withoutExtensionIntent } = rest
+    const { extensionShareRef: _extensionShareRef, extensionShareAction: _extensionShareAction, extensionSharePresentation: _extensionSharePresentation, extensionDetailId: _extensionDetailId, extensionAuthorFilter: _extensionAuthorFilter, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...withoutExtensionIntent } = rest
     this.publish({ ...withoutExtensionIntent, mode: 'extensions' })
   }
 
@@ -722,6 +727,7 @@ export class ArkmeUiController {
       productMode: _productMode,
       extensionShareRef: _extensionShareRef,
       extensionShareAction: _extensionShareAction,
+      extensionSharePresentation: _extensionSharePresentation,
       extensionDetailId: _extensionDetailId,
       extensionAuthorFilter: _extensionAuthorFilter,
       extensionMarketplaceIntent: _extensionMarketplaceIntent,
@@ -760,6 +766,7 @@ export class ArkmeUiController {
       productMode: _productMode,
       extensionShareRef: _extensionShareRef,
       extensionShareAction: _extensionShareAction,
+      extensionSharePresentation: _extensionSharePresentation,
       extensionDetailId: _extensionDetailId,
       extensionMarketplaceIntent: _extensionMarketplaceIntent,
       ...rest
@@ -775,7 +782,7 @@ export class ArkmeUiController {
     this.leaveContacts()
     const normalized = extensionId.trim()
     if (normalized === '') throw new TypeError('插件 ID 不能为空')
-    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, extensionShareRef: _extensionShareRef, extensionShareAction: _extensionShareAction, extensionAuthorFilter: _extensionAuthorFilter, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...rest } = this.state
+    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, extensionShareRef: _extensionShareRef, extensionShareAction: _extensionShareAction, extensionSharePresentation: _extensionSharePresentation, extensionAuthorFilter: _extensionAuthorFilter, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...rest } = this.state
     this.publish({ ...rest, mode: 'extensions', extensionDetailId: normalized })
   }
 
@@ -891,6 +898,7 @@ export class ArkmeUiController {
     const { selectedSource: _selectedSource, selectedBot: _selectedBot, recordingTarget: _recordingTarget,
       calendarOpen: _calendarOpen, productMode: _productMode, conversationTarget: _conversationTarget,
       extensionShareRef: _extensionShareRef, extensionShareAction: _extensionShareAction,
+      extensionSharePresentation: _extensionSharePresentation,
       extensionDetailId: _extensionDetailId, extensionAuthorFilter: _extensionAuthorFilter,
       extensionMarketplaceIntent: _extensionMarketplaceIntent,
       webLoginDialogOpen: _webLoginDialogOpen, ...rest } = this.state
@@ -980,6 +988,7 @@ export class ArkmeUiController {
       arkoThreadTitle: _arkoThreadTitle,
       extensionShareRef: _extensionShareRef,
       extensionShareAction: _extensionShareAction,
+      extensionSharePresentation: _extensionSharePresentation,
       extensionDetailId: _extensionDetailId,
       extensionAuthorFilter: _extensionAuthorFilter,
       extensionMarketplaceIntent: _extensionMarketplaceIntent,
@@ -1081,20 +1090,27 @@ export class ArkmeUiController {
     this.publish({ ...rest, mode: 'harness' })
   }
 
-  openExtensionShare(shareRef: string, action?: ArkmeExtensionShareAction): void {
+  openExtensionShare(
+    shareRef: string,
+    action?: ArkmeExtensionShareAction,
+    preloadedPresentation?: ExtensionSharePresentation,
+  ): void {
     this.leaveContacts()
     const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
-    const { extensionDetailId: _extensionDetailId, extensionAuthorFilter: _extensionAuthorFilter, extensionShareAction: _extensionShareAction, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...withoutDetail } = rest
+    const { extensionDetailId: _extensionDetailId, extensionAuthorFilter: _extensionAuthorFilter, extensionShareAction: _extensionShareAction, extensionSharePresentation: _extensionSharePresentation, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...withoutDetail } = rest
     this.publish({
       ...withoutDetail,
       mode: 'extensions',
       extensionShareRef: shareRef,
       ...(action === undefined ? {} : { extensionShareAction: action }),
+      ...(action === undefined && preloadedPresentation !== undefined
+        ? { extensionSharePresentation: { shareRef, presentation: preloadedPresentation } }
+        : {}),
     })
   }
 
   dismissExtensionShare(): void {
-    const { extensionShareRef: _extensionShareRef, extensionShareAction: _extensionShareAction, ...rest } = this.state
+    const { extensionShareRef: _extensionShareRef, extensionShareAction: _extensionShareAction, extensionSharePresentation: _extensionSharePresentation, ...rest } = this.state
     this.publish(rest)
   }
 
@@ -1149,6 +1165,7 @@ export class ArkmeUiController {
       worldTarget: _worldTarget,
       extensionShareRef: _extensionShareRef,
       extensionShareAction: _extensionShareAction,
+      extensionSharePresentation: _extensionSharePresentation,
       extensionDetailId: _extensionDetailId,
       extensionAuthorFilter: _extensionAuthorFilter,
       extensionMarketplaceIntent: _extensionMarketplaceIntent,
@@ -1301,6 +1318,7 @@ export class ArkmeUiController {
       && next.arrangementTargetRef === this.state.arrangementTargetRef
       && next.extensionShareRef === this.state.extensionShareRef
       && next.extensionShareAction === this.state.extensionShareAction
+      && next.extensionSharePresentation === this.state.extensionSharePresentation
       && next.extensionDetailId === this.state.extensionDetailId
       && next.extensionAuthorFilter?.ownerUserId === this.state.extensionAuthorFilter?.ownerUserId
       && next.extensionAuthorFilter?.ownerName === this.state.extensionAuthorFilter?.ownerName
