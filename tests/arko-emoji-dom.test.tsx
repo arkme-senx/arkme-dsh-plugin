@@ -372,6 +372,7 @@ describe('Arko emoji input and send boundary', () => {
     expect(ask).not.toHaveBeenCalled()
     expect(host.querySelector('[aria-label="消息图片"]')).toBeNull()
     expect(await readArkoPendingTurn(10001)).toBeUndefined()
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')?.disabled).toBe(true)
 
     await act(async () => {
       resolveModels({
@@ -391,7 +392,127 @@ describe('Arko emoji input and send boundary', () => {
     expect(host.querySelector('[data-arkme-arko-error="true"]')?.textContent).toContain('当前模型的图片能力尚未接通')
   })
 
-  it('keeps a dismissed waiting_tool notice closed across identical polls and reopens on a new action', async () => {
+  it('cancels preflight image send on unmount so remounting and resending only submits once', async () => {
+    const visionSpec = { protocolVersion: 1 as const, maxImages: 9, maxImageBytes: 1024, maxTotalBytes: 4096, mimeTypes: ['image/png'] }
+    let resolveModels!: (value: unknown) => void
+    const modelsPromise = new Promise(resolve => { resolveModels = resolve })
+    const original = vi.mocked(callArkme).getMockImplementation()!
+    vi.mocked(callArkme).mockImplementation(async (method, input) => {
+      if (method === 'arko.models') return modelsPromise as never
+      return original(method, input)
+    })
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click()
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    // Leave Arko and reopen before the shared model catalog request settles.
+    await act(async () => { root.render(null) })
+    await mount()
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click()
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    await act(async () => {
+      resolveModels({
+        defaultRouteKey: 'model-a',
+        effectiveRouteKey: 'model-a',
+        selectionSource: 'default',
+        options: [
+          { routeKey: 'model-a', displayName: 'Vision', provider: 'deepseek', description: '', recommended: true, selected: true, imageInput: visionSpec },
+        ],
+      })
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(ask).toHaveBeenCalledTimes(1)
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ imageFileRefs: [imageFile.fileRef] }))
+  })
+
+  it('does not submit an image send after unmounting while the model catalog is still loading', async () => {
+    const visionSpec = { protocolVersion: 1 as const, maxImages: 9, maxImageBytes: 1024, maxTotalBytes: 4096, mimeTypes: ['image/png'] }
+    let resolveModels!: (value: unknown) => void
+    const modelsPromise = new Promise(resolve => { resolveModels = resolve })
+    const original = vi.mocked(callArkme).getMockImplementation()!
+    vi.mocked(callArkme).mockImplementation(async (method, input) => {
+      if (method === 'arko.models') return modelsPromise as never
+      return original(method, input)
+    })
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click()
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    await act(async () => { root.render(null) })
+    await act(async () => {
+      resolveModels({
+        defaultRouteKey: 'model-a',
+        effectiveRouteKey: 'model-a',
+        selectionSource: 'default',
+        options: [
+          { routeKey: 'model-a', displayName: 'Vision', provider: 'deepseek', description: '', recommended: true, selected: true, imageInput: visionSpec },
+        ],
+      })
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(ask).not.toHaveBeenCalled()
+    expect(await readArkoPendingTurn(10001)).toBeUndefined()
+  })
+
+  it('allows waiting_user continuation image sends when the new-task model is unavailable', async () => {
+    history = [{
+      messageId: 15,
+      sessionId: 88,
+      role: 'assistant',
+      text: '请上传截图',
+      reasoning: '',
+      status: 2,
+      createdAtMillis: 1000,
+      createdRecordUids: [],
+      runUid: 'run-wait-unavail',
+      runStatus: 'waiting_user',
+    }]
+    const original = vi.mocked(callArkme).getMockImplementation()!
+    vi.mocked(callArkme).mockImplementation(async (method, input) => {
+      if (method === 'arko.models') {
+        return {
+          defaultRouteKey: 'model-a',
+          effectiveRouteKey: '',
+          selectionSource: 'unavailable',
+          options: [],
+        } as never
+      }
+      return original(method, input)
+    })
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')?.disabled).toBe(false)
+    await send()
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({
+      imageFileRefs: [imageFile.fileRef],
+      replyToRunUid: 'run-wait-unavail',
+      replyToAssistantMsgId: 15,
+    }))
+
+    // New task on the same unavailable catalog stays disabled.
+    await act(async () => { root.render(null) })
+    arkoTimelineMemory.clear()
+    history = []
+    await mount()
+    await act(async () => {
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{ localFile: imageFile }])
+    })
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')?.disabled).toBe(true)
+  })
+
+  it('keeps a dismissed waiting_tool notice closed across identical polls and reopens on a new action_uid of the same kind', async () => {
     vi.useFakeTimers()
     try {
       let pollCount = 0
@@ -416,8 +537,8 @@ describe('Arko emoji input and send boundary', () => {
             status: 'waiting_tool',
             surfaceAssistantMsgId: 21,
             clientAction: pollCount < 4
-              ? { kind: 'client.unsupported.alpha', actionUid: 'act-1' }
-              : { kind: 'client.unsupported.beta', actionUid: 'act-2' },
+              ? { kind: 'client.unsupported.same', action_uid: 'act-1' }
+              : { kind: 'client.unsupported.same', action_uid: 'act-2' },
           } as never
         }
         return original(method, input)
@@ -436,6 +557,57 @@ describe('Arko emoji input and send boundary', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
       expect(pollCount).toBeGreaterThanOrEqual(4)
       expect(host.querySelector('[data-arkme-arko-notice="true"]')).not.toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a dismissed call_start failure notice closed when the same failed action_uid repeats', async () => {
+    vi.useFakeTimers()
+    try {
+      let pollCount = 0
+      history = [{
+        messageId: 22,
+        sessionId: 88,
+        role: 'assistant',
+        text: '',
+        reasoning: '',
+        status: 2,
+        createdAtMillis: 1000,
+        createdRecordUids: [],
+        runUid: 'run-call-1',
+        runStatus: 'waiting_tool',
+      }]
+      const original = vi.mocked(callArkme).getMockImplementation()!
+      vi.mocked(callArkme).mockImplementation(async (method, input) => {
+        if (method === 'arko.run.status') {
+          pollCount += 1
+          return {
+            runUid: 'run-call-1',
+            status: 'waiting_tool',
+            surfaceAssistantMsgId: 22,
+            clientAction: {
+              kind: 'client.call.start.v1',
+              action_uid: 'call-act-1',
+              tool_call_id: 'tc-1',
+              tool_name: 'start_call',
+              policy: {},
+            },
+          } as never
+        }
+        if (method === 'arko.call.start') return { ok: false, status: 'failed' } as never
+        return original(method, input)
+      })
+      await mount()
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+      expect(host.querySelector('[data-arkme-arko-notice="true"]')?.textContent).toContain('发起通话未完成')
+
+      await click(button('关闭提示'))
+      expect(host.querySelector('[data-arkme-arko-notice="true"]')).toBeNull()
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2600) })
+      expect(pollCount).toBeGreaterThanOrEqual(3)
+      expect(host.querySelector('[data-arkme-arko-notice="true"]')).toBeNull()
     } finally {
       vi.useRealTimers()
     }

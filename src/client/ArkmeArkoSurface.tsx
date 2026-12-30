@@ -301,6 +301,11 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const pendingComposerFocusRef = useRef(false)
   const shortcutFocusOriginRef = useRef<HTMLElement | null>(null)
   const sendInFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const authSnapshot = useSyncExternalStore(
     arkmeAuthStore.subscribe,
     arkmeAuthStore.getSnapshot,
@@ -675,12 +680,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     [openStickerPackDetail],
   )
   const [notice, setNotice] = useState('')
-  const lastPollingNoticeKeyRef = useRef('')
-  const publishPollingNotice = useCallback((key: string, message: string) => {
-    if (lastPollingNoticeKeyRef.current === key) return
-    lastPollingNoticeKeyRef.current = key
-    setNotice(message)
-  }, [])
   const [activeRun, setActiveRun] = useState<ActiveArkoRun>()
   const [pendingTurn, setPendingTurn] = useState<ArkmeArkoPendingTurn>()
   const [discardingPending, setDiscardingPending] = useState(false)
@@ -1040,6 +1039,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   useEffect(() => {
     if (activeRun === undefined) return
     const controller = new AbortController()
+    const seenPollingNoticeKeys = new Set<string>()
+    const publishPollingNotice = (key: string, message: string) => {
+      if (seenPollingNoticeKeys.has(key)) return
+      seenPollingNoticeKeys.add(key)
+      setNotice(message)
+    }
     let consecutiveFailures = 0
     const finishRun = async (knownHistory?: ArkmeArkoMessagePage): Promise<void> => {
       const profileStartedAt = Date.now()
@@ -1097,10 +1102,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           if (screenshotAction) {
             const key = `${String(activeRun.sessionId)}:${String(assistantId)}`
             setScreenshotActions(prev => prev[key]?.actionUid === screenshotAction.actionUid ? prev : { ...prev, [key]: screenshotAction })
-            lastPollingNoticeKeyRef.current = ''
             setNotice('')
           } else if (status.status === 'waiting_tool') {
-            const actionUid = String((status.clientAction as { actionUid?: unknown } | undefined)?.actionUid ?? '')
+            const actionUid = String((status.clientAction as { action_uid?: unknown } | undefined)?.action_uid ?? '')
             if (status.clientAction && status.clientAction.kind === 'client.appearance.theme_preview.v1') {
               publishPollingNotice(`${activeRun.runUid}:${assistantId}:theme_preview:${actionUid}`, tr('Arko 正在生成桌面外观主题预览…'))
               void handleArkoAppearanceClientAction({
@@ -1120,7 +1124,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
                 clientAction: status.clientAction,
               }).then(ok => {
                 if (controller.signal.aborted) return
-                setNotice(ok ? '' : tr('发起通话未完成，请查看 Arko 回复或稍后重试'))
+                if (ok) setNotice('')
+                else publishPollingNotice(`${activeRun.runUid}:${assistantId}:call_start_failed:${actionUid}`, tr('发起通话未完成，请查看 Arko 回复或稍后重试'))
               })
             } else {
               const actionKind = String((status.clientAction as { kind?: unknown } | undefined)?.kind ?? '')
@@ -1133,7 +1138,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
             status: isActiveRunStatus(status.status) ? 'sending' : status.status === 'failed' ? 'error' : 'done',
           } : item))
           if (!isActiveRunStatus(status.status)) {
-            lastPollingNoticeKeyRef.current = ''
             await finishRun()
             return
           }
@@ -1369,7 +1373,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     let handedOffToPolling = false
     setSending(true)
     setError('')
-    lastPollingNoticeKeyRef.current = ''
     setNotice('')
     const stillCurrent = () => {
       const auth = arkmeAuthStore.getSnapshot().auth
@@ -1578,7 +1581,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     : visibleImageValidationError !== '' && selectedModelOption?.imageInput === undefined
   const sendDisabled = isDesktopDestination
     ? dictationBusy || localHandoffBusy || imageDraft.preparing !== '' || profileUserId === undefined || accountKey === undefined
-    : dictationBusy || loading || interactionLocked || clearing || selectingModel || catalog?.selectionSource === 'unavailable'
+    : dictationBusy || loading || interactionLocked || clearing || selectingModel || (continuation === undefined && catalog?.selectionSource === 'unavailable')
       || imageDraft.preparing !== ''
       || session === undefined || profileUserId === undefined
   const inputDisabled = isDesktopDestination
@@ -1757,6 +1760,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     let draftClearedForRollback = false
     let submittedToBackend = false
     try {
+      setPreparingTurn(true)
       // Only new tasks validate against the account model catalog. Continuations are checked by Host against the original run.
       if (images.length > 0 && targetContinuation === undefined && sendAccountKey !== undefined) {
         const cachedInvalid = catalog === undefined
@@ -1767,10 +1771,10 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           try {
             await refreshModelCatalog(cachedInvalid !== undefined)
           } catch (caught) {
-            if (accountKeyRef.current === sendAccountKey) setError(errorMessage(caught))
+            if (mountedRef.current && accountKeyRef.current === sendAccountKey) setError(errorMessage(caught))
             return
           }
-          if (accountKeyRef.current !== sendAccountKey || sessionIdRef.current !== targetSessionId) return
+          if (!mountedRef.current || accountKeyRef.current !== sendAccountKey || sessionIdRef.current !== targetSessionId) return
           const latestDraft = arkmeComposerDraftStore.get(composerDraftKey)
           const latestImages = latestDraft.attachments.flatMap(attachment => attachment.localFile ? [attachment.localFile] : [])
           if (latestDraft.attachments.length !== latestImages.length
@@ -1801,7 +1805,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           setDismissedImageValidationKey('')
         }
       }
-      setPreparingTurn(true)
       cancelWindowRead()
       pendingHistoryViewport.current = undefined
       setHistoryWindow(undefined); setLocationTarget(undefined); historyViewRef.current = false; followTailRef.current = true
