@@ -682,11 +682,17 @@ export class MediaService {
       await response.body?.cancel().catch(() => undefined)
       throw new ArkmePluginError('media-fetch-failed', `媒体读取失败（${String(response.status)}）`, true, 502)
     }
+    const responseMime = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? ''
+    if ((descriptor.refreshTarget?.videoVariant === 'poster' || descriptor.purpose === 'thumbnail') && responseMime.startsWith('video/')) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new ArkmePluginError('media-fetch-failed', '视频封面响应类型无效', false, 502)
+    }
+    const resolvedPresentation = stripPrivateMediaDescriptor(descriptor)
     if (key && range === undefined && method === 'GET' && response.status === 200) {
       const captured = await this.originalFiles.capture(session.userId, key, response, descriptor.size, signal).catch(() => response)
-      return { response: captured, descriptor: presentation }
+      return { response: captured, descriptor: resolvedPresentation }
     }
-    return { response, descriptor: presentation }
+    return { response, descriptor: resolvedPresentation }
   }
 
   issueChatRecordingMediaRef(viewerUserId: number, path: string): string {

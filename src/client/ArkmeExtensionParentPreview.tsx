@@ -1,6 +1,6 @@
-import { useContext, type CSSProperties } from 'react'
+import type { CSSProperties } from 'react'
 import type { ArkmeTimelineExtensionParent } from '../types.js'
-import { ArkmeMediaAccessContext, useArkmeMediaUrl } from './media-access.js'
+import { useArkmeMediaUrl } from './media-access.js'
 import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import { createArkmeSdk } from '../sdk/index.js'
 import { ArkmeQuotePreview } from './ArkmeQuotePreview.js'
@@ -33,7 +33,6 @@ export function ArkmeExtensionParentPreview({ parent, isMe, onSelect, inline = f
   isMe: boolean
   onSelect?: (() => void) | undefined
 }) {
-  const access = useContext(ArkmeMediaAccessContext)
   const mediaUrl = useArkmeMediaUrl()
   const placement = inline ? {} : isMe ? styles.extensionParentPreviewMe : styles.extensionParentPreviewOther
   if (parent.quote || parent.quoteState === 'unavailable') return <div style={{ ...styles.extensionParentPreview, ...placement, background: 'transparent' }}><ArkmeQuotePreview parent={parent} wholeMessageText={parent.textContent || parent.title} onOpen={onSelect} /></div>
@@ -75,15 +74,9 @@ export function ArkmeExtensionParentPreview({ parent, isMe, onSelect, inline = f
             </span>}
           </span>
         }
-        const videoSrc = access?.subscribeReadState
-          ? undefined
-          : (mediaUrl(block) ?? (block.localFileRef === undefined
-            ? (block.mediaRef.trim() !== '' ? createArkmeSdk().mediaUrl(block.mediaRef) : undefined)
-            : createArkmeSdk().localFileUrl(block.localFileRef)))
         return <ArkmeVideoThumbnail
           key={key}
           block={block}
-          videoSrc={videoSrc}
           style={styles.extensionParentVideo}
           playBadgeSize={16}
         />

@@ -70,6 +70,8 @@ import { ArkmeClientError, callArkme } from './api.js'
 import type { ArkmeEmoji } from './arkme-emoji.js'
 import { attachmentPreparationHint } from './attachment-preparation.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { arkmeChatTimelineDelta } from './chat-directory-store.js'
+import { resolveComposerExtensionTargetBlocks } from './composer-extension-target.js'
 import { arkmeClipboardFiles } from './clipboard-files.js'
 import { composerArticleKey, composerArticleStore, useComposerArticle } from './composer-article-store.js'
 import {
@@ -434,6 +436,15 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
     const draft = composerDraft.text
     const attachments = composerDraft.attachments
     const composerExtensionTarget = composerDraft.extensionTarget
+    const extensionTimelineDelta = useSyncExternalStore(
+      activeConversation && composerExtensionTarget !== undefined && activeRecordReeditComposer === undefined
+        ? arkmeChatTimelineDelta.subscribe
+        : NOOP_SUBSCRIBE,
+      () => activeConversation && composerExtensionTarget !== undefined && activeRecordReeditComposer === undefined
+        ? arkmeChatTimelineDelta.getSnapshotForSource(conversationKey)
+        : undefined,
+      () => undefined,
+    )
     const [composerInputFocused, setComposerInputFocused] = useState(false)
     const [composerShowsInputTime, setComposerShowsInputTime] = useArkmeComposerInputTimePreference()
     const [dictationBusy, setDictationBusy] = useState(false)
@@ -1262,7 +1273,9 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
             if (activeRecordReeditComposer === undefined) { arkmeComposerDraftStore.setExtensionTarget(composerDraftKey, undefined); textareaRef.current?.focus() }
             else onCloseRecordReedit()
           }}>
-            {(activeRecordReeditComposer !== undefined || !composerExtensionTarget?.quote) && <ArkmeComposerTargetAttachments blocks={activeComposerTargetItem.contentBlocks ?? []} />}
+            {(activeRecordReeditComposer !== undefined || !composerExtensionTarget?.quote) && <ArkmeComposerTargetAttachments blocks={activeRecordReeditComposer !== undefined
+              ? (activeComposerTargetItem.contentBlocks ?? [])
+              : resolveComposerExtensionTargetBlocks(activeComposerTargetItem, itemsRef.current ?? [], extensionTimelineDelta)} />}
         </ArkmeComposerTargetPreview>}
         {activeRecordReeditComposer === undefined && composerExtensionTarget?.quote && !quoteReplySupport.ready && <div role="status" data-arkme-quote-support style={{ padding: '6px 10px', fontSize: 12, color: arkmeTheme.secondary }}>
           {quoteReplySupport.message} <button type="button" onClick={quoteReplySupport.retry} style={{ font: 'inherit', color: arkmeTheme.text, border: 0, background: 'transparent', cursor: 'pointer' }}>重新检查</button>

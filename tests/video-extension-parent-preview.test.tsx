@@ -2,12 +2,18 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ArkmeComposerTargetAttachments } from '../src/client/ArkmeComposerTargetAttachments.js'
 import { ArkmeExtensionParentPreview } from '../src/client/ArkmeExtensionParentPreview.js'
+import { ArkmeMessageContent } from '../src/client/ArkmeRichContent.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
+import {
+  composerExtensionTarget,
+  readComposerExtensionTarget,
+  resolveComposerExtensionTargetBlocks,
+} from '../src/client/composer-extension-target.js'
 import { ArkmeMediaAccessContext } from '../src/client/media-access.js'
-import { rememberVideoPreviewFrame, videoPreviewAccountKey, videoPreviewFrame } from '../src/client/video-preview-frame.js'
+import { rememberVideoPreviewFrame, videoPreviewAccountKey } from '../src/client/video-preview-frame.js'
 import { MediaService, type ArkmeChatMediaSource } from '../src/services/media-service.js'
 import { ServiceRuntime, type ArkmeServiceConfig, type StateStore } from '../src/services/service.js'
-import type { ArkmeContentBlock, ArkmeTimelineExtensionParent } from '../src/types.js'
+import type { ArkmeContentBlock, ArkmeTimelineExtensionParent, ArkmeTimelineItem } from '../src/types.js'
 
 function makeVideoBlock(overrides: Partial<ArkmeContentBlock> = {}): ArkmeContentBlock {
   return {
@@ -132,26 +138,23 @@ describe('ArkmeExtensionParentPreview video thumbnails', () => {
     expect(renderer!.root.findAllByProps({ 'data-arkme-video-play-badge': 'true' })).toHaveLength(1)
   })
 
-  it('reuses cached first-frame poster for the same account and clears it on load error', async () => {
-    const posterDataUrl = 'data:image/jpeg;base64,/9j/4AAQ'
+  it('never borrows global cached video frames even for the same account', async () => {
     vi.stubGlobal('document', {
       createElement: () => ({
         width: 0,
         height: 0,
         getContext: () => ({ drawImage: vi.fn() }),
-        toDataURL: () => posterDataUrl,
+        toDataURL: () => 'data:image/jpeg;base64,/9j/4AAQ',
       }),
     })
     const scope = videoPreviewAccountKey()
-    const videoSrc = '/arkme-self/api/media?ref=vid-cached-frame'
-    rememberVideoPreviewFrame(scope, videoSrc, {
+    rememberVideoPreviewFrame(scope, '/arkme-self/api/media?ref=vid-cached-frame', {
       readyState: 2,
       seeking: false,
       duration: 12,
       videoWidth: 320,
       videoHeight: 180,
     } as HTMLVideoElement)
-    expect(videoPreviewFrame(scope, videoSrc)?.poster).toBe(posterDataUrl)
 
     await act(async () => {
       renderer = create(
@@ -163,35 +166,12 @@ describe('ArkmeExtensionParentPreview video thumbnails', () => {
         />,
       )
     })
-
-    const img = renderer!.root.findByType('img')
-    expect(img.props.src).toBe(posterDataUrl)
-    await act(async () => { img.props.onError({}) })
-    expect(videoPreviewFrame(scope, videoSrc)).toBeUndefined()
+    expect(renderer!.root.findAllByType('img')).toHaveLength(0)
     expect(renderer!.root.findAllByProps({ 'data-arkme-video-poster-fallback': 'true' })).toHaveLength(1)
-  })
-
-  it('never borrows cached frame or builds /api/media thumbnail URLs inside an independent read-state scope', async () => {
-    const posterDataUrl = 'data:image/jpeg;base64,/9j/4AAQ'
-    vi.stubGlobal('document', {
-      createElement: () => ({
-        width: 0,
-        height: 0,
-        getContext: () => ({ drawImage: vi.fn() }),
-        toDataURL: () => posterDataUrl,
-      }),
-    })
-    const scope = videoPreviewAccountKey()
-    rememberVideoPreviewFrame(scope, '/arkme-self/api/media?ref=vid-scoped', {
-      readyState: 2,
-      seeking: false,
-      duration: 8,
-      videoWidth: 320,
-      videoHeight: 180,
-    } as HTMLVideoElement)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-video-play-badge': 'true' })).toHaveLength(1)
 
     await act(async () => {
-      renderer = create(
+      renderer!.update(
         <ArkmeMediaAccessContext.Provider value={{
           url: () => '/arkme-self/api/team/media?ref=vid-scoped',
           subscribeReadState: () => () => undefined,
@@ -204,46 +184,6 @@ describe('ArkmeExtensionParentPreview video thumbnails', () => {
           />
         </ArkmeMediaAccessContext.Provider>,
       )
-    })
-
-    expect(renderer!.root.findAllByType('img')).toHaveLength(0)
-    expect(renderer!.root.findAllByProps({ 'data-arkme-video-poster-fallback': 'true' })).toHaveLength(1)
-    expect(renderer!.root.findAllByProps({ 'data-arkme-video-play-badge': 'true' })).toHaveLength(1)
-  })
-
-  it('clears cached frame visibility across account switch', async () => {
-    const posterDataUrl = 'data:image/jpeg;base64,/9j/4AAQ'
-    vi.stubGlobal('document', {
-      createElement: () => ({
-        width: 0,
-        height: 0,
-        getContext: () => ({ drawImage: vi.fn() }),
-        toDataURL: () => posterDataUrl,
-      }),
-    })
-    const scope = videoPreviewAccountKey()
-    rememberVideoPreviewFrame(scope, '/arkme-self/api/media?ref=vid-account-switch', {
-      readyState: 2,
-      seeking: false,
-      duration: 6,
-      videoWidth: 320,
-      videoHeight: 180,
-    } as HTMLVideoElement)
-
-    await act(async () => {
-      renderer = create(
-        <ArkmeExtensionParentPreview
-          parent={makeParent({
-            contentBlocks: [makeVideoBlock({ mediaRef: 'vid-account-switch' })],
-          })}
-          isMe
-        />,
-      )
-    })
-    expect(renderer!.root.findByType('img').props.src).toBe(posterDataUrl)
-
-    await act(async () => {
-      arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 99 })
     })
     expect(renderer!.root.findAllByType('img')).toHaveLength(0)
     expect(renderer!.root.findAllByProps({ 'data-arkme-video-poster-fallback': 'true' })).toHaveLength(1)
@@ -306,7 +246,7 @@ describe('ArkmeExtensionParentPreview video thumbnails', () => {
   })
 })
 
-describe('ArkmeComposerTargetAttachments video thumbnails', () => {
+describe('GalleryVideoPreview fallback source integrity (R1-001)', () => {
   let renderer: ReactTestRenderer | undefined
 
   afterEach(async () => {
@@ -316,35 +256,128 @@ describe('ArkmeComposerTargetAttachments video thumbnails', () => {
     }
   })
 
-  it('renders video poster thumbnail with play badge, safe fallback for custom video URLs, and filename for plain files', async () => {
+  it('uses original video mediaRef (never thumbnailRef) when video poster image fails', async () => {
+    const item: ArkmeTimelineItem = {
+      itemUid: 'video-with-thumb',
+      senderName: '同事',
+      isMe: false,
+      sendAtMillis: 1,
+      title: '',
+      textContent: '',
+      status: 1,
+      contentBlocks: [makeVideoBlock({
+        mediaRef: 'actual-video-ref',
+        thumbnailRef: 'image-thumb-ref',
+      })],
+    }
+    await act(async () => {
+      renderer = create(<ArkmeMessageContent item={item} />)
+    })
+
+    const posterImg = renderer!.root.findByType('img')
+    expect(posterImg.props.src).toBe('/arkme-self/api/media?ref=image-thumb-ref')
+
+    await act(async () => { posterImg.props.onError({}) })
+    const video = renderer!.root.findByType('video')
+    expect(video.props.src).toBe('/arkme-self/api/media?ref=actual-video-ref')
+  })
+})
+
+describe('Composer extension target draft preservation and recall clearing (R1-003, R1-004)', () => {
+  let renderer: ReactTestRenderer | undefined
+
+  afterEach(async () => {
+    if (renderer) {
+      await act(async () => { renderer!.unmount() })
+      renderer = undefined
+    }
+  })
+
+  it('preserves safe posterUrl, thumbnailRef, localFileRef, and timelineItemKey across draft round-trip and strips untrusted URLs', async () => {
+    const sourceItem: ArkmeTimelineItem = {
+      itemUid: 'msg-1',
+      timelineItemKey: 'tl-key-1',
+      messageActionRef: 'action-ref-1',
+      senderName: '同事',
+      isMe: false,
+      sendAtMillis: 100,
+      title: '',
+      textContent: '发个视频',
+      status: 1,
+      contentBlocks: [makeVideoBlock({
+        mediaRef: 'vid-draft-ref',
+        thumbnailRef: 'thumb-draft-ref',
+        videoVariants: { posterUrl: '/arkme-self/api/media?ref=poster-draft-ref' },
+      })],
+    }
+    const drafted = composerExtensionTarget(sourceItem)
+    const restored = readComposerExtensionTarget(JSON.parse(JSON.stringify(drafted)))
+    expect(restored?.item.timelineItemKey).toBe('tl-key-1')
+    expect(restored?.item.contentBlocks?.[0]).toMatchObject({
+      thumbnailRef: 'thumb-draft-ref',
+      videoVariants: { posterUrl: '/arkme-self/api/media?ref=poster-draft-ref' },
+    })
+
+    const untrusted = readComposerExtensionTarget({
+      ...drafted,
+      item: {
+        ...drafted.item,
+        contentBlocks: [makeVideoBlock({
+          videoVariants: { posterUrl: 'https://evil.example/cover.jpg' },
+        })],
+      },
+    })
+    expect(untrusted?.item.contentBlocks?.[0]?.videoVariants).toBeUndefined()
+
+    await act(async () => {
+      renderer = create(<ArkmeComposerTargetAttachments blocks={restored!.item.contentBlocks ?? []} />)
+    })
+    expect(renderer!.root.findByType('img').props.src).toBe('/arkme-self/api/media?ref=poster-draft-ref')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-video-play-badge': 'true' })).toHaveLength(1)
+
+    // Recall via delta.removedItemKeys clears attachments immediately while preserving draft text elsewhere.
+    expect(resolveComposerExtensionTargetBlocks(restored!.item, [sourceItem], {
+      items: [],
+      removedItemKeys: ['tl-key-1'],
+    })).toEqual([])
+    // Live recalled status clears attachments immediately.
+    expect(resolveComposerExtensionTargetBlocks(restored!.item, [{ ...sourceItem, status: 2 }], {
+      items: [],
+      removedItemKeys: [],
+    })).toEqual([])
+    // Restricted sync reset clears attachments immediately.
+    expect(resolveComposerExtensionTargetBlocks(restored!.item, [sourceItem], {
+      syncReset: { access: 'restricted' },
+      items: [],
+      removedItemKeys: [],
+    })).toEqual([])
+    // Live update supplies fresh posterUrl even if draft snapshot was older.
+    const liveFresh = { ...sourceItem, contentBlocks: [makeVideoBlock({ videoVariants: { posterUrl: '/arkme-self/api/media?ref=fresh-live-poster' } })] }
+    expect(resolveComposerExtensionTargetBlocks(restored!.item, [liveFresh], {
+      items: [],
+      removedItemKeys: [],
+    })[0]?.videoVariants?.posterUrl).toBe('/arkme-self/api/media?ref=fresh-live-poster')
+  })
+
+  it('renders safe fallback for custom Team video URLs and filename for plain files', async () => {
     await act(async () => {
       renderer = create(
         <ArkmeComposerTargetAttachments
           blocks={[
-            makeVideoBlock({ sortOrder: 0, videoVariants: { posterUrl: '/arkme-self/api/media?ref=composer-poster' } }),
+            makeVideoBlock({ mediaRef: 'team-vid', sortOrder: 0 }),
             { kind: 'file', mediaRef: 'f-1', fileName: 'notes.pdf', mimeType: 'application/pdf', size: 50, sortOrder: 1 },
           ]}
-        />,
-      )
-    })
-    expect(renderer!.root.findByType('img').props.src).toBe('/arkme-self/api/media?ref=composer-poster')
-    expect(renderer!.root.findAllByProps({ 'data-arkme-video-play-badge': 'true' })).toHaveLength(1)
-    expect(JSON.stringify(renderer!.toJSON())).toContain('notes.pdf')
-
-    await act(async () => {
-      renderer!.update(
-        <ArkmeComposerTargetAttachments
-          blocks={[makeVideoBlock({ mediaRef: 'team-vid' })]}
           url={() => '/arkme-self/api/team/media?ref=team-vid'}
         />,
       )
     })
     expect(renderer!.root.findAllByType('img')).toHaveLength(0)
     expect(renderer!.root.findAllByProps({ 'data-arkme-video-poster-fallback': 'true' })).toHaveLength(1)
+    expect(JSON.stringify(renderer!.toJSON())).toContain('notes.pdf')
   })
 })
 
-describe('MediaService.richContentBlocks video poster normalization', () => {
+describe('MediaService video poster normalization, iOS JPEG companion, and refresh safety (R1-005..R1-008)', () => {
   function createMediaFixture(fetchImpl: typeof fetch = vi.fn(async () => new Response('ok', { status: 200 })) as typeof fetch) {
     const sessions = {
       async read() { return { userId: 42, accessToken: 'a', refreshToken: 'r' } },
@@ -360,8 +393,8 @@ describe('MediaService.richContentBlocks video poster normalization', () => {
     return new MediaService(runtime, {} as never, {} as never, { recordUid: () => 'rec-video' })
   }
 
-  it('derives videoVariants.posterUrl from preview_url (including OSS video/snapshot) with accurate MIME and rejects raw video URLs', async () => {
-    const fetchImpl = vi.fn(async () => new Response(new Uint8Array([1, 2, 3]), { status: 200 })) as typeof fetch
+  it('derives videoVariants.posterUrl from preview_url/previewUrl (including OSS video/snapshot) and rejects raw video URLs including ogv', async () => {
+    const fetchImpl = vi.fn(async () => new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/webp' } })) as typeof fetch
     const media = createMediaFixture(fetchImpl)
     const webpPoster = 'https://jotmo-media.senguo.me/v/cover.webp?auth_key=9999999999-0-0-a'
     const ossSnapshot = 'https://jotmo-media.senguo.me/v/clip.mp4?x-oss-process=video/snapshot,t_100,f_png&auth_key=9999999999-0-0-b'
@@ -385,7 +418,7 @@ describe('MediaService.richContentBlocks video poster normalization', () => {
         mime_type: 'video/mp4',
         size: 100,
         download_url: rawVideo,
-        preview_url: ossSnapshot,
+        previewUrl: ossSnapshot,
       },
       {
         file_asset_uid: 'v-same-url',
@@ -397,13 +430,13 @@ describe('MediaService.richContentBlocks video poster normalization', () => {
         preview_url: rawVideo,
       },
       {
-        file_asset_uid: 'v-raw-mp4-preview',
+        file_asset_uid: 'v-raw-ogv-preview',
         file_name: 'd.mp4',
         file_kind: 3,
         mime_type: 'video/mp4',
         size: 100,
         download_url: rawVideo,
-        preview_url: 'https://jotmo-media.senguo.me/v/other.mp4?auth_key=9999999999-0-0-d',
+        preview_url: 'https://jotmo-media.senguo.me/v/other.ogv?auth_key=9999999999-0-0-d',
       },
     ])
 
@@ -419,12 +452,86 @@ describe('MediaService.richContentBlocks video poster normalization', () => {
     expect(snapFetched.descriptor.mimeType).toBe('image/png')
 
     expect(byUid.get('v-same-url')?.videoVariants?.posterUrl).toBeUndefined()
-    expect(byUid.get('v-raw-mp4-preview')?.videoVariants?.posterUrl).toBeUndefined()
+    expect(byUid.get('v-raw-ogv-preview')?.videoVariants?.posterUrl).toBeUndefined()
     media.dispose()
   })
 
-  it('issues source-bound thumbnailRef for videos in controlled groupDelegation mode only when attachment matches', () => {
-    const media = createMediaFixture()
+  it('prevents expired poster refresh from falling back to MP4/OGV and rejects video/* proxy responses', async () => {
+    const expiredTs = Math.floor(Date.now() / 1000) - 60
+    const freshTs = Math.floor(Date.now() / 1000) + 3600
+    const requestedUrls: string[] = []
+    let refreshedPreviewUrl = `https://jotmo-media.senguo.me/v/raw.ogv?auth_key=${freshTs}-0-0-ogv`
+    let assetResponseContentType = 'image/jpeg'
+
+    const fetchImpl = vi.fn(async (input: URL | string | Request) => {
+      const urlStr = input instanceof URL ? input.toString() : typeof input === 'string' ? input : input.url
+      requestedUrls.push(urlStr)
+      if (urlStr.includes('/api/v1/records/media/batch-list')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            items: [{
+              record_uid: 'rec-video',
+              items: [{
+                file_asset_uid: 'vid-refresh',
+                download_url: `https://jotmo-media.senguo.me/v/orig.mp4?auth_key=${freshTs}-0-0-orig`,
+                preview_url: refreshedPreviewUrl,
+              }],
+            }],
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('body', { status: 200, headers: { 'content-type': assetResponseContentType } })
+    }) as typeof fetch
+
+    const media = createMediaFixture(fetchImpl)
+    const blocks = media.richContentBlocks({ record_uid: 'rec-video' }, 42, [{
+      file_asset_uid: 'vid-refresh',
+      file_name: 'clip.mp4',
+      file_kind: 3,
+      mime_type: 'video/mp4',
+      size: 100,
+      download_url: `https://jotmo-media.senguo.me/v/orig.mp4?auth_key=${expiredTs}-0-0-orig`,
+      preview_url: `https://jotmo-media.senguo.me/v/poster.jpg?auth_key=${expiredTs}-0-0-old`,
+    }], undefined, { kind: 'record', recordUid: 'rec-video' })
+
+    const posterRef = new URL(`http://127.0.0.1${blocks[0]!.videoVariants!.posterUrl!}`).searchParams.get('ref')!
+    // Refreshed preview_url is .ogv -> refresh ignores it and proxy rejects unexpected video/* bytes.
+    assetResponseContentType = 'video/mp4'
+    await expect(media.fetchMedia(posterRef)).rejects.toMatchObject({ httpStatus: 502 })
+    expect(requestedUrls.some(u => u.includes('raw.ogv'))).toBe(false)
+
+    // Refreshed preview_url is valid OSS snapshot webp -> updates descriptor MIME to image/webp.
+    refreshedPreviewUrl = `https://jotmo-media.senguo.me/v/orig.mp4?x-oss-process=video/snapshot,t_100,f_webp&auth_key=${freshTs}-0-0-snap`
+    assetResponseContentType = 'image/webp'
+    const refreshed = await media.fetchMedia(posterRef)
+    expect(refreshed.descriptor.mimeType).toBe('image/webp')
+    expect(requestedUrls.some(u => u.includes('video/snapshot'))).toBe(true)
+    media.dispose()
+  })
+
+  it('issues source-bound thumbnailRef for iOS JPEG (<=1 MiB via source-stream) and WebP (<=512 KiB fast path) in groupDelegation mode', async () => {
+    const requestedUrls: string[] = []
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+    const webpBytes = Buffer.from('524946460400000057454250', 'hex')
+    const fetchImpl = vi.fn(async (input: URL | string | Request) => {
+      const urlStr = input instanceof URL ? input.toString() : typeof input === 'string' ? input : input.url
+      requestedUrls.push(urlStr)
+      if (urlStr.endsWith('/source-thumbnail')) {
+        return new Response(webpBytes, {
+          status: 200,
+          headers: {
+            'content-type': 'image/webp',
+            'content-length': String(webpBytes.length),
+            'X-Jotmo-Source-Stream': '1',
+            etag: `"${'a'.repeat(64)}"`,
+          },
+        })
+      }
+      return new Response(jpegBytes, { status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': String(jpegBytes.length), 'X-Jotmo-Source-Stream': '1' } })
+    }) as typeof fetch
+
+    const media = createMediaFixture(fetchImpl)
     const source: ArkmeChatMediaSource = {
       accessRef: 'group-access-ref',
       chatSessionUid: 'group-1',
@@ -442,32 +549,47 @@ describe('MediaService.richContentBlocks video poster normalization', () => {
       size: 1024,
       source_attachment_ref: 'a'.repeat(64),
     }
-    const preview = {
-      file_asset_uid: 'vid-thumb',
+    const jpegPreview = {
+      file_asset_uid: 'vid-thumb-jpeg',
       preview_for_attachment_uid: 'slot-1',
-      mime_type: 'image/webp',
-      size: 4096,
+      mime_type: 'image/jpeg',
+      size: 900 * 1024,
       source_attachment_ref: 'b'.repeat(64),
     }
-    const validRaw = {
+    const webpPreview = {
+      file_asset_uid: 'vid-thumb-webp',
+      preview_for_attachment_uid: 'slot-1',
+      mime_type: 'image/webp',
+      size: webpBytes.length,
+      source_attachment_ref: 'c'.repeat(64),
+    }
+    const rawFor = (preview: Record<string, unknown>) => ({
       media_display_items: [video, preview],
       content_payload: {
         media_refs: [{
           file_asset_uid: 'vid-asset',
           file_name: 'clip.mp4',
-          upload: { attachment_uid: 'slot-1', preview_asset_uid: 'vid-thumb' },
+          upload: { attachment_uid: 'slot-1', preview_asset_uid: preview.file_asset_uid },
         }],
       },
-    }
-    const mismatchRaw = {
-      ...validRaw,
-      media_display_items: [video, { ...preview, preview_for_attachment_uid: 'wrong-slot' }],
-    }
+    })
 
-    const validBlock = media.richContentBlocks(validRaw, 42, [], source)[0]!
-    expect(validBlock.thumbnailRef).toBeDefined()
-    expect(validBlock.thumbnailRef).not.toBe(validBlock.originalRef)
-    expect(media.richContentBlocks(mismatchRaw, 42, [], source)[0]?.thumbnailRef).toBeUndefined()
+    const jpegBlock = media.richContentBlocks(rawFor(jpegPreview), 42, [], source)[0]!
+    expect(jpegBlock.thumbnailRef).toBeDefined()
+    expect(jpegBlock.thumbnailRef).not.toBe(jpegBlock.originalRef)
+    const jpegRes = await media.fetchMedia(jpegBlock.thumbnailRef!)
+    expect(Buffer.from(await jpegRes.response.arrayBuffer())).toEqual(jpegBytes)
+    expect(requestedUrls.at(-1)?.endsWith('/source-stream')).toBe(true)
+
+    const webpBlock = media.richContentBlocks(rawFor(webpPreview), 42, [], source)[0]!
+    expect(webpBlock.thumbnailRef).toBeDefined()
+    const webpRes = await media.fetchMedia(webpBlock.thumbnailRef!)
+    expect(Buffer.from(await webpRes.response.arrayBuffer())).toEqual(webpBytes)
+    expect(requestedUrls.at(-1)?.endsWith('/source-thumbnail')).toBe(true)
+
+    // Mismatched slot or oversized (>1 MiB) companion is rejected.
+    expect(media.richContentBlocks(rawFor({ ...jpegPreview, preview_for_attachment_uid: 'wrong-slot' }), 42, [], source)[0]?.thumbnailRef).toBeUndefined()
+    expect(media.richContentBlocks(rawFor({ ...jpegPreview, size: 1024 * 1024 + 1 }), 42, [], source)[0]?.thumbnailRef).toBeUndefined()
     media.dispose()
   })
 })

@@ -1,36 +1,29 @@
-import { useContext, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { useContext, useState, type CSSProperties } from 'react'
 import { createArkmeSdk } from '../sdk/index.js'
 import type { ArkmeContentBlock } from '../types.js'
 import { renderAdmittedMediaImage } from './admitted-media-image.js'
-import { arkmeAuthStore } from './auth-store.js'
 import { tr } from './locale.js'
 import { ArkmeMediaAccessContext } from './media-access.js'
-import { forgetVideoPreviewFrame, videoPreviewAccountKey, videoPreviewFrame } from './video-preview-frame.js'
 
 const VIDEO_FALLBACK_BG = 'linear-gradient(135deg, #1e293b 0%, #0f172a 100%)'
 
 /**
  * Passive video thumbnail for extension/reply previews and composer quote bars.
- * Never mounts <video> or <button>, never triggers video stream downloads, and
- * falls back cleanly across poster -> thumbnail -> cached frame -> dark placeholder.
+ * Never mounts <video> or <button>, never borrows cross-source cached video frames
+ * from memory, and falls back cleanly across authorized poster -> thumbnail -> placeholder.
  */
 export function ArkmeVideoThumbnail({
   block,
-  videoSrc,
   style,
   playBadgeSize = 16,
   alt,
 }: {
   block: ArkmeContentBlock
-  videoSrc?: string | undefined
   style?: CSSProperties | undefined
   playBadgeSize?: number | undefined
   alt?: string | undefined
 }) {
   const access = useContext(ArkmeMediaAccessContext)
-  const accountKey = useSyncExternalStore(arkmeAuthStore.subscribe, videoPreviewAccountKey, videoPreviewAccountKey)
-  // Independent read-state scopes (e.g. Team) must never borrow cached frames across sources.
-  const frameScope = access?.subscribeReadState ? undefined : accountKey
   const explicitPosterUrl = block.videoVariants?.posterUrl?.trim() || undefined
   const thumbnailUrl = access?.subscribeReadState === undefined
     && block.thumbnailRef !== undefined
@@ -38,12 +31,9 @@ export function ArkmeVideoThumbnail({
     && !block.localFileRef
     ? createArkmeSdk().mediaUrl(block.thumbnailRef)
     : undefined
-  const cachedFramePoster = frameScope !== undefined && videoSrc !== undefined && videoSrc !== ''
-    ? videoPreviewFrame(frameScope, videoSrc)?.poster
-    : undefined
 
   const candidates: string[] = []
-  for (const candidate of [explicitPosterUrl, thumbnailUrl, cachedFramePoster]) {
+  for (const candidate of [explicitPosterUrl, thumbnailUrl]) {
     if (candidate !== undefined && candidate !== '' && !candidates.includes(candidate)) {
       candidates.push(candidate)
     }
@@ -81,9 +71,6 @@ export function ArkmeVideoThumbnail({
           draggable: false,
           style: { width: '100%', height: '100%', display: 'block', objectFit: 'cover' },
           onError: () => {
-            if (activePoster === cachedFramePoster && videoSrc !== undefined && videoSrc !== '') {
-              forgetVideoPreviewFrame(frameScope, videoSrc)
-            }
             setFailed(current => {
               const base = current.key === candidateKey ? current.urls : new Set<string>()
               if (base.has(activePoster)) return current

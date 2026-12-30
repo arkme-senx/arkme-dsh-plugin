@@ -11,9 +11,6 @@ export function ArkmeComposerTargetAttachments({blocks,url}:{blocks:readonly Ark
      {block.kind==='image'?<>{renderAdmittedMediaImage({ style: {width:'100%',height:'100%',display:'block',objectFit:'cover'}, src: url?url(block):createArkmeSdk().mediaUrl(block.mediaRef), alt: block.fileName||'图片附件' })}<span hidden>{block.fileName||'附件'}</span></>
        :block.kind==='video'?<ArkmeVideoThumbnail
          block={block}
-         videoSrc={url ? undefined : block.localFileRef !== undefined
-           ? createArkmeSdk().localFileUrl(block.localFileRef)
-           : block.mediaRef.trim() !== '' ? createArkmeSdk().mediaUrl(block.mediaRef) : undefined}
          style={{width:42,height:34,borderRadius:5}}
          playBadgeSize={18}
        />
