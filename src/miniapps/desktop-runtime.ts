@@ -17,6 +17,7 @@ import * as fsp from 'node:fs/promises'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import semver from 'semver'
 import { buildDesktopAppShellBaselineCSS } from './audit-probe.js'
 import { auditMiniAppDirectory, type MiniAppAuditIssue } from './audit.js'
 import {
@@ -1132,6 +1133,18 @@ export class ArkmeDesktopMiniAppRuntime {
    * Projects authoritative cloud grants into Desktop's view while preserving explicit local
    * opt-outs of `activity:write` (the backend may auto-fill baseline `activity:write`).
    */
+  private static doesCloudGrantMatchSessionArtifact(
+    cloudAuth: PersistedDesktopGrantRecord,
+    session: Pick<DesktopMiniAppSessionInternal, 'version' | 'webSha256'>,
+  ): boolean {
+    const cloudVersion = cloudAuth.version.trim()
+    const cloudSha = cloudAuth.webSha256.trim().toLowerCase()
+    if (cloudVersion === '' && cloudSha === '') return true
+    if (cloudVersion !== '' && cloudVersion !== session.version) return false
+    if (cloudSha !== '' && cloudSha !== session.webSha256.toLowerCase()) return false
+    return true
+  }
+
   private static projectCloudGrantsForDesktop(
     cloudGrants: readonly DesktopMiniAppGrantInput[],
     localPriorSaved: PersistedDesktopGrantRecord | undefined,
@@ -1546,9 +1559,30 @@ export class ArkmeDesktopMiniAppRuntime {
       return { ok: false }
     }
     const expectedGrantRevision = cloudState.grantRevision
-    const authoritativePrior = cloudState.authoritativePrior
-    const recoveredPriorDeclared = cloudState.recoveredPriorDeclared
+    let authoritativePrior = cloudState.authoritativePrior
+    let recoveredPriorDeclared = cloudState.recoveredPriorDeclared
     const priorUnknown = cloudState.priorUnknown
+    if (authoritativePrior) {
+      const projected = ArkmeDesktopMiniAppRuntime.projectCloudGrantsForDesktop(
+        authoritativePrior.grants,
+        localPriorSaved,
+        input.normalizedPermissions,
+        input.installationId,
+        input.extensionId,
+      )
+      const preservedDeclared = projected.localOptedOutActivity
+        ? Array.from(new Set([...(recoveredPriorDeclared ?? []), 'activity:write']))
+        : recoveredPriorDeclared
+      authoritativePrior = {
+        ...authoritativePrior,
+        grants: projected.all,
+        ...(preservedDeclared ? { declaredScopes: preservedDeclared } : {}),
+        ...(projected.localOptedOutActivity ? { declaredScopesIncomplete: false } : {}),
+      }
+      if (projected.localOptedOutActivity) {
+        recoveredPriorDeclared = preservedDeclared
+      }
+    }
 
     const decision = input.resolveAutoGrants({
       ...(authoritativePrior ? { authoritativePrior } : {}),
@@ -3932,8 +3966,13 @@ export class ArkmeDesktopMiniAppRuntime {
           if (prefetchedCloud.revoked) {
             this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
           }
+          if (
+            prefetchedCloud.exists
+            && !ArkmeDesktopMiniAppRuntime.doesCloudGrantMatchSessionArtifact(prefetchedCloud.authoritativePrior, session)
+          ) {
+            this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
+          }
           expectedCloudRev = prefetchedCloud.grantRevision
-          session.cloudGrantRevision = expectedCloudRev
           if (prefetchedCloud.exists) {
             baseGrants = ArkmeDesktopMiniAppRuntime.projectCloudGrantsForDesktop(
               prefetchedCloud.authoritativePrior.grants,
@@ -4027,12 +4066,25 @@ export class ArkmeDesktopMiniAppRuntime {
             ...(range === 'topics' && g.allowed_topic_uids ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
           })
         }
-        // Full-form cold save: NEVER stamp a newly fetched cloud revision onto a stale local snapshot.
+        // Full-form cold save: NEVER stamp a newly fetched cloud revision onto a stale or mismatched local snapshot.
         if (prefetchedCloud?.ok) {
-          if (session.grantsConfirmed && prefetchedCloud.revoked) {
+          if (prefetchedCloud.revoked) {
             this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
           }
-          if (session.grantsConfirmed && prefetchedCloud.exists && !prefetchedCloud.revoked) {
+          if (prefetchedCloud.exists && !prefetchedCloud.revoked) {
+            const artifactMatches = ArkmeDesktopMiniAppRuntime.doesCloudGrantMatchSessionArtifact(
+              prefetchedCloud.authoritativePrior,
+              session,
+            )
+            const cloudVersion = prefetchedCloud.authoritativePrior.version.trim()
+            const isForwardUpgradeConsent = !session.grantsConfirmed
+              && cloudVersion !== ''
+              && semver.valid(session.version) !== null
+              && semver.valid(cloudVersion) !== null
+              && semver.gt(session.version, cloudVersion)
+            if (!artifactMatches && !isForwardUpgradeConsent) {
+              this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
+            }
             const projectedCloud = ArkmeDesktopMiniAppRuntime.projectCloudGrantsForDesktop(
               prefetchedCloud.authoritativePrior.grants,
               localPriorForCloud,
@@ -4048,7 +4100,6 @@ export class ArkmeDesktopMiniAppRuntime {
             }
           }
           expectedCloudRev = prefetchedCloud.grantRevision
-          session.cloudGrantRevision = expectedCloudRev
         }
       }
 
@@ -4089,8 +4140,14 @@ export class ArkmeDesktopMiniAppRuntime {
             localPriorForCloud,
             input.signal,
           )
-          // Single-scope toggle retries ONCE by re-merging only the target scope onto the fresh cloud snapshot.
-          if (input.toggle && latest.ok && latest.exists && !latest.revoked) {
+          // Single-scope toggle retries ONCE only if the fresh cloud record still matches this artifact.
+          if (
+            input.toggle
+            && latest.ok
+            && latest.exists
+            && !latest.revoked
+            && ArkmeDesktopMiniAppRuntime.doesCloudGrantMatchSessionArtifact(latest.authoritativePrior, session)
+          ) {
             const retryBase = ArkmeDesktopMiniAppRuntime.projectCloudGrantsForDesktop(
               latest.authoritativePrior.grants,
               localPriorForCloud,

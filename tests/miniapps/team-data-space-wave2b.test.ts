@@ -1679,6 +1679,164 @@ describe('Team Data Space Wave 2B', () => {
       r6cReopen?.rt.close()
     }
 
+    // R7-001: Failed single-scope toggle (non-409 network error) MUST NOT publish cloudGrantRevision
+    // early, and unconfirmed stale full-form saves MUST also fail closed with 409 on diverged cloud.
+    const r7aCloud = makeCloudGrantStore()
+    const r7aKey = `dsh-preview-7-${SAMPLE_DST_EXT}\0${SAMPLE_DST_EXT}`
+    const r7aDirA = makeTempDir('tds-r7a-devA-')
+    const r7aManifest = makeValidManifest({
+      version: '2.0.0',
+      permissions: [
+        { scope: 'storage:team', required: true, default_range: 'all', reason: '团队共享' },
+        { scope: 'notification:send', required: false, default_range: 'all', reason: '通知提醒' },
+      ],
+    })
+    const r7aFirst = await openWithBundle(r7aDirA, { version: '2.0.0', manifest: r7aManifest, appJs: 'console.log("r7a")', cloudStore: r7aCloud })
+    let r7aReopen: Awaited<ReturnType<typeof openWithBundle>> | undefined
+    try {
+      await r7aFirst.rt.confirmGrants({
+        sessionId: r7aFirst.sessionId,
+        grants: [{ scope: 'storage:team', range: 'all' }],
+      })
+      r7aFirst.rt.close()
+      // Device B narrows cloud to [901] at rev=2
+      r7aCloud.rows.set(r7aKey, {
+        grant_revision: 2,
+        revoked: false,
+        cas_protected: true,
+        version: '2.0.0',
+        web_sha256: r7aFirst.webSha256.toLowerCase(),
+        grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] }],
+      })
+      // Wrap cloud store so the next upsert-conditional throws a non-409 network error
+      let failNextWrite = true
+      const origHandle = r7aCloud.handle
+      r7aCloud.handle = (p, body) => {
+        if (failNextWrite && p === '/api/v1/miniapps/grants/upsert-conditional') {
+          failNextWrite = false
+          throw new Error('network_timeout')
+        }
+        return origHandle(p, body)
+      }
+      r7aReopen = await openWithBundle(r7aDirA, { version: '2.0.0', manifest: r7aManifest, appJs: 'console.log("r7a")', cloudStore: r7aCloud })
+      const internalR7a = (r7aReopen.rt as unknown as { sessions: Map<string, { cloudGrantRevision?: number }> }).sessions.get(r7aReopen.sessionId)!
+      expect(internalR7a.cloudGrantRevision).toBeUndefined()
+      await expect(r7aReopen.rt.confirmGrants({
+        sessionId: r7aReopen.sessionId,
+        toggle: { scope: 'notification:send', enabled: true },
+      })).rejects.toThrow('network_timeout')
+      // cloudGrantRevision MUST remain undefined after failed preflighted write
+      expect(internalR7a.cloudGrantRevision).toBeUndefined()
+      // Subsequent stale full-form save MUST fail closed with 409 and leave cloud [901] intact
+      await expect(r7aReopen.rt.confirmGrants({
+        sessionId: r7aReopen.sessionId,
+        grants: [{ scope: 'storage:team', range: 'all' }],
+      })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+      expect(r7aCloud.rows.get(r7aKey)?.grant_revision).toBe(2)
+      expect(r7aCloud.rows.get(r7aKey)?.grants).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+      ])
+
+      // Unconfirmed fresh form (grantsConfirmed=false, local grants=[]) against diverged cloud MUST 409
+      const r7aUnconfirmedDir = makeTempDir('tds-r7a-unconf-')
+      const r7aUnconfirmed = await openWithBundle(r7aUnconfirmedDir, { version: '2.0.0', manifest: r7aManifest, appJs: 'console.log("r7a")', cloudStore: r7aCloud })
+      try {
+        expect(r7aUnconfirmed.summary.grantsConfirmed).toBe(false)
+        await expect(r7aUnconfirmed.rt.confirmGrants({
+          sessionId: r7aUnconfirmed.sessionId,
+          grants: [{ scope: 'storage:team', range: 'all' }],
+        })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+        expect(r7aCloud.rows.get(r7aKey)?.grants).toEqual([
+          { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [901] },
+        ])
+      } finally {
+        r7aUnconfirmed.rt.close()
+      }
+    } finally {
+      r7aReopen?.rt.close()
+    }
+
+    // R7-002: Once Device B upgrades cloud installation to v2, running v1 and cold-reopened v1
+    // MUST NEVER downgrade cloud back to v1 via single-scope toggle or same-grants full-form save.
+    const r7bCloud = makeCloudGrantStore()
+    const r7bKey = `dsh-preview-7-${SAMPLE_DST_EXT}\0${SAMPLE_DST_EXT}`
+    const r7bDirA = makeTempDir('tds-r7b-v1-')
+    const r7bDirB = makeTempDir('tds-r7b-v2-')
+    const r7bV1Manifest = makeValidManifest({
+      version: '1.0.0',
+      permissions: [
+        { scope: 'storage:team', required: true, default_range: 'all', reason: '团队共享' },
+        { scope: 'notification:send', required: false, default_range: 'all', reason: '通知提醒' },
+      ],
+    })
+    const r7bV2Manifest = makeValidManifest({
+      version: '2.0.0',
+      permissions: [
+        { scope: 'storage:team', required: true, default_range: 'all', reason: '团队共享' },
+        { scope: 'notification:send', required: false, default_range: 'all', reason: '通知提醒' },
+      ],
+    })
+    const r7bRunningV1 = await openWithBundle(r7bDirA, { version: '1.0.0', manifest: r7bV1Manifest, appJs: 'console.log("r7b-v1")', cloudStore: r7bCloud })
+    const r7bDevBV2 = await openWithBundle(r7bDirB, { version: '2.0.0', manifest: r7bV2Manifest, appJs: 'console.log("r7b-v2")', cloudStore: r7bCloud })
+    let r7bColdV1: Awaited<ReturnType<typeof openWithBundle>> | undefined
+    try {
+      await r7bRunningV1.rt.confirmGrants({
+        sessionId: r7bRunningV1.sessionId,
+        grants: [{ scope: 'storage:team', range: 'all' }],
+      })
+      // Device B upgrades cloud installation to v2 (rev=2).
+      // Because Device B started with an empty local cache (`[]`) while cloud has v1 `[all]`,
+      // first submit surfaces 409 to hydrate the cloud baseline; confirming the refreshed sheet commits v2.
+      await expect(r7bDevBV2.rt.confirmGrants({
+        sessionId: r7bDevBV2.sessionId,
+        grants: [{ scope: 'storage:team', range: 'all' }],
+      })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+      await r7bDevBV2.rt.confirmGrants({
+        sessionId: r7bDevBV2.sessionId,
+        grants: [{ scope: 'storage:team', range: 'all' }],
+      })
+      const v2CloudSnapshot = { ...r7bCloud.rows.get(r7bKey)! }
+      expect(v2CloudSnapshot.version).toBe('2.0.0')
+      expect(v2CloudSnapshot.grant_revision).toBe(2)
+
+      // 1) Running v1 toggles notification:send -> hits 409, retry sees v2 mismatch -> MUST NOT write v1
+      await expect(r7bRunningV1.rt.confirmGrants({
+        sessionId: r7bRunningV1.sessionId,
+        toggle: { scope: 'notification:send', enabled: true },
+      })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+      expect(r7bRunningV1.summary.grantsConfirmed).toBe(false)
+      expect(r7bCloud.rows.get(r7bKey)).toEqual(v2CloudSnapshot)
+
+      // 2) Cold-reopened v1 (separate stale cache dir) toggles notification:send -> preflight sees cloud v2 mismatch -> MUST NOT write v1
+      const r7bDirColdV1 = makeTempDir('tds-r7b-cold-v1-')
+      const r7bSeedCold = await openWithBundle(r7bDirColdV1, { version: '1.0.0', manifest: r7bV1Manifest, appJs: 'console.log("r7b-v1")', cloudStore: makeCloudGrantStore() })
+      await r7bSeedCold.rt.confirmGrants({ sessionId: r7bSeedCold.sessionId, grants: [{ scope: 'storage:team', range: 'all' }] })
+      r7bSeedCold.rt.close()
+      r7bColdV1 = await openWithBundle(r7bDirColdV1, { version: '1.0.0', manifest: r7bV1Manifest, appJs: 'console.log("r7b-v1")', cloudStore: r7bCloud })
+      await expect(r7bColdV1.rt.confirmGrants({
+        sessionId: r7bColdV1.sessionId,
+        toggle: { scope: 'notification:send', enabled: true },
+      })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+      expect(r7bCloud.rows.get(r7bKey)).toEqual(v2CloudSnapshot)
+
+      // 3) Cold-reopened v1 submits identical full-form grants -> MUST NOT downgrade v2 back to v1
+      const r7bDirColdV1Form = makeTempDir('tds-r7b-cold-v1-form-')
+      const r7bSeedForm = await openWithBundle(r7bDirColdV1Form, { version: '1.0.0', manifest: r7bV1Manifest, appJs: 'console.log("r7b-v1")', cloudStore: makeCloudGrantStore() })
+      await r7bSeedForm.rt.confirmGrants({ sessionId: r7bSeedForm.sessionId, grants: [{ scope: 'storage:team', range: 'all' }] })
+      r7bSeedForm.rt.close()
+      r7bColdV1.rt.close()
+      r7bColdV1 = await openWithBundle(r7bDirColdV1Form, { version: '1.0.0', manifest: r7bV1Manifest, appJs: 'console.log("r7b-v1")', cloudStore: r7bCloud })
+      await expect(r7bColdV1.rt.confirmGrants({
+        sessionId: r7bColdV1.sessionId,
+        grants: [{ scope: 'storage:team', range: 'all' }],
+      })).rejects.toMatchObject({ code: 'grant_conflict', status: 409 })
+      expect(r7bCloud.rows.get(r7bKey)).toEqual(v2CloudSnapshot)
+    } finally {
+      r7bRunningV1.rt.close()
+      r7bDevBV2.rt.close()
+      r7bColdV1?.rt.close()
+    }
+
     // External grants-v1.json update is picked up on next ensurePersistedGrantsLoaded() check
     const rtCheck = new ArkmeDesktopMiniAppRuntime({
       webPort: 4173,
