@@ -6,6 +6,14 @@ import type { DesktopMiniAppGrantInput } from '../miniapps/desktop-runtime.js'
 import { isOfficialCommonGroupsMiniAppExtensionId } from '../miniapps/official-conversation-tools.js'
 import { DESKTOP_MINIAPP_BRIDGE_VERSION, type DesktopMiniAppConversationContext } from '../miniapps/types.js'
 
+function expectedUserIdFromAccountKey(params: Record<string, unknown>): number | undefined {
+  const raw = stringParam(params, 'expectedAccountKey').trim()
+  const idx = raw.indexOf(':')
+  if (idx <= 0) return undefined
+  const num = Number(raw.slice(idx + 1))
+  return Number.isSafeInteger(num) && num > 0 ? num : undefined
+}
+
 function resolveTeamDataSpaceOwner(ctx: HostRouteContext) {
   const { service } = ctx
   const reader = resolveMarketReader(ctx)
@@ -253,10 +261,12 @@ const reader = marketReader()
   'miniapps.team.data-spaces.list': async (ctx) => {
     const { params, requestSignal } = ctx
     const cursor = stringParam(params, 'cursor').trim()
+    const expectedUserId = expectedUserIdFromAccountKey(params)
     return await resolveTeamDataSpaceOwner(ctx).list({
       teamRef: stringParam(params, 'teamRef'),
       ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 50) }),
       ...(cursor === '' ? {} : { cursor }),
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
     }, requestSignal)
   },
   'miniapps.team.data-spaces.get': async (ctx) => {
@@ -264,23 +274,27 @@ const reader = marketReader()
     const spaceId = stringParam(params, 'spaceId').trim()
     const slug = stringParam(params, 'slug').trim()
     const sourceExtensionId = stringParam(params, 'sourceExtensionId').trim()
+    const expectedUserId = expectedUserIdFromAccountKey(params)
     return await resolveTeamDataSpaceOwner(ctx).get({
       teamRef: stringParam(params, 'teamRef'),
       ...(spaceId === '' ? {} : { spaceId }),
       ...(slug === '' ? {} : { slug }),
       ...(sourceExtensionId === '' ? {} : { sourceExtensionId }),
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
     }, requestSignal)
   },
   'miniapps.team.data-spaces.adopt': async (ctx) => {
     const { params, requestSignal } = ctx
     const displayName = stringParam(params, 'displayName').trim()
     const description = stringParam(params, 'description').trim()
+    const expectedUserId = expectedUserIdFromAccountKey(params)
     return await resolveTeamDataSpaceOwner(ctx).adopt({
       teamRef: stringParam(params, 'teamRef'),
       sourceExtensionId: stringParam(params, 'sourceExtensionId'),
       slug: stringParam(params, 'slug'),
       ...(displayName === '' ? {} : { displayName }),
       ...(description === '' ? {} : { description }),
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
     }, requestSignal)
   },
   'miniapps.team.data-spaces.bindings.list': async (ctx) => {
@@ -288,6 +302,7 @@ const reader = marketReader()
     const spaceId = stringParam(params, 'spaceId').trim()
     const extensionId = stringParam(params, 'extensionId').trim()
     const cursor = stringParam(params, 'cursor').trim()
+    const expectedUserId = expectedUserIdFromAccountKey(params)
     return await resolveTeamDataSpaceOwner(ctx).listBindings({
       teamRef: stringParam(params, 'teamRef'),
       ...(spaceId === '' ? {} : { spaceId }),
@@ -295,6 +310,7 @@ const reader = marketReader()
       includeRevoked: params.includeRevoked === true,
       ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 50) }),
       ...(cursor === '' ? {} : { cursor }),
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
     }, requestSignal)
   },
   'miniapps.team.data-spaces.bindings.grant': async (ctx) => {
@@ -304,6 +320,7 @@ const reader = marketReader()
     const collectionGrants = (rawGrants && typeof rawGrants === 'object' && !Array.isArray(rawGrants)
       ? rawGrants
       : {}) as Record<string, ArkmeTeamDataSpaceCollectionGrant>
+    const expectedUserId = expectedUserIdFromAccountKey(params)
     return await resolveTeamDataSpaceOwner(ctx).grantBinding({
       teamRef: stringParam(params, 'teamRef'),
       spaceId: stringParam(params, 'spaceId'),
@@ -311,13 +328,16 @@ const reader = marketReader()
       mountKey: stringParam(params, 'mountKey'),
       ...(approvedVersion === '' ? {} : { approvedVersion }),
       collectionGrants,
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
     }, requestSignal)
   },
   'miniapps.team.data-spaces.bindings.revoke': async (ctx) => {
     const { params, requestSignal } = ctx
+    const expectedUserId = expectedUserIdFromAccountKey(params)
     return await resolveTeamDataSpaceOwner(ctx).revokeBinding({
       teamRef: stringParam(params, 'teamRef'),
       bindingId: stringParam(params, 'bindingId'),
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
     }, requestSignal)
   },
   'miniapps.team.publish': async (ctx) => {

@@ -348,7 +348,28 @@ export class ArkmeDesktopMiniAppRuntime {
       hasActivityWriteGrant: (session) => this.hasActivityWriteGrant(session),
       discardTrackedActivities: (session, targetVisitId) => this.discardTrackedActivities(session, targetVisitId),
       authoritativeGrantsForSession: (session) => this.authoritativeGrantsForSession(session),
+      assertSessionArtifactMatchesInstallation: (session) => this.assertSessionArtifactMatchesInstallation(session),
       confirmGrants: (confirmInput) => this.confirmGrants(confirmInput),
+    }
+  }
+
+  /**
+   * Fail-closed guard for shared `installation_id` windows: prevents a superseded old-version
+   * window from calling cloud `mp.teamCollection.*` after another window updated the installation.
+   */
+  private assertSessionArtifactMatchesInstallation(session: DesktopMiniAppSessionInternal): void {
+    if (!MINIAPP_ID_RE.test(session.extensionId)) return
+    this.ensurePersistedGrantsLoaded()
+    const saved = this.persistedGrants.get(session.installationId)
+    if (
+      saved &&
+      saved.extensionId === session.extensionId &&
+      (saved.version !== session.version || saved.webSha256.toLowerCase() !== session.webSha256.toLowerCase())
+    ) {
+      throw Object.assign(
+        new Error('该小程序已在其他窗口更新到新版本，当前旧窗口已暂停访问团队数据，请重新打开最新版本'),
+        { code: 'team_data_space_mount_reapproval_required' },
+      )
     }
   }
 
@@ -1768,8 +1789,15 @@ export class ArkmeDesktopMiniAppRuntime {
       !input.version?.trim() &&
       !input.shareRef?.trim()
 
+    const rawRequestTeamId = input.launchParams?.team_id
+    const numericRequestTeamId = typeof rawRequestTeamId === 'number'
+      ? rawRequestTeamId
+      : (typeof rawRequestTeamId === 'string' && /^\d+$/.test(rawRequestTeamId.trim()) ? Number(rawRequestTeamId.trim()) : NaN)
+    const parsedRequestTeamId = Number.isSafeInteger(numericRequestTeamId) && numericRequestTeamId > 0 ? numericRequestTeamId : undefined
+
     // Synchronous 0ms regulatory compliance gate BEFORE Local-First cache & offline fallback.
-    let allowOfflineFallback = canUseLocalFirstCache
+    // Team-scoped launches (parsedRequestTeamId !== undefined) ALWAYS run live resolve-install with team_id.
+    let allowOfflineFallback = canUseLocalFirstCache && parsedRequestTeamId === undefined
     const activeUserId = (await this.options.currentUserId()) ?? 0
     if (activeUserId > 0 && requestedExtensionId !== '') {
       const complianceState = this.getCachedComplianceState(activeUserId)
@@ -1795,7 +1823,7 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
 
-    if (canUseLocalFirstCache && allowOfflineFallback) {
+    if (canUseLocalFirstCache && allowOfflineFallback && parsedRequestTeamId === undefined) {
       const fast = await this.tryOpenCloudFromLocalCache({
         extensionId: requestedExtensionId,
         expectedAccountEpoch,
@@ -1830,11 +1858,6 @@ export class ArkmeDesktopMiniAppRuntime {
       platform_capabilities?: MiniAppPlatformCapability[]
       pending_capability_upgrades?: string[]
     }
-    const rawRequestTeamId = input.launchParams?.team_id
-    const numericRequestTeamId = typeof rawRequestTeamId === 'number'
-      ? rawRequestTeamId
-      : (typeof rawRequestTeamId === 'string' && /^\d+$/.test(rawRequestTeamId.trim()) ? Number(rawRequestTeamId.trim()) : NaN)
-    const parsedRequestTeamId = Number.isSafeInteger(numericRequestTeamId) && numericRequestTeamId > 0 ? numericRequestTeamId : undefined
     let resolved: ResolveInstallPayload
     try {
       resolved = await this.options.extensionPost<ResolveInstallPayload>(
@@ -2462,6 +2485,7 @@ export class ArkmeDesktopMiniAppRuntime {
       return undefined
     }
     if (manifest.privacy_tier === 'strict_isolated') return undefined
+    if (Array.isArray(manifest.team_data_mounts) && manifest.team_data_mounts.length > 0) return undefined
     // First-party online-web system MiniApps MUST NEVER run inside the 127.0.0.1 sandboxed iframe fast-path.
     if (manifest.online_web !== undefined) return undefined
     if (Array.isArray(manifest.permissions) && manifest.permissions.some((p) => String(p?.scope ?? '') === 'system:docs')) {
@@ -2606,7 +2630,7 @@ export class ArkmeDesktopMiniAppRuntime {
     expectedAccountEpoch: number,
     teamId?: number,
   ): void {
-    const key = `${env}:${userId}:${cached.extensionId}`
+    const key = `${env}:${userId}:${cached.extensionId}:${teamId ?? 0}`
     if (this.backgroundRefreshInFlight.has(key) || this.closed) return
     this.backgroundRefreshInFlight.add(key)
     void (async () => {
@@ -3211,10 +3235,12 @@ export class ArkmeDesktopMiniAppRuntime {
       const allRequiredSatisfied = !hasDesktopCrossBoundaryCoexistenceConflict(filteredScopes) && sibling.permissions.every(
         (p) => !p.required || filteredScopes.has(p.scope) || DESKTOP_PROVISIONAL_DEFERRABLE_SCOPES.has(p.scope),
       )
-      // Auto-confirm only matching contract siblings; if required scopes are no longer satisfied, require re-consent.
+      // Auto-confirm only matching contract siblings; if required scopes are no longer satisfied,
+      // or a superseded old-version window holds storage:team, require re-consent / fail closed.
+      const siblingHasTeamStorage = sibling.permissions.some((p) => p.scope === 'storage:team')
       if (exactPackageMatch && siblingContractKey === confirmedContractKey && allRequiredSatisfied) {
         sibling.grantsConfirmed = true
-      } else if (!allRequiredSatisfied) {
+      } else if (!allRequiredSatisfied || (!exactPackageMatch && siblingHasTeamStorage)) {
         sibling.grantsConfirmed = false
       }
       if (!this.hasActivityWriteGrant(sibling)) {

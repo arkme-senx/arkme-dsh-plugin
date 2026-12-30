@@ -16,6 +16,7 @@ export interface BridgeStorageHost {
   readonly localTeamCollections: Map<string, LocalTeamCollectionBucket>
   readonly localStorageManager?: DesktopMiniAppLocalStorageManager
   readonly runtimeEnvironment?: string
+  assertSessionArtifactMatchesInstallation?(session: DesktopMiniAppSessionInternal): void
 }
 
 export function handleLocalStoreMethod(
@@ -469,12 +470,15 @@ export async function handleTeamCollectionMethod(
     'mp.teamCollection.query': { action: 'query', path: '/api/v1/miniapps/team-collection/query', isWrite: false },
     'mp.teamCollection.sync': { action: 'sync', path: '/api/v1/miniapps/team-collection/sync', isWrite: false },
     'mp.teamCollection.listMounts': { action: 'mounts', path: '/api/v1/miniapps/team-collection/mounts', isWrite: false },
+    'mp.teamCollection.attendanceRemind': { action: 'attendance/remind', path: '/api/v1/miniapps/team-collection/attendance/remind', isWrite: false },
   }
   const spec = actionMap[method]
   if (!spec) {
     throw Object.assign(new Error(`不支持的 teamCollection 方法: ${method}`), { code: 'invalid_request' })
   }
   if (MINIAPP_ID_RE.test(session.extensionId)) {
+    // Fail closed if another window updated the shared installation_id to a newer artifact version/hash.
+    host.assertSessionArtifactMatchesInstallation?.(session)
     let payload: Record<string, unknown>
     if (method === 'mp.teamCollection.listMounts') {
       // Strict allowlist for `/api/v1/miniapps/team-collection/mounts`: only server-authenticated
@@ -483,6 +487,48 @@ export async function handleTeamCollectionMethod(
         installation_id: session.installationId,
         extension_id: session.extensionId,
         team_id: teamId,
+      }
+    } else if (method === 'mp.teamCollection.attendanceRemind') {
+      const targetUserId = typeof params.target_user_id === 'number' && Number.isSafeInteger(params.target_user_id) && params.target_user_id > 0
+        ? params.target_user_id
+        : 0
+      if (!targetUserId) {
+        throw Object.assign(new Error('attendanceRemind 需要正整数 target_user_id'), { code: 'invalid_request' })
+      }
+      if (typeof session.userId === 'number' && session.userId > 0 && targetUserId === session.userId) {
+        throw Object.assign(new Error('不能向本人发送打卡提醒'), { code: 'invalid_request' })
+      }
+      const dateStr = typeof params.date === 'string' ? params.date.trim() : ''
+      const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr)
+      if (!dateMatch) {
+        throw Object.assign(new Error('date 必须为有效日期（YYYY-MM-DD）'), { code: 'invalid_request' })
+      }
+      const y = Number(dateMatch[1]), m = Number(dateMatch[2]), d = Number(dateMatch[3])
+      const probe = new Date(Date.UTC(y, m - 1, d))
+      if (probe.getUTCFullYear() !== y || probe.getUTCMonth() + 1 !== m || probe.getUTCDate() !== d) {
+        throw Object.assign(new Error('date 必须为有效日期（YYYY-MM-DD）'), { code: 'invalid_request' })
+      }
+      const slot = typeof params.slot === 'string' ? params.slot.trim() : ''
+      if (slot !== 'in' && slot !== 'out') {
+        throw Object.assign(new Error('slot 仅支持 in 或 out'), { code: 'invalid_request' })
+      }
+      payload = {
+        installation_id: session.installationId,
+        extension_id: session.extensionId,
+        team_id: teamId,
+        target_user_id: targetUserId,
+        date: dateStr,
+        slot,
+      }
+      if (params.kind !== undefined && params.kind !== null) {
+        if (typeof params.kind !== 'string') {
+          throw Object.assign(new Error('kind 必须为字符串'), { code: 'invalid_request' })
+        }
+        const kind = params.kind.trim()
+        if (kind !== '' && kind !== 'punch' && kind !== 'makeup') {
+          throw Object.assign(new Error('kind 仅支持空字符串、punch 或 makeup'), { code: 'invalid_request' })
+        }
+        if (kind !== '') payload.kind = kind
       }
     } else {
       const reservedKeys = new Set([
@@ -518,6 +564,9 @@ export async function handleTeamCollectionMethod(
       team_id: teamId,
       mounts: [],
     }
+  }
+  if (method === 'mp.teamCollection.attendanceRemind') {
+    throw Object.assign(new Error('本地未上架预览暂不支持发送打卡提醒'), { code: 'upstream_unavailable' })
   }
   if (typeof params.mount === 'string' && params.mount.trim() !== '') {
     if (spec.isWrite) {

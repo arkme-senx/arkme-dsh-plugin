@@ -59,6 +59,7 @@ export type MiniAppErrorCode =
   | 'team_data_space_store_unavailable'
   | 'resync_truncated'
   | 'full_resync_required'
+  | 'location_unavailable'
   | 'popup_blocked'
   | 'keyword_snapshot_expired'
 
@@ -694,7 +695,14 @@ export interface ArkmeMiniAppSDK {
     query(params: { team_id: number; mount?: string; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }): Promise<{ stored_schema_version: number; latest_seq: number; acl_version?: string; items: CollectionDoc[]; has_more: boolean; next_cursor?: string }>
     sync(params: { team_id: number; mount?: string; acl_version?: string; collection?: string; since_seq: number; limit?: number }): Promise<{ stored_schema_version: number; latest_seq: number; scanned_seq?: number; acl_version?: string; min_available_seq: number; items: CollectionDoc[]; has_more: boolean; full_resync_required: boolean }>
     listMounts(params: { team_id: number }): Promise<{ team_id: number; mounts: Array<{ mount_key: string; label: string; suggested_slug?: string; status: 'bound' | 'unbound' | 'reapproval_required'; space_id?: string; space_slug?: string; space_display_name?: string; policy_revision?: number; binding_revision?: number; granted_collections: string[] }> }>
+    attendanceRemind(params: { team_id: number; target_user_id: number; date: string; slot: 'in' | 'out'; kind?: 'punch' | 'makeup' | '' }): Promise<Record<string, unknown>>
     resync(params: { team_id: number; mount?: string; acl_version?: string; collection: string; limit?: number; anchor_seq?: number; stored_schema_version?: number }): Promise<{ team_id: number; items: CollectionDoc[]; latest_seq: number; scanned_seq: number; stored_schema_version: number; acl_version?: string }>
+  }
+  /** Optional foreground location attestation (location:attest, Bridge >= 2.12.0; unsupported on Desktop). */
+  location?: {
+    getPermissionStatus(): Promise<{ declared: boolean; granted: boolean; miniapp_granted: boolean; os_status: string; supported: boolean }>
+    requestPermission(params?: { reason?: string }): Promise<{ granted: boolean; os_status: string }>
+    attest(params?: Record<string, unknown>): Promise<Record<string, unknown>>
   }
   pipeline: {
     /** Manage background analysis pipelines declared in manifest.json#pipelines (requires pipeline:run + storage:private). */

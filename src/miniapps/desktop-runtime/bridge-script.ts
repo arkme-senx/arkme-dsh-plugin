@@ -1091,6 +1091,7 @@ ${strictFlagSnippet}${bootstrapSnippet}${bootEpochSnippet}${bootCacheSnippet}
         query: function (p) { return call('mp.teamCollection.query', p || {}); },
         sync: function (p) { return call('mp.teamCollection.sync', p || {}); },
         listMounts: function (p) { return call('mp.teamCollection.listMounts', p || {}); },
+        attendanceRemind: function (p) { return call('mp.teamCollection.attendanceRemind', p || {}); },
         resync: function (p) {
           var opts = p || {};
           var rawTeamId = opts.team_id;
@@ -1103,19 +1104,10 @@ ${strictFlagSnippet}${bootstrapSnippet}${bootEpochSnippet}${bootCacheSnippet}
             return Promise.reject({ code: 'invalid_request', message: 'collection is required for mp.teamCollection.resync()' });
           }
           var mountKey = typeof opts.mount === 'string' ? opts.mount.trim() : '';
-          var initialAclVersion = typeof opts.acl_version === 'string' ? opts.acl_version.trim() : '';
           var limit = opts.limit || 100;
           var initialAnchor = typeof opts.anchor_seq === 'number' ? opts.anchor_seq : null;
           var storedSchemaVersion = (typeof opts.stored_schema_version === 'number' && opts.stored_schema_version > 0) ? opts.stored_schema_version : 0;
-          var currentAclVersion = initialAclVersion;
-          function updateMeta(res) {
-            if (res && typeof res.stored_schema_version === 'number' && res.stored_schema_version > 0) {
-              storedSchemaVersion = res.stored_schema_version;
-            }
-            if (res && typeof res.acl_version === 'string' && res.acl_version.trim()) {
-              currentAclVersion = res.acl_version.trim();
-            }
-          }
+          var currentAclVersion = typeof opts.acl_version === 'string' ? opts.acl_version.trim() : '';
           function buildSyncParams(sinceSeq, reqLimit, aclVer) {
             var s = { team_id: teamId, collection: col, since_seq: sinceSeq, limit: reqLimit };
             if (mountKey) s.mount = mountKey;
@@ -1124,25 +1116,42 @@ ${strictFlagSnippet}${bootstrapSnippet}${bootEpochSnippet}${bootCacheSnippet}
           }
           function runPass(attempt, explicitAnchor) {
             var byId = Object.create(null);
+            var snapshotAclVersion = '';
+            function checkAclAndSchema(res) {
+              if (res && typeof res.stored_schema_version === 'number' && res.stored_schema_version > 0) {
+                storedSchemaVersion = res.stored_schema_version;
+              }
+              var resAcl = (res && typeof res.acl_version === 'string') ? res.acl_version.trim() : '';
+              if (resAcl) {
+                if (!snapshotAclVersion) {
+                  snapshotAclVersion = resAcl;
+                  currentAclVersion = resAcl;
+                } else if (resAcl !== snapshotAclVersion) {
+                  currentAclVersion = resAcl;
+                  return false;
+                }
+              }
+              return true;
+            }
             var initPromise = explicitAnchor !== null
               ? Promise.resolve({ latest_seq: explicitAnchor })
               : call('mp.teamCollection.sync', buildSyncParams(0, 1, ''));
             return initPromise.then(function (headRes) {
               var anchor = (headRes && typeof headRes.latest_seq === 'number') ? headRes.latest_seq : 0;
-              updateMeta(headRes);
+              checkAclAndSchema(headRes);
               var seenCursors = Object.create(null);
-              var queryPages = 0;
-              var MAX_QUERY_PAGES = 200;
               function pullQuery(cursor) {
-                queryPages += 1;
-                if (queryPages > MAX_QUERY_PAGES) {
-                  return Promise.reject({ code: 'resync_truncated', message: 'team collection query exceeded max page cap during resync' });
-                }
                 var q = { team_id: teamId, collection: col, limit: limit };
                 if (mountKey) q.mount = mountKey;
                 if (cursor) q.cursor = cursor;
                 return call('mp.teamCollection.query', q).then(function (qRes) {
-                  updateMeta(qRes);
+                  if (!checkAclAndSchema(qRes)) {
+                    if (attempt < 2) {
+                      var restartAnchor = (qRes && typeof qRes.latest_seq === 'number') ? qRes.latest_seq : null;
+                      return { __restart: true, anchor: restartAnchor };
+                    }
+                    return Promise.reject({ code: 'full_resync_required', message: 'team collection ACL changed during resync; please retry' });
+                  }
                   var items = (qRes && Array.isArray(qRes.items)) ? qRes.items : [];
                   for (var i = 0; i < items.length; i++) byId[items[i].doc_id] = items[i];
                   if (qRes && qRes.has_more) {
@@ -1153,20 +1162,15 @@ ${strictFlagSnippet}${bootstrapSnippet}${bootEpochSnippet}${bootCacheSnippet}
                     seenCursors[nextCursor] = true;
                     return pullQuery(nextCursor);
                   }
-                  return anchor;
+                  return { __restart: false, anchor: anchor };
                 });
               }
-              var syncPages = 0;
-              var MAX_SYNC_PAGES = 200;
               function catchUp(sinceSeq) {
-                syncPages += 1;
-                if (syncPages > MAX_SYNC_PAGES) {
-                  return Promise.reject({ code: 'resync_truncated', message: 'team collection sync exceeded max page cap during resync' });
-                }
-                return call('mp.teamCollection.sync', buildSyncParams(sinceSeq, limit, currentAclVersion)).then(function (sRes) {
-                  updateMeta(sRes);
+                return call('mp.teamCollection.sync', buildSyncParams(sinceSeq, limit, snapshotAclVersion || currentAclVersion)).then(function (sRes) {
+                  var aclConsistent = checkAclAndSchema(sRes);
                   var latestAfterSync = (sRes && typeof sRes.latest_seq === 'number') ? sRes.latest_seq : null;
                   if (
+                    !aclConsistent ||
                     (sRes && sRes.full_resync_required) ||
                     (latestAfterSync !== null && (latestAfterSync < anchor || latestAfterSync < sinceSeq))
                   ) {
@@ -1194,15 +1198,25 @@ ${strictFlagSnippet}${bootstrapSnippet}${bootEpochSnippet}${bootCacheSnippet}
                   var list = [];
                   for (var k in byId) if (Object.prototype.hasOwnProperty.call(byId, k)) list.push(byId[k]);
                   var out = { team_id: teamId, items: list, latest_seq: finalSeq, scanned_seq: finalScannedSeq, stored_schema_version: storedSchemaVersion };
-                  if (currentAclVersion) out.acl_version = currentAclVersion;
+                  if (snapshotAclVersion || currentAclVersion) out.acl_version = snapshotAclVersion || currentAclVersion;
                   return out;
                 });
               }
-              return pullQuery('').then(function (a) { return catchUp(a); });
+              return pullQuery('').then(function (qOutcome) {
+                if (qOutcome && qOutcome.__restart) {
+                  return runPass(attempt + 1, qOutcome.anchor);
+                }
+                return catchUp(qOutcome.anchor);
+              });
             });
           }
           return runPass(0, initialAnchor);
         }
+      },
+      location: {
+        getPermissionStatus: function () { return call('mp.location.getPermissionStatus', {}); },
+        requestPermission: function (p) { return call('mp.location.requestPermission', p || {}); },
+        attest: function (p) { return call('mp.location.attest', p || {}); }
       },
       ai: { complete: function (p) { return call('mp.ai.complete', p || {}); } },
       notification: {

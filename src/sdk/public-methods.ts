@@ -531,6 +531,12 @@ export const ARKME_SDK_UNPUBLISHED_METHODS: ReadonlySet<ArkmeSdkPublicMethod> = 
   'updateManagedBot',
   'deleteManagedBot',
   'resolveAssetLink',
+  'listTeamDataSpaces',
+  'getTeamDataSpace',
+  'adoptTeamDataSpace',
+  'listTeamDataSpaceBindings',
+  'grantTeamDataSpaceBinding',
+  'revokeTeamDataSpaceBinding',
 ])
 
 /**

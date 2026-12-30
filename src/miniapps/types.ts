@@ -77,6 +77,7 @@ export type MiniAppPermissionScope =
   | 'quick_note:read'
   | 'quick_note:write'
   | 'person:read'
+  | 'location:attest'
   | 'event:read'
   | 'event:write'
   | 'event:manage'
@@ -221,6 +222,7 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'chat:common_groups.read',
   'tag:manage',
   'person:read',
+  'location:attest',
   'event:read',
   'event:write',
   'event:manage',
@@ -595,6 +597,7 @@ export type MiniAppBridgeErrorCode =
   | 'team_data_space_store_unavailable'
   | 'resync_truncated'
   | 'full_resync_required'
+  | 'location_unavailable'
   | 'popup_blocked'
   | 'not_authority'
   | 'not_seated'

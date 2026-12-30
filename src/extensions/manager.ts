@@ -861,8 +861,8 @@ export class ArkmeExtensionManager {
     team_id: number
     limit?: number
     cursor?: string
-  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeTeamDataSpacesListWire> {
-    return await this.client.listTeamDataSpaces(input, signal)
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpacesListWire> {
+    return await this.client.listTeamDataSpaces(input, signal, options)
   }
 
   async getTeamDataSpace(input: {
@@ -870,8 +870,8 @@ export class ArkmeExtensionManager {
     space_id?: string
     slug?: string
     source_extension_id?: string
-  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeTeamDataSpaceGetWire> {
-    return await this.client.getTeamDataSpace(input, signal)
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceGetWire> {
+    return await this.client.getTeamDataSpace(input, signal, options)
   }
 
   async adoptTeamDataSpace(input: {
@@ -880,8 +880,8 @@ export class ArkmeExtensionManager {
     slug: string
     display_name?: string
     description?: string
-  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeTeamDataSpaceAdoptWire> {
-    return await this.client.adoptTeamDataSpace(input, signal)
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceAdoptWire> {
+    return await this.client.adoptTeamDataSpace(input, signal, options)
   }
 
   async listTeamDataSpaceBindings(input: {
@@ -891,8 +891,8 @@ export class ArkmeExtensionManager {
     include_revoked?: boolean
     limit?: number
     cursor?: string
-  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeTeamDataSpaceBindingsListWire> {
-    return await this.client.listTeamDataSpaceBindings(input, signal)
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceBindingsListWire> {
+    return await this.client.listTeamDataSpaceBindings(input, signal, options)
   }
 
   async grantTeamDataSpaceBinding(input: {
@@ -902,15 +902,15 @@ export class ArkmeExtensionManager {
     mount_key: string
     approved_version?: string
     collection_grants: Record<string, import('./types.js').ArkmeTeamDataSpaceCollectionGrant>
-  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeTeamDataSpaceBindingGrantWire> {
-    return await this.client.grantTeamDataSpaceBinding(input, signal)
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceBindingGrantWire> {
+    return await this.client.grantTeamDataSpaceBinding(input, signal, options)
   }
 
   async revokeTeamDataSpaceBinding(input: {
     team_id: number
     binding_id: string
-  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeTeamDataSpaceBindingRevokeWire> {
-    return await this.client.revokeTeamDataSpaceBinding(input, signal)
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceBindingRevokeWire> {
+    return await this.client.revokeTeamDataSpaceBinding(input, signal, options)
   }
 
   async publishSessions(limit = 20, offset = 0, signal?: AbortSignal): Promise<ArkmeExtensionPublishPage> {

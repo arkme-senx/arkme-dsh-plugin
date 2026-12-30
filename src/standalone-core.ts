@@ -2929,6 +2929,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                     parsedOp.startsWith('miniapps.')
                     && !parsedOp.startsWith('miniapps.desktop.')
                     && !parsedOp.startsWith('miniapps.conversation.')
+                    && !parsedOp.startsWith('miniapps.team.data-spaces.')
                   )
                   || parsedOp.startsWith('records.import-manifest.')
                 )) {

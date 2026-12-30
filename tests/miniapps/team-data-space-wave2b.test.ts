@@ -223,14 +223,19 @@ describe('Team Data Space Wave 2B', () => {
     }))
     expect(tooMany.errors.some(e => e.code === 'manifest_team_data_mounts_invalid')).toBe(true)
 
-    // reserved 'default', duplicate mount_key, label > 40, bad suggested_slug, attendance_devices, non-read access
+    // 64-char label passes (matches PROD miniapp_validator.go:1996); 65-char fails
+    expect(validateMiniAppManifest(makeValidManifest({
+      team_data_mounts: [{ mount_key: 'ok_slot', label: 'x'.repeat(64), collections: [{ name: 'c1', access: 'read' }] }],
+    })).errors).toEqual([])
+
+    // reserved 'default', duplicate mount_key, label > 64, bad suggested_slug, attendance_devices, non-read access
     for (const badMount of [
       [{ mount_key: 'default', label: 'A', collections: [{ name: 'c1', access: 'read' }] }],
       [
         { mount_key: 'dup_slot', label: 'A', collections: [{ name: 'c1', access: 'read' }] },
         { mount_key: 'dup_slot', label: 'B', collections: [{ name: 'c2', access: 'read' }] },
       ],
-      [{ mount_key: 'ok_slot', label: 'x'.repeat(41), collections: [{ name: 'c1', access: 'read' }] }],
+      [{ mount_key: 'ok_slot', label: 'x'.repeat(65), collections: [{ name: 'c1', access: 'read' }] }],
       [{ mount_key: 'ok_slot', label: 'A', suggested_slug: 'BAD SLUG', collections: [{ name: 'c1', access: 'read' }] }],
       [{ mount_key: 'ok_slot', label: 'A', collections: [{ name: 'attendance_devices', access: 'read' }] }],
       [{ mount_key: 'ok_slot', label: 'A', collections: [{ name: 'c1', access: 'write' }] }],
@@ -249,13 +254,16 @@ describe('Team Data Space Wave 2B', () => {
     })).errors.some(e => e.code === 'manifest_team_data_mount_scope_conflict')).toBe(true)
     expect(validateMiniAppManifest(makeValidManifest({ privacy_tier: 'strict_isolated' })).errors.some(e => e.code === 'manifest_strict_isolated_decl_forbidden')).toBe(true)
 
-    // Code detection + directory bridge floor
+    // Code detection (dot & bracket notation) + directory bridge floor
     expect(extractMiniAppScopesFromCode('window.mp.teamCollection.listMounts({ team_id: 1 })')).toContain('storage:team')
+    expect(extractMiniAppScopesFromCode("window.mp['teamCollection']['listMounts']({ team_id: 1 })")).toContain('storage:team')
+    expect(extractMiniAppScopesFromCode("window.mp.teamCollection['listMounts']({ team_id: 1 })")).toContain('storage:team')
+    expect(extractMiniAppScopesFromCode("window.mp['location']['attest']({})")).toContain('location:attest')
     const bundleDir = makeTempDir('tds-w2b-bundle-')
     createMinimalBundle(bundleDir, {
       ...makeValidManifest({ min_bridge_version: '2.14.0' }),
       team_data_mounts: undefined,
-    }, 'window.mp.teamCollection.listMounts({ team_id: 1 });')
+    }, "window.mp['teamCollection']['listMounts']({ team_id: 1 });")
     const report = verifyMiniAppDirectory(bundleDir)
     expect(report.errors.some(e => e.code === 'manifest_team_data_mount_min_bridge_too_low')).toBe(true)
   })
@@ -670,5 +678,297 @@ describe('Team Data Space Wave 2B', () => {
 
     // Verify ArkmePluginError compatibility
     expect(new ArkmePluginError('x', 'y', false, 400).code).toBe('x')
+  })
+
+  it('R1 fixes: leading-_ collection, expectedUserId pinning, mid-query ACL restart, >200 pages resync, member read-only & pagination, stale-version guard, location:attest & attendanceRemind', async () => {
+    // R1-001: leading-_ collection name allowed in Host Owner
+    const pinnedCalls: Array<{ path: string; opts?: { expectedUserId?: number } }> = []
+    const pinnedClient = new ArkmeCloudMarketClient(async <T>(p: string, _body: Record<string, unknown>, _sig?: AbortSignal, opts?: { expectedUserId?: number }) => {
+      pinnedCalls.push({ path: p, ...(opts ? { opts } : {}) })
+      if (p.endsWith('/bindings/grant')) return { team_id: 901, created: true, binding: SAMPLE_BINDING_WIRE } as T
+      return { team_id: 901, can_manage_team: true, items: [SAMPLE_SPACE_WIRE], has_more: false } as T
+    })
+    const owner = createTeamDataSpaceHostOwner({ resolveTeamRefs: async () => ({ teamIds: [901] }), client: pinnedClient })
+    await owner.grantBinding({
+      teamRef: 'teamref_ok',
+      spaceId: SAMPLE_SPACE_ID,
+      extensionId: SAMPLE_DST_EXT,
+      mountKey: 'attendance_src',
+      collectionGrants: { _internal_records: { read: true } },
+    })
+    // R1-017/R1-019: expectedAccountKey threads expectedUserId
+    await extensionsMiniAppsRemoteHostRoutes['miniapps.team.data-spaces.list']!({
+      params: { teamRef: 'teamref_ok', expectedAccountKey: 'test:42' },
+      service: { resolveMiniAppTeamGrantRefs: async () => ({ teamIds: [901] }) },
+      cloudMarketClient: pinnedClient,
+      requestSignal: undefined,
+    } as unknown as HostRouteContext)
+    expect(pinnedCalls.some(c => c.path.endsWith('/team-data-spaces/list') && c.opts?.expectedUserId === 42)).toBe(true)
+
+    // R1-002 & R1-003: mid-query ACL change restarts & discards stale docs; 205 pages succeed without truncation
+    const script = buildDesktopBridgeScript({
+      sessionId: 'sess_r1',
+      extensionId: SAMPLE_DST_EXT,
+      version: '1.0.0',
+      name: 'R1',
+      grantedPermissions: ['storage:team'],
+      grants: [{ scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [101] }],
+    })
+    let qCall = 0
+    const aclSandbox = createSandboxMp(script, (method, params) => {
+      if (method === 'mp.teamCollection.sync') {
+        const s = params.since_seq as number
+        return { team_id: 101, latest_seq: 10, scanned_seq: 10, acl_version: s === 0 && qCall === 0 ? 'acl_v1' : 'acl_v2', items: [], has_more: false }
+      }
+      if (method === 'mp.teamCollection.query') {
+        qCall += 1
+        if (qCall === 1) return { team_id: 101, latest_seq: 10, acl_version: 'acl_v1', items: [{ doc_id: 'old_acl_doc', seq: 1 }], has_more: true, next_cursor: 'p2' }
+        if (qCall === 2) return { team_id: 101, latest_seq: 10, acl_version: 'acl_v2', items: [{ doc_id: 'mixed_doc', seq: 2 }], has_more: false }
+        return { team_id: 101, latest_seq: 10, acl_version: 'acl_v2', items: [{ doc_id: 'clean_v2_doc', seq: 3 }], has_more: false }
+      }
+      return {}
+    })
+    const aclOut = await aclSandbox.mp.teamCollection.resync({ team_id: 101, mount: 'attendance_src', collection: 'c' })
+    expect(aclOut.acl_version).toBe('acl_v2')
+    expect((aclOut.items as Array<{ doc_id: string }>).map(i => i.doc_id)).toEqual(['clean_v2_doc'])
+
+    // >200 pages (205 query + 205 sync) in both bridge-script and sdk-runtime
+    let qPage = 0
+    let sPage = 0
+    const bigSandbox = createSandboxMp(script, (method, params) => {
+      if (method === 'mp.teamCollection.query') {
+        qPage += 1
+        return {
+          team_id: 101,
+          latest_seq: 205,
+          items: [{ doc_id: `q_${qPage}`, seq: qPage }],
+          has_more: qPage < 205,
+          ...(qPage < 205 ? { next_cursor: `c_${qPage + 1}` } : {}),
+        }
+      }
+      if (method === 'mp.teamCollection.sync') {
+        if ((params.since_seq as number) === 0 && params.limit === 1) {
+          return { team_id: 101, latest_seq: 0, scanned_seq: 0, items: [], has_more: false }
+        }
+        sPage += 1
+        return {
+          team_id: 101,
+          latest_seq: 205,
+          scanned_seq: sPage,
+          items: [{ doc_id: `s_${sPage}`, seq: sPage }],
+          has_more: sPage < 205,
+        }
+      }
+      return {}
+    })
+    const bigOut = await bigSandbox.mp.teamCollection.resync({ team_id: 101, collection: 'big' })
+    expect(qPage).toBe(205)
+    expect(sPage).toBe(205)
+    expect(bigOut.scanned_seq).toBe(205)
+
+    // sdk-runtime: 205 pages + mid-query ACL restart
+    let sdkListener: ((msg: Record<string, unknown>) => void) | undefined
+    let sdkQ = 0
+    const sdk = createMiniAppSDK({
+      send: (env) => {
+        if (env.type !== 'request') return
+        const method = env.method ?? ''
+        let data: unknown = {}
+        if (method === 'mp.teamCollection.sync') {
+          data = { team_id: 101, latest_seq: 205, scanned_seq: 205, acl_version: sdkQ >= 2 ? 'v2' : 'v1', items: [], has_more: false }
+        } else if (method === 'mp.teamCollection.query') {
+          sdkQ += 1
+          if (sdkQ === 1) data = { team_id: 101, latest_seq: 205, acl_version: 'v1', items: [{ doc_id: 'stale' }], has_more: true, next_cursor: 'p2' }
+          else if (sdkQ === 2) data = { team_id: 101, latest_seq: 205, acl_version: 'v2', items: [], has_more: false }
+          else data = { team_id: 101, latest_seq: 205, acl_version: 'v2', items: [{ doc_id: `d_${sdkQ}` }], has_more: sdkQ < 207, ...(sdkQ < 207 ? { next_cursor: `p_${sdkQ}` } : {}) }
+        }
+        queueMicrotask(() => {
+          sdkListener?.({ v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method, result: { ok: true, data, error: null, meta: {} } })
+        })
+      },
+      onReceive: (l) => { sdkListener = l; return () => { sdkListener = undefined } },
+    })
+    const sdkOut = await sdk.teamCollection!.resync({ team_id: 101, mount: 'm', collection: 'c' })
+    expect(sdkOut.acl_version).toBe('v2')
+    expect(sdkOut.items.length).toBe(205)
+
+    // R1-004/R1-005/R1-006/R1-014: TeamDataSpaceModal member read-only skips bindings.list & no catalog.detail
+    const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    const modalOps: string[] = []
+    const callSpy = vi.spyOn(clientApi, 'callArkme').mockImplementation(async (op: string) => {
+      modalOps.push(op)
+      if (op === 'miniapps.team.data-spaces.list') {
+        return {
+          team_ref: 'teamref_ok',
+          can_manage_team: false,
+          items: [{
+            space_id: SAMPLE_SPACE_ID,
+            team_ref: 'teamref_ok',
+            slug: 'attendance-core',
+            display_name: '考勤核心数据',
+            schema_version: 2,
+            policy_revision: 1,
+            status: 'active',
+            collection_names: ['checkin_rules'],
+            created_at: 1,
+            updated_at: 1,
+          }],
+          has_more: true,
+          next_cursor: 'cur_2',
+        } as never
+      }
+      return {} as never
+    })
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(createElement(TeamDataSpaceModal, {
+          accountKey: 'test:1',
+          teamRef: 'teamref_ok',
+          teamName: '测试团队',
+          initialCanManageTeam: true,
+          teamMiniApps: [],
+          onClose: () => {},
+        }))
+      })
+      await act(async () => { await new Promise(r => setTimeout(r, 20)) })
+      expect(modalOps).toEqual(['miniapps.team.data-spaces.list'])
+      expect(container.textContent).toContain('只读成员视图')
+      expect(container.textContent).toContain('加载更多')
+    } finally {
+      await act(async () => { root.unmount() })
+      container.remove()
+      callSpy.mockRestore()
+      ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv
+    }
+
+    // R1-008: stale-version window guard rejects cloud mp.teamCollection.* before hitting extensionPost
+    const { handleTeamCollectionMethod } = await import('../../src/miniapps/desktop-runtime/bridge-storage.js')
+    const guardCalls: string[] = []
+    await expect(handleTeamCollectionMethod(
+      {
+        options: { extensionPost: async <T>(p: string) => { guardCalls.push(p); return {} as T } },
+        sessions: new Map(),
+        localTeamCollections: new Map(),
+        assertSessionArtifactMatchesInstallation: () => {
+          throw Object.assign(new Error('stale version'), { code: 'team_data_space_mount_reapproval_required' })
+        },
+      },
+      { sessionId: 's_old', installationId: 'inst_shared', extensionId: SAMPLE_DST_EXT, version: '1.0.0', webSha256: 'aaa', storageSchemaVersion: 1, rootDir: '' } as never,
+      'mp.teamCollection.listMounts',
+      101,
+      { team_id: 101 },
+    )).rejects.toMatchObject({ code: 'team_data_space_mount_reapproval_required' })
+    expect(guardCalls).toEqual([])
+
+    // R1-009: location:attest (2.12.0 optional) & attendanceRemind (2.14.0 strict allowlist)
+    const locManifest = {
+      ...makeValidManifest({ min_bridge_version: '2.12.0' }),
+      team_data_mounts: undefined,
+      permissions: [
+        { scope: 'storage:team', required: true, default_range: 'selected_teams', reason: 'team' },
+        { scope: 'location:attest', required: false, default_range: 'all', reason: 'field checkin' },
+      ],
+    }
+    expect(validateMiniAppManifest(locManifest).errors).toEqual([])
+    expect(validateMiniAppManifest({
+      ...locManifest,
+      permissions: [{ scope: 'location:attest', required: true, default_range: 'all', reason: 'forced' }],
+    }).errors.some(e => e.code === 'manifest_location_attest_must_be_optional')).toBe(true)
+
+    const locDir = makeTempDir('tds-loc-')
+    createMinimalBundle(locDir, locManifest)
+    const remindCalls: Array<{ path: string; body: Record<string, unknown> }> = []
+    const rt = new ArkmeDesktopMiniAppRuntime({
+      webPort: 4173,
+      environment: 'test',
+      stateDirectory: makeTempDir('tds-loc-state-'),
+      currentUserId: async () => 1,
+      extensionPost: async <T>(p: string, body: Record<string, unknown>) => {
+        remindCalls.push({ path: p, body })
+        return { ok: true } as T
+      },
+    })
+    try {
+      const s = await rt.openLocal({ distDir: locDir })
+      const status = await rt.handleBridgeCall({
+        sessionId: s.sessionId,
+        envelope: { v: 1, type: 'request', id: 'l1', source: 'web', target: 'host', method: 'mp.location.getPermissionStatus', params: {} },
+      })
+      expect(status.reply?.result?.data).toEqual({
+        declared: true,
+        granted: false,
+        miniapp_granted: false,
+        os_status: 'unsupported',
+        supported: false,
+      })
+      const attest = await rt.handleBridgeCall({
+        sessionId: s.sessionId,
+        envelope: { v: 1, type: 'request', id: 'l2', source: 'web', target: 'host', method: 'mp.location.attest', params: {} },
+      })
+      expect(attest.reply?.result?.ok).toBe(false)
+      expect(attest.reply?.result?.error?.code).toBe('location_unavailable')
+
+      // attendanceRemind allowlist & validation via handleTeamCollectionMethod
+      await handleTeamCollectionMethod(
+        {
+          options: { extensionPost: async <T>(p: string, body: Record<string, unknown>) => { remindCalls.push({ path: p, body }); return { sent: true } as T } },
+          sessions: new Map(),
+          localTeamCollections: new Map(),
+        },
+        { sessionId: 'sc', installationId: 'ic', extensionId: SAMPLE_DST_EXT, userId: 1, storageSchemaVersion: 1, rootDir: locDir } as never,
+        'mp.teamCollection.attendanceRemind',
+        101,
+        { team_id: 101, target_user_id: 2, date: '2026-12-30', slot: 'in', kind: 'punch', extra: 'drop' },
+      )
+      expect(remindCalls[0]).toEqual({
+        path: '/api/v1/miniapps/team-collection/attendance/remind',
+        body: {
+          installation_id: 'ic',
+          extension_id: SAMPLE_DST_EXT,
+          team_id: 101,
+          target_user_id: 2,
+          date: '2026-12-30',
+          slot: 'in',
+          kind: 'punch',
+        },
+      })
+      await expect(handleTeamCollectionMethod(
+        { options: { extensionPost: async <T>() => ({} as T) }, sessions: new Map(), localTeamCollections: new Map() },
+        { sessionId: 'sc', installationId: 'ic', extensionId: SAMPLE_DST_EXT, userId: 2, storageSchemaVersion: 1, rootDir: locDir } as never,
+        'mp.teamCollection.attendanceRemind',
+        101,
+        { team_id: 101, target_user_id: 2, date: '2026-12-30', slot: 'in' },
+      )).rejects.toMatchObject({ code: 'invalid_request' })
+
+      // R1-007: openCloud with launchParams.team_id skips local cache and passes team_id to resolve-install
+      const resolveReqs: Array<Record<string, unknown>> = []
+      const teamRt = new ArkmeDesktopMiniAppRuntime({
+        webPort: 4173,
+        environment: 'test',
+        stateDirectory: makeTempDir('tds-open-state-'),
+        currentUserId: async () => 1,
+        extensionPost: async <T>(p: string, body: Record<string, unknown>) => {
+          if (p === '/api/v1/extensions/resolve-install') resolveReqs.push(body)
+          throw new Error('stop_after_resolve')
+        },
+      })
+      try {
+        await expect(teamRt.openCloud({ extensionId: SAMPLE_DST_EXT, launchParams: { team_id: 901 } })).rejects.toThrow('stop_after_resolve')
+        expect(resolveReqs[0]?.team_id).toBe(901)
+      } finally {
+        teamRt.close()
+      }
+    } finally {
+      rt.close()
+    }
+
+    // R1-010: standalone-core unattached gate excludes miniapps.team.data-spaces.*
+    const { readFileSync } = await import('node:fs')
+    const scSrc = readFileSync(path.resolve(process.cwd(), 'src/standalone-core.ts'), 'utf8')
+    expect(scSrc).toContain("!parsedOp.startsWith('miniapps.team.data-spaces.')")
   })
 })

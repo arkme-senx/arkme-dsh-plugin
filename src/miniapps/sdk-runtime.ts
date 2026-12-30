@@ -916,6 +916,7 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       query: (params: { team_id: number; mount?: string; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }) => client.request('mp.teamCollection.query', params),
       sync: (params: { team_id: number; mount?: string; acl_version?: string; collection?: string; since_seq: number; limit?: number }) => client.request('mp.teamCollection.sync', params),
       listMounts: (params: { team_id: number }) => client.request('mp.teamCollection.listMounts', params),
+      attendanceRemind: (params: { team_id: number; target_user_id: number; date: string; slot: 'in' | 'out'; kind?: 'punch' | 'makeup' | '' }) => client.request('mp.teamCollection.attendanceRemind', params),
       resync: async (params: { team_id: number; mount?: string; acl_version?: string; collection: string; limit?: number; anchor_seq?: number; stored_schema_version?: number }) => {
         const teamId = typeof params.team_id === 'number' && Number.isSafeInteger(params.team_id) && params.team_id > 0 ? params.team_id : 0
         const col = typeof params.collection === 'string' ? params.collection.trim() : ''
@@ -926,14 +927,6 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         const initialAnchor = typeof params.anchor_seq === 'number' ? params.anchor_seq : null
         let storedSchemaVersion = typeof params.stored_schema_version === 'number' && params.stored_schema_version > 0 ? params.stored_schema_version : 0
         let currentAclVersion = typeof params.acl_version === 'string' ? params.acl_version.trim() : ''
-        const updateMeta = (res: Record<string, unknown> | null | undefined) => {
-          if (res && typeof res.stored_schema_version === 'number' && res.stored_schema_version > 0) {
-            storedSchemaVersion = res.stored_schema_version
-          }
-          if (res && typeof res.acl_version === 'string' && res.acl_version.trim()) {
-            currentAclVersion = res.acl_version.trim()
-          }
-        }
         const buildSyncParams = (sinceSeq: number, reqLimit: number, aclVer: string) => ({
           team_id: teamId,
           collection: col,
@@ -942,7 +935,6 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
           ...(mountKey ? { mount: mountKey } : {}),
           ...(aclVer ? { acl_version: aclVer } : {}),
         })
-        const MAX_PAGES = 200
         const runPass = async (attempt: number, explicitAnchor: number | null): Promise<{
           team_id: number
           items: Array<Record<string, unknown>>
@@ -952,17 +944,31 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
           acl_version?: string
         }> => {
           const byId = new Map<string, Record<string, unknown>>()
+          let snapshotAclVersion = ''
+          const checkAclAndSchema = (res: Record<string, unknown> | null | undefined): boolean => {
+            if (res && typeof res.stored_schema_version === 'number' && res.stored_schema_version > 0) {
+              storedSchemaVersion = res.stored_schema_version
+            }
+            const resAcl = res && typeof res.acl_version === 'string' ? res.acl_version.trim() : ''
+            if (resAcl) {
+              if (!snapshotAclVersion) {
+                snapshotAclVersion = resAcl
+                currentAclVersion = resAcl
+              } else if (resAcl !== snapshotAclVersion) {
+                currentAclVersion = resAcl
+                return false
+              }
+            }
+            return true
+          }
           const headRes = explicitAnchor !== null
             ? { latest_seq: explicitAnchor }
             : await client.request<Record<string, unknown>>('mp.teamCollection.sync', buildSyncParams(0, 1, ''))
           const anchor = typeof headRes?.latest_seq === 'number' ? headRes.latest_seq : 0
-          updateMeta(headRes)
+          checkAclAndSchema(headRes)
           const seenCursors = new Set<string>()
           let cursor = ''
-          for (let page = 0; ; page += 1) {
-            if (page >= MAX_PAGES) {
-              throw new MiniAppSDKError('resync_truncated', 'team collection query exceeded max page cap during resync')
-            }
+          for (;;) {
             const qRes = await client.request<Record<string, unknown>>('mp.teamCollection.query', {
               team_id: teamId,
               collection: col,
@@ -970,7 +976,13 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
               ...(mountKey ? { mount: mountKey } : {}),
               ...(cursor ? { cursor } : {}),
             })
-            updateMeta(qRes)
+            if (!checkAclAndSchema(qRes)) {
+              if (attempt < 2) {
+                const restartAnchor = typeof qRes?.latest_seq === 'number' ? qRes.latest_seq : null
+                return await runPass(attempt + 1, restartAnchor)
+              }
+              throw new MiniAppSDKError('full_resync_required', 'team collection ACL changed during resync; please retry')
+            }
             const items = Array.isArray(qRes?.items) ? (qRes.items as Array<Record<string, unknown>>) : []
             for (const doc of items) {
               if (typeof doc.doc_id === 'string') byId.set(doc.doc_id, doc)
@@ -987,14 +999,11 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
             break
           }
           let sinceSeq = anchor
-          for (let page = 0; ; page += 1) {
-            if (page >= MAX_PAGES) {
-              throw new MiniAppSDKError('resync_truncated', 'team collection sync exceeded max page cap during resync')
-            }
-            const sRes = await client.request<Record<string, unknown>>('mp.teamCollection.sync', buildSyncParams(sinceSeq, limit, currentAclVersion))
-            updateMeta(sRes)
+          for (;;) {
+            const sRes = await client.request<Record<string, unknown>>('mp.teamCollection.sync', buildSyncParams(sinceSeq, limit, snapshotAclVersion || currentAclVersion))
+            const aclConsistent = checkAclAndSchema(sRes)
             const latestAfterSync = typeof sRes?.latest_seq === 'number' ? sRes.latest_seq : null
-            if (sRes?.full_resync_required === true || (latestAfterSync !== null && (latestAfterSync < anchor || latestAfterSync < sinceSeq))) {
+            if (!aclConsistent || sRes?.full_resync_required === true || (latestAfterSync !== null && (latestAfterSync < anchor || latestAfterSync < sinceSeq))) {
               if (attempt < 2) {
                 return await runPass(attempt + 1, latestAfterSync)
               }
@@ -1021,18 +1030,24 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
             }
             const finalSeq = typeof sRes?.latest_seq === 'number' ? sRes.latest_seq : nextSince
             const finalScannedSeq = typeof sRes?.scanned_seq === 'number' && sRes.scanned_seq > 0 ? sRes.scanned_seq : finalSeq
+            const finalAcl = snapshotAclVersion || currentAclVersion
             return {
               team_id: teamId,
               items: [...byId.values()],
               latest_seq: finalSeq,
               scanned_seq: finalScannedSeq,
               stored_schema_version: storedSchemaVersion,
-              ...(currentAclVersion ? { acl_version: currentAclVersion } : {}),
+              ...(finalAcl ? { acl_version: finalAcl } : {}),
             }
           }
         }
         return await runPass(0, initialAnchor)
       },
+    },
+    location: {
+      getPermissionStatus: () => client.request('mp.location.getPermissionStatus', {}),
+      requestPermission: (params?: { reason?: string }) => client.request('mp.location.requestPermission', params ?? {}),
+      attest: (params?: Record<string, unknown>) => client.request('mp.location.attest', params ?? {}),
     },
     data: {
       arrangement: {

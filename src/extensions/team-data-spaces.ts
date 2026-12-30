@@ -23,27 +23,27 @@ const TEAM_DATA_SPACE_ID_RE = /^tds_[0-9a-f]{32}$/
 const TEAM_DATA_SPACE_BINDING_ID_RE = /^tdsb_[0-9a-f]{32}$/
 const TEAM_DATA_SPACE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/
 const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
-const COLLECTION_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/
+const COLLECTION_NAME_RE = /^[a-zA-Z0-9_-]{1,48}$/
 
 export interface TeamDataSpaceWireClient {
   listTeamDataSpaces(input: {
     team_id: number
     limit?: number
     cursor?: string
-  }, signal?: AbortSignal): Promise<ArkmeTeamDataSpacesListWire>
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<ArkmeTeamDataSpacesListWire>
   getTeamDataSpace(input: {
     team_id: number
     space_id?: string
     slug?: string
     source_extension_id?: string
-  }, signal?: AbortSignal): Promise<ArkmeTeamDataSpaceGetWire>
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<ArkmeTeamDataSpaceGetWire>
   adoptTeamDataSpace(input: {
     team_id: number
     source_extension_id: string
     slug: string
     display_name?: string
     description?: string
-  }, signal?: AbortSignal): Promise<ArkmeTeamDataSpaceAdoptWire>
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<ArkmeTeamDataSpaceAdoptWire>
   listTeamDataSpaceBindings(input: {
     team_id: number
     space_id?: string
@@ -51,7 +51,7 @@ export interface TeamDataSpaceWireClient {
     include_revoked?: boolean
     limit?: number
     cursor?: string
-  }, signal?: AbortSignal): Promise<ArkmeTeamDataSpaceBindingsListWire>
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<ArkmeTeamDataSpaceBindingsListWire>
   grantTeamDataSpaceBinding(input: {
     team_id: number
     space_id: string
@@ -59,11 +59,11 @@ export interface TeamDataSpaceWireClient {
     mount_key: string
     approved_version?: string
     collection_grants: Record<string, ArkmeTeamDataSpaceCollectionGrant>
-  }, signal?: AbortSignal): Promise<ArkmeTeamDataSpaceBindingGrantWire>
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<ArkmeTeamDataSpaceBindingGrantWire>
   revokeTeamDataSpaceBinding(input: {
     team_id: number
     binding_id: string
-  }, signal?: AbortSignal): Promise<ArkmeTeamDataSpaceBindingRevokeWire>
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<ArkmeTeamDataSpaceBindingRevokeWire>
 }
 
 export interface TeamDataSpaceHostOwnerDeps {
@@ -203,6 +203,12 @@ function clampListLimit(limit?: number): number {
  * Resolves opaque `teamRef` -> numeric `team_id` strictly inside Host memory and never emits raw
  * `team_id`, `team_epoch`, `backing_namespace_key`, or user IDs across trust boundaries.
  */
+function callOptions(expectedUserId?: number): { expectedUserId: number } | undefined {
+  return typeof expectedUserId === 'number' && Number.isSafeInteger(expectedUserId) && expectedUserId > 0
+    ? { expectedUserId }
+    : undefined
+}
+
 export function createTeamDataSpaceHostOwner(deps: TeamDataSpaceHostOwnerDeps) {
   async function resolveTeamId(teamRef: string, signal?: AbortSignal): Promise<{ teamRef: string; teamId: number }> {
     const safeRef = validateTeamDataSpaceRef(teamRef)
@@ -215,14 +221,21 @@ export function createTeamDataSpaceHostOwner(deps: TeamDataSpaceHostOwnerDeps) {
   }
 
   return {
-    async list(input: { teamRef: string; limit?: number; cursor?: string }, signal?: AbortSignal): Promise<ArkmeTeamDataSpacesListResult> {
+    async list(input: { teamRef: string; limit?: number; cursor?: string; expectedUserId?: number }, signal?: AbortSignal): Promise<ArkmeTeamDataSpacesListResult> {
       const { teamRef, teamId } = await resolveTeamId(input.teamRef, signal)
       const cursor = input.cursor?.trim() ?? ''
-      const res = await deps.client.listTeamDataSpaces({
-        team_id: teamId,
-        limit: clampListLimit(input.limit),
-        ...(cursor ? { cursor } : {}),
-      }, signal)
+      const opts = callOptions(input.expectedUserId)
+      const res = opts
+        ? await deps.client.listTeamDataSpaces({
+          team_id: teamId,
+          limit: clampListLimit(input.limit),
+          ...(cursor ? { cursor } : {}),
+        }, signal, opts)
+        : await deps.client.listTeamDataSpaces({
+          team_id: teamId,
+          limit: clampListLimit(input.limit),
+          ...(cursor ? { cursor } : {}),
+        }, signal)
       return {
         team_ref: teamRef,
         can_manage_team: res.can_manage_team === true,
@@ -237,6 +250,7 @@ export function createTeamDataSpaceHostOwner(deps: TeamDataSpaceHostOwnerDeps) {
       spaceId?: string
       slug?: string
       sourceExtensionId?: string
+      expectedUserId?: number
     }, signal?: AbortSignal): Promise<ArkmeTeamDataSpaceGetResult> {
       const { teamRef, teamId } = await resolveTeamId(input.teamRef, signal)
       const spaceId = input.spaceId?.trim() ?? ''
@@ -245,12 +259,16 @@ export function createTeamDataSpaceHostOwner(deps: TeamDataSpaceHostOwnerDeps) {
       if (!spaceId && !slug && !sourceExtensionId) {
         throw new ArkmePluginError('team-data-space-locator-missing', '查询共享数据空间需提供 spaceId、slug 或 sourceExtensionId 之一', false, 400)
       }
-      const res = await deps.client.getTeamDataSpace({
+      const payload = {
         team_id: teamId,
         ...(spaceId ? { space_id: validateTeamDataSpaceId(spaceId) } : {}),
         ...(slug ? { slug: validateTeamDataSpaceSlug(slug) } : {}),
         ...(sourceExtensionId ? { source_extension_id: validateTeamDataSpaceMiniAppId(sourceExtensionId, 'sourceExtensionId') } : {}),
-      }, signal)
+      }
+      const opts = callOptions(input.expectedUserId)
+      const res = opts
+        ? await deps.client.getTeamDataSpace(payload, signal, opts)
+        : await deps.client.getTeamDataSpace(payload, signal)
       return {
         team_ref: teamRef,
         can_manage_team: res.can_manage_team === true,
@@ -264,6 +282,7 @@ export function createTeamDataSpaceHostOwner(deps: TeamDataSpaceHostOwnerDeps) {
       slug: string
       displayName?: string
       description?: string
+      expectedUserId?: number
     }, signal?: AbortSignal): Promise<ArkmeTeamDataSpaceAdoptResult> {
       const { teamRef, teamId } = await resolveTeamId(input.teamRef, signal)
       const sourceExtensionId = validateTeamDataSpaceMiniAppId(input.sourceExtensionId, 'sourceExtensionId')
@@ -276,13 +295,17 @@ export function createTeamDataSpaceHostOwner(deps: TeamDataSpaceHostOwnerDeps) {
       if ([...description].length > 160) {
         throw new ArkmePluginError('team-data-space-description-invalid', '描述长度不能超过 160 个字符', false, 400)
       }
-      const res = await deps.client.adoptTeamDataSpace({
+      const payload = {
         team_id: teamId,
         source_extension_id: sourceExtensionId,
         slug,
         ...(displayName ? { display_name: displayName } : {}),
         ...(description ? { description } : {}),
-      }, signal)
+      }
+      const opts = callOptions(input.expectedUserId)
+      const res = opts
+        ? await deps.client.adoptTeamDataSpace(payload, signal, opts)
+        : await deps.client.adoptTeamDataSpace(payload, signal)
       return {
         space: projectTeamDataSpace(res.space, teamRef),
         created: res.created === true,
@@ -297,19 +320,24 @@ export function createTeamDataSpaceHostOwner(deps: TeamDataSpaceHostOwnerDeps) {
       includeRevoked?: boolean
       limit?: number
       cursor?: string
+      expectedUserId?: number
     }, signal?: AbortSignal): Promise<ArkmeTeamDataSpaceBindingsListResult> {
       const { teamRef, teamId } = await resolveTeamId(input.teamRef, signal)
       const spaceId = input.spaceId?.trim() ?? ''
       const extensionId = input.extensionId?.trim() ?? ''
       const cursor = input.cursor?.trim() ?? ''
-      const res = await deps.client.listTeamDataSpaceBindings({
+      const payload = {
         team_id: teamId,
         ...(spaceId ? { space_id: validateTeamDataSpaceId(spaceId) } : {}),
         ...(extensionId ? { extension_id: validateTeamDataSpaceMiniAppId(extensionId) } : {}),
         ...(input.includeRevoked === true ? { include_revoked: true } : {}),
         limit: clampListLimit(input.limit),
         ...(cursor ? { cursor } : {}),
-      }, signal)
+      }
+      const opts = callOptions(input.expectedUserId)
+      const res = opts
+        ? await deps.client.listTeamDataSpaceBindings(payload, signal, opts)
+        : await deps.client.listTeamDataSpaceBindings(payload, signal)
       return {
         team_ref: teamRef,
         can_manage_team: res.can_manage_team === true,
@@ -326,6 +354,7 @@ export function createTeamDataSpaceHostOwner(deps: TeamDataSpaceHostOwnerDeps) {
       mountKey: string
       approvedVersion?: string
       collectionGrants: Record<string, ArkmeTeamDataSpaceCollectionGrant>
+      expectedUserId?: number
     }, signal?: AbortSignal): Promise<ArkmeTeamDataSpaceBindingGrantResult> {
       const { teamRef, teamId } = await resolveTeamId(input.teamRef, signal)
       const spaceId = validateTeamDataSpaceId(input.spaceId)
@@ -336,14 +365,18 @@ export function createTeamDataSpaceHostOwner(deps: TeamDataSpaceHostOwnerDeps) {
       }
       const collectionGrants = sanitizeReadOnlyCollectionGrants(input.collectionGrants)
       const approvedVersion = input.approvedVersion?.trim() ?? ''
-      const res = await deps.client.grantTeamDataSpaceBinding({
+      const payload = {
         team_id: teamId,
         space_id: spaceId,
         extension_id: extensionId,
         mount_key: mountKey,
         ...(approvedVersion ? { approved_version: approvedVersion } : {}),
         collection_grants: collectionGrants,
-      }, signal)
+      }
+      const opts = callOptions(input.expectedUserId)
+      const res = opts
+        ? await deps.client.grantTeamDataSpaceBinding(payload, signal, opts)
+        : await deps.client.grantTeamDataSpaceBinding(payload, signal)
       return {
         team_ref: teamRef,
         created: res.created === true,
@@ -354,13 +387,18 @@ export function createTeamDataSpaceHostOwner(deps: TeamDataSpaceHostOwnerDeps) {
     async revokeBinding(input: {
       teamRef: string
       bindingId: string
+      expectedUserId?: number
     }, signal?: AbortSignal): Promise<ArkmeTeamDataSpaceBindingRevokeResult> {
       const { teamRef, teamId } = await resolveTeamId(input.teamRef, signal)
       const bindingId = validateTeamDataSpaceBindingId(input.bindingId)
-      const res = await deps.client.revokeTeamDataSpaceBinding({
+      const payload = {
         team_id: teamId,
         binding_id: bindingId,
-      }, signal)
+      }
+      const opts = callOptions(input.expectedUserId)
+      const res = opts
+        ? await deps.client.revokeTeamDataSpaceBinding(payload, signal, opts)
+        : await deps.client.revokeTeamDataSpaceBinding(payload, signal)
       return {
         team_ref: teamRef,
         revoked: res.revoked === true,

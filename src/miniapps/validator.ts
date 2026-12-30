@@ -55,6 +55,7 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'quick_note:read',
   'quick_note:write',
   'person:read',
+  'location:attest',
   'event:read',
   'event:write',
   'event:manage',
@@ -104,6 +105,7 @@ const STRICT_ISOLATED_FORBIDDEN_SCOPES = new Set<string>([
   'conversation:state',
   'chat:common_groups.read',
   'tag:manage',
+  'location:attest',
   'storage:team',
   'hardware:team',
   'hardware:control',
@@ -151,7 +153,8 @@ const TEAM_DATA_MAX_MOUNTS = 8 // Matches PROD jotmo-extension-publish MiniAppTe
 const TEAM_DATA_MAX_MOUNT_COLS = 32
 const TEAM_DATA_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/
 const TEAM_DATA_FORBIDDEN_COLLECTION_NAME = 'attendance_devices'
-const TEAM_DATA_LIST_MOUNTS_CALL_RE = /\bmp\s*(?:\?\.|\.)\s*team(?:Collection|\s*(?:\?\.|\.)\s*collection)\s*(?:(?:\?\.|\.)\s*listMounts\b|(?:\?\.\s*)?\[\s*['"]listMounts['"]\s*\])|['"]mp\.team(?:Collection|\.collection)\.listMounts['"]/
+const TEAM_DATA_LIST_MOUNTS_CALL_RE = /\bmp\s*(?:(?:\?\.|\.)\s*team(?:Collection|\s*(?:\?\.|\.)\s*collection)|(?:\?\.\s*)?\[\s*['"]teamCollection['"]\s*\]|(?:\?\.\s*)?\[\s*['"]team['"]\s*\]\s*(?:\?\.\s*)?\[\s*['"]collection['"]\s*\])\s*(?:(?:\?\.|\.)\s*listMounts\b|(?:\?\.\s*)?\[\s*['"]listMounts['"]\s*\])|['"]mp\.team(?:Collection|\.collection)\.listMounts['"]/
+const LOCATION_ATTEST_CALL_RE = /\bmp\s*(?:(?:\?\.|\.)\s*location|(?:\?\.\s*)?\[\s*['"]location['"]\s*\])\s*(?:(?:\?\.|\.)\s*(?:getPermissionStatus|requestPermission|attest)\b|(?:\?\.\s*)?\[\s*['"](?:getPermissionStatus|requestPermission|attest)['"]\s*\])|['"]mp\.location\.(?:getPermissionStatus|requestPermission|attest)['"]/
 const CONVERSATION_SEARCH_KIND_RE = /^[a-z][a-z0-9_-]{0,31}$/
 const ACTIVITY_KIND_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 const ACTIVITY_METRIC_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/
@@ -747,6 +750,24 @@ export function validateMiniAppManifest(
         })
       }
     }
+    if (seen.has('location:attest')) {
+      if (requiredByScope.get('location:attest') === true) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_location_attest_must_be_optional',
+          path: 'manifest.json#permissions',
+          message: 'location:attest 权限必须声明为可选（required: false），禁止强制索取前台定位证明权限',
+        })
+      }
+      if (typeof obj.min_bridge_version !== 'string' || !semver.valid(obj.min_bridge_version) || semver.lt(obj.min_bridge_version, '2.12.0')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_location_attest_min_bridge_too_low',
+          path: 'manifest.json#min_bridge_version',
+          message: '声明 location:attest 权限的小程序要求 min_bridge_version >= 2.12.0',
+        })
+      }
+    }
   }
 
   if (obj.conversation === undefined) {
@@ -1084,12 +1105,12 @@ export function validateMiniAppManifest(
         }
         const label = typeof mount.label === 'string' ? mount.label.trim() : ''
         const labelLen = [...label].length
-        if (labelLen < 1 || labelLen > 40) {
+        if (labelLen < 1 || labelLen > 64) {
           errors.push({
             severity: 'error',
             code: 'manifest_team_data_mounts_invalid',
             path: `${mountPath}.label`,
-            message: 'team_data_mounts.label 长度必须为 1..40 个字符',
+            message: 'team_data_mounts.label 长度必须为 1..64 个字符',
           })
         }
         if (mount.suggested_slug !== undefined && mount.suggested_slug !== null && String(mount.suggested_slug).trim() !== '') {
@@ -1827,7 +1848,9 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})arrangement(?:${dot})delete\b|['"]mp\.data\.arrangement\.delete['"]`, 'g'), 'arrangement:delete'],
     [new RegExp(String.raw`\bmp(?:${dot})storage(?:${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\b|['"]mp\.storage\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]`, 'g'), 'storage:private'],
     [new RegExp(String.raw`\bmp(?:${dot})collection(?:${dot})(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)\b|['"]mp\.collection\.(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)['"]`, 'g'), 'storage:private'],
-    [new RegExp(String.raw`\bmp(?:${dot})team(?:Collection|(?:${dot})collection)(?:${dot})(?:upsert|delete|query|sync|resync|listMounts)\b|['"]mp\.team(?:Collection|\.collection)\.(?:upsert|delete|query|sync|resync|listMounts)['"]`, 'g'), 'storage:team'],
+    [new RegExp(TEAM_DATA_LIST_MOUNTS_CALL_RE.source, 'g'), 'storage:team'],
+    [new RegExp(LOCATION_ATTEST_CALL_RE.source, 'g'), 'location:attest'],
+    [new RegExp(String.raw`\bmp(?:${dot})team(?:Collection|(?:${dot})collection)(?:${dot})(?:upsert|delete|query|sync|resync|listMounts|attendanceRemind)\b|['"]mp\.team(?:Collection|\.collection)\.(?:upsert|delete|query|sync|resync|listMounts|attendanceRemind)['"]`, 'g'), 'storage:team'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:pickImage|pickVideo)\b|['"]mp\.media\.(?:pickImage|pickVideo)['"]`, 'g'), 'media:pick'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:takePhoto|scanCode)\b|['"]mp\.media\.(?:takePhoto|scanCode)['"]`, 'g'), 'media:camera'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})recordAudio\b|['"]mp\.media\.recordAudio['"]`, 'g'), 'media:microphone'],

@@ -6,7 +6,6 @@ import { Plus } from '@phosphor-icons/react/dist/icons/Plus'
 import { Trash } from '@phosphor-icons/react/dist/icons/Trash'
 import { X } from '@phosphor-icons/react/dist/icons/X'
 import type {
-  ArkmeExtensionCatalogItem,
   ArkmeTeamDataSpaceAdoptResult,
   ArkmeTeamDataSpaceBindingGrantResult,
   ArkmeTeamDataSpaceBindingRevokeResult,
@@ -16,7 +15,6 @@ import type {
   ArkmeTeamDataSpaceView,
   ArkmeTeamDataSpacesListResult,
 } from '../../extensions/types.js'
-import type { MiniAppTeamDataMountDecl } from '../../miniapps/types.js'
 import type { TeamMiniAppCatalogItem } from '../../team-phase1-contract.js'
 import { callArkme } from '../api.js'
 import { arkmeTheme } from '../arkme-theme.js'
@@ -27,35 +25,19 @@ export interface TeamDataSpaceModalProps {
   teamRef: string
   teamName: string
   accentColor?: string | undefined
-  initialCanManageTeam: boolean
+  initialCanManageTeam?: boolean | undefined
   teamMiniApps: TeamMiniAppCatalogItem[]
   onClose(): void
 }
 
-function readManifestTeamDataMounts(detail: ArkmeExtensionCatalogItem | null | undefined): MiniAppTeamDataMountDecl[] {
-  const raw = (detail as { manifest?: { team_data_mounts?: unknown } } | null | undefined)?.manifest?.team_data_mounts
-  if (!Array.isArray(raw)) return []
-  const out: MiniAppTeamDataMountDecl[] = []
-  for (const item of raw) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
-    const obj = item as Record<string, unknown>
-    const mountKey = typeof obj.mount_key === 'string' ? obj.mount_key.trim() : ''
-    if (!mountKey) continue
-    const label = typeof obj.label === 'string' ? obj.label.trim() : mountKey
-    const suggestedSlug = typeof obj.suggested_slug === 'string' && obj.suggested_slug.trim()
-      ? obj.suggested_slug.trim()
-      : undefined
-    const cols: Array<{ name: string; access: 'read' }> = []
-    if (Array.isArray(obj.collections)) {
-      for (const c of obj.collections) {
-        if (!c || typeof c !== 'object' || Array.isArray(c)) continue
-        const co = c as Record<string, unknown>
-        const name = typeof co.name === 'string' ? co.name.trim() : ''
-        if (name && co.access === 'read') cols.push({ name, access: 'read' })
-      }
-    }
-    if (cols.length > 0) {
-      out.push({ mount_key: mountKey, label, ...(suggestedSlug ? { suggested_slug: suggestedSlug } : {}), collections: cols })
+function appendUniqueById<T>(prev: T[], next: T[], getId: (item: T) => string): T[] {
+  const seen = new Set(prev.map(getId))
+  const out = [...prev]
+  for (const item of next) {
+    const id = getId(item)
+    if (!seen.has(id)) {
+      seen.add(id)
+      out.push(item)
     }
   }
   return out
@@ -66,7 +48,6 @@ export function TeamDataSpaceModal({
   teamRef,
   teamName,
   accentColor,
-  initialCanManageTeam,
   teamMiniApps,
   onClose,
 }: TeamDataSpaceModalProps) {
@@ -76,18 +57,32 @@ export function TeamDataSpaceModal({
   const scopeKeyRef = useRef(scopeKey)
   scopeKeyRef.current = scopeKey
   const mountedRef = useRef(true)
+  const spacesReqSeqRef = useRef(0)
+  const bindingsReqSeqRef = useRef(0)
   useEffect(() => {
     mountedRef.current = true
     return () => { mountedRef.current = false }
   }, [])
 
   const [spaces, setSpaces] = useState<ArkmeTeamDataSpaceView[]>([])
-  const [canManageTeam, setCanManageTeam] = useState(initialCanManageTeam)
+  const [spacesHasMore, setSpacesHasMore] = useState(false)
+  const [spacesNextCursor, setSpacesNextCursor] = useState('')
+  const [spacesLoadingMore, setSpacesLoadingMore] = useState(false)
+  // Authoritative permission strictly comes from server `can_manage_team === true` (never optimistic prop OR).
+  const [canManageTeam, setCanManageTeam] = useState(false)
+  const [spacesLoaded, setSpacesLoaded] = useState(false)
   const [loading, setLoading] = useState(true)
   const [errorMessage, setErrorMessage] = useState('')
   const [selectedSpaceId, setSelectedSpaceId] = useState('')
 
+  const selectedSpace = spaces.find(s => s.space_id === selectedSpaceId) ?? spaces[0] ?? null
+  const selectedSpaceIdRef = useRef(selectedSpace?.space_id ?? '')
+  selectedSpaceIdRef.current = selectedSpace?.space_id ?? ''
+
   const [bindings, setBindings] = useState<ArkmeTeamDataSpaceBindingView[]>([])
+  const [bindingsHasMore, setBindingsHasMore] = useState(false)
+  const [bindingsNextCursor, setBindingsNextCursor] = useState('')
+  const [bindingsLoadingMore, setBindingsLoadingMore] = useState(false)
   const [bindingsLoading, setBindingsLoading] = useState(false)
   const [bindingsError, setBindingsError] = useState('')
 
@@ -103,9 +98,6 @@ export function TeamDataSpaceModal({
   // Grant form state
   const [showGrantForm, setShowGrantForm] = useState(false)
   const [grantConsumerExtId, setGrantConsumerExtId] = useState('')
-  const [consumerMounts, setConsumerMounts] = useState<MiniAppTeamDataMountDecl[]>([])
-  const [consumerInspecting, setConsumerInspecting] = useState(false)
-  const [consumerInspectNote, setConsumerInspectNote] = useState('')
   const [grantMountKey, setGrantMountKey] = useState('')
   const [grantCollections, setGrantCollections] = useState<string[]>([])
   const [grantSubmitting, setGrantSubmitting] = useState(false)
@@ -116,41 +108,62 @@ export function TeamDataSpaceModal({
   const [revokingId, setRevokingId] = useState('')
   const [revokeError, setRevokeError] = useState('')
 
-  const selectedSpace = spaces.find(s => s.space_id === selectedSpaceId) ?? spaces[0] ?? null
-
-  const loadSpaces = useCallback(async (signal?: AbortSignal) => {
+  const loadSpaces = useCallback(async (options?: { cursor?: string; signal?: AbortSignal }) => {
+    const cursor = options?.cursor?.trim() ?? ''
+    const isLoadMore = cursor !== ''
     const capturedScope = scopeKey
-    setLoading(true)
-    setErrorMessage('')
+    const reqSeq = ++spacesReqSeqRef.current
+    if (isLoadMore) {
+      setSpacesLoadingMore(true)
+    } else {
+      setLoading(true)
+      setErrorMessage('')
+    }
     try {
       const res = await callArkme<ArkmeTeamDataSpacesListResult>('miniapps.team.data-spaces.list', {
         expectedAccountKey: accountKey,
         teamRef,
         limit: 50,
-      }, signal)
-      if (signal?.aborted || !mountedRef.current || scopeKeyRef.current !== capturedScope) return
-      const nextSpaces = Array.isArray(res?.items) ? res.items : []
-      setSpaces(nextSpaces)
-      setCanManageTeam(Boolean(res?.can_manage_team || initialCanManageTeam))
-      setSelectedSpaceId(prev => (prev && nextSpaces.some(s => s.space_id === prev) ? prev : (nextSpaces[0]?.space_id ?? '')))
+        ...(cursor ? { cursor } : {}),
+      }, options?.signal)
+      if (options?.signal?.aborted || !mountedRef.current || scopeKeyRef.current !== capturedScope || reqSeq !== spacesReqSeqRef.current) return
+      const nextItems = Array.isArray(res?.items) ? res.items : []
+      setSpaces(prev => (isLoadMore ? appendUniqueById(prev, nextItems, s => s.space_id) : nextItems))
+      setSpacesHasMore(res?.has_more === true && typeof res.next_cursor === 'string' && res.next_cursor.trim() !== '')
+      setSpacesNextCursor(typeof res?.next_cursor === 'string' ? res.next_cursor.trim() : '')
+      setCanManageTeam(res?.can_manage_team === true)
+      setSpacesLoaded(true)
+      if (!isLoadMore) {
+        setSelectedSpaceId(prev => (prev && nextItems.some(s => s.space_id === prev) ? prev : (nextItems[0]?.space_id ?? '')))
+      }
     } catch (err) {
-      if (signal?.aborted || !mountedRef.current || scopeKeyRef.current !== capturedScope) return
+      if (options?.signal?.aborted || !mountedRef.current || scopeKeyRef.current !== capturedScope || reqSeq !== spacesReqSeqRef.current) return
       setErrorMessage(err instanceof Error ? err.message : tr('加载团队共享数据空间失败'))
     } finally {
-      if (!signal?.aborted && mountedRef.current && scopeKeyRef.current === capturedScope) {
-        setLoading(false)
+      if (!options?.signal?.aborted && mountedRef.current && scopeKeyRef.current === capturedScope && reqSeq === spacesReqSeqRef.current) {
+        if (isLoadMore) setSpacesLoadingMore(false)
+        else setLoading(false)
       }
     }
-  }, [accountKey, initialCanManageTeam, scopeKey, teamRef])
+  }, [accountKey, scopeKey, teamRef])
 
-  const loadBindings = useCallback(async (spaceId: string, signal?: AbortSignal) => {
-    if (!spaceId) {
+  const loadBindings = useCallback(async (spaceId: string, options?: { cursor?: string; signal?: AbortSignal }) => {
+    if (!spaceId || !canManageTeam) {
       setBindings([])
+      setBindingsHasMore(false)
+      setBindingsNextCursor('')
       return
     }
+    const cursor = options?.cursor?.trim() ?? ''
+    const isLoadMore = cursor !== ''
     const capturedScope = scopeKey
-    setBindingsLoading(true)
-    setBindingsError('')
+    const reqSeq = ++bindingsReqSeqRef.current
+    if (isLoadMore) {
+      setBindingsLoadingMore(true)
+    } else {
+      setBindingsLoading(true)
+      setBindingsError('')
+    }
     try {
       const res = await callArkme<ArkmeTeamDataSpaceBindingsListResult>('miniapps.team.data-spaces.bindings.list', {
         expectedAccountKey: accountKey,
@@ -158,78 +171,70 @@ export function TeamDataSpaceModal({
         spaceId,
         includeRevoked: false,
         limit: 50,
-      }, signal)
-      if (signal?.aborted || !mountedRef.current || scopeKeyRef.current !== capturedScope) return
-      setBindings(Array.isArray(res?.items) ? res.items : [])
+        ...(cursor ? { cursor } : {}),
+      }, options?.signal)
+      if (
+        options?.signal?.aborted
+        || !mountedRef.current
+        || scopeKeyRef.current !== capturedScope
+        || reqSeq !== bindingsReqSeqRef.current
+        || selectedSpaceIdRef.current !== spaceId
+      ) return
+      const nextItems = (Array.isArray(res?.items) ? res.items : []).filter(b => b.space_id === spaceId)
+      setBindings(prev => (isLoadMore ? appendUniqueById(prev.filter(b => b.space_id === spaceId), nextItems, b => b.binding_id) : nextItems))
+      setBindingsHasMore(res?.has_more === true && typeof res.next_cursor === 'string' && res.next_cursor.trim() !== '')
+      setBindingsNextCursor(typeof res?.next_cursor === 'string' ? res.next_cursor.trim() : '')
     } catch (err) {
-      if (signal?.aborted || !mountedRef.current || scopeKeyRef.current !== capturedScope) return
+      if (
+        options?.signal?.aborted
+        || !mountedRef.current
+        || scopeKeyRef.current !== capturedScope
+        || reqSeq !== bindingsReqSeqRef.current
+        || selectedSpaceIdRef.current !== spaceId
+      ) return
       setBindingsError(err instanceof Error ? err.message : tr('加载挂载绑定失败'))
     } finally {
-      if (!signal?.aborted && mountedRef.current && scopeKeyRef.current === capturedScope) {
-        setBindingsLoading(false)
+      if (
+        !options?.signal?.aborted
+        && mountedRef.current
+        && scopeKeyRef.current === capturedScope
+        && reqSeq === bindingsReqSeqRef.current
+        && selectedSpaceIdRef.current === spaceId
+      ) {
+        if (isLoadMore) setBindingsLoadingMore(false)
+        else setBindingsLoading(false)
       }
     }
-  }, [accountKey, scopeKey, teamRef])
+  }, [accountKey, canManageTeam, scopeKey, teamRef])
 
   useEffect(() => {
     const controller = new AbortController()
-    void loadSpaces(controller.signal)
+    setCanManageTeam(false)
+    setSpacesLoaded(false)
+    setBindings([])
+    setBindingsHasMore(false)
+    setBindingsNextCursor('')
+    void loadSpaces({ signal: controller.signal })
     return () => controller.abort()
   }, [loadSpaces])
 
   useEffect(() => {
-    if (!selectedSpace?.space_id) {
-      setBindings([])
-      return
-    }
-    const controller = new AbortController()
+    // Advance request sequence & clear prior space bindings immediately on switch.
+    bindingsReqSeqRef.current += 1
+    setBindings([])
+    setBindingsHasMore(false)
+    setBindingsNextCursor('')
     setPendingRevokeId('')
     setRevokeError('')
-    void loadBindings(selectedSpace.space_id, controller.signal)
-    return () => controller.abort()
-  }, [selectedSpace?.space_id, loadBindings])
-
-  useEffect(() => {
-    if (!showGrantForm || !grantConsumerExtId.trim()) {
-      setConsumerMounts([])
-      setConsumerInspectNote('')
+    setBindingsError('')
+    if (!selectedSpace?.space_id || !spacesLoaded || !canManageTeam) {
+      setBindingsLoading(false)
       return
     }
     const controller = new AbortController()
-    const capturedScope = scopeKey
-    setConsumerInspecting(true)
-    setConsumerInspectNote('')
-    setConsumerMounts([])
-    setGrantMountKey('')
-    setGrantCollections([])
-    void (async () => {
-      try {
-        const detail = await callArkme<ArkmeExtensionCatalogItem>('extensions.catalog.detail', {
-          extensionId: grantConsumerExtId.trim(),
-        }, controller.signal)
-        if (controller.signal.aborted || !mountedRef.current || scopeKeyRef.current !== capturedScope) return
-        const mounts = readManifestTeamDataMounts(detail)
-        setConsumerMounts(mounts)
-        if (mounts.length > 0) {
-          const first = mounts[0]!
-          setGrantMountKey(first.mount_key)
-          const spaceCols = new Set(selectedSpace?.collection_names ?? [])
-          setGrantCollections(first.collections.map(c => c.name).filter(name => spaceCols.size === 0 || spaceCols.has(name)))
-        } else {
-          setConsumerInspectNote(tr('未在详情中读取到 team_data_mounts 声明，可手动填写挂载槽名并勾选集合（服务端会校验清单）。'))
-        }
-      } catch {
-        if (controller.signal.aborted || !mountedRef.current || scopeKeyRef.current !== capturedScope) return
-        setConsumerMounts([])
-        setConsumerInspectNote(tr('读取消费端清单失败，可手动填写挂载槽名并勾选集合（服务端会校验清单）。'))
-      } finally {
-        if (!controller.signal.aborted && mountedRef.current && scopeKeyRef.current === capturedScope) {
-          setConsumerInspecting(false)
-        }
-      }
-    })()
+    void loadBindings(selectedSpace.space_id, { signal: controller.signal })
     return () => controller.abort()
-  }, [grantConsumerExtId, scopeKey, selectedSpace?.collection_names, showGrantForm])
+  }, [canManageTeam, loadBindings, selectedSpace?.space_id, spacesLoaded])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -244,9 +249,10 @@ export function TeamDataSpaceModal({
     const sourceExtId = adoptSourceExtId.trim()
     const slug = adoptSlug.trim()
     if (!sourceExtId || !slug) {
-      setAdoptError(tr('请选择源小程序并填写空间 slug'))
+      setAdoptError(tr('请选择或输入源小程序 ID 并填写空间 slug'))
       return
     }
+    const capturedScope = scopeKey
     setAdoptSubmitting(true)
     setAdoptError('')
     try {
@@ -258,7 +264,7 @@ export function TeamDataSpaceModal({
         ...(adoptDisplayName.trim() ? { displayName: adoptDisplayName.trim() } : {}),
         ...(adoptDescription.trim() ? { description: adoptDescription.trim() } : {}),
       })
-      if (!mountedRef.current || scopeKeyRef.current !== scopeKey) return
+      if (!mountedRef.current || scopeKeyRef.current !== capturedScope) return
       setShowAdoptForm(false)
       setAdoptSlug('')
       setAdoptDisplayName('')
@@ -266,19 +272,21 @@ export function TeamDataSpaceModal({
       setSelectedSpaceId(res.space.space_id)
       await loadSpaces()
     } catch (err) {
-      if (!mountedRef.current || scopeKeyRef.current !== scopeKey) return
+      if (!mountedRef.current || scopeKeyRef.current !== capturedScope) return
       setAdoptError(err instanceof Error ? err.message : tr('认领共享数据空间失败'))
     } finally {
-      if (mountedRef.current && scopeKeyRef.current === scopeKey) setAdoptSubmitting(false)
+      if (mountedRef.current && scopeKeyRef.current === capturedScope) setAdoptSubmitting(false)
     }
   }
 
   const submitGrant = async () => {
     if (grantSubmitting || !selectedSpace) return
+    const targetSpaceId = selectedSpace.space_id
+    const capturedScope = scopeKey
     const extId = grantConsumerExtId.trim()
     const mountKey = grantMountKey.trim()
     if (!extId || !mountKey || grantCollections.length === 0) {
-      setGrantError(tr('请选择消费端小程序、填写挂载槽名并至少勾选一个只读集合'))
+      setGrantError(tr('请选择或输入消费端小程序 ID、填写挂载槽名并至少勾选一个只读集合'))
       return
     }
     setGrantSubmitting(true)
@@ -289,42 +297,49 @@ export function TeamDataSpaceModal({
       await callArkme<ArkmeTeamDataSpaceBindingGrantResult>('miniapps.team.data-spaces.bindings.grant', {
         expectedAccountKey: accountKey,
         teamRef,
-        spaceId: selectedSpace.space_id,
+        spaceId: targetSpaceId,
         extensionId: extId,
         mountKey,
         collectionGrants,
       })
-      if (!mountedRef.current || scopeKeyRef.current !== scopeKey) return
+      if (!mountedRef.current || scopeKeyRef.current !== capturedScope) return
       setShowGrantForm(false)
       setGrantMountKey('')
       setGrantCollections([])
-      await loadBindings(selectedSpace.space_id)
+      if (selectedSpaceIdRef.current === targetSpaceId) {
+        await loadBindings(targetSpaceId)
+      }
     } catch (err) {
-      if (!mountedRef.current || scopeKeyRef.current !== scopeKey) return
+      if (!mountedRef.current || scopeKeyRef.current !== capturedScope) return
       setGrantError(err instanceof Error ? err.message : tr('授权只读挂载失败'))
     } finally {
-      if (mountedRef.current && scopeKeyRef.current === scopeKey) setGrantSubmitting(false)
+      if (mountedRef.current && scopeKeyRef.current === capturedScope) setGrantSubmitting(false)
     }
   }
 
-  const confirmRevoke = async (bindingId: string) => {
+  const confirmRevoke = async (binding: ArkmeTeamDataSpaceBindingView) => {
     if (revokingId || !selectedSpace) return
-    setRevokingId(bindingId)
+    const targetSpaceId = selectedSpace.space_id
+    if (binding.space_id !== targetSpaceId) return
+    const capturedScope = scopeKey
+    setRevokingId(binding.binding_id)
     setRevokeError('')
     try {
       await callArkme<ArkmeTeamDataSpaceBindingRevokeResult>('miniapps.team.data-spaces.bindings.revoke', {
         expectedAccountKey: accountKey,
         teamRef,
-        bindingId,
+        bindingId: binding.binding_id,
       })
-      if (!mountedRef.current || scopeKeyRef.current !== scopeKey) return
+      if (!mountedRef.current || scopeKeyRef.current !== capturedScope) return
       setPendingRevokeId('')
-      await loadBindings(selectedSpace.space_id)
+      if (selectedSpaceIdRef.current === targetSpaceId) {
+        await loadBindings(targetSpaceId)
+      }
     } catch (err) {
-      if (!mountedRef.current || scopeKeyRef.current !== scopeKey) return
+      if (!mountedRef.current || scopeKeyRef.current !== capturedScope) return
       setRevokeError(err instanceof Error ? err.message : tr('撤销挂载绑定失败'))
     } finally {
-      if (mountedRef.current && scopeKeyRef.current === scopeKey) setRevokingId('')
+      if (mountedRef.current && scopeKeyRef.current === capturedScope) setRevokingId('')
     }
   }
 
@@ -346,6 +361,9 @@ export function TeamDataSpaceModal({
   }
 
   const appNameMap = new Map(teamMiniApps.map(a => [a.extension_id, a.name]))
+  const visibleBindings = selectedSpace
+    ? bindings.filter(b => b.space_id === selectedSpace.space_id)
+    : []
 
   return (
     <div
@@ -434,18 +452,25 @@ export function TeamDataSpaceModal({
               <div style={{ fontSize: 13.5, fontWeight: 600 }}>{tr('原地认领团队小程序数据（零迁移）')}</div>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
                 <label style={{ display: 'grid', gap: 4, fontSize: 12, color: arkmeTheme.secondary }}>
-                  {tr('源小程序')}
+                  {tr('源小程序（可选择或直接输入 mp-...）')}
                   <select
-                    data-team-data-space-adopt-source="true"
-                    value={adoptSourceExtId}
-                    onChange={e => setAdoptSourceExtId(e.target.value)}
+                    data-team-data-space-adopt-source-select="true"
+                    value={teamMiniApps.some(a => a.extension_id === adoptSourceExtId) ? adoptSourceExtId : ''}
+                    onChange={e => { if (e.target.value) setAdoptSourceExtId(e.target.value) }}
                     style={inputStyle}
                   >
-                    <option value="">{tr('请选择团队小程序')}</option>
+                    <option value="">{tr('从当前列表选择，或在下方手动输入')}</option>
                     {teamMiniApps.map(app => (
                       <option key={app.extension_id} value={app.extension_id}>{app.name} ({app.extension_id.slice(0, 10)}…)</option>
                     ))}
                   </select>
+                  <input
+                    data-team-data-space-adopt-source="true"
+                    placeholder="mp-..."
+                    value={adoptSourceExtId}
+                    onChange={e => setAdoptSourceExtId(e.target.value)}
+                    style={inputStyle}
+                  />
                 </label>
                 <label style={{ display: 'grid', gap: 4, fontSize: 12, color: arkmeTheme.secondary }}>
                   {tr('空间 slug（唯一标识）')}
@@ -547,7 +572,11 @@ export function TeamDataSpaceModal({
                       key={space.space_id}
                       type="button"
                       data-team-data-space-item={space.slug}
-                      onClick={() => { setSelectedSpaceId(space.space_id); setShowGrantForm(false) }}
+                      onClick={() => {
+                        setSelectedSpaceId(space.space_id)
+                        setShowGrantForm(false)
+                        setGrantError('')
+                      }}
                       style={{
                         textAlign: 'left', padding: '11px 12px', borderRadius: 10,
                         border: `1px solid ${active ? accent : arkmeTheme.borderSoft}`,
@@ -569,6 +598,21 @@ export function TeamDataSpaceModal({
                     </button>
                   )
                 })}
+                {spacesHasMore && (
+                  <button
+                    type="button"
+                    data-team-data-space-load-more="true"
+                    disabled={spacesLoadingMore}
+                    onClick={() => { void loadSpaces({ cursor: spacesNextCursor }) }}
+                    style={{
+                      height: 30, padding: '0 12px', borderRadius: 8,
+                      border: `1px solid ${arkmeTheme.borderSoft}`, background: 'transparent', color: arkmeTheme.text,
+                      font: 'inherit', fontSize: 12, cursor: spacesLoadingMore ? 'default' : 'pointer',
+                    }}
+                  >
+                    {spacesLoadingMore ? tr('加载中…') : tr('加载更多')}
+                  </button>
+                )}
               </div>
 
               {/* Space Detail + Bindings */}
@@ -622,44 +666,29 @@ export function TeamDataSpaceModal({
                       }}
                     >
                       <label style={{ display: 'grid', gap: 4, fontSize: 12, color: arkmeTheme.secondary }}>
-                        {tr('消费端小程序')}
+                        {tr('消费端小程序（可选择或直接输入 mp-...）')}
                         <select
-                          data-team-data-space-grant-consumer="true"
-                          value={grantConsumerExtId}
-                          onChange={e => setGrantConsumerExtId(e.target.value)}
+                          data-team-data-space-grant-consumer-select="true"
+                          value={teamMiniApps.some(a => a.extension_id === grantConsumerExtId) ? grantConsumerExtId : ''}
+                          onChange={e => { if (e.target.value) setGrantConsumerExtId(e.target.value) }}
                           style={inputStyle}
                         >
-                          <option value="">{tr('请选择团队小程序')}</option>
+                          <option value="">{tr('从当前列表选择，或在下方手动输入')}</option>
                           {teamMiniApps.map(app => (
                             <option key={app.extension_id} value={app.extension_id}>{app.name} ({app.extension_id.slice(0, 10)}…)</option>
                           ))}
                         </select>
+                        <input
+                          data-team-data-space-grant-consumer="true"
+                          placeholder="mp-..."
+                          value={grantConsumerExtId}
+                          onChange={e => setGrantConsumerExtId(e.target.value)}
+                          style={inputStyle}
+                        />
                       </label>
-                      {consumerInspecting && <div style={{ fontSize: 11.5, color: arkmeTheme.secondary }}>{tr('正在检查消费端 team_data_mounts 声明…')}</div>}
-                      {consumerInspectNote && <div style={{ fontSize: 11.5, color: arkmeTheme.secondary }}>{consumerInspectNote}</div>}
-                      {consumerMounts.length > 0 && (
-                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                          {consumerMounts.map(m => (
-                            <button
-                              key={m.mount_key}
-                              type="button"
-                              onClick={() => {
-                                setGrantMountKey(m.mount_key)
-                                const spaceCols = new Set(selectedSpace.collection_names)
-                                setGrantCollections(m.collections.map(c => c.name).filter(n => spaceCols.size === 0 || spaceCols.has(n)))
-                              }}
-                              style={{
-                                height: 26, padding: '0 9px', borderRadius: 999,
-                                border: `1px solid ${grantMountKey === m.mount_key ? accent : arkmeTheme.borderSoft}`,
-                                background: grantMountKey === m.mount_key ? `${accent}1c` : 'transparent',
-                                color: arkmeTheme.text, fontSize: 11.5, cursor: 'pointer',
-                              }}
-                            >
-                              {m.label} ({m.mount_key})
-                            </button>
-                          ))}
-                        </div>
-                      )}
+                      <div style={{ fontSize: 11.5, color: arkmeTheme.secondary }}>
+                        {tr('请填写消费端小程序 manifest.json#team_data_mounts 声明的挂载槽名称并勾选只读集合，提交时服务端会权威校验清单。')}
+                      </div>
                       <label style={{ display: 'grid', gap: 4, fontSize: 12, color: arkmeTheme.secondary }}>
                         {tr('挂载槽 mount_key')}
                         <input
@@ -718,96 +747,120 @@ export function TeamDataSpaceModal({
                     </div>
                   )}
 
-                  {/* Active Bindings */}
+                  {/* Active Bindings (admin-only per backend contract) */}
                   <div style={{ display: 'grid', gap: 8 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>{tr('已授权只读挂载（{v0}）', { v0: String(bindings.length) })}</div>
-                    {revokeError && <div role="alert" style={{ fontSize: 12, color: '#d9534f' }}>{revokeError}</div>}
-                    {bindingsLoading ? (
-                      <div style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('加载绑定列表中…')}</div>
-                    ) : bindingsError ? (
-                      <div style={{ fontSize: 12, color: '#d9534f' }}>{bindingsError}</div>
-                    ) : bindings.length === 0 ? (
-                      <div style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('当前暂无活跃挂载绑定。')}</div>
+                    {!canManageTeam ? (
+                      <div
+                        data-team-data-space-member-readonly="true"
+                        style={{ fontSize: 12, color: arkmeTheme.secondary }}
+                      >
+                        {tr('当前为只读成员视图，挂载绑定管理仅限团队管理员查看与操作。')}
+                      </div>
                     ) : (
-                      <div style={{ display: 'grid', gap: 7 }}>
-                        {bindings.map(binding => {
-                          const readCols = Object.entries(binding.collection_grants)
-                            .filter(([, g]) => g.read === true)
-                            .map(([k]) => k)
-                            .sort()
-                          const isPendingConfirm = pendingRevokeId === binding.binding_id
-                          return (
-                            <div
-                              key={binding.binding_id}
-                              data-team-data-space-binding={binding.binding_id}
-                              style={{
-                                padding: '9px 11px', borderRadius: 9,
-                                border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base,
-                                display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap',
-                              }}
-                            >
-                              <div style={{ display: 'grid', gap: 2 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {appNameMap.get(binding.extension_id) || binding.extension_id}
-                                  <span style={{ marginLeft: 6, fontSize: 11, fontFamily: 'monospace', color: accent }}>
-                                    mount:{binding.mount_key}
-                                  </span>
-                                </div>
-                                <div style={{ fontSize: 11.5, color: arkmeTheme.secondary }}>
-                                  {tr('只读集合：{v0}', { v0: readCols.join(', ') || tr('无') })}
-                                  {binding.approved_version ? ` · v${binding.approved_version}` : ''}
-                                </div>
-                              </div>
-                              {canManageTeam && (
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                                  {isPendingConfirm ? (
-                                    <>
+                      <>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>{tr('已授权只读挂载（{v0}）', { v0: String(visibleBindings.length) })}</div>
+                        {revokeError && <div role="alert" style={{ fontSize: 12, color: '#d9534f' }}>{revokeError}</div>}
+                        {bindingsLoading ? (
+                          <div style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('加载绑定列表中…')}</div>
+                        ) : bindingsError ? (
+                          <div style={{ fontSize: 12, color: '#d9534f' }}>{bindingsError}</div>
+                        ) : visibleBindings.length === 0 ? (
+                          <div style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('当前暂无活跃挂载绑定。')}</div>
+                        ) : (
+                          <div style={{ display: 'grid', gap: 7 }}>
+                            {visibleBindings.map(binding => {
+                              const readCols = Object.entries(binding.collection_grants)
+                                .filter(([, g]) => g.read === true)
+                                .map(([k]) => k)
+                                .sort()
+                              const isPendingConfirm = pendingRevokeId === binding.binding_id
+                              return (
+                                <div
+                                  key={binding.binding_id}
+                                  data-team-data-space-binding={binding.binding_id}
+                                  style={{
+                                    padding: '9px 11px', borderRadius: 9,
+                                    border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base,
+                                    display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap',
+                                  }}
+                                >
+                                  <div style={{ display: 'grid', gap: 2 }}>
+                                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                      {appNameMap.get(binding.extension_id) || binding.extension_id}
+                                      <span style={{ marginLeft: 6, fontSize: 11, fontFamily: 'monospace', color: accent }}>
+                                        mount:{binding.mount_key}
+                                      </span>
+                                    </div>
+                                    <div style={{ fontSize: 11.5, color: arkmeTheme.secondary }}>
+                                      {tr('只读集合：{v0}', { v0: readCols.join(', ') || tr('无') })}
+                                      {binding.approved_version ? ` · v${binding.approved_version}` : ''}
+                                    </div>
+                                  </div>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                    {isPendingConfirm ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          data-team-data-space-revoke-confirm={binding.binding_id}
+                                          disabled={revokingId === binding.binding_id}
+                                          onClick={() => { void confirmRevoke(binding) }}
+                                          style={{
+                                            height: 26, padding: '0 9px', borderRadius: 6, border: 0,
+                                            background: '#d9534f', color: '#fff', font: 'inherit', fontSize: 11.5, fontWeight: 600, cursor: 'pointer',
+                                          }}
+                                        >
+                                          {revokingId === binding.binding_id ? tr('撤销中…') : tr('确认撤销')}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setPendingRevokeId('')}
+                                          style={{
+                                            height: 26, padding: '0 8px', borderRadius: 6,
+                                            border: `1px solid ${arkmeTheme.borderSoft}`, background: 'transparent', color: arkmeTheme.text,
+                                            font: 'inherit', fontSize: 11.5, cursor: 'pointer',
+                                          }}
+                                        >
+                                          {tr('取消')}
+                                        </button>
+                                      </>
+                                    ) : (
                                       <button
                                         type="button"
-                                        data-team-data-space-revoke-confirm={binding.binding_id}
-                                        disabled={revokingId === binding.binding_id}
-                                        onClick={() => { void confirmRevoke(binding.binding_id) }}
+                                        data-team-data-space-revoke={binding.binding_id}
+                                        onClick={() => setPendingRevokeId(binding.binding_id)}
                                         style={{
-                                          height: 26, padding: '0 9px', borderRadius: 6, border: 0,
-                                          background: '#d9534f', color: '#fff', font: 'inherit', fontSize: 11.5, fontWeight: 600, cursor: 'pointer',
-                                        }}
-                                      >
-                                        {revokingId === binding.binding_id ? tr('撤销中…') : tr('确认撤销')}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setPendingRevokeId('')}
-                                        style={{
-                                          height: 26, padding: '0 8px', borderRadius: 6,
-                                          border: `1px solid ${arkmeTheme.borderSoft}`, background: 'transparent', color: arkmeTheme.text,
+                                          height: 26, padding: '0 9px', borderRadius: 6,
+                                          border: `1px solid ${arkmeTheme.borderSoft}`, background: 'transparent', color: '#d9534f',
+                                          display: 'inline-flex', alignItems: 'center', gap: 4,
                                           font: 'inherit', fontSize: 11.5, cursor: 'pointer',
                                         }}
                                       >
-                                        {tr('取消')}
+                                        <Trash size={12} aria-hidden />
+                                        {tr('撤销绑定')}
                                       </button>
-                                    </>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      data-team-data-space-revoke={binding.binding_id}
-                                      onClick={() => setPendingRevokeId(binding.binding_id)}
-                                      style={{
-                                        height: 26, padding: '0 9px', borderRadius: 6,
-                                        border: `1px solid ${arkmeTheme.borderSoft}`, background: 'transparent', color: '#d9534f',
-                                        display: 'inline-flex', alignItems: 'center', gap: 4,
-                                        font: 'inherit', fontSize: 11.5, cursor: 'pointer',
-                                      }}
-                                    >
-                                      <Trash size={12} aria-hidden />
-                                      {tr('撤销绑定')}
-                                    </button>
-                                  )}
+                                    )}
+                                  </div>
                                 </div>
-                              )}
-                            </div>
-                          )
-                        })}
-                      </div>
+                              )
+                            })}
+                            {bindingsHasMore && (
+                              <button
+                                type="button"
+                                data-team-data-space-bindings-load-more="true"
+                                disabled={bindingsLoadingMore}
+                                onClick={() => { void loadBindings(selectedSpace.space_id, { cursor: bindingsNextCursor }) }}
+                                style={{
+                                  height: 28, padding: '0 10px', borderRadius: 7,
+                                  border: `1px solid ${arkmeTheme.borderSoft}`, background: 'transparent', color: arkmeTheme.text,
+                                  font: 'inherit', fontSize: 11.5, cursor: bindingsLoadingMore ? 'default' : 'pointer',
+                                }}
+                              >
+                                {bindingsLoadingMore ? tr('加载中…') : tr('加载更多绑定')}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>

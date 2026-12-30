@@ -171,6 +171,9 @@ export const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.teamCollection.query': 'storage:team',
   'mp.teamCollection.sync': 'storage:team',
   'mp.teamCollection.listMounts': 'storage:team',
+  'mp.teamCollection.attendanceRemind': 'storage:team',
+  'mp.location.requestPermission': 'location:attest',
+  'mp.location.attest': 'location:attest',
   'mp.media.pickImage': 'media:pick',
   'mp.media.pickVideo': 'media:pick',
   'mp.media.takePhoto': 'media:camera',
@@ -985,7 +988,7 @@ export function evaluateDesktopMiniAppOpenPolicy(input: {
         valid = false
         break
       }
-      if (sc === 'notification:send' || sc === 'pipeline:run' || sc === 'tag:manage') {
+      if (sc === 'notification:send' || sc === 'pipeline:run' || sc === 'tag:manage' || sc === 'location:attest') {
         valid = false
         break
       }
