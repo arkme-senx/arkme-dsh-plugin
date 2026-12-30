@@ -4,12 +4,14 @@ import { ArkmeComposerTargetAttachments } from '../src/client/ArkmeComposerTarge
 import { ArkmeExtensionParentPreview } from '../src/client/ArkmeExtensionParentPreview.js'
 import { ArkmeMessageContent } from '../src/client/ArkmeRichContent.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
+import { ArkmeChatTimelineDeltaStore } from '../src/client/chat-timeline-delta-store.js'
 import {
   composerExtensionTarget,
   readComposerExtensionTarget,
   resolveComposerExtensionTargetBlocks,
 } from '../src/client/composer-extension-target.js'
 import { ArkmeMediaAccessContext } from '../src/client/media-access.js'
+import { projectCommittedChatItems } from '../src/client/unified-timeline-live-tail.js'
 import { rememberVideoPreviewFrame, videoPreviewAccountKey } from '../src/client/video-preview-frame.js'
 import { MediaService, type ArkmeChatMediaSource } from '../src/services/media-service.js'
 import { ServiceRuntime, type ArkmeServiceConfig, type StateStore } from '../src/services/service.js'
@@ -359,6 +361,90 @@ describe('Composer extension target draft preservation and recall clearing (R1-0
     })[0]?.videoVariants?.posterUrl).toBe('/arkme-self/api/media?ref=fresh-live-poster')
   })
 
+  it('clears composer video poster on cross-device personal deletion tombstone and during recheck->accessible handoff (R2-001)', () => {
+    const store = new ArkmeChatTimelineDeltaStore()
+    const sourceKey = 'chat:group-r2'
+    const sourceItem: ArkmeTimelineItem = {
+      itemUid: 'rec-video-del',
+      timelineItemKey: 'tl-video-del',
+      messageActionRef: 'action-del',
+      senderName: '同事',
+      isMe: false,
+      sendAtMillis: 1700000000000,
+      title: '',
+      textContent: '跨设备删除测试',
+      status: 1,
+      recordVersion: 1,
+      contentBlocks: [makeVideoBlock({
+        thumbnailRef: 'thumb-del',
+        videoVariants: { posterUrl: '/arkme-self/api/media?ref=poster-del' },
+      })],
+    }
+    const draftItem = composerExtensionTarget(sourceItem).item
+
+    // Cross-device personal delete arrives as a tombstone projection without `item`.
+    store.applySyncProjections([{
+      sourceKey,
+      changes: [{ itemKey: 'tl-video-del', revision: 0, version: 0 }],
+    }])
+    const tombstoneDelta = store.getSnapshotForSource(sourceKey)
+    expect(projectCommittedChatItems([sourceItem], tombstoneDelta.syncChanges, new Set(tombstoneDelta.removedItemKeys))).toEqual([])
+    expect(resolveComposerExtensionTargetBlocks(draftItem, [sourceItem], tombstoneDelta)).toEqual([])
+
+    // Recheck -> accessible handoff: hide before sidebar applies reset, keep hidden after old window clears,
+    // and only restore once the authoritative page re-confirms the message.
+    store.applySyncProjections([{ sourceKey, reset: 'recheck', changes: [] }])
+    expect(resolveComposerExtensionTargetBlocks(draftItem, [sourceItem], store.getSnapshotForSource(sourceKey))).toEqual([])
+
+    store.applySyncProjections([{ sourceKey, reset: 'accessible', changes: [] }])
+    const accessibleDelta = store.getSnapshotForSource(sourceKey)
+    expect(resolveComposerExtensionTargetBlocks(draftItem, [sourceItem], accessibleDelta, true)).toEqual([])
+    expect(resolveComposerExtensionTargetBlocks(draftItem, [], accessibleDelta, false)).toEqual([])
+    expect(resolveComposerExtensionTargetBlocks(draftItem, [sourceItem], accessibleDelta, false)[0]?.videoVariants?.posterUrl)
+      .toBe('/arkme-self/api/media?ref=poster-del')
+  })
+
+  it('matches live blocks by timelineItemKey instead of shared itemUid and requires uniqueness for legacy drafts (R2-003)', () => {
+    const firstInstance: ArkmeTimelineItem = {
+      itemUid: 'shared-rec-uid',
+      timelineItemKey: 'tl-inst-1',
+      messageActionRef: 'act-1',
+      senderName: '甲',
+      isMe: false,
+      sendAtMillis: 1700000000000,
+      title: '',
+      textContent: '实例1',
+      status: 1,
+      contentBlocks: [makeVideoBlock({ videoVariants: { posterUrl: '/arkme-self/api/media?ref=poster-inst-1' } })],
+    }
+    const secondInstance: ArkmeTimelineItem = {
+      ...firstInstance,
+      timelineItemKey: 'tl-inst-2',
+      messageActionRef: 'act-2',
+      contentBlocks: [makeVideoBlock({ videoVariants: { posterUrl: '/arkme-self/api/media?ref=poster-inst-2' } })],
+    }
+    const secondDraft = composerExtensionTarget(secondInstance).item
+
+    // Recall/update of first instance must not leak into or clear second instance's poster.
+    const resolved = resolveComposerExtensionTargetBlocks(secondDraft, [{ ...firstInstance, status: 2 }], {
+      items: [{ ...firstInstance, status: 2 }],
+      removedItemKeys: ['tl-inst-1'],
+    })
+    expect(resolved[0]?.videoVariants?.posterUrl).toBe('/arkme-self/api/media?ref=poster-inst-2')
+
+    // Legacy draft without timelineItemKey must not guess when two instances share itemUid.
+    const { timelineItemKey: _omitted, ...legacyDraft } = secondDraft
+    expect(resolveComposerExtensionTargetBlocks(legacyDraft, [firstInstance, secondInstance], {
+      items: [],
+      removedItemKeys: [],
+    })[0]?.videoVariants?.posterUrl).toBe('/arkme-self/api/media?ref=poster-inst-2')
+    // When only one candidate exists for a legacy draft, live status still applies.
+    expect(resolveComposerExtensionTargetBlocks(legacyDraft, [{ ...secondInstance, status: 2 }], {
+      items: [],
+      removedItemKeys: [],
+    })).toEqual([])
+  })
+
   it('renders safe fallback for custom Team video URLs and filename for plain files', async () => {
     await act(async () => {
       renderer = create(
@@ -453,6 +539,56 @@ describe('MediaService video poster normalization, iOS JPEG companion, and refre
 
     expect(byUid.get('v-same-url')?.videoVariants?.posterUrl).toBeUndefined()
     expect(byUid.get('v-raw-ogv-preview')?.videoVariants?.posterUrl).toBeUndefined()
+    media.dispose()
+  })
+
+  it('short-circuits video poster selection on the highest-priority trusted candidate without overwriting its descriptor (R2-002)', async () => {
+    const requestedUrls: string[] = []
+    const fetchImpl = vi.fn(async (input: URL | string | Request) => {
+      const urlStr = input instanceof URL ? input.toString() : typeof input === 'string' ? input : input.url
+      requestedUrls.push(urlStr)
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/jpeg' } })
+    }) as typeof fetch
+
+    const media = createMediaFixture(fetchImpl)
+    const freshTs = Math.floor(Date.now() / 1000) + 3600
+    const explicitJpeg = `https://jotmo-media.senguo.me/v/explicit.jpg?auth_key=${freshTs}-0-0-exp`
+    const fallbackWebp = `https://jotmo-media.senguo.me/v/fallback.webp?auth_key=${freshTs}-0-0-fb`
+    const rawVideo = `https://jotmo-media.senguo.me/v/clip.mp4?auth_key=${freshTs}-0-0-vid`
+
+    const blocks = media.richContentBlocks({ record_uid: 'rec-video' }, 42, [
+      {
+        file_asset_uid: 'v-priority',
+        file_name: 'priority.mp4',
+        file_kind: 3,
+        mime_type: 'video/mp4',
+        size: 100,
+        download_url: rawVideo,
+        preview_url: fallbackWebp,
+        video_variants: { poster_url: explicitJpeg },
+      },
+      {
+        file_asset_uid: 'v-untrusted-explicit',
+        file_name: 'fallback.mp4',
+        file_kind: 3,
+        mime_type: 'video/mp4',
+        size: 100,
+        download_url: rawVideo,
+        preview_url: fallbackWebp,
+        video_variants: { poster_url: 'https://untrusted.invalid/cover.jpg' },
+      },
+    ])
+
+    const byUid = new Map(blocks.map(block => [block.fileAssetUid, block]))
+    const priorityRef = new URL(`http://127.0.0.1${byUid.get('v-priority')!.videoVariants!.posterUrl!}`).searchParams.get('ref')!
+    const fetchedPriority = await media.fetchMedia(priorityRef)
+    expect(fetchedPriority.descriptor.mimeType).toBe('image/jpeg')
+    expect(requestedUrls.at(-1)).toBe(explicitJpeg)
+
+    const fallbackRef = new URL(`http://127.0.0.1${byUid.get('v-untrusted-explicit')!.videoVariants!.posterUrl!}`).searchParams.get('ref')!
+    const fetchedFallback = await media.fetchMedia(fallbackRef)
+    expect(fetchedFallback.descriptor.mimeType).toBe('image/webp')
+    expect(requestedUrls.at(-1)).toBe(fallbackWebp)
     media.dispose()
   })
 

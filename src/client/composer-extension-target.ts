@@ -1,5 +1,7 @@
+import type { ChatSyncProjection } from '../chat-message-sync.js'
 import type { ArkmeContentBlock, ArkmeTimelineItem } from '../types.js'
 import { readMessageQuote, type ArkmeMessageQuote } from '../message-quote.js'
+import { projectCommittedChatMessage } from './unified-timeline-live-tail.js'
 
 export interface ArkmeComposerExtensionTarget { item: ArkmeTimelineItem; quote?: ArkmeMessageQuote; privacyEpoch?: string }
 
@@ -82,24 +84,52 @@ export function readComposerExtensionTarget(value: unknown): ArkmeComposerExtens
   return composerExtensionTarget(item, quote, privacyEpoch)
 }
 
-/** Resolve live authorized attachment blocks for a composer extension target, clearing media on recall/revocation. */
+/** Resolve live authorized attachment blocks for a composer extension target, clearing media on recall/revocation/reset. */
 export function resolveComposerExtensionTargetBlocks(
   targetItem: ArkmeTimelineItem,
   liveItems: readonly ArkmeTimelineItem[],
   delta?: {
     readonly syncReset?: { readonly access: string } | undefined
+    readonly syncChanges?: ReadonlyMap<string, ChatSyncProjection['changes'][number]> | undefined
     readonly items: readonly ArkmeTimelineItem[]
     readonly removedItemKeys: readonly string[]
   },
+  hideSyncWindow = false,
 ): readonly ArkmeContentBlock[] {
-  if (delta?.syncReset?.access === 'restricted' || delta?.syncReset?.access === 'recheck') return []
-  const deltaMatch = delta?.items.find(item => item.itemUid === targetItem.itemUid)
-  const liveMatch = deltaMatch ?? liveItems.find(item => item.itemUid === targetItem.itemUid)
-  const itemKey = targetItem.timelineItemKey ?? liveMatch?.timelineItemKey
-  if (itemKey !== undefined && delta?.removedItemKeys.includes(itemKey)) return []
-  if (liveMatch !== undefined) {
-    if (liveMatch.status !== 1) return []
-    return liveMatch.contentBlocks ?? []
+  if (hideSyncWindow || delta?.syncReset?.access === 'restricted' || delta?.syncReset?.access === 'recheck') return []
+  const targetKey = targetItem.timelineItemKey
+  const findUniqueByUid = (): ArkmeTimelineItem | undefined => {
+    const keyed = new Map<string, ArkmeTimelineItem>()
+    const unkeyed: ArkmeTimelineItem[] = []
+    for (const item of [...(delta?.items ?? []), ...liveItems]) {
+      if (item.itemUid !== targetItem.itemUid) continue
+      const key = item.timelineItemKey
+      if (key !== undefined && key !== '') {
+        if (!keyed.has(key)) keyed.set(key, item)
+      } else if (!unkeyed.includes(item)) {
+        unkeyed.push(item)
+      }
+    }
+    if (keyed.size + unkeyed.length !== 1) return undefined
+    return keyed.size === 1 ? keyed.values().next().value : unkeyed[0]
   }
+  const liveMatch = targetKey !== undefined && targetKey !== ''
+    ? (delta?.items.find(item => item.timelineItemKey === targetKey)
+      ?? liveItems.find(item => item.timelineItemKey === targetKey))
+    : findUniqueByUid()
+  const itemKey = targetKey !== undefined && targetKey !== '' ? targetKey : liveMatch?.timelineItemKey
+  if (itemKey !== undefined && delta?.removedItemKeys.includes(itemKey)) return []
+  const syncChange = itemKey !== undefined ? delta?.syncChanges?.get(itemKey) : undefined
+  if (liveMatch !== undefined) {
+    const projected = delta?.syncChanges?.size ? projectCommittedChatMessage(liveMatch, delta.syncChanges) : liveMatch
+    if (projected === undefined || projected.status !== 1) return []
+    return projected.contentBlocks ?? []
+  }
+  if (syncChange !== undefined) {
+    return syncChange.item !== undefined && syncChange.item.status === 1
+      ? (syncChange.item.contentBlocks ?? [])
+      : []
+  }
+  if (delta?.syncReset?.access === 'accessible') return []
   return targetItem.contentBlocks ?? []
 }

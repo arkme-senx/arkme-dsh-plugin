@@ -11897,6 +11897,7 @@ export function ArkmeSurface({
             subscribedStickerPacks={subscribedStickerPacks}
             stickerPackItemsById={stickerPackItemsById}
             itemsRef={displayItemsRef}
+            hideSyncWindow={hideSyncWindow}
             bodyRef={bodyRef}
             composerRef={composerRef}
             textareaRef={textareaRef}

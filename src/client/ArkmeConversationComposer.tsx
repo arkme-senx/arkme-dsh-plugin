@@ -219,6 +219,7 @@ export interface ArkmeConversationComposerProps {
   subscribedStickerPacks: { accountKey: string | undefined; items: StickerPackSubscriptionItem[] }
   stickerPackItemsById: { accountKey: string | undefined; itemsById: Record<string, StickerPackItem[]> }
   itemsRef: RefObject<readonly ArkmeTimelineItem[]>
+  hideSyncWindow?: boolean
   bodyRef: RefObject<HTMLDivElement>
   composerRef: RefObject<HTMLDivElement>
   textareaRef: RefObject<ArkmeRichComposerHandle>
@@ -409,6 +410,7 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
       subscribedStickerPacks,
       stickerPackItemsById,
       itemsRef,
+      hideSyncWindow = false,
       bodyRef,
       composerRef,
       textareaRef,
@@ -1275,7 +1277,7 @@ export const ArkmeConversationComposer = forwardRef<ArkmeConversationComposerHan
           }}>
             {(activeRecordReeditComposer !== undefined || !composerExtensionTarget?.quote) && <ArkmeComposerTargetAttachments blocks={activeRecordReeditComposer !== undefined
               ? (activeComposerTargetItem.contentBlocks ?? [])
-              : resolveComposerExtensionTargetBlocks(activeComposerTargetItem, itemsRef.current ?? [], extensionTimelineDelta)} />}
+              : resolveComposerExtensionTargetBlocks(activeComposerTargetItem, itemsRef.current ?? [], extensionTimelineDelta, hideSyncWindow)} />}
         </ArkmeComposerTargetPreview>}
         {activeRecordReeditComposer === undefined && composerExtensionTarget?.quote && !quoteReplySupport.ready && <div role="status" data-arkme-quote-support style={{ padding: '6px 10px', fontSize: 12, color: arkmeTheme.secondary }}>
           {quoteReplySupport.message} <button type="button" onClick={quoteReplySupport.retry} style={{ font: 'inherit', color: arkmeTheme.text, border: 0, background: 'transparent', cursor: 'pointer' }}>重新检查</button>

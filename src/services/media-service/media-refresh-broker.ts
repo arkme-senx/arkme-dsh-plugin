@@ -448,6 +448,19 @@ export class MediaRefreshBroker {
     }
   }
 
+  private pickTrustedMediaUrl(candidates: readonly unknown[]): string | undefined {
+    for (const candidate of candidates) {
+      const safe = safeHttpsUrl(candidate)
+      if (safe === undefined) continue
+      try {
+        return this.validateTrustedRemoteMediaUrl(safe).toString()
+      } catch {
+        continue
+      }
+    }
+    return undefined
+  }
+
   private pickRefreshedItemUrl(
     item: Record<string, unknown>,
     preferPreview: boolean,
@@ -464,16 +477,7 @@ export class MediaRefreshBroker {
           : preferPreview
             ? [item.preview_url, item.download_url]
             : [item.download_url, item.preview_url]
-    for (const candidate of candidates) {
-      const safe = safeHttpsUrl(candidate)
-      if (safe === undefined) continue
-      try {
-        return this.validateTrustedRemoteMediaUrl(safe).toString()
-      } catch {
-        continue
-      }
-    }
-    return undefined
+    return this.pickTrustedMediaUrl(candidates)
   }
 
   private async fetchRefreshedDisplayItems(
@@ -1558,9 +1562,10 @@ export class MediaRefreshBroker {
         }
         const h264Url = trustedVariantRef(rawVariants.h264_url ?? rawVariants.h264Url, 'h264', 'video/mp4')
         const hevcUrl = trustedVariantRef(rawVariants.hevc_url ?? rawVariants.hevcUrl, 'hevc', 'video/mp4')
-        const posterUrl = videoPosterCandidates(item, originalUrl)
-          .map(candidate => trustedVariantRef(candidate, 'poster', videoPosterMimeType(candidate)))
-          .find((value): value is string => value !== undefined)
+        const selectedPoster = this.pickTrustedMediaUrl(videoPosterCandidates(item, originalUrl))
+        const posterUrl = selectedPoster === undefined
+          ? undefined
+          : trustedVariantRef(selectedPoster, 'poster', videoPosterMimeType(selectedPoster))
         if (h264Url !== undefined || hevcUrl !== undefined || posterUrl !== undefined) {
           videoVariants = {
             ...(h264Url === undefined ? {} : { h264Url }),
