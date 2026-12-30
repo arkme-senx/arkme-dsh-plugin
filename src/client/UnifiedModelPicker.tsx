@@ -185,6 +185,11 @@ export function UnifiedModelPicker({ scene, scopeLabel, models: localModels, cur
                 </span>
                   {origin === 'user-provided' && <small className="arkme-unified-model-bound-account">{model.channel}</small>}
                 </span>
+                {model.images === true
+                  ? <small className="arkme-unified-model-capability is-vision" data-arkme-model-vision="supported">{tr('支持图片')}</small>
+                  : (model.images === false || scene === 'arko')
+                    ? <small className="arkme-unified-model-capability is-text-only" data-arkme-model-vision="text-only">{tr('仅文本')}</small>
+                    : null}
                 {model.id === currentId && <small className="arkme-unified-model-current">{tr('当前')}</small>}
                 <span className="arkme-unified-model-check" aria-hidden>{model.id === checkedId && <Check size={16} weight="bold"/>}</span>
               </button>)}
