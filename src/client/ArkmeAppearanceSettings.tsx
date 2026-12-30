@@ -348,10 +348,20 @@ export function ArkmeAppearanceSettings({
     appAppearance?.resolved
       ?? (typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light'),
   )
+  const lastSyncedAppearanceRef = useRef<{ preference: AppearancePreferenceMode; resolved: 'light' | 'dark' } | undefined>(
+    appAppearance,
+  )
+  const prevPreferencesRef = useRef(preferences)
   useEffect(() => {
     if (!preferences) {
+      prevPreferencesRef.current = undefined
+      lastSyncedAppearanceRef.current = undefined
       setAppAppearance(undefined)
       return
+    }
+    if (prevPreferencesRef.current !== preferences) {
+      prevPreferencesRef.current = preferences
+      lastSyncedAppearanceRef.current = undefined
     }
     const sync = (snapshot: unknown) => {
       const candidate = snapshot as { preference?: unknown } | null | undefined
@@ -359,6 +369,9 @@ export function ArkmeAppearanceSettings({
         ? candidate.preference
         : 'system'
       const resolved = resolveThemeSnapshotMode(snapshot)
+      const prev = lastSyncedAppearanceRef.current
+      if (prev && prev.preference === preference && prev.resolved === resolved) return
+      lastSyncedAppearanceRef.current = { preference, resolved }
       setAppAppearance({ preference, resolved })
       setPreviewMode(resolved)
     }
@@ -509,13 +522,6 @@ export function ArkmeAppearanceSettings({
               style={{ ...styles.segBtn, display: 'inline-flex', alignItems: 'center', gap: 4, ...(active ? styles.segBtnActive : {}) }}
               onClick={() => {
                 preferences.theme.setTheme(id)
-                const latest = preferences.theme.getTheme()
-                const preference: AppearancePreferenceMode = latest.preference === 'light' || latest.preference === 'dark' || latest.preference === 'system'
-                  ? latest.preference
-                  : 'system'
-                const resolved = resolveThemeSnapshotMode(latest)
-                setAppAppearance({ preference, resolved })
-                setPreviewMode(resolved)
               }}
             >
               <Icon size={12} aria-hidden />

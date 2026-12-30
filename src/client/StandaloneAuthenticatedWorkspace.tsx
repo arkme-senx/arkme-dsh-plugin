@@ -38,7 +38,7 @@ import { bindScreenshotAskDsh } from './screenshot-ask-dsh.js'
 import { arkmeUi } from './ui-controller.js'
 import { WORKBUDDY_AUTHORIZATION_OPEN, workBuddyAccountScope } from './workbuddy-authorization.js'
 import { WorkspaceCrashDiagnostics, WorkspaceNavigationTrace } from './workspace-crash-diagnostics.js'
-import { clearLastNavigationCache, clearNavigationSelectedSources } from './navigation-cache.js'
+import { recoverWorkspaceToHome } from './StandaloneChunkErrorBoundary.js'
 import { callArkme } from './api.js'
 import { bindConversationWindows } from './conversation-window-sync.js'
 import { bindLongArticleWindowAccount } from './long-article-window.js'
@@ -291,9 +291,7 @@ export default function StandaloneAuthenticatedWorkspace({
               <button
                 type="button"
                 onClick={() => {
-                  clearLastNavigationCache()
-                  clearNavigationSelectedSources()
-                  arkmeUi.showArkoHome({ resetVisit: true })
+                  void recoverWorkspaceToHome()
                   reset()
                 }}
                 style={{

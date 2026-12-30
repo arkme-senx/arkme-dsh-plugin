@@ -514,7 +514,7 @@ export function StandaloneApp({
     style={{ position: 'relative', width: '100vw', height: '100vh', overflow: 'hidden' }}
   >
     {shouldMountWorkspace
-      ? <StandaloneChunkErrorBoundary locale={locale}>
+      ? <StandaloneChunkErrorBoundary locale={locale} enableHomeRecovery>
         <Suspense fallback={workspaceFallback}>
           <LazyStandaloneAuthenticatedWorkspace
             preferences={preferences}
@@ -601,7 +601,7 @@ function mountStandaloneShell(): void {
   })
   const renderApp = () => {
     root.render(
-      <StandaloneChunkErrorBoundary locale={initialLocale}>
+      <StandaloneChunkErrorBoundary locale={initialLocale} enableHomeRecovery>
         <StandaloneApp preferences={preferences} localePort={localePort} />
       </StandaloneChunkErrorBoundary>,
     )

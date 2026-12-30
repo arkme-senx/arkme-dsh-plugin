@@ -1,5 +1,8 @@
 import { Component, type CSSProperties, type ErrorInfo, type ReactNode } from 'react'
-import { clearLastNavigationCache, clearNavigationSelectedSources } from './navigation-cache.js'
+import { arkmeAuthStore } from './auth-store.js'
+import { arkmeDesktopNotifications } from './desktop-notification-runtime.js'
+import { clearNavigationSelectedSource } from './navigation-cache.js'
+import { arkmeNotificationActivation } from './notification-activation-store.js'
 import { arkmeUi } from './ui-controller.js'
 import { WorkspaceNavigationTrace, reportWorkspaceCrash } from './workspace-crash-diagnostics.js'
 
@@ -87,10 +90,44 @@ function recordCrashAttempt(storage?: Storage, now = Date.now()): boolean {
   return count >= CRASH_LOOP_THRESHOLD
 }
 
-function clearPoisonedNavigationAndGoHome(): void {
-  clearLastNavigationCache()
-  clearNavigationSelectedSources()
+export function recoverWorkspaceToHome(options?: { userId?: number; storage?: Storage }): Promise<void> {
+  const auth = arkmeAuthStore.getSnapshot().auth
+  const userId = options?.userId ?? (auth?.status === 'authenticated' ? auth.userId : undefined)
+  clearNavigationSelectedSource({
+    ...(userId !== undefined ? { userId } : {}),
+    ...(options?.storage !== undefined ? { storage: options.storage } : {}),
+  })
+
+  // Cancel any pending search target or in-flight notification activation so neither
+  // remounting the sidebar nor host replay after reload reopens the crashed conversation.
+  const searchRevision = arkmeUi.getSnapshot().searchTarget?.revision
+  if (searchRevision !== undefined) arkmeUi.consumeSearchTarget(searchRevision)
+
+  const pendingNotification = arkmeNotificationActivation.getSnapshot()
+  let completion: Promise<void> = Promise.resolve()
+  if (pendingNotification.source !== undefined) {
+    arkmeNotificationActivation.consume(pendingNotification.revision)
+    if (pendingNotification.activationId !== undefined) {
+      completion = arkmeDesktopNotifications.completeActivationV2(pendingNotification.activationId, 'failed')
+    }
+  }
+
   arkmeUi.showArkoHome({ resetVisit: true })
+  return completion
+}
+
+function reloadAfter(task: Promise<void>, performReload: () => void): void {
+  let done = false
+  const run = () => {
+    if (done) return
+    done = true
+    performReload()
+  }
+  const timer = setTimeout(run, 150)
+  void task.finally(() => {
+    clearTimeout(timer)
+    run()
+  })
 }
 
 const DYNAMIC_CHUNK_ERROR_PATTERNS = [
@@ -123,6 +160,7 @@ export class StandaloneChunkErrorBoundary extends Component<
     locale?: 'zh' | 'en'
     surface?: string
     trace?: WorkspaceNavigationTrace
+    enableHomeRecovery?: boolean
     onReload?: () => void
     onRecoverHome?: () => void
     children: ReactNode
@@ -134,22 +172,27 @@ export class StandaloneChunkErrorBoundary extends Component<
     crashLoop: false,
   }
   private readonly fallbackTrace = new WorkspaceNavigationTrace()
+  private recovering = false
+  private pendingRecovery?: Promise<void>
 
   static getDerivedStateFromError(error: unknown): { failureKind: 'chunk' | 'runtime' } {
     return { failureKind: isDynamicChunkLoadError(error) ? 'chunk' : 'runtime' }
   }
 
   override componentDidCatch(error: unknown, info: ErrorInfo): void {
+    const isChunkError = isDynamicChunkLoadError(error)
     reportWorkspaceCrash(
       error,
       info,
       this.props.trace ?? this.fallbackTrace,
       { surface: this.props.surface ?? 'shell' },
     )
-    const crashLoop = recordCrashAttempt()
-    if (crashLoop) {
-      clearPoisonedNavigationAndGoHome()
-      if (!this.state.crashLoop) this.setState({ crashLoop: true })
+    if (this.props.enableHomeRecovery && !isChunkError) {
+      const crashLoop = recordCrashAttempt()
+      if (crashLoop) {
+        this.pendingRecovery ??= recoverWorkspaceToHome()
+        if (!this.state.crashLoop) this.setState({ crashLoop: true })
+      }
     }
   }
 
@@ -157,15 +200,27 @@ export class StandaloneChunkErrorBoundary extends Component<
     if (this.state.failureKind === null) return this.props.children
     const isChunkError = this.state.failureKind === 'chunk'
     const isEn = this.props.locale === 'en'
-    const isCrashLoop = this.state.crashLoop
+    const canRecoverHome = Boolean(this.props.enableHomeRecovery) && !isChunkError
+    const isCrashLoop = canRecoverHome && this.state.crashLoop
     const performReload = this.props.onReload ?? (() => { window.location.reload() })
     const reload = () => {
-      if (isCrashLoop) clearPoisonedNavigationAndGoHome()
+      if (this.recovering) return
+      if (isCrashLoop) {
+        this.recovering = true
+        const task = this.pendingRecovery ?? recoverWorkspaceToHome()
+        if (this.props.onReload) performReload()
+        else reloadAfter(task, performReload)
+        return
+      }
       performReload()
     }
     const recoverHome = () => {
-      clearPoisonedNavigationAndGoHome()
-      ;(this.props.onRecoverHome ?? performReload)()
+      if (this.recovering) return
+      this.recovering = true
+      const task = recoverWorkspaceToHome()
+      if (this.props.onRecoverHome) this.props.onRecoverHome()
+      else if (this.props.onReload) performReload()
+      else reloadAfter(task, performReload)
     }
     const title = isChunkError
       ? (isEn ? 'Failed to load Arkme workspace' : '工作台模块加载失败')
@@ -203,14 +258,14 @@ export class StandaloneChunkErrorBoundary extends Component<
           >
             {isEn ? 'Reload' : '刷新页面'}
           </button>
-          <button
+          {canRecoverHome && <button
             type="button"
             data-arkme-workspace-recover-home="true"
             style={secondaryErrorButtonStyle}
             onClick={recoverHome}
           >
             {isEn ? 'Return Home' : '恢复到首页'}
-          </button>
+          </button>}
         </div>
       </section>
     </div>

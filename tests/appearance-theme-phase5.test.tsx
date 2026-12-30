@@ -584,7 +584,20 @@ describe('Phase 5 — Reactive Desktop CSS Engine, Persistence & UI Components',
     expect(darkBtn.getAttribute('aria-pressed')).toBe('true')
     expect(previewLightBtn.getAttribute('aria-pressed')).toBe('true')
 
-    // Top-level app appearance toggle writes through preferences.theme and syncs preview mode.
+    // Unrelated theme/change (e.g. font size update) keeps user's chosen preview edit mode.
+    act(() => {
+      for (const listener of listeners) listener(snapshot)
+    })
+    expect(darkBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(previewLightBtn.getAttribute('aria-pressed')).toBe('true')
+
+    // Rejected setTheme keeps both prior app appearance AND user's manual preview edit mode.
+    setTheme.mockImplementationOnce(() => undefined)
+    act(() => { lightBtn.click() })
+    expect(darkBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(previewLightBtn.getAttribute('aria-pressed')).toBe('true')
+
+    // Successful switch writes through preferences.theme and syncs preview mode.
     act(() => { lightBtn.click() })
     expect(setTheme).toHaveBeenCalledWith('light')
     expect(lightBtn.getAttribute('aria-pressed')).toBe('true')
@@ -595,12 +608,6 @@ describe('Phase 5 — Reactive Desktop CSS Engine, Persistence & UI Components',
       snapshot = { preference: 'dark', resolved: 'dark' }
       for (const listener of listeners) listener(snapshot)
     })
-    expect(darkBtn.getAttribute('aria-pressed')).toBe('true')
-    expect(previewDarkBtn.getAttribute('aria-pressed')).toBe('true')
-
-    // Rejected setTheme keeps prior active state instead of faking success.
-    setTheme.mockImplementationOnce(() => undefined)
-    act(() => { lightBtn.click() })
     expect(darkBtn.getAttribute('aria-pressed')).toBe('true')
     expect(previewDarkBtn.getAttribute('aria-pressed')).toBe('true')
   })
