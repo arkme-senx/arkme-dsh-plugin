@@ -1,8 +1,8 @@
 import type { SecretValue } from '../../secret-value.js'
 import type {
+  ArkmeBotCreateProvider,
   ArkmeBotList,
   ArkmeBotManageProfile,
-  ArkmeBotProvider,
   ArkmeBotSummary,
   ArkmeBotWebhookSecurity,
   ArkmeSourceItem,
@@ -18,7 +18,7 @@ export interface ArkmeBotManageUpdatePortInput {
 
 export interface ArkmeBotCreateInput {
   name: string
-  provider: ArkmeBotProvider
+  provider: ArkmeBotCreateProvider
   description?: string
   avatar?: string
   requestUid?: string

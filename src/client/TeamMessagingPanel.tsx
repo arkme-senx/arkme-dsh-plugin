@@ -40,7 +40,8 @@ import { ArkmeComposerCard } from './ArkmeComposerCard.js'
 import { ArkmeDictationButton } from './ArkmeDictationButton.js'
 import { ArkmeForwardSuccessBanner } from './ArkmeForwardSuccessBanner.js'
 import { ConversationHistoryStatus } from './ConversationHistoryStatus.js'
-import type { ForwardTarget } from './unified-forward-targets.js'
+import type { ResolvedForwardTarget } from './unified-forward-targets.js'
+import { ForwardTargetAvatar, openResolvedForwardTarget } from './UnifiedForwardDialog.js'
 import {TeamForwardDialog} from './TeamForwardDialog.js'
 import {TeamForwardAttempt} from './team-forward-attempt.js'
 import {TeamForwardDetail} from './TeamForwardDetail.js'
@@ -1495,7 +1496,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       .then(opened => { if (!opened) showDrawer() }, () => showDrawer())
   }
   const [forwardAttempt,setForwardAttempt]=useState<{attempt:TeamForwardAttempt;messages:TeamMessage[]}>()
-  const [forwardSuccess, setForwardSuccess] = useState<readonly ForwardTarget[]>()
+  const [forwardSuccess, setForwardSuccess] = useState<readonly ResolvedForwardTarget[]>()
   useEffect(() => {
     if (!forwardSuccess) return
     const timer = window.setTimeout(() => setForwardSuccess(undefined), 4_000)
@@ -2106,14 +2107,11 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
 
 
     {!!forwardSuccess?.length && <ArkmeForwardSuccessBanner message={tr('已转发到 {v0} 个对象', { v0: String(forwardSuccess.length) })}
-      avatars={forwardSuccess.slice(0, 4).map((target, index) => target.kind === 'source'
-        ? <ArkmeDirectorySourceAvatar key={index} source={target.source} size={30} />
-        : <ArkmeTeamChannelAvatar key={index} channel={target.conversation.channel} size={30} />)}
+      avatars={forwardSuccess.slice(0, 4).map((target, index) => <ForwardTargetAvatar key={index} target={target} size={30} />)}
       onOpen={() => {
         const target = forwardSuccess[0]!
         setForwardSuccess(undefined)
-        if (target.kind === 'source') arkmeUi.selectSource(target.source)
-        else openTeamMessages({ kind: 'conversation', conversation: target.conversation })
+        openResolvedForwardTarget(target)
       }} />}
     <div className="arkme-conversation-input-slot" style={{ position: 'relative', flex: 'none' }}>
       {conversationComposer()}

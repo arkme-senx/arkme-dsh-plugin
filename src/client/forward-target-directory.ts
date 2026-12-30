@@ -56,6 +56,7 @@ export const forwardTargetDirectory: ForwardTargetDirectoryPort = {
       emit()
     })
     const personal = callArkme<ArkmeSourceItem>('sources.self-target', {}, controller.signal).then(target => {
+      if (target === undefined || typeof target.sourceRef !== 'string' || target.sourceRef.trim() === '') return
       if (target.latestPreview !== undefined) {
         const metadataOnly: ArkmeSourceItem = { ...target }
         delete metadataOnly.latestPreview

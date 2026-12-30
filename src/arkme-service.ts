@@ -1933,7 +1933,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
 
   async updateBotNotificationPreference(botRef: string, muted: boolean, options: { signal?: AbortSignal } = {}): Promise<ArkmeBotNotificationPreference> { return await this.botConversation.updateNotificationPreference(botRef, muted, options) }
 
-  async openBotChat(botRef: string, options: { signal?: AbortSignal } = {}): Promise<ArkmeSourceItem> { return await this.conversationDirectoryVisibility.openBotContactConversation(botRef, options) }
+  async openBotChat(botRef: string, options: { signal?: AbortSignal; restoreVisibility?: boolean; expectedChatSourceKey?: string } = {}): Promise<ArkmeSourceItem> { return await this.conversationDirectoryVisibility.openBotContactConversation(botRef, options) }
   async listBotPrivateChatDirectory(options: { signal?: AbortSignal } = {}) { return await this.botConversation.directory(options) }
 
   async openBotPrivateChat(botRef: string, options: { signal?: AbortSignal } = {}) { return await this.botConversation.open(botRef, options) }

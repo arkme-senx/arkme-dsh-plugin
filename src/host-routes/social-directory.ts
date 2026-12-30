@@ -206,8 +206,16 @@ return await service.openDirectoryGroupChat(
   },
   'directory.bot.open-chat': async (ctx) => {
 const { service, params, requestSignal } = ctx
+const restoreVisibility = typeof params.restoreVisibility === 'boolean' ? params.restoreVisibility : undefined
+const expectedChatSourceKey = typeof params.expectedChatSourceKey === 'string' && params.expectedChatSourceKey.trim() !== ''
+  ? params.expectedChatSourceKey.trim()
+  : undefined
 return await service.openBotChat(
-      stringParam(params, 'botRef').trim(), requestSignal === undefined ? {} : { signal: requestSignal },
+      stringParam(params, 'botRef').trim(), {
+        ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        ...(restoreVisibility === undefined ? {} : { restoreVisibility }),
+        ...(expectedChatSourceKey === undefined ? {} : { expectedChatSourceKey }),
+      },
     )
   },
   'bots.private-chat.open': async (ctx) => {

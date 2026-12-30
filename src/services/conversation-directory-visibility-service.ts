@@ -22,7 +22,7 @@ export interface ConversationDirectoryChatEntryPort {
 
 export interface ConversationDirectoryBotEntryPort {
   botConversationListPreferenceEntry(botRef: string): Promise<ConversationListPreferenceEntry>
-  openBotChat(botRef: string, options?: { signal?: AbortSignal }): Promise<ArkmeSourceItem>
+  openBotChat(botRef: string, options?: { signal?: AbortSignal; expectedChatSourceKey?: string }): Promise<ArkmeSourceItem>
 }
 
 export interface ConversationDirectoryVisibilityInvalidationPort {
@@ -164,14 +164,17 @@ export class ConversationDirectoryVisibilityService {
 
   async openBotContactConversation(
     botRef: string,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; restoreVisibility?: boolean; expectedChatSourceKey?: string } = {},
   ): Promise<ArkmeSourceItem> {
-    const previous = await this.bot.botConversationListPreferenceEntry(botRef).catch(() => undefined)
+    const shouldRestore = options.restoreVisibility !== false
+    const previous = shouldRestore ? await this.bot.botConversationListPreferenceEntry(botRef).catch(() => undefined) : undefined
     const source = await this.bot.openBotChat(botRef, options)
-    const restore = previous === undefined
-      ? this.restoreSource(source)
-      : this.restoreBotConversation(previous, source)
-    void restore.catch(() => undefined)
+    if (shouldRestore) {
+      const restore = previous === undefined
+        ? this.restoreSource(source)
+        : this.restoreBotConversation(previous, source)
+      void restore.catch(() => undefined)
+    }
     return source
   }
 

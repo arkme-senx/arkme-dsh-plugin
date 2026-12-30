@@ -48,6 +48,9 @@ export function projectBotChatDirectory(
       ...(source.notificationAllowed === undefined ? {} : { notificationAllowed: source.notificationAllowed }),
       ...(source.isMuted === undefined ? {} : { isMuted: source.isMuted }),
     }
+    if (source.privacyLocked === true) {
+      delete projectedBot.latestMessagePreview
+    }
     const botActivityAtMillis = Math.max(
       bot.createdAtMillis ?? 0,
       bot.latestMessageAtMillis ?? 0,
@@ -56,7 +59,7 @@ export function projectBotChatDirectory(
     if (source.activeAtMillis <= botActivityAtMillis) return projectedBot
     projectedBot.conversationListActivityAtMillis = source.activeAtMillis
     projectedBot.latestMessageAtMillis = source.activeAtMillis
-    if (source.latestPreview === undefined || source.latestPreview === '') {
+    if (source.privacyLocked === true || source.latestPreview === undefined || source.latestPreview === '') {
       delete projectedBot.latestMessagePreview
     } else {
       projectedBot.latestMessagePreview = source.latestPreview
