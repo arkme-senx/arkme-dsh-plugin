@@ -7,7 +7,15 @@ import { arkmeAuthStore } from '../src/client/auth-store.js'
 import type { Context } from '@deepseek-ai/cordis'
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({ Modal: ({ children, title, onClose, headless, className }: { children: ReactNode; title: string; onClose(): void; headless?: boolean; className?: string }) => <div role="dialog" aria-label={title} className={className}>{!headless && <button onClick={onClose}>关闭</button>}{children}</div> }))
 vi.mock('../src/client/ArkmeModelSettings.js', () => ({ ArkmeModelSettings: ({initialTab}: {initialTab: string}) => <div data-page="models" data-tab={initialTab}/> }))
-vi.mock('../src/client/ArkmeAppearanceSettings.js', () => ({ ArkmeAppearanceSettings: () => <div data-page="appearance" /> }))
+vi.mock('../src/client/ArkmeAppearanceSettings.js', () => ({
+  ArkmeAppearanceSettings: ({ preferences }: { preferences?: { theme: { setTheme(id: string): void } } }) => (
+    <div data-page="appearance">
+      <button type="button" data-test-app-light="true" onClick={() => preferences?.theme.setTheme('light')}>
+        应用浅色
+      </button>
+    </div>
+  ),
+}))
 vi.mock('../src/client/ArkmeSettingsSurface.js', () => ({ ArkmeSettingsSurface: ({ view = 'account' }: { view?: string }) => <div data-page={view} /> }))
 vi.mock('../src/client/ArkmeAccountUsageSettings.js', () => ({ ArkmeAccountUsageSettings: () => <div data-page="usage" /> }))
 vi.mock('../src/client/ArkmeDataManagementSettings.js', () => ({ ArkmeDataManagementSettings: () => <div data-page="data" /> }))
@@ -49,6 +57,9 @@ it('writes global language and appearance through their existing owners', async 
   const runtime = preferences()
   await act(async () => { dispose = installArkmeSettingsDialog(runtime as unknown as Context) })
   await act(async () => arkmeUi.openDshSettings())
+  await act(async () => button('外观与主题').click())
+  await act(async () => button('应用浅色').click())
+  expect(runtime.theme.setTheme).toHaveBeenCalledWith('light')
   await act(async () => button('通用设置').click())
   const select = document.querySelector<HTMLSelectElement>('select[aria-label="语言"]')!
   await act(async () => { select.value = 'en'; select.dispatchEvent(new Event('change', { bubbles: true })) })

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  cachedSelectedSource, clearLastNavigationCache, readLastNavigationCache,
+  cachedSelectedSource, clearLastNavigationCache, clearNavigationSelectedSource, readLastNavigationCache,
   forgetNavigationProviderInstance, readNavigationCache, reconcileNavigationProviderInstance, reconcileSelectedSource,
   writeNavigationCache, type ArkmeNavigationCache,
 } from '../src/client/navigation-cache.js'
@@ -108,6 +108,23 @@ describe('Arkme navigation cache', () => {
     clearLastNavigationCache(storage)
     expect(readLastNavigationCache(storage)).toBeUndefined()
     expect(readNavigationCache(10001, storage)).toEqual(cache)
+
+    // Re-save selection for two accounts plus an unrelated team cache key and verify
+    // clearNavigationSelectedSource strips only the target account's selectedSourceRef
+    // while retaining its directory list, the other account's cache, and team caches.
+    const otherCache: ArkmeNavigationCache = {
+      version: 1, userId: 10002, directory: 'root', selectedSourceRef: 'other-selected',
+      sources: { root: [{ ...source, sourceRef: 'other-selected' }] }, updatedAtMillis: 3,
+    }
+    writeNavigationCache(otherCache, storage)
+    writeNavigationCache(cache, storage)
+    storage.setItem('dsh-arkme:team-workspace:v1:user:10001', '{"keep":true}')
+    clearNavigationSelectedSource({ userId: 10001, storage })
+    expect(readLastNavigationCache(storage)).toBeUndefined()
+    expect(readNavigationCache(10001, storage)?.selectedSourceRef).toBeUndefined()
+    expect(readNavigationCache(10001, storage)?.sources.root).toEqual([source])
+    expect(readNavigationCache(10002, storage)).toEqual(otherCache)
+    expect(storage.getItem('dsh-arkme:team-workspace:v1:user:10001')).toBe('{"keep":true}')
   })
 
   it('preserves opaque topic parent references', () => {
