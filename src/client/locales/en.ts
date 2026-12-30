@@ -3120,4 +3120,8 @@ USB 供电正常|USB power connected
 离线时无法加载主题列表|Unable to load topics while offline
 Arko 随身快捷窗|Arko Quick Window
 {v0} 随身快捷窗|{v0} Quick Window
+支持图片|Supports images
+仅文本|Text only
+切换支持图片的模型|Switch to a vision model
+关闭错误提示|Dismiss error
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))
