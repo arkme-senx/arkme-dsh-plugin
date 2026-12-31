@@ -6442,22 +6442,42 @@ describe('conversation send directory projection', () => {
     })
     const directoryBeforeSend = arkmeChatDirectory.getSnapshot()
     const sendButton = renderer!.root.findByProps({ 'aria-label': '发送消息' })
-    await act(async () => {
-      sendButton.props.onClick()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
+    vi.useFakeTimers()
+    vi.setSystemTime(200_000)
+    try {
+      await act(async () => {
+        sendButton.props.onClick()
+        await vi.advanceTimersByTimeAsync(0)
+      })
 
-    const loading = renderer!.root.findByProps({ role: 'img', 'aria-label': '正在发送…' })
-    expect(loading.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)).toHaveLength(1)
-    expect(renderer!.root.findAllByProps({ 'data-arkme-read-receipt-indicator': 'unread' })).toHaveLength(0)
-    await act(async () => ack.resolve())
-    expect(renderer!.root.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)).toHaveLength(0)
-    expect(arkmeChatDirectory.getSnapshot()).toEqual(directoryBeforeSend)
-    const sendCall = mocks.callArkme.mock.calls.find(([operation]) => operation === 'source.send-text')
-    expect(sendCall?.[1]).not.toHaveProperty('humanMentions')
-    expect(sendCall?.[1]).not.toHaveProperty('botMentions')
-    expect(renderer!.root.findByProps({ 'data-arkme-read-receipt-indicator': 'unread' })).toBeDefined()
+      expect(renderer!.root.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)).toHaveLength(0)
+      expect(renderer!.root.findAllByProps({ 'data-arkme-read-receipt-indicator': 'unread' })).toHaveLength(0)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(499)
+      })
+      expect(renderer!.root.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)).toHaveLength(0)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1)
+      })
+      const loading = renderer!.root.findByProps({ role: 'img', 'aria-label': '正在发送…' })
+      expect(loading.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)).toHaveLength(1)
+      expect(renderer!.root.findAllByProps({ 'data-arkme-read-receipt-indicator': 'unread' })).toHaveLength(0)
+
+      await act(async () => {
+        ack.resolve()
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(renderer!.root.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)).toHaveLength(0)
+      expect(arkmeChatDirectory.getSnapshot()).toEqual(directoryBeforeSend)
+      const sendCall = mocks.callArkme.mock.calls.find(([operation]) => operation === 'source.send-text')
+      expect(sendCall?.[1]).not.toHaveProperty('humanMentions')
+      expect(sendCall?.[1]).not.toHaveProperty('botMentions')
+      expect(renderer!.root.findByProps({ 'data-arkme-read-receipt-indicator': 'unread' })).toBeDefined()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('filters hashtag candidates, supports keyboard selection, and keeps Escape dismissed for the current fragment', async () => {

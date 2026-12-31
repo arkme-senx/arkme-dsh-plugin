@@ -757,6 +757,10 @@ const MessageItemTimelineRow = memo(function MessageItemTimelineRow(props: Conve
               ? tr(pendingTask.state === 'queued' ? '等待发送' : '正在发送…')
               : chatSendAccessory && !messageFileTasks.length && defaultUnread && item.status === 0
                 ? tr('正在发送…') : undefined
+            const sendingKey = sendingLabel === undefined ? undefined : (pendingTask?.taskRef ?? item.itemUid)
+            const sendingStartedAtMillis = sendingLabel === undefined ? undefined
+              : pendingTask && pendingTask.createdAtMillis > 0 ? pendingTask.createdAtMillis
+              : item.sendAtMillis > 0 ? item.sendAtMillis : undefined
             const hideReceipt = chatSendAccessory && messageFileTasks.some(task => task.state !== 'sent'
               && task.result?.localState !== 'synced')
             const fileSendStatus = messageFileTasks
@@ -843,6 +847,8 @@ const MessageItemTimelineRow = memo(function MessageItemTimelineRow(props: Conve
                 item={item}
                 defaultUnread={defaultUnread}
                 {...(sendingLabel === undefined ? {} : { sendingLabel })}
+                {...(sendingKey === undefined ? {} : { sendingKey })}
+                {...(sendingStartedAtMillis === undefined ? {} : { sendingStartedAtMillis })}
                 hideReceipt={hideReceipt}
                 wide={isStructuredMessageCard}
                 onOpenMember={(...args) => timelineActions.current.openMemberProfile(...args)}
