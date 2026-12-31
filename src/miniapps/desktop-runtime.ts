@@ -1559,25 +1559,29 @@ export class ArkmeDesktopMiniAppRuntime {
       const cloudVersion = typeof cloud.version === 'string' ? cloud.version.trim() : ''
       const cloudWebSha256 = typeof cloud.web_sha256 === 'string' ? cloud.web_sha256.trim().toLowerCase() : ''
 
-      const localMatchesCloudArtifact = Boolean(
+      const localMatchesCloudArtifactExact = Boolean(
         localPriorSaved
         && localPriorSaved.installationId === installationId
         && localPriorSaved.extensionId === extensionId
-        && localPriorSaved.declaredScopesIncomplete !== true
         && cloudVersion !== ''
         && cloudWebSha256 !== ''
         && localPriorSaved.version === cloudVersion
         && localPriorSaved.webSha256.toLowerCase() === cloudWebSha256,
       )
-      const localDeclared = localMatchesCloudArtifact && localPriorSaved
+      const localMatchesCloudArtifactForDeclared = Boolean(
+        localMatchesCloudArtifactExact
+        && localPriorSaved?.declaredScopesIncomplete !== true,
+      )
+      const localDeclared = localMatchesCloudArtifactForDeclared && localPriorSaved
         ? this.resolveLocalDeclaredScopes(localPriorSaved)
         : undefined
-      const localRequiredDeclared = localMatchesCloudArtifact && localPriorSaved
+      // `declaredRequiredScopes` is an exact per-artifact snapshot, never masked by cumulative `declaredScopesIncomplete`.
+      const localRequiredDeclared = localMatchesCloudArtifactExact && localPriorSaved
         ? this.resolveLocalDeclaredRequiredScopes(localPriorSaved)
         : undefined
       const hasLocalDeclared = Array.isArray(localDeclared) && localDeclared.length > 0
       const recoveredPriorDeclared = hasLocalDeclared ? localDeclared : undefined
-      const recoveredPriorRequiredDeclared = hasLocalDeclared && Array.isArray(localRequiredDeclared)
+      const recoveredPriorRequiredDeclared = Array.isArray(localRequiredDeclared)
         ? localRequiredDeclared
         : undefined
       const priorUnknown = !hasLocalDeclared
@@ -2889,7 +2893,7 @@ export class ArkmeDesktopMiniAppRuntime {
         const recoveredPriorDeclared = priorSaved && priorSaved.extensionId === extensionId && priorSaved.declaredScopesIncomplete !== true
           ? this.resolveLocalDeclaredScopes(priorSaved)
           : undefined
-        const recoveredPriorRequiredDeclared = priorSaved && priorSaved.extensionId === extensionId && priorSaved.declaredScopesIncomplete !== true
+        const recoveredPriorRequiredDeclared = priorSaved && priorSaved.extensionId === extensionId
           ? this.resolveLocalDeclaredRequiredScopes(priorSaved)
           : undefined
         const evalPolicy = (
