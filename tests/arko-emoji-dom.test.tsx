@@ -879,7 +879,7 @@ describe('Arko emoji input and send boundary', () => {
       const event = new Event('drop', { bubbles: true, cancelable: true })
       Object.defineProperty(event, 'dataTransfer', { value: { types: ['Files'], files: [
         new File(['a'], 'test.png', { type: 'image/png' }),
-        new File(['txt'], 'text.txt', { type: 'text/plain' }),
+        new File(['bin'], 'archive.bin', { type: 'application/octet-stream' }),
         new File(['b'], 'second.png', { type: 'image/png' }),
       ] } })
       host.querySelector('footer')!.dispatchEvent(event)
@@ -888,8 +888,8 @@ describe('Arko emoji input and send boundary', () => {
     expect(stage).toHaveBeenCalledTimes(2)
     const attachments = arkmeComposerDraftStore.get(draftKey).attachments
     expect(attachments.map(item => item.localFile?.fileName)).toEqual(['test.png', undefined, 'second.png'])
-    expect(attachments[1]?.preparation).toMatchObject({ state: 'failed', fileName: 'text.txt' })
-    expect(host.querySelector('[aria-label="text.txt：准备失败，点击重试"]')).not.toBeNull()
+    expect(attachments[1]?.preparation).toMatchObject({ state: 'failed', fileName: 'archive.bin' })
+    expect(host.querySelector('[aria-label="archive.bin：准备失败，点击重试"]')).not.toBeNull()
     expect(ask).not.toHaveBeenCalled()
   })
 

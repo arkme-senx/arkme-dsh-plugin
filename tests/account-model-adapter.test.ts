@@ -136,3 +136,267 @@ it('releases non-durable turnStream entries in finally so >512 calls never hit M
   }
   expect((adapter as unknown as { turns: Map<string, unknown> }).turns.size).toBe(0)
 })
+
+it('switches unconfigured deepseek-official default to arkme-managed while preserving configured providers', async () => {
+  const mem = new Map<string, string>()
+  const store = {
+    read: async (key: string) => mem.get(key),
+    write: async (key: string, value: string) => { mem.set(key, value) },
+    delete: async (key: string) => { mem.delete(key) },
+  } as any
+  let currentSelection: { provider: string; model: string } = { provider: 'deepseek-official', model: 'deepseek-flash' }
+  const savedSelections: Array<{ provider: string; model: string }> = []
+  const nativeDefault = {
+    currentSelection: () => currentSelection,
+    saveSelection: async (next: { provider: string; model: string }) => {
+      currentSelection = next
+      savedSelections.push(next)
+    },
+  }
+  const adapterListeners = new Set<() => void>()
+  const hubListeners = new Set<() => void>()
+  const accountListeners = new Set<() => void>()
+  const scopeListeners = new Set<() => void>()
+  let deepseekModels: Array<{ id: string }> = []
+  let managedModels: Array<{ id: string }> = []
+  let mainSlot = ''
+  const service = {
+    modelHubCatalog: async () => ({
+      revision: 1, categories: [], slots: [],
+      platforms: [{ platform: 'tencent-tokenhub', display_name: 'TokenHub', short_name: 'TokenHub', configured: true }],
+      models: [{
+        canonical_id: 'deepseek-v3', display_name: 'DeepSeek V3', primary_category: 'text', categories: ['text'],
+        input_modalities: ['text'], output_modalities: ['text'], capability_tags: ['tools', 'stream'],
+        channels_view: [{ platform: 'tencent-tokenhub', driver: 'openai_chat_compat', route: 'platform-key/tencent-tokenhub/deepseek-v3', available: true, billing_source: 'user_platform_key' }],
+      }],
+      custom_models: [],
+      preferences: { capability_slots: mainSlot ? { 'slot.chat.main': mainSlot } : {}, skip_byok_video_check: false },
+      official_enabled: true,
+    }),
+    accountModels: async () => ({ enabled: false, models: [], preferences: { default_route: '', scenes: {} } }),
+    onModelHubChanged: (fn: () => void) => { hubListeners.add(fn); return () => hubListeners.delete(fn) },
+    onAccountModelsChanged: (fn: () => void) => { accountListeners.add(fn); return () => accountListeners.delete(fn) },
+    accountScope: { subscribe: (fn: () => void) => { scopeListeners.add(fn); return () => scopeListeners.delete(fn) } },
+  } as any
+  const cleanups: Array<() => void> = []
+  const ctx = {
+    llm: {
+      listModels: async (provider: string) => {
+        if (provider === 'deepseek-official') return deepseekModels
+        if (provider === 'arkme-managed') return managedModels
+        return []
+      },
+    },
+    on: (event: string, fn: () => void) => {
+      if (event === 'llm/adapters-updated') adapterListeners.add(fn)
+      return () => { adapterListeners.delete(fn) }
+    },
+    inject: (_deps: string[], cb: (d: any) => void) => cb({
+      get: () => nativeDefault,
+      effect: (fn: () => () => void) => { cleanups.push(fn()) },
+    }),
+  } as any
+  const flush = async () => { await new Promise(resolve => setTimeout(resolve, 0)) }
+
+  // 1) Before arkme-managed registers (empty catalog), leaves selection untouched safely.
+  registerAccountModelDefault(ctx, service, store, async () => 'prod:11')
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'deepseek-official', model: 'deepseek-flash' })
+
+  // 2) Once arkme-managed adapter registers and announces deepseek-v4-flash, unconfigured deepseek-official switches automatically.
+  managedModels = [{ id: 'deepseek-v4-pro' }, { id: 'deepseek-v4-flash' }]
+  adapterListeners.forEach(fn => fn())
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'arkme-managed', model: 'deepseek-v4-flash' })
+
+  // 3) If user has a configured deepseek-official API key (listModels non-empty), NEVER overwrite it.
+  deepseekModels = [{ id: 'deepseek-flash' }]
+  currentSelection = { provider: 'deepseek-official', model: 'deepseek-flash' }
+  const countBefore = savedSelections.length
+  accountListeners.forEach(fn => fn())
+  await flush()
+  expect(savedSelections.length).toBe(countBefore)
+  expect(currentSelection).toEqual({ provider: 'deepseek-official', model: 'deepseek-flash' })
+
+  // 4) When clearing Model Hub back to a previously-saved unconfigured deepseek-official, heal to arkme-managed.
+  deepseekModels = []
+  mainSlot = 'platform-key/tencent-tokenhub/deepseek-v3'
+  hubListeners.forEach(fn => fn())
+  await flush()
+  expect(currentSelection).toEqual({ provider: MODEL_HUB_PROVIDER, model: 'platform-key/tencent-tokenhub/deepseek-v3' })
+  mainSlot = ''
+  hubListeners.forEach(fn => fn())
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'arkme-managed', model: 'deepseek-v4-flash' })
+
+  // 5) Even when accountModels() throws transiently, an unconfigured deepseek-official default still heals to arkme-managed.
+  currentSelection = { provider: 'deepseek-official', model: 'deepseek-flash' }
+  service.accountModels = async () => { throw new Error('offline') }
+  adapterListeners.forEach(fn => fn())
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'arkme-managed', model: 'deepseek-v4-flash' })
+
+  // 6) Real @deepseek-ai/dsh-llm NO_ADAPTER error on deepseek-account heals to arkme-managed, while transient NETWORK_ERROR does NOT overwrite.
+  let throwCode = 'NO_ADAPTER'
+  ctx.llm.listModels = async (provider: string) => {
+    if (provider === 'deepseek-account') {
+      throw Object.assign(new Error('no adapter'), { code: throwCode })
+    }
+    if (provider === 'arkme-managed') return managedModels
+    return []
+  }
+  currentSelection = { provider: 'deepseek-account', model: 'deepseek-flash' }
+  adapterListeners.forEach(fn => fn())
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'arkme-managed', model: 'deepseek-v4-flash' })
+
+  throwCode = 'NETWORK_ERROR'
+  currentSelection = { provider: 'deepseek-account', model: 'deepseek-flash' }
+  adapterListeners.forEach(fn => fn())
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'deepseek-account', model: 'deepseek-flash' })
+
+  // 7) Async race protection: if user switches to a valid third-party provider while managed listModels is in flight, NEVER overwrite it!
+  let resolveManaged!: (models: Array<{ id: string }>) => void
+  ctx.llm.listModels = async (provider: string) => {
+    if (provider === 'deepseek-official') return []
+    if (provider === 'arkme-managed') {
+      return await new Promise<Array<{ id: string }>>(resolve => { resolveManaged = resolve })
+    }
+    return []
+  }
+  currentSelection = { provider: 'deepseek-official', model: 'deepseek-flash' }
+  adapterListeners.forEach(fn => fn())
+  await flush()
+  // User manually selects another provider before async managed catalog finishes.
+  currentSelection = { provider: 'custom-openai', model: 'gpt-5' }
+  resolveManaged([{ id: 'deepseek-v4-flash' }])
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'custom-openai', model: 'gpt-5' })
+
+  // 8) If deepseek-official becomes configured while managed listModels is in flight, do NOT overwrite it!
+  let deepseekLiveModels: Array<{ id: string }> = []
+  let resolveManaged2!: (models: Array<{ id: string }>) => void
+  ctx.llm.listModels = async (provider: string) => {
+    if (provider === 'deepseek-official') return deepseekLiveModels
+    if (provider === 'arkme-managed') {
+      return await new Promise<Array<{ id: string }>>(resolve => { resolveManaged2 = resolve })
+    }
+    return []
+  }
+  currentSelection = { provider: 'deepseek-official', model: 'deepseek-flash' }
+  adapterListeners.forEach(fn => fn())
+  await flush()
+  deepseekLiveModels = [{ id: 'deepseek-flash' }]
+  resolveManaged2([{ id: 'deepseek-v4-flash' }])
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'deepseek-official', model: 'deepseek-flash' })
+
+  // 9) Queued multi-event restore (Hub + Account + Adapters) after user manually switches away from Model Hub retires stale backup and preserves user choice.
+  deepseekLiveModels = []
+  let resolveManaged3!: (models: Array<{ id: string }>) => void
+  let blockManaged3 = false
+  ctx.llm.listModels = async (provider: string) => {
+    if (provider === 'deepseek-official') return []
+    if (provider === 'arkme-managed') {
+      if (blockManaged3) return await new Promise<Array<{ id: string }>>(resolve => { resolveManaged3 = resolve })
+      return [{ id: 'deepseek-v4-flash' }]
+    }
+    return []
+  }
+  service.accountModels = async () => ({ enabled: false, models: [], preferences: { default_route: '', scenes: {} } })
+  currentSelection = { provider: 'deepseek-official', model: 'deepseek-flash' }
+  mainSlot = 'platform-key/tencent-tokenhub/deepseek-v3'
+  hubListeners.forEach(fn => fn())
+  await flush()
+  expect(currentSelection).toEqual({ provider: MODEL_HUB_PROVIDER, model: 'platform-key/tencent-tokenhub/deepseek-v3' })
+
+  // Clear Model Hub and queue multiple consecutive sync events while first restore is in flight.
+  mainSlot = ''
+  blockManaged3 = true
+  hubListeners.forEach(fn => fn())
+  accountListeners.forEach(fn => fn())
+  adapterListeners.forEach(fn => fn())
+  await flush()
+  // User manually switches to third-party provider before queued syncs settle.
+  currentSelection = { provider: 'custom-claude', model: 'claude-4' }
+  blockManaged3 = false
+  resolveManaged3([{ id: 'deepseek-v4-flash' }])
+  await flush()
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'custom-claude', model: 'claude-4' })
+
+  // 10) Process restart with persisted connector ownership + cross-account A->B->A preserves user manual switch.
+  cleanups.splice(0).forEach(fn => fn())
+  let activeScope = 'prod:11'
+  let connectorEnabled = true
+  const persistedMem = new Map<string, string>()
+  const persistedStore = {
+    read: async (k: string) => persistedMem.get(k),
+    write: async (k: string, v: string) => { persistedMem.set(k, v) },
+    delete: async (k: string) => { persistedMem.delete(k) },
+  } as any
+  currentSelection = { provider: 'deepseek-official', model: 'deepseek-flash' }
+  const connService = {
+    modelHubCatalog: async () => ({ revision: 1, categories: [], slots: [], platforms: [], models: [], custom_models: [], preferences: { capability_slots: {}, skip_byok_video_check: false }, official_enabled: true }),
+    accountModels: async () => connectorEnabled
+      ? { enabled: true, models: [{ route: 'connector/local-1', disabled: false, execution: 'connector', host_provider: 'local-ollama', model_key: 'llama3' }], preferences: { default_route: 'connector/local-1', scenes: {} } }
+      : { enabled: false, models: [], preferences: { default_route: 'system-default', scenes: {} } },
+    onModelHubChanged: (fn: () => void) => { hubListeners.add(fn); return () => hubListeners.delete(fn) },
+    onAccountModelsChanged: (fn: () => void) => { accountListeners.add(fn); return () => accountListeners.delete(fn) },
+    accountScope: { subscribe: (fn: () => void) => { scopeListeners.add(fn); return () => scopeListeners.delete(fn) } },
+  } as any
+  ctx.llm.listModels = async (provider: string) => provider === 'arkme-managed' ? [{ id: 'deepseek-v4-flash' }] : []
+  registerAccountModelDefault(ctx, connService, persistedStore, async () => activeScope)
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'local-ollama', model: 'llama3' })
+  // Simulate process restart: dispose first registration, disable connector remotely, re-register with same store.
+  cleanups.splice(0).forEach(fn => fn())
+  connectorEnabled = false
+  registerAccountModelDefault(ctx, connService, persistedStore, async () => activeScope)
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'arkme-managed', model: 'deepseek-v4-flash' })
+
+  // Cross-account switch after user manually picked third-party model must NOT overwrite user's choice.
+  connectorEnabled = true
+  accountListeners.forEach(fn => fn())
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'local-ollama', model: 'llama3' })
+  // Adapter update while connector is enabled and user manually switched to third-party must NOT re-apply connector!
+  currentSelection = { provider: 'manual-openai', model: 'gpt-5' }
+  adapterListeners.forEach(fn => fn())
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'manual-openai', model: 'gpt-5' })
+
+  // Stale cross-account restore (A -> B -> A while reading backup) must NOT delete A's backup!
+  currentSelection = { provider: 'local-ollama', model: 'llama3' }
+  let releasePriorRead!: () => void
+  let holdPriorRead = true
+  const origRead = persistedStore.read
+  persistedStore.read = async (k: string) => {
+    if (k === 'system-default:prod:11' && holdPriorRead) {
+      await new Promise<void>(resolve => { releasePriorRead = resolve })
+    }
+    return origRead(k)
+  }
+  activeScope = 'prod:22'
+  scopeListeners.forEach(fn => fn())
+  await flush()
+  // Switch back to prod:11 before prod:22's cross-account read resolves.
+  activeScope = 'prod:11'
+  holdPriorRead = false
+  releasePriorRead()
+  await flush()
+  expect(persistedMem.has('system-default:prod:11')).toBe(true)
+  persistedStore.read = origRead
+
+  // Actual settled cross-account switch after manual pick preserves manual model.
+  currentSelection = { provider: 'manual-openai', model: 'gpt-5' }
+  activeScope = 'prod:22'
+  connectorEnabled = false
+  scopeListeners.forEach(fn => fn())
+  await flush()
+  expect(currentSelection).toEqual({ provider: 'manual-openai', model: 'gpt-5' })
+
+  cleanups.forEach(fn => fn())
+})

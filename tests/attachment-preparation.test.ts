@@ -92,6 +92,25 @@ describe('immediate per-file preparation', () => {
     expect(get()[1]!.localFile).toBeDefined(); expect(port.stage).toHaveBeenCalledOnce()
     get().forEach(releaseArkmeComposerAttachment)
   })
+  it('supports Arko input files with extension MIME fallback, 100 MiB file cap, and single-file enforcement', async () => {
+    const stagedFiles: File[] = []
+    const { queue, get, port } = setup({
+      arkoInput: true,
+      policy: vi.fn(async () => ({ version: 1 as const, maxAttachments: 9, maxFileBytes: 100 * 1024 * 1024, maxImageBytes: 20 * 1024 * 1024 })),
+      stage: vi.fn(async (f: File) => { stagedFiles.push(f); return local(f) }),
+    })
+    const noMimePdf = new File([new Uint8Array(64)], 'Quarterly.PDF', { type: '' })
+    const secondTxt = new File([new Uint8Array(32)], 'extra.txt', { type: 'text/plain' })
+    const badExe = new File([new Uint8Array(16)], 'tool.exe', { type: 'application/octet-stream' })
+    queue.add([noMimePdf, secondTxt, badExe])
+    await queue.settled()
+    expect(get()[0]!.localFile).toBeDefined()
+    expect(stagedFiles[0]!.type).toBe('application/pdf')
+    expect(get()[1]!.preparation?.state).toBe('failed')
+    expect(get()[2]!.preparation?.state).toBe('failed')
+    expect(port.stage).toHaveBeenCalledOnce()
+    get().forEach(releaseArkmeComposerAttachment)
+  })
   it('does not publish into another account when the owner changes mid-transfer', async () => {
     let current = true; const pending = deferred<ArkmeLocalFile>()
     const { queue, get, port } = setup({ current: () => current, stage: vi.fn(() => pending.promise) })

@@ -3137,4 +3137,20 @@ Arko 随身快捷窗|Arko Quick Window
 当前请求较多，请稍后重试|Too many requests right now, please try again shortly
 网络连接失败，请稍后重试|Network connection failed, please try again shortly
 请求已取消，请重试|Request was cancelled, please try again
+添加文件|Add file
+添加 Arko 文件|Add Arko file
+正在准备附件…|Preparing attachment…
+文件准备失败，请重试|Failed to prepare file, please retry
+文件暂不可用|File unavailable
+文件附件|File attachment
+消息附件|Message attachments
+预览文件：{v0}|Preview file: {v0}
+文件为空或超过 100 MiB 限制|File is empty or exceeds the 100 MiB limit
+单条消息最多附加 1 个文件，已选择第一个文件|Only 1 file can be attached per message; selected the first file
+单条消息支持「最多 9 张图片」或「1 个文件」，已优先添加图片，文件请另发一条|Each message supports up to 9 images or 1 file; images were added first—please send files separately
+暂不支持该文件类型（支持 PDF/Word/Excel/PPT/TXT/MD/CSV/JSON/ZIP/音视频）|Unsupported file type (supports PDF, Word, Excel, PPT, TXT, MD, CSV, JSON, ZIP, audio, and video)
+正在加载文件…|Loading file…
+文件加载失败，点击重试|Failed to load file, click to retry
+电脑直连模式暂不支持发送图片或文件，请切换回云端模式或移除附件|Direct desktop mode does not support images or files yet; switch back to cloud mode or remove attachments
+图片为空或超过 20 MiB 限制|Image is empty or exceeds the 20 MiB limit
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

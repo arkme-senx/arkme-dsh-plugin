@@ -118,6 +118,55 @@ describe('DSH completed Turn projector', () => {
     })
   })
 
+  it('translates missing API key turn errors into Chinese guidance while keeping raw details', () => {
+    const result = projectCompletedTurns([
+      entry('turn/start', 40, { turn: 6 }),
+      entry('turn/end', 42, {
+        turn: 6,
+        reason: { kind: 'error', error: { message: 'llm-deepseek: no API key for provider deepseek-official' } },
+      }),
+    ])
+
+    const errNode = result.turns[0]!.nodes.find(node => node.kind === 'turn_error')!
+    expect(errNode.presentation).toMatchObject({
+      title: '错误',
+      tone: 'error',
+      details: 'llm-deepseek: no API key for provider deepseek-official',
+    })
+    expect(errNode.presentation.summary).toContain('缺少 API Key')
+    expect(errNode.presentation.summary).toContain('Arkme 托管')
+
+    const msgResult = projectCompletedTurns([
+      entry('turn/start', 50, { turn: 7 }),
+      entry('turn/end', 52, {
+        turn: 7,
+        reason: { kind: 'error', message: 'llm-deepseek: no API key for provider deepseek-account' },
+      }),
+    ])
+    const errNode2 = msgResult.turns[0]!.nodes.find(node => node.kind === 'turn_error')!
+    expect(errNode2.presentation).toMatchObject({
+      title: '错误',
+      tone: 'error',
+      details: 'llm-deepseek: no API key for provider deepseek-account',
+    })
+
+    // Multi-line error preserves full raw diagnostic text in details and matches missing key on later lines.
+    const multiLine = 'request failed on turn 8\nllm-deepseek: no API key for provider deepseek-official\ntrace_id=xyz'
+    const multiResult = projectCompletedTurns([
+      entry('turn/start', 60, { turn: 8 }),
+      entry('turn/end', 62, {
+        turn: 8,
+        reason: { kind: 'error', error: { message: multiLine } },
+      }),
+    ])
+    const errNode3 = multiResult.turns[0]!.nodes.find(node => node.kind === 'turn_error')!
+    expect(errNode3.presentation).toMatchObject({
+      title: '错误',
+      tone: 'error',
+      details: multiLine,
+    })
+  })
+
   it('keeps legacy unlinked tool events distinct without inventing call ids', () => {
     const result = projectCompletedTurns([
       entry('turn/start', 40, { turn: 6 }),

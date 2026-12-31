@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/dsh-default-model-and-arko-file-attachment.md (跨端对齐必读：DSH 远程缺 Key 错误中文引导与原始 details 保留)
 import type { DshRemoteHistoryEntry } from './dsh-event-contract.js'
 import type {
   DshRemoteNodePresentation,
@@ -201,7 +202,20 @@ export function presentationForTimelineNode(
     case 'retry':
       return { version: 1, format: 'summary', icon: 'retry', title: 'Retry', summary: '模型正在重试', tone: 'muted' }
     case 'turn_error': {
-      const message = firstLine(record(data.error).message) || firstLine(data.message) || '本轮运行失败'
+      const rawErrorText = (value: unknown): string => typeof value === 'string' ? value.trim() : ''
+      const fullMessage = rawErrorText(record(data.error).message) || rawErrorText(data.error) || rawErrorText(data.message)
+      const message = firstLine(fullMessage) || '本轮运行失败'
+      if (/no api key for provider/i.test(fullMessage) || (/no api key/i.test(fullMessage) && /deepseek/i.test(fullMessage))) {
+        return {
+          version: 1,
+          format: 'summary',
+          icon: 'error',
+          title: '错误',
+          summary: '当前模型缺少 API Key，请在模型选择器切换为「Arkme 托管」或在即我设置中配置 API Key',
+          details: boundedDetails(fullMessage),
+          tone: 'error',
+        }
+      }
       return { version: 1, format: 'summary', icon: 'error', title: 'Error', summary: message, tone: 'error' }
     }
     case 'max_tokens':
