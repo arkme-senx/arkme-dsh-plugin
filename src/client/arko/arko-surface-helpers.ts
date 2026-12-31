@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/host-error-and-arko-model-catalog.md (跨端对齐必读：Host 边界异常归一化、脱敏日志、Arko 模型目录 1024 护栏与来源作用域错误横幅)
 import type { CSSProperties } from 'react'
 import type { ArkmeArkoPendingTurn } from '../arko-pending-turn-store.js'
 import { serializeArkmeComposerDraft, type ArkmeComposerDraftSnapshot } from '../composer-draft-store.js'
@@ -5,6 +6,7 @@ import { arkmeTheme } from '../arkme-theme.js'
 import { arkmeConversationComposerLayout } from '../conversation-composer-presentation.js'
 import { arkmeConversationMessageLayout } from '../conversation-message-presentation.js'
 import { ArkmeClientError } from '../api.js'
+import { ArkmeRequestQueueOverflowError, ArkmeStaleRequestError } from '../../request-coordinator.js'
 import { tr } from '../locale.js'
 import type {
   ArkmeArkoAskResult,
@@ -367,9 +369,101 @@ export const arkoSurfaceStyles: Record<string, CSSProperties> = {
 }
 
 
+export type ArkoSurfaceErrorSource =
+  | 'session'
+  | 'pending-read'
+  | 'pending-discard'
+  | 'model-catalog'
+  | 'send'
+  | 'clear-context'
+  | 'thread-create'
+  | 'remote-handoff'
+  | 'local-handoff'
+  | 'cancel'
+  | 'other'
+
+const SILENT_ARKO_SURFACE_ERROR_CODES = new Set([
+  'arkme-stale-request',
+  'read-account-changed',
+  'arko-account-changed',
+  'social-account-changed',
+  'team-account-changed',
+])
+
+const NETWORK_TYPE_ERROR_RE = /(fetch|network|load failed|connection|socket|econn|etimedout|offline)/i
+
+function isBrowserQueueOverflowError(error: unknown): boolean {
+  return error instanceof ArkmeRequestQueueOverflowError
+    || (error instanceof Error && error.name === 'ArkmeRequestQueueOverflowError')
+}
+
+function isBrowserStaleRequestError(error: unknown): boolean {
+  return error instanceof ArkmeStaleRequestError
+    || (error instanceof Error && error.name === 'ArkmeStaleRequestError')
+}
+
+function isBrowserAbortError(error: unknown): boolean {
+  return (error instanceof Error && error.name === 'AbortError')
+    || (typeof DOMException !== 'undefined' && error instanceof DOMException && error.name === 'AbortError')
+}
+
+function isBrowserTimeoutError(error: unknown): boolean {
+  return (error instanceof Error && error.name === 'TimeoutError')
+    || (typeof DOMException !== 'undefined' && error instanceof DOMException && error.name === 'TimeoutError')
+}
+
+function isBrowserNetworkTypeError(error: unknown): boolean {
+  return error instanceof TypeError && NETWORK_TYPE_ERROR_RE.test(error.message)
+}
+
 export function errorMessage(error: unknown): string {
   if (error instanceof ArkmeClientError) return error.body.message
+  if (isBrowserQueueOverflowError(error)) return tr('当前请求较多，请稍后重试')
+  if (isBrowserNetworkTypeError(error)) return tr('网络连接失败，请稍后重试')
+  if (isBrowserAbortError(error)) return tr('请求已取消，请重试')
   return error instanceof Error ? error.message : String(error)
+}
+
+export function isSilentArkoSurfaceError(error: unknown): boolean {
+  if (isBrowserStaleRequestError(error)) return true
+  return error instanceof ArkmeClientError && SILENT_ARKO_SURFACE_ERROR_CODES.has(error.body.code)
+}
+
+export function isRetryableArkoSurfaceError(error: unknown): boolean {
+  if (error instanceof ArkmeClientError) return error.body.retryable === true
+  return isBrowserQueueOverflowError(error)
+    || isBrowserNetworkTypeError(error)
+    || isBrowserAbortError(error)
+    || isBrowserTimeoutError(error)
+}
+
+export function formatArkoSurfaceError(source: ArkoSurfaceErrorSource, error: unknown): string {
+  const detail = errorMessage(error).trim()
+  if (detail === '') return ''
+  switch (source) {
+    case 'session':
+      return tr('恢复 Arko 会话失败：{v0}', { v0: detail })
+    case 'pending-read':
+      return tr('读取待发送消息失败：{v0}', { v0: detail })
+    case 'pending-discard':
+      return tr('放弃待发送消息失败：{v0}', { v0: detail })
+    case 'model-catalog':
+      return tr('加载模型目录失败：{v0}', { v0: detail })
+    case 'send':
+      return tr('发送消息失败：{v0}', { v0: detail })
+    case 'clear-context':
+      return tr('新建 Arko 对话失败：{v0}', { v0: detail })
+    case 'thread-create':
+      return tr('创建分支对话失败：{v0}', { v0: detail })
+    case 'remote-handoff':
+      return tr('向远程电脑派发任务失败：{v0}', { v0: detail })
+    case 'local-handoff':
+      return tr('向本机电脑派发任务失败：{v0}', { v0: detail })
+    case 'cancel':
+      return tr('停止 Arko 任务失败：{v0}', { v0: detail })
+    default:
+      return detail
+  }
 }
 
 export function isExpiredArkoCursorError(error: unknown): boolean {
