@@ -114,7 +114,8 @@ export async function executeHandleBridgeCallWithSession(
       'mp.local.get', 'mp.local.set', 'mp.local.remove', 'mp.local.listKeys', 'mp.local.getMeta', 'mp.local.clear',
       'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
       'mp.collection.upsert', 'mp.collection.delete', 'mp.collection.query', 'mp.collection.sync', 'mp.collection.beginMigration', 'mp.collection.commitMigration', 'mp.collection.abortMigration',
-      'mp.teamCollection.upsert', 'mp.teamCollection.delete', 'mp.teamCollection.query', 'mp.teamCollection.sync',
+      'mp.teamCollection.upsert', 'mp.teamCollection.delete', 'mp.teamCollection.query', 'mp.teamCollection.sync', 'mp.teamCollection.listMounts', 'mp.teamCollection.attendanceRemind',
+      'mp.location.getPermissionStatus', 'mp.location.requestPermission', 'mp.location.attest',
       'mp.ai.complete',
       'mp.notification.getPermissionStatus', 'mp.notification.requestPermission',
       'mp.notification.send', 'mp.notification.schedule.upsert', 'mp.notification.schedule.list', 'mp.notification.schedule.delete', 'mp.notification.history',
@@ -178,7 +179,7 @@ export async function executeHandleBridgeCallWithSession(
             'mp.systemAccount.openFileTransfer',
           ]
         : []),
-    ].filter((m) => !isStrictIsolated || (!m.startsWith('mp.ai.') && !m.startsWith('mp.activity.') && !m.startsWith('mp.notification.') && !m.startsWith('mp.cache.')))
+    ].filter((m) => !isStrictIsolated || (!m.startsWith('mp.ai.') && !m.startsWith('mp.activity.') && !m.startsWith('mp.notification.') && !m.startsWith('mp.cache.') && !m.startsWith('mp.location.')))
   const capabilitiesPayload = {
     platform: 'desktop-preview',
     bridgeVersion: DESKTOP_MINIAPP_BRIDGE_VERSION,
@@ -233,9 +234,27 @@ export async function executeHandleBridgeCallWithSession(
       method.startsWith('mp.pipeline.') ||
       method.startsWith('mp.notification.') ||
       method.startsWith('mp.room.') ||
-      method.startsWith('mp.cache.'))
+      method.startsWith('mp.cache.') ||
+      method.startsWith('mp.location.'))
   ) {
-    return errReply('permission_denied', 'privacy_tier="strict_isolated" 小程序禁止调用活动足迹、AI、管线、通知、多人房间或持久化缓存能力')
+    return errReply('permission_denied', 'privacy_tier="strict_isolated" 小程序禁止调用活动足迹、AI、管线、通知、多人房间、定位证明或持久化缓存能力')
+  }
+  if (method === 'mp.location.getPermissionStatus') {
+    const declared = session.permissions.some((p) => p.scope === 'location:attest')
+    return okReply({
+      declared,
+      granted: false,
+      miniapp_granted: false,
+      os_status: 'unsupported',
+      supported: false,
+    })
+  }
+  if (method === 'mp.location.requestPermission' || method === 'mp.location.attest') {
+    const declared = session.permissions.some((p) => p.scope === 'location:attest')
+    if (!declared) {
+      return errReply('permission_denied', '该小程序未在 manifest 中声明当前位置证明权限（location:attest）')
+    }
+    return errReply('location_unavailable', '当前桌面端不支持前台定位证明，请在手机端完成外勤定位打卡')
   }
   if (method === 'mp.ui.openPhotoGallery') {
     return okReply({ opened: true })

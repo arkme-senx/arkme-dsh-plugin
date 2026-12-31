@@ -1,8 +1,32 @@
 import { type HostRouteContext, type HostRouteTable, enrichExtensionAuthors, enrichExtensionPageAuthors, extensionCatalogSortParam, extensionEditableVisibilityParam, extensionVisibilityParam, isSensitiveTeamIdLaunchParamKey, numberParam, requireDesktopQuarantine, requireExtensionInstallTasks, requireExtensionManager, requireExtensionRuntime, requireOwnedExtensionInventory, requireRemoteHost, requiredBooleanParam, resolveMarketReader, sanitizeMiniAppSessionForRenderer, stringListParam, stringParam } from './types.js'
 import { ArkmePluginError } from '../arkme-service.js'
+import { createTeamDataSpaceHostOwner } from '../extensions/team-data-spaces.js'
+import type { ArkmeTeamDataSpaceCollectionGrant } from '../extensions/types.js'
 import type { DesktopMiniAppGrantInput } from '../miniapps/desktop-runtime.js'
 import { isOfficialCommonGroupsMiniAppExtensionId } from '../miniapps/official-conversation-tools.js'
 import { DESKTOP_MINIAPP_BRIDGE_VERSION, type DesktopMiniAppConversationContext } from '../miniapps/types.js'
+
+function expectedUserIdFromAccountKey(params: Record<string, unknown>): number | undefined {
+  const raw = stringParam(params, 'expectedAccountKey').trim()
+  const idx = raw.indexOf(':')
+  if (idx <= 0) return undefined
+  const num = Number(raw.slice(idx + 1))
+  return Number.isSafeInteger(num) && num > 0 ? num : undefined
+}
+
+function resolveTeamDataSpaceOwner(ctx: HostRouteContext) {
+  const { service } = ctx
+  const reader = resolveMarketReader(ctx)
+  return createTeamDataSpaceHostOwner({
+    resolveTeamRefs: async (refs, signal) => {
+      if (typeof service.resolveMiniAppTeamGrantRefs !== 'function') {
+        throw new ArkmePluginError('team-data-space-team-unavailable', '当前桌面服务暂不支持解析团队引用', true, 503)
+      }
+      return await service.resolveMiniAppTeamGrantRefs(refs, signal)
+    },
+    client: reader,
+  })
+}
 
 async function handleRemoteDesktopsListGroup(ctx: HostRouteContext): Promise<unknown> {
 const { operation, params, requestSignal, accountSessions } = ctx
@@ -234,6 +258,88 @@ const reader = marketReader()
         ...(stringParam(params, 'cursor').trim() === '' ? {} : { cursor: stringParam(params, 'cursor').trim() }),
       }, requestSignal)
   },
+  'miniapps.team.data-spaces.list': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const cursor = stringParam(params, 'cursor').trim()
+    const expectedUserId = expectedUserIdFromAccountKey(params)
+    return await resolveTeamDataSpaceOwner(ctx).list({
+      teamRef: stringParam(params, 'teamRef'),
+      ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 50) }),
+      ...(cursor === '' ? {} : { cursor }),
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
+    }, requestSignal)
+  },
+  'miniapps.team.data-spaces.get': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const spaceId = stringParam(params, 'spaceId').trim()
+    const slug = stringParam(params, 'slug').trim()
+    const sourceExtensionId = stringParam(params, 'sourceExtensionId').trim()
+    const expectedUserId = expectedUserIdFromAccountKey(params)
+    return await resolveTeamDataSpaceOwner(ctx).get({
+      teamRef: stringParam(params, 'teamRef'),
+      ...(spaceId === '' ? {} : { spaceId }),
+      ...(slug === '' ? {} : { slug }),
+      ...(sourceExtensionId === '' ? {} : { sourceExtensionId }),
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
+    }, requestSignal)
+  },
+  'miniapps.team.data-spaces.adopt': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const displayName = stringParam(params, 'displayName').trim()
+    const description = stringParam(params, 'description').trim()
+    const expectedUserId = expectedUserIdFromAccountKey(params)
+    return await resolveTeamDataSpaceOwner(ctx).adopt({
+      teamRef: stringParam(params, 'teamRef'),
+      sourceExtensionId: stringParam(params, 'sourceExtensionId'),
+      slug: stringParam(params, 'slug'),
+      ...(displayName === '' ? {} : { displayName }),
+      ...(description === '' ? {} : { description }),
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
+    }, requestSignal)
+  },
+  'miniapps.team.data-spaces.bindings.list': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const spaceId = stringParam(params, 'spaceId').trim()
+    const extensionId = stringParam(params, 'extensionId').trim()
+    const cursor = stringParam(params, 'cursor').trim()
+    const expectedUserId = expectedUserIdFromAccountKey(params)
+    return await resolveTeamDataSpaceOwner(ctx).listBindings({
+      teamRef: stringParam(params, 'teamRef'),
+      ...(spaceId === '' ? {} : { spaceId }),
+      ...(extensionId === '' ? {} : { extensionId }),
+      includeRevoked: params.includeRevoked === true,
+      ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 50) }),
+      ...(cursor === '' ? {} : { cursor }),
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
+    }, requestSignal)
+  },
+  'miniapps.team.data-spaces.bindings.grant': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const approvedVersion = stringParam(params, 'approvedVersion').trim()
+    const rawGrants = params.collectionGrants
+    const collectionGrants = (rawGrants && typeof rawGrants === 'object' && !Array.isArray(rawGrants)
+      ? rawGrants
+      : {}) as Record<string, ArkmeTeamDataSpaceCollectionGrant>
+    const expectedUserId = expectedUserIdFromAccountKey(params)
+    return await resolveTeamDataSpaceOwner(ctx).grantBinding({
+      teamRef: stringParam(params, 'teamRef'),
+      spaceId: stringParam(params, 'spaceId'),
+      extensionId: stringParam(params, 'extensionId'),
+      mountKey: stringParam(params, 'mountKey'),
+      ...(approvedVersion === '' ? {} : { approvedVersion }),
+      collectionGrants,
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
+    }, requestSignal)
+  },
+  'miniapps.team.data-spaces.bindings.revoke': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const expectedUserId = expectedUserIdFromAccountKey(params)
+    return await resolveTeamDataSpaceOwner(ctx).revokeBinding({
+      teamRef: stringParam(params, 'teamRef'),
+      bindingId: stringParam(params, 'bindingId'),
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
+    }, requestSignal)
+  },
   'miniapps.team.publish': async (ctx) => {
 const { service, params, requestSignal } = ctx
 const marketReader = () => resolveMarketReader(ctx)
@@ -366,9 +472,12 @@ const reader = marketReader()
       }, requestSignal)
   },
   'miniapps.desktop.latest': (ctx) => {
-const { miniAppDesktopRuntime } = ctx
-const latest = miniAppDesktopRuntime?.getLatestSession()
-      return latest ? sanitizeMiniAppSessionForRenderer(latest) : null
+const { params, miniAppDesktopRuntime } = ctx
+const requestedSessionId = stringParam(params, 'sessionId').trim()
+const target = requestedSessionId !== ''
+        ? miniAppDesktopRuntime?.getSessionSummary(requestedSessionId)
+        : miniAppDesktopRuntime?.getLatestSession()
+      return target ? sanitizeMiniAppSessionForRenderer(target) : null
   },
   'miniapps.desktop.grant-teams': async (ctx) => {
 const { service, params, requestSignal, miniAppDesktopRuntime } = ctx
@@ -570,13 +679,19 @@ if (!miniAppDesktopRuntime) {
       } catch (error) {
         if (error instanceof ArkmePluginError) throw error
         const message = error instanceof Error ? error.message : '小程序权限授权失败'
-        const isConflict = message.includes('其他窗口')
+        const errCode = (error as { code?: unknown } | null)?.code
+        const errStatus = Number(
+          (error as { status?: unknown; httpStatus?: unknown } | null)?.status
+          ?? (error as { httpStatus?: unknown } | null)?.httpStatus
+          ?? 0,
+        )
+        const isConflict = errCode === 'grant_conflict' || errStatus === 409 || message.includes('其他窗口') || message.includes('其他设备')
         throw new ArkmePluginError(
           isConflict ? 'miniapp-grant-conflict' : 'miniapp-grant-failed',
           message,
           false,
           isConflict ? 409 : 400,
-          { cause: error },
+          { cause: error, ...(isConflict ? { reason: 'grant_conflict' } : {}) },
         )
       }
   },
@@ -679,24 +794,35 @@ if (!miniAppDesktopRuntime) {
         }
         if (Object.keys(filtered).length > 0) launchParams = filtered
       }
+      let launchTeamResolved = false
       if (launchTeamRef !== '') {
-        if (typeof service.resolveMiniAppTeamGrantRefs !== 'function') {
-          console.warn('[arkme-host-api] miniapps.desktop.open: resolveMiniAppTeamGrantRefs unavailable; omitting team_id for launchTeamRef')
-        } else {
+        if (typeof service.resolveMiniAppTeamGrantRefs === 'function') {
           try {
             const resolvedTeam = await service.resolveMiniAppTeamGrantRefs([launchTeamRef], requestSignal)
             const resolvedTeamId = resolvedTeam.teamIds[0]
             if (typeof resolvedTeamId === 'number' && Number.isSafeInteger(resolvedTeamId) && resolvedTeamId > 0) {
               launchParams = { ...(launchParams ?? {}), team_id: String(resolvedTeamId) }
+              launchTeamResolved = true
             }
           } catch (err) {
             console.warn(
-              '[arkme-host-api] miniapps.desktop.open: failed to resolve launchTeamRef; omitting team_id:',
+              '[arkme-host-api] miniapps.desktop.open: failed to resolve launchTeamRef:',
               err instanceof Error ? err.message : String(err),
             )
           }
+        } else {
+          console.warn('[arkme-host-api] miniapps.desktop.open: resolveMiniAppTeamGrantRefs unavailable for launchTeamRef')
         }
-      } else if (rawTeamHint !== undefined) {
+        if (!launchTeamResolved && rawTeamHint === undefined) {
+          throw new ArkmePluginError(
+            'miniapp-team-launch-resolve-failed',
+            '无法核验目标团队上下文，已取消打开，请稍后重试',
+            true,
+            503,
+          )
+        }
+      }
+      if (!launchTeamResolved && rawTeamHint !== undefined) {
         const rawTeamId = rawTeamHint.teamId
         const rawTeamJotmoId = typeof rawTeamHint.teamJotmoId === 'string' ? rawTeamHint.teamJotmoId.trim() : ''
         const rawExpectedEnv = rawTeamHint.expectedEnvironment

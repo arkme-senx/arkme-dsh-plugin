@@ -55,6 +55,7 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'quick_note:read',
   'quick_note:write',
   'person:read',
+  'location:attest',
   'event:read',
   'event:write',
   'event:manage',
@@ -104,6 +105,7 @@ const STRICT_ISOLATED_FORBIDDEN_SCOPES = new Set<string>([
   'conversation:state',
   'chat:common_groups.read',
   'tag:manage',
+  'location:attest',
   'storage:team',
   'hardware:team',
   'hardware:control',
@@ -146,6 +148,13 @@ const CONVERSATION_WRITE_POLICIES = new Set<string>(['', 'any_member', 'creator_
 const CONVERSATION_DELETE_POLICIES = new Set<string>(['', 'any_member', 'creator_only', 'creator_or_group_owner'])
 const TEAM_STORAGE_WRITE_POLICIES = new Set<string>(['', 'admin_only', 'creator_or_admin', 'any_member'])
 const TEAM_STORAGE_DELETE_POLICIES = new Set<string>(['', 'admin_only', 'creator_only', 'creator_or_admin', 'any_member'])
+const TEAM_DATA_MOUNT_MIN_BRIDGE_VERSION = '2.15.0'
+const TEAM_DATA_MAX_MOUNTS = 8 // Matches PROD jotmo-extension-publish MiniAppTeamDataMaxMounts=8
+const TEAM_DATA_MAX_MOUNT_COLS = 32
+const TEAM_DATA_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/
+const TEAM_DATA_FORBIDDEN_COLLECTION_NAME = 'attendance_devices'
+const TEAM_DATA_LIST_MOUNTS_CALL_RE = /\bmp\s*(?:(?:\?\.|\.)\s*team(?:Collection|\s*(?:\?\.|\.)\s*collection)|(?:\?\.\s*)?\[\s*['"]teamCollection['"]\s*\]|(?:\?\.\s*)?\[\s*['"]team['"]\s*\]\s*(?:\?\.\s*)?\[\s*['"]collection['"]\s*\])\s*(?:(?:\?\.|\.)\s*listMounts\b|(?:\?\.\s*)?\[\s*['"]listMounts['"]\s*\])|['"]mp\.team(?:Collection|\.collection)\.listMounts['"]/
+const LOCATION_ATTEST_CALL_RE = /\bmp\s*(?:(?:\?\.|\.)\s*location|(?:\?\.\s*)?\[\s*['"]location['"]\s*\])\s*(?:(?:\?\.|\.)\s*(?:getPermissionStatus|requestPermission|attest)\b|(?:\?\.\s*)?\[\s*['"](?:getPermissionStatus|requestPermission|attest)['"]\s*\])|['"]mp\.location\.(?:getPermissionStatus|requestPermission|attest)['"]/
 const CONVERSATION_SEARCH_KIND_RE = /^[a-z][a-z0-9_-]{0,31}$/
 const ACTIVITY_KIND_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 const ACTIVITY_METRIC_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/
@@ -586,12 +595,12 @@ export function validateMiniAppManifest(
           })
         }
       }
-      if (obj.activity_spec !== undefined || obj.ai !== undefined || obj.pipelines !== undefined || obj.room !== undefined || obj.conversation !== undefined) {
+      if (obj.activity_spec !== undefined || obj.ai !== undefined || obj.pipelines !== undefined || obj.room !== undefined || obj.conversation !== undefined || obj.team_storage !== undefined || obj.team_data_mounts !== undefined) {
         errors.push({
           severity: 'error',
           code: 'manifest_strict_isolated_decl_forbidden',
           path: 'manifest.json',
-          message: 'privacy_tier="strict_isolated" 禁止配置 activity_spec、ai、pipelines、room 或 conversation',
+          message: 'privacy_tier="strict_isolated" 禁止配置 activity_spec、ai、pipelines、room、conversation、team_storage 或 team_data_mounts',
         })
       }
       if (obj.display && typeof obj.display === 'object' && !Array.isArray(obj.display) && (obj.display as Record<string, unknown>).boot_cache === 'swr') {
@@ -738,6 +747,24 @@ export function validateMiniAppManifest(
           code: 'manifest_tag_manage_min_bridge_too_low',
           path: 'manifest.json#min_bridge_version',
           message: '声明 tag:manage 权限的小程序要求 min_bridge_version >= 2.11.0',
+        })
+      }
+    }
+    if (seen.has('location:attest')) {
+      if (requiredByScope.get('location:attest') === true) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_location_attest_must_be_optional',
+          path: 'manifest.json#permissions',
+          message: 'location:attest 权限必须声明为可选（required: false），禁止强制索取前台定位证明权限',
+        })
+      }
+      if (typeof obj.min_bridge_version !== 'string' || !semver.valid(obj.min_bridge_version) || semver.lt(obj.min_bridge_version, '2.12.0')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_location_attest_min_bridge_too_low',
+          path: 'manifest.json#min_bridge_version',
+          message: '声明 location:attest 权限的小程序要求 min_bridge_version >= 2.12.0',
         })
       }
     }
@@ -997,6 +1024,155 @@ export function validateMiniAppManifest(
               path: `${colPath}.delete_policy`,
               message: `team_storage delete_policy 不合法: ${String(col.delete_policy)}（可选 admin_only / creator_only / creator_or_admin / any_member）`,
             })
+          }
+        }
+      }
+    }
+  }
+
+  if (obj.team_data_mounts !== undefined) {
+    if (!Array.isArray(obj.team_data_mounts)) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_team_data_mounts_invalid',
+        path: 'manifest.json#team_data_mounts',
+        message: 'team_data_mounts 必须为数组',
+      })
+    } else if (obj.team_data_mounts.length > 0) {
+      if (!declaredScopeSet.has('storage:team')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_team_data_mount_permission_missing',
+          path: 'manifest.json#team_data_mounts',
+          message: 'manifest.json 配置了 team_data_mounts 块时必须在 permissions 中声明 storage:team',
+        })
+      }
+      if (declaredScopeSet.has('conversation:state') || declaredScopeSet.has('room:session') || declaredScopeSet.has('room:state')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_team_data_mount_scope_conflict',
+          path: 'manifest.json#team_data_mounts',
+          message: 'team_data_mounts 禁止与 room:* 或 conversation:state 权限共存',
+        })
+      }
+      if (typeof obj.min_bridge_version !== 'string' || !semver.valid(obj.min_bridge_version) || semver.lt(obj.min_bridge_version, TEAM_DATA_MOUNT_MIN_BRIDGE_VERSION)) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_team_data_mount_min_bridge_too_low',
+          path: 'manifest.json#min_bridge_version',
+          message: `声明 team_data_mounts 挂载的小程序要求 min_bridge_version >= ${TEAM_DATA_MOUNT_MIN_BRIDGE_VERSION}`,
+        })
+      }
+      if (obj.team_data_mounts.length > TEAM_DATA_MAX_MOUNTS) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_team_data_mounts_invalid',
+          path: 'manifest.json#team_data_mounts',
+          message: `team_data_mounts 最多声明 ${TEAM_DATA_MAX_MOUNTS} 个数据空间挂载槽位`,
+        })
+      }
+      const seenMountKeys = new Set<string>()
+      for (let i = 0; i < obj.team_data_mounts.length; i++) {
+        const rawMount = obj.team_data_mounts[i]
+        const mountPath = `manifest.json#team_data_mounts[${i}]`
+        if (!rawMount || typeof rawMount !== 'object' || Array.isArray(rawMount)) {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_team_data_mounts_invalid',
+            path: mountPath,
+            message: 'team_data_mounts 槽位配置必须为对象',
+          })
+          continue
+        }
+        const mount = rawMount as Record<string, unknown>
+        const mountKey = typeof mount.mount_key === 'string' ? mount.mount_key.trim() : ''
+        if (!TEAM_DATA_SLUG_RE.test(mountKey) || mountKey === 'default') {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_team_data_mounts_invalid',
+            path: `${mountPath}.mount_key`,
+            message: `team_data_mounts.mount_key 不合法（须为 2..48 位小写字母/数字/下划线/短横线且不可为保留名 default）: ${String(mount.mount_key)}`,
+          })
+        } else if (seenMountKeys.has(mountKey)) {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_team_data_mounts_invalid',
+            path: `${mountPath}.mount_key`,
+            message: `team_data_mounts.mount_key 重复: ${mountKey}`,
+          })
+        } else {
+          seenMountKeys.add(mountKey)
+        }
+        const label = typeof mount.label === 'string' ? mount.label.trim() : ''
+        const labelLen = [...label].length
+        if (labelLen < 1 || labelLen > 64) {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_team_data_mounts_invalid',
+            path: `${mountPath}.label`,
+            message: 'team_data_mounts.label 长度必须为 1..64 个字符',
+          })
+        }
+        if (mount.suggested_slug !== undefined && mount.suggested_slug !== null && String(mount.suggested_slug).trim() !== '') {
+          const suggested = typeof mount.suggested_slug === 'string' ? mount.suggested_slug.trim() : ''
+          if (!TEAM_DATA_SLUG_RE.test(suggested)) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_team_data_mounts_invalid',
+              path: `${mountPath}.suggested_slug`,
+              message: `team_data_mounts.suggested_slug 不合法: ${String(mount.suggested_slug)}`,
+            })
+          }
+        }
+        if (!Array.isArray(mount.collections) || mount.collections.length === 0 || mount.collections.length > TEAM_DATA_MAX_MOUNT_COLS) {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_team_data_mounts_invalid',
+            path: `${mountPath}.collections`,
+            message: `team_data_mounts.collections 数量必须在 1..${TEAM_DATA_MAX_MOUNT_COLS} 之间`,
+          })
+        } else {
+          const seenCols = new Set<string>()
+          for (let ci = 0; ci < mount.collections.length; ci++) {
+            const rawCol = mount.collections[ci]
+            const colPath = `${mountPath}.collections[${ci}]`
+            if (!rawCol || typeof rawCol !== 'object' || Array.isArray(rawCol)) {
+              errors.push({
+                severity: 'error',
+                code: 'manifest_team_data_mounts_invalid',
+                path: colPath,
+                message: 'team_data_mounts.collections 项必须为对象',
+              })
+              continue
+            }
+            const col = rawCol as Record<string, unknown>
+            const colName = typeof col.name === 'string' ? col.name.trim() : ''
+            if (!COLLECTION_NAME_RE.test(colName) || colName === TEAM_DATA_FORBIDDEN_COLLECTION_NAME) {
+              errors.push({
+                severity: 'error',
+                code: 'manifest_team_data_mounts_invalid',
+                path: `${colPath}.name`,
+                message: `team_data_mounts 集合名不合法或不允许外部挂载: ${String(col.name)}`,
+              })
+            } else if (seenCols.has(colName)) {
+              errors.push({
+                severity: 'error',
+                code: 'manifest_team_data_mounts_invalid',
+                path: `${colPath}.name`,
+                message: `team_data_mounts 集合名重复: ${colName}`,
+              })
+            } else {
+              seenCols.add(colName)
+            }
+            const access = typeof col.access === 'string' ? col.access.trim() : ''
+            if (access !== 'read') {
+              errors.push({
+                severity: 'error',
+                code: 'manifest_team_data_mounts_invalid',
+                path: `${colPath}.access`,
+                message: `当前阶段 team_data_mounts.collections.access 仅支持 "read": ${String(col.access)}`,
+              })
+            }
           }
         }
       }
@@ -1672,7 +1848,9 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})arrangement(?:${dot})delete\b|['"]mp\.data\.arrangement\.delete['"]`, 'g'), 'arrangement:delete'],
     [new RegExp(String.raw`\bmp(?:${dot})storage(?:${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\b|['"]mp\.storage\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]`, 'g'), 'storage:private'],
     [new RegExp(String.raw`\bmp(?:${dot})collection(?:${dot})(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)\b|['"]mp\.collection\.(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)['"]`, 'g'), 'storage:private'],
-    [new RegExp(String.raw`\bmp(?:${dot})team(?:Collection|(?:${dot})collection)(?:${dot})(?:upsert|delete|query|sync|resync)\b|['"]mp\.team(?:Collection|\.collection)\.(?:upsert|delete|query|sync|resync)['"]`, 'g'), 'storage:team'],
+    [new RegExp(TEAM_DATA_LIST_MOUNTS_CALL_RE.source, 'g'), 'storage:team'],
+    [new RegExp(LOCATION_ATTEST_CALL_RE.source, 'g'), 'location:attest'],
+    [new RegExp(String.raw`\bmp(?:${dot})team(?:Collection|(?:${dot})collection)(?:${dot})(?:upsert|delete|query|sync|resync|listMounts|attendanceRemind)\b|['"]mp\.team(?:Collection|\.collection)\.(?:upsert|delete|query|sync|resync|listMounts|attendanceRemind)['"]`, 'g'), 'storage:team'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:pickImage|pickVideo)\b|['"]mp\.media\.(?:pickImage|pickVideo)['"]`, 'g'), 'media:pick'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:takePhoto|scanCode)\b|['"]mp\.media\.(?:takePhoto|scanCode)['"]`, 'g'), 'media:camera'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})recordAudio\b|['"]mp\.media\.recordAudio['"]`, 'g'), 'media:microphone'],
@@ -2224,6 +2402,17 @@ export function verifyMiniAppDirectory(
   }
 
   const combinedNonCommentJs = nonCommentJsSources.map((s) => s.code).join('\n')
+  if (TEAM_DATA_LIST_MOUNTS_CALL_RE.test(combinedNonCommentJs)) {
+    if (!manifest || typeof manifest.min_bridge_version !== 'string' || !semver.valid(manifest.min_bridge_version) || semver.lt(manifest.min_bridge_version, TEAM_DATA_MOUNT_MIN_BRIDGE_VERSION)) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_team_data_mount_min_bridge_too_low',
+        path: 'manifest.json#min_bridge_version',
+        message: `调用 mp.teamCollection.listMounts 的小程序要求 min_bridge_version >= ${TEAM_DATA_MOUNT_MIN_BRIDGE_VERSION}`,
+      })
+    }
+  }
+
   if (hasHtmlCanvas && /\b(?:getContext\s*\(|requestAnimationFrame\s*\()/.test(combinedNonCommentJs) && manifest?.display?.immersive !== true && manifest?.display?.disable_bounce !== true) {
     warnings.push({
       severity: 'warning',

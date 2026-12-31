@@ -212,6 +212,7 @@ export function buildServerContractManifest(manifest: MiniAppManifestV0): Record
     ...(manifest.room ? { room: manifest.room } : {}),
     ...(manifest.conversation ? { conversation: manifest.conversation } : {}),
     ...(manifest.team_storage ? { team_storage: manifest.team_storage } : {}),
+    ...(manifest.team_data_mounts && manifest.team_data_mounts.length > 0 ? { team_data_mounts: manifest.team_data_mounts } : {}),
     storage: {
       schema_version: manifest.storage?.schema_version ?? 1,
     },

@@ -98,6 +98,12 @@ export const ARKME_SDK_PUBLIC_METHODS = [
   'listMiniAppNotifications',
   'miniAppNotificationSummary',
   'markMiniAppNotificationsRead',
+  'listTeamDataSpaces',
+  'getTeamDataSpace',
+  'adoptTeamDataSpace',
+  'listTeamDataSpaceBindings',
+  'grantTeamDataSpaceBinding',
+  'revokeTeamDataSpaceBinding',
   'listMiniAppNotificationRules',
   'toggleMiniAppNotificationRule',
   'deleteMiniAppNotificationRule',
@@ -525,6 +531,12 @@ export const ARKME_SDK_UNPUBLISHED_METHODS: ReadonlySet<ArkmeSdkPublicMethod> = 
   'updateManagedBot',
   'deleteManagedBot',
   'resolveAssetLink',
+  'listTeamDataSpaces',
+  'getTeamDataSpace',
+  'adoptTeamDataSpace',
+  'listTeamDataSpaceBindings',
+  'grantTeamDataSpaceBinding',
+  'revokeTeamDataSpaceBinding',
 ])
 
 /**
@@ -577,6 +589,7 @@ export const ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS: Partial<
   commandDshAccountSession: ['dshAccountSessions'],
   conversationActivity: ['analyticsV1'],
   conversationActivityMessages: ['analyticsV1'],
+  adoptTeamDataSpace: ['teamDataSpacesV1'],
   conversationActivityParticipants: ['analyticsV1'],
   conversationWordMessages: ['analyticsV1'],
   conversationWordParticipants: ['analyticsV1'],
@@ -611,7 +624,9 @@ export const ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS: Partial<
   forwardSelectedText: ['selectedTextForwardV1'],
   forwardTeamMessages: ['teamMessageInteractions'],
   getArchiveStates: ['entityArchive'],
+  getTeamDataSpace: ['teamDataSpacesV1'],
   getTeamNotificationPolicy: ['teamNotificationPoliciesV1'],
+  grantTeamDataSpaceBinding: ['teamDataSpacesV1'],
   getTeamProfile: ['teamProfiles'],
   groupIdentityContext: ['teamGroupRepresentation'],
   groupSelfNickname: ['groupSelfNickname'],
@@ -632,6 +647,8 @@ export const ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS: Partial<
   listOfficialNotifications: ['officialNotificationsV1'],
   listSelfRoles: ['selfRoles'],
   listTeamConversations: ['teamMessageInteractions'],
+  listTeamDataSpaceBindings: ['teamDataSpacesV1'],
+  listTeamDataSpaces: ['teamDataSpacesV1'],
   listTeamEntryPreferences: ['teamEntryPreferencesV1'],
   listTeamNotificationConversations: ['teamNotificationPoliciesV1'],
   localRecorders: ['localRecorders'],
@@ -718,6 +735,7 @@ export const ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS: Partial<
   resumeRecordReeditSubmissions: ['recordReeditTimeOrderedV1'],
   retryMessageSync: ['accountMessageSync'],
   retryRecordingImport: ['recordingFileImport'],
+  revokeTeamDataSpaceBinding: ['teamDataSpacesV1'],
   retrySourceMessageThoughtContinuation: ['arkoThoughtContinuationsV1'],
   runRecordManifestImport: ['recordManifestImport'],
   saveAccountModel: ['accountModelsV1'],
@@ -796,6 +814,7 @@ export function groupOptionalSdkMethodsByCapability(): Partial<
 > {
   const grouped: Partial<Record<ArkmeSdkCapabilityKey, ArkmeSdkPublicMethod[]>> = {}
   for (const method of ARKME_SDK_PUBLIC_METHODS) {
+    if (ARKME_SDK_UNPUBLISHED_METHODS.has(method)) continue
     const required = ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS[method]
     if (!required) continue
     for (const key of required) {

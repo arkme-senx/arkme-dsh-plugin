@@ -121,7 +121,10 @@ describe('MiniApp Entity Platform (12 primitives, Desktop openEvidence & avatar 
     const pngBytes = Buffer.from(MINIAPP_PLACEHOLDER_ICON_PNG_BASE64, 'base64')
     const runtime = new ArkmeDesktopMiniAppRuntime({
       runtimeInvoke,
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       fetchAvatar: vi.fn(async () => ({ data: pngBytes, mimeType: 'image/png' })),
       currentUserId: async () => 11,
       environment: 'test',

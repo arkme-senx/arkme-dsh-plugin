@@ -329,7 +329,10 @@ describe('Desktop runtime mp.data.teamIntake.* forwarding & selected_teams gatin
     const extId = 'mp-abababababababababababababababab'
     const invokeCalls: Array<Record<string, unknown>> = []
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async (body) => {
         invokeCalls.push(body)
         return { ok: true as const, result: { ok: true, op: body.operation_id, input: body.input } }
@@ -517,7 +520,10 @@ describe('Controlled universal bridge mp.ui.openTaskForm({ code })', () => {
     // 1. PROD zero-permission session with openExternalUrl hook -> auto-confirmed, calls hook directly, no openUrl fallback
     const openedUrls: string[] = []
     const prodRuntime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 11,
       webPort: 34567,
@@ -549,7 +555,10 @@ describe('Controlled universal bridge mp.ui.openTaskForm({ code })', () => {
     const unconfirmedDir = makeTempDir('arkme-mp-open-form-test-')
     writeTeamIntakeMiniApp(unconfirmedDir)
     const testRuntime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 11,
       webPort: 34567,
@@ -801,13 +810,14 @@ describe('Controlled universal bridge mp.ui.openTaskForm({ code })', () => {
     ) as { launchParams?: Record<string, string> }
     expect(latestRes.launchParams).toEqual({ team_jotmo_id: 'core_dev' })
 
-    // F6: launchTeamRef resolution error logs a diagnostic warning and still fails closed without team_id
+    // R2-002: launchTeamRef resolution error MUST fail closed (never fall back to personal/global open without team_id)
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
       const failingService = {
         resolveMiniAppTeamGrantRefs: vi.fn(async () => { throw new Error('stale teamRef') }),
       }
-      await dispatchArkmeHostOperation(
+      const openCountBefore = capturedOpenCalls.length
+      await expect(dispatchArkmeHostOperation(
         failingService as never,
         'miniapps.desktop.open',
         {
@@ -829,11 +839,8 @@ describe('Controlled universal bridge mp.ui.openTaskForm({ code })', () => {
         undefined,
         undefined,
         fakeRuntime as never,
-      )
-      expect(capturedOpenCalls.at(-1)?.launchParams).toEqual({
-        team_jotmo_id: 'core_dev',
-        entry: 'team_detail',
-      })
+      )).rejects.toMatchObject({ code: 'miniapp-team-launch-resolve-failed', httpStatus: 503 })
+      expect(capturedOpenCalls.length).toBe(openCountBefore)
       expect(warnSpy).toHaveBeenCalledWith(
         expect.stringContaining('failed to resolve launchTeamRef'),
         'stale teamRef',
