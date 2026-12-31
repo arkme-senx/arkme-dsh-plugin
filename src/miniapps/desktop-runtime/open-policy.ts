@@ -872,7 +872,6 @@ export function evaluateDesktopMiniAppOpenPolicy(input: {
     if (!priorSaved || priorSaved.extensionId !== extensionId) return candidateAuto
     const prevDeclared = new Set(priorSaved.declaredScopes ?? [])
     const prevByScope = new Map(priorSaved.grants.map((g) => [g.scope, cloneWireGrant(g)]))
-    const candByScope = new Map(candidateAuto.map((g) => [g.scope, cloneWireGrant(g)]))
     const merged: DesktopMiniAppGrantInput[] = []
     for (const p of normalizedPermissions) {
       if (isStrictIsolated && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(p.scope)) continue
@@ -896,8 +895,8 @@ export function evaluateDesktopMiniAppOpenPolicy(input: {
           return null
         }
       } else {
-        const cand = candByScope.get(p.scope)
-        if (cand) merged.push(cand)
+        if (!p.required) continue
+        return null
       }
     }
     if (hasDesktopCrossBoundaryCoexistenceConflict(merged.map((g) => g.scope))) return null

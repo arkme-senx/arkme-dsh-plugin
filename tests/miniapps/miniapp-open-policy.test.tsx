@@ -642,8 +642,9 @@ describe('ArkmeMiniAppPlayerModal one-time social & single-card consent UI', () 
     })
     expect(badRangePlan.planMode).toBe('single_card')
 
-    // 5. Post-merge invariant: priorSaved narrowed team_intake:read to [1], while new version adds team_intake:write(all) -> fails closed to legacy
-    const postMergeExceeds = evaluateDesktopMiniAppOpenPolicy({
+    // 5. Post-merge invariant: priorSaved narrowed team_intake:read to [1]; newly added optional team_intake:write(all) stays OFF,
+    //    while required team_intake:write(all) fails closed to legacy.
+    const postMergeOptional = evaluateDesktopMiniAppOpenPolicy({
       appName: '官方团队中枢',
       trustTier: 'official',
       firstPartyOfficial: true,
@@ -668,6 +669,97 @@ describe('ArkmeMiniAppPlayerModal one-time social & single-card consent UI', () 
         declaredScopes: ['team_intake:read'],
       },
     })
-    expect(postMergeExceeds.planMode).toBe('legacy')
+    expect(postMergeOptional.planMode).toBe('direct_open')
+    expect(postMergeOptional.autoGrants).toEqual([
+      { scope: 'team_intake:read', range: 'selected_teams', allowed_team_ids: [1] },
+    ])
+    const requiredIntakePerms = [
+      { scope: 'team_intake:read', default_range: 'selected_teams', reason: '读取需求', required: true },
+      { scope: 'team_intake:write', default_range: 'selected_teams', reason: '写入需求', required: true },
+    ]
+    const postMergeRequired = evaluateDesktopMiniAppOpenPolicy({
+      appName: '官方团队中枢',
+      trustTier: 'official',
+      firstPartyOfficial: true,
+      isPublic: true,
+      openPolicy: {
+        policy_version: 'v2',
+        mode: 'direct_auto',
+        redline_safe: true,
+        first_party_official: true,
+        auto_grants: [
+          { scope: 'team_intake:read', range: 'all' },
+          { scope: 'team_intake:write', range: 'all' },
+        ],
+      },
+      manifest: { name: '官方团队中枢', permissions: requiredIntakePerms },
+      normalizedPermissions: requiredIntakePerms,
+      hasAcknowledgedPublicSocial: true,
+      extensionId: 'mp-e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5',
+      priorSaved: {
+        extensionId: 'mp-e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5',
+        grants: [{ scope: 'team_intake:read', range: 'selected_teams', allowed_team_ids: [1] }],
+        declaredScopes: ['team_intake:read'],
+      },
+    })
+    expect(postMergeRequired.planMode).toBe('legacy')
+  })
+
+  it('never silently grants newly added read scopes on upgrade even when optional location:attest is exempted (R2-006)', () => {
+    const baseInput = {
+      appName: '社区读取工具',
+      trustTier: 'community' as const,
+      firstPartyOfficial: false,
+      isPublic: true,
+      hasAcknowledgedPublicSocial: true,
+      extensionId: 'mp-f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6',
+      priorSaved: {
+        extensionId: 'mp-f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6',
+        grants: [{ scope: 'storage:private', range: 'created_by_app' as const }],
+        declaredScopes: ['storage:private'],
+      },
+    }
+    const optionalReadPerms = [
+      { scope: 'storage:private', default_range: 'created_by_app', reason: '保存', required: true },
+      { scope: 'record:read', default_range: 'all', reason: '可选读取', required: false },
+      { scope: 'location:attest', default_range: 'all', reason: '定位', required: false },
+    ]
+    const optionalPlan = evaluateDesktopMiniAppOpenPolicy({
+      ...baseInput,
+      openPolicy: {
+        policy_version: 'v2',
+        mode: 'direct_auto',
+        redline_safe: true,
+        auto_grants: [
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'record:read', range: 'all' },
+        ],
+      },
+      manifest: { name: '社区读取工具', permissions: optionalReadPerms },
+      normalizedPermissions: optionalReadPerms,
+    })
+    expect(optionalPlan.planMode).toBe('direct_open')
+    expect(optionalPlan.autoGrants?.map((g) => g.scope)).toEqual(['storage:private'])
+
+    const requiredReadPerms = [
+      { scope: 'storage:private', default_range: 'created_by_app', reason: '保存', required: true },
+      { scope: 'record:read', default_range: 'all', reason: '必填读取', required: true },
+      { scope: 'location:attest', default_range: 'all', reason: '定位', required: false },
+    ]
+    const requiredPlan = evaluateDesktopMiniAppOpenPolicy({
+      ...baseInput,
+      openPolicy: {
+        policy_version: 'v2',
+        mode: 'direct_auto',
+        redline_safe: true,
+        auto_grants: [
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'record:read', range: 'all' },
+        ],
+      },
+      manifest: { name: '社区读取工具', permissions: requiredReadPerms },
+      normalizedPermissions: requiredReadPerms,
+    })
+    expect(requiredPlan.planMode).toBe('legacy')
   })
 })
