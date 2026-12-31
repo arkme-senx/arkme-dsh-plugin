@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.175",
+  "version": "3.0.176",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.175 更新",
-      "summary": "release: 新增团队通用外部邀请链接二维码分享及门禁人脸与远程开门入口",
-      "publishedAt": "2026-12-31T06:08:53.155Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.175"
+      "title": "Arkme 插件 3.0.176 更新",
+      "summary": "release: 优化小程序桥接过低升级提示文案、短消息发送防闪烁及团队考勤挂载桥接",
+      "publishedAt": "2026-12-31T08:19:06.586Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.176"
     },
     "localHistory": {
       "version": 1
