@@ -100,6 +100,7 @@ export function originUploadChannelLabel(channel: ArkmeRecordingUploadChannel): 
   switch (channel) {
     case 'case_wifi': return tr('充电盒 Wi-Fi 自动同步')
     case 'mobile_ble': return tr('手机蓝牙同步')
+    case 'desktop_usb': return tr('电脑 USB 直连同步')
     case 'pc_import': return tr('PC 端手动导入')
     case 'pc_direct': return tr('PC 端麦克风直录')
     case 'mobile_direct': return tr('手机端麦克风直录')

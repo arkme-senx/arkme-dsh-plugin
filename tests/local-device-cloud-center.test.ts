@@ -502,4 +502,105 @@ describe('Stage 1 pure projection invariants', () => {
     expect(finalizing.percent).toBe(99)
     expect(finalizing.label).toBe('保存中…')
   })
+
+  it('fuses USB-connected bound pendant as USB 直连 without duplicating in directRecorders, while keeping foreign USB pendants isolated', () => {
+    const now = 1_767_139_200_000
+    const caseId = 'case_112233445566'
+    const boundSerial = '94FD7F7E57BACD2A'
+    const foreignSerial = 'DEADBEEFCAFEBABE'
+
+    const overview = projectDeviceCenterOverview({
+      accountKey: 'prod:11',
+      environment: 'production',
+      nowWallMs: now,
+      nowMonotonicMs: 10_000,
+      desktopUsbSupported: true,
+      cloudInventory: {
+        accountKey: 'production:11',
+        environment: 'production',
+        atomic: true,
+        snapshotAtMs: now,
+        fetchedAtMs: now,
+        boundCases: [{ deviceId: caseId, status: 1, boundAt: 1000, uploading: false, canUnbind: true, bindingRevision: '1' }],
+        hardware: [
+          { deviceId: caseId, deviceType: 'case', status: 1, boundAt: 1000, bindingRevision: '1', caseId: null, accessGeneration: '1', appliedGeneration: '1', firmwareVersion: '1.4.2' },
+          { deviceId: boundSerial, deviceType: 'recorder', status: 1, boundAt: 1000, bindingRevision: '2', caseId, accessGeneration: '2', appliedGeneration: '2', firmwareVersion: '2.5.6' },
+        ],
+        adoptions: [],
+      },
+      cloudError: null,
+      serverTimeMs: now,
+      cloudTelemetryByCaseId: new Map(),
+      pendingRemovalIds: new Set(),
+      localSnapshot: {
+        supported: true,
+        recorderPortsPresent: true,
+        presentRecorderSerials: [boundSerial, foreignSerial],
+        pendantUsbBySerial: {
+          [boundSerial]: {
+            recorderId: boundSerial,
+            portPresent: true,
+            firmwareVersion: '2.5.6',
+            storage: {
+              status: 'ready',
+              totalBytes: 517_808_128,
+              usedBytes: 480_080_000,
+              remainingBytes: 37_728_128,
+              remainingSeconds: 1800,
+              generation: 2,
+            },
+            sync: null,
+            updatedAtMs: now,
+          },
+        },
+        devices: [
+          {
+            id: 'a'.repeat(64),
+            name: '吊坠 CD2A',
+            serialNumber: boundSerial,
+            connected: true,
+            usbMode: 'current_pendant_readonly',
+            firmwareVersion: '2.5.6',
+            storage: null,
+            recordings: [],
+            recordingCount: 0,
+            updatedAtMillis: now,
+            job: null,
+          },
+          {
+            id: 'b'.repeat(64),
+            name: '吊坠 BABE',
+            serialNumber: foreignSerial,
+            connected: true,
+            usbMode: 'current_pendant_readonly',
+            firmwareVersion: '2.5.6',
+            storage: null,
+            recordings: [],
+            recordingCount: 0,
+            updatedAtMillis: now,
+            job: null,
+          },
+        ],
+        cases: [],
+      },
+      localLiveParsedByCaseId: new Map(),
+      syncSettings: null,
+    })
+
+    // Bound pendant fuses under its case as USB 直连 (NEVER 未在盒中!)
+    const boundPendant = overview.cases[0]!.boundPendants[0]!
+    expect(boundPendant.id).toBe(boundSerial)
+    expect(boundPendant.statusLabel).toBe('USB 直连')
+    expect(boundPendant.statusTone).toBe('ok')
+    expect(boundPendant.observation.channel).toBe('usb_live')
+    expect(boundPendant.authorization.canControlUsb).toBe(true)
+    expect(boundPendant.directUsb?.portPresent).toBe(true)
+    expect(boundPendant.directUsb?.storage?.usedBytes).toBe(480_080_000)
+
+    // Summary badge reflects direct USB bound pendant
+    expect(overview.summaryBadge.label).toContain('USB')
+
+    // Zero duplication: bound pendant removed from directRecorders, while foreign pendant stays isolated!
+    expect(overview.directRecorders.map(d => d.serialNumber)).toEqual([foreignSerial])
+  })
 })

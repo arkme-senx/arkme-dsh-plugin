@@ -111,6 +111,12 @@ export interface CloudDeviceRuntimePort {
     signal?: AbortSignal,
     options?: ArkmeRemoteRequestOptions,
   ): Promise<T>
+  authenticatedDevicePostBinary?<T>(
+    path: string,
+    body: Buffer,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<T>
   authenticatedAudioPost<T>(
     path: string,
     body: Record<string, unknown>,
@@ -404,6 +410,26 @@ export class CloudDeviceService {
 
   private environment(): CaseUsbEnvironment {
     return this.runtime.config.environment === 'prod' ? 'production' : 'test'
+  }
+
+  usbDeviceEnvironment(): CaseUsbEnvironment {
+    return this.environment()
+  }
+
+  async postUsbDevice<T>(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+    return await this.runtime.authenticatedDevicePost<T>(path, body, undefined, signal)
+  }
+
+  async postUsbDeviceBinary<T>(
+    path: string,
+    body: Buffer,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (!this.runtime.authenticatedDevicePostBinary) {
+      throw new ArkmePluginError('device-binary-unsupported', '当前运行环境不支持二进制块核验接口', false, 501)
+    }
+    return await this.runtime.authenticatedDevicePostBinary<T>(path, body, headers, signal)
   }
 
   private async ensureAccount(expectedAccountKey?: string): Promise<{
@@ -1111,6 +1137,8 @@ export class CloudDeviceService {
           casePortsPresent: Boolean(caseSnap?.casePortsPresent),
           recorderPortsPresent: Boolean(recSnap?.recorderPortsPresent),
           recoveryPortsPresent: Boolean(recSnap?.recoveryPortsPresent),
+          ...(recSnap?.presentRecorderSerials ? { presentRecorderSerials: recSnap.presentRecorderSerials } : {}),
+          ...(recSnap?.pendantUsbBySerial ? { pendantUsbBySerial: recSnap.pendantUsbBySerial } : {}),
         }
       } catch {
         localSnapshot = null

@@ -8,9 +8,30 @@ import { ArkmePluginError } from '../services/service.js'
 import { recordingCreateRequestUID } from '../recording-import-identity.js'
 import { MAX_RECORDING_IMPORT_BYTES, MAX_RECORDING_IMPORT_DURATION_MILLIS, validRecordingImportTaskId } from '../recording-import-contract.js'
 import { LocalUsbPortLease, UsbPortLeaseBusyError, type UsbPortLeaseHandle } from '../local-device/port-lease.js'
-import type { LocalRecorderAudio, LocalRecorderBatchImportItem, LocalRecorderBatchImportResult, LocalRecorderDevice, LocalRecorderSnapshot } from './contract.js'
+import type {
+  LocalRecorderAudio,
+  LocalRecorderAudioGain,
+  LocalRecorderBatchImportItem,
+  LocalRecorderBatchImportResult,
+  LocalRecorderDevice,
+  LocalRecorderSnapshot,
+  LocalRecorderStorage,
+  PendantUsbDeviceState,
+  PendantUsbSyncStatus,
+} from './contract.js'
 import { RecorderCatalog } from './catalog.js'
-import { RecorderProtocol } from './protocol.js'
+import {
+  computeReclaimableBlocks,
+  loadMirrorManifest,
+  mirrorBoundPendantViaUsbBridge,
+  packageAndUploadMirroredPendant,
+  reclaimConfirmedBlocksViaUsbBridge,
+  saveMirrorManifest,
+  syncBoundPendantClockViaUsbBridge,
+  type PendantMirrorManifest,
+  type PendantUsbDeviceRpcPort,
+} from './pendant-usb-bridge.js'
+import { BLOCK_SIZE, RecorderProtocol, type RecorderTransport } from './protocol.js'
 import { recorderSerialProvider, isRecorderRecoveryPort, normalizeRecorderPort, recorderPortGroups, recorderPortGroupKey, RecorderPortUnavailableError, type RecorderPort, type RecorderSerialProvider } from './serial.js'
 import { atomicWrite, decodeRecorderAudio, digest, readRecorderBlock, recorderBlockPages, syncRecorderVolume, type RecorderManifest } from './volume.js'
 
@@ -18,12 +39,27 @@ interface Account { scope: string; userId: number }
 interface StoredDevice { version: 1; device: LocalRecorderDevice; manifest?: RecorderManifest; archives?: RecorderManifest[] }
 interface Media extends LocalRecorderAudio { path: string; scope: string; hash: string }
 interface Job { scope: string; controller: AbortController; promise: Promise<void> }
+interface PendantLiveCache {
+  firmwareVersion: string | null
+  storage: LocalRecorderStorage | null
+  audioGain: LocalRecorderAudioGain | null
+  sync: PendantUsbSyncStatus | null
+  lastClockSyncAtMs: number | null
+  updatedAtMs: number
+}
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)
+const VALID_PENDANT_SERIAL = /^[0-9A-F]{16}$/
+function normalizePendantSerial(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim().toUpperCase() : ''
+}
 const fail = (message: string, status = 409) => new ArkmePluginError('local-recorder-unavailable', message, true, status)
 
 export class LocalRecorderOwner {
   private readonly ports = new Map<string, RecorderPort>()
+  private readonly pendantPorts = new Map<string, string>()
   private readonly jobs = new Map<string, Job>()
+  private readonly pendantJobs = new Map<string, Job>()
+  private readonly pendantStates = new Map<string, PendantLiveCache>()
   private readonly portLease: LocalUsbPortLease
   private readonly preparing = new Map<string, Promise<Media>>()
   private readonly media = new Map<string, Media>()
@@ -39,7 +75,8 @@ export class LocalRecorderOwner {
     private readonly serial: RecorderSerialProvider = recorderSerialProvider,
     private readonly supported = ['darwin', 'win32'].includes(process.platform),
     private readonly namespace = 'local',
-    portLease: LocalUsbPortLease = new LocalUsbPortLease()) {
+    portLease: LocalUsbPortLease = new LocalUsbPortLease(),
+    private readonly deviceRpc?: PendantUsbDeviceRpcPort) {
     this.portLease = portLease
   }
 
@@ -71,7 +108,50 @@ export class LocalRecorderOwner {
     if (this.currentScope && this.currentScope !== scope) this.cancelActive()
     this.currentScope = scope
     for (const job of this.jobs.values()) if (job.scope !== scope) job.controller.abort()
+    for (const job of this.pendantJobs.values()) if (job.scope !== scope) job.controller.abort()
     return { userId, scope }
+  }
+  private pendantMirrorDirectory(account: Account, serial: string) {
+    if (!VALID_PENDANT_SERIAL.test(serial)) throw fail('吊坠序列号无效', 400)
+    return join(this.directory, account.scope, 'pendant-usb', serial, 'v4-mirror')
+  }
+  private assertDeviceRpc(): PendantUsbDeviceRpcPort {
+    if (!this.deviceRpc) throw fail('当前环境暂未启用吊坠直连云端桥接服务', 501)
+    return this.deviceRpc
+  }
+  private summarizeManifest(serial: string, manifest: PendantMirrorManifest, lastClockSyncAtMs: number | null): PendantUsbSyncStatus {
+    const reclaimable = computeReclaimableBlocks(manifest)
+    const receipts = Object.values(manifest.receipts)
+    const uploadedCount = receipts.filter(r => r.state === 'complete' && r.carrierKind === 'desktop_usb').length
+    const skippedCount = receipts.filter(r => r.state === 'complete' && r.carrierKind !== 'desktop_usb').length
+    const mirroredBytes = manifest.blocks.length * BLOCK_SIZE
+    const totalBytes = manifest.totalBlocks * BLOCK_SIZE
+    let detail = '已通过电脑 USB 连接，可高速同步录音'
+    if (reclaimable.length > 0) {
+      detail = `云端已确认，可释放 ${reclaimable.length} 个区块`
+    } else if (manifest.blocks.length > 0 && manifest.blocks.length < manifest.totalBlocks) {
+      detail = `本机已缓存 ${manifest.blocks.length} / ${manifest.totalBlocks} 块，可继续同步`
+    } else if (manifest.blocks.length > 0) {
+      detail = `本机已保全 ${manifest.blocks.length} 块，等待核对上传`
+    }
+    return {
+      recorderId: serial,
+      state: 'idle',
+      detail,
+      mirroredBlocks: manifest.blocks.length,
+      totalBlocks: manifest.totalBlocks,
+      mirroredBytes,
+      totalBytes,
+      bytesPerSec: null,
+      capturesTotal: uploadedCount + skippedCount,
+      capturesUploaded: uploadedCount,
+      capturesSkipped: skippedCount,
+      capturesFailed: 0,
+      reclaimableBlocks: reclaimable.length,
+      reclaimableBytes: reclaimable.length * BLOCK_SIZE,
+      lastClockSyncAtMs,
+      updatedAtMs: manifest.updatedAtMs,
+    }
   }
   private async guard(account: Account) {
     const current = await this.account()
@@ -97,27 +177,84 @@ export class LocalRecorderOwner {
     let supported = this.supported, reason = supported ? '' : '本地设备目前支持 Windows 和 macOS 桌面端'
     let recorderPortsPresent = false
     let recoveryPortsPresent = false
+    const presentSerialSet = new Set<string>()
     if (this.supported) {
       try {
         const listed = await this.serial.list()
         const ports = listed.map(port => normalizeRecorderPort(port))
-        recorderPortsPresent = recorderPortGroups(listed).length > 0
+        const groups = recorderPortGroups(listed)
+        recorderPortsPresent = groups.length > 0
         recoveryPortsPresent = listed.some(isRecorderRecoveryPort)
+        for (const group of groups) {
+          for (const port of group) {
+            const serial = normalizePendantSerial(port.serialNumber)
+            if (VALID_PENDANT_SERIAL.test(serial)) presentSerialSet.add(serial)
+          }
+        }
         for (const [id, port] of this.ports) if (!ports.some(current => current.path === port.path && (!port.serialNumber || current.serialNumber === port.serialNumber))) this.ports.delete(id)
       } catch { supported = false; reason = '串口组件暂不可用，请更新桌面运行环境或检查驱动后重试。已缓存录音仍可播放。' }
     }
     let names: string[] = []
     try { names = await readdir(join(this.directory, account.scope)) } catch { /* First use. */ }
+    const cachedBySerial = new Map<string, LocalRecorderDevice>()
     for (const id of names.filter(validId)) {
       try {
         const row = await this.load(account, id)
         const job = row.device.job?.state === 'syncing' && !this.jobs.has(`${account.scope}:${id}`)
           ? { ...row.device.job, state: 'stopped' as const, detail: '上次同步已停止，可继续读取' } : row.device.job
-        devices.push({ ...row.device, recordings: row.device.recordings.slice(0, 100), recordingCount: row.device.recordings.length, connected: this.ports.has(id), job })
+        const projected = { ...row.device, recordings: row.device.recordings.slice(0, 100), recordingCount: row.device.recordings.length, connected: this.ports.has(id), job }
+        devices.push(projected)
+        const serial = normalizePendantSerial(projected.serialNumber)
+        if (VALID_PENDANT_SERIAL.test(serial)) cachedBySerial.set(serial, projected)
       } catch { /* A damaged local index must not expose another account's state. */ }
     }
+    const knownPendantSerials = new Set<string>(presentSerialSet)
+    for (const serial of cachedBySerial.keys()) knownPendantSerials.add(serial)
+    for (const key of this.pendantStates.keys()) {
+      if (key.startsWith(`${account.scope}:`)) knownPendantSerials.add(key.slice(account.scope.length + 1))
+    }
+    let mirrorDirs: string[] = []
+    try { mirrorDirs = await readdir(join(this.directory, account.scope, 'pendant-usb')) } catch { /* None yet. */ }
+    for (const dirName of mirrorDirs) {
+      const serial = normalizePendantSerial(dirName)
+      if (VALID_PENDANT_SERIAL.test(serial)) knownPendantSerials.add(serial)
+    }
+
+    const pendantUsbBySerial: Record<string, PendantUsbDeviceState> = {}
+    for (const serial of knownPendantSerials) {
+      const portPresent = presentSerialSet.has(serial)
+      const live = this.pendantStates.get(`${account.scope}:${serial}`)
+      const cached = cachedBySerial.get(serial)
+      const manifest = await loadMirrorManifest(this.pendantMirrorDirectory(account, serial)).catch(() => null)
+      const jobRunning = this.pendantJobs.has(`${account.scope}:${serial}`)
+      let sync = live?.sync ?? null
+      if (sync && (sync.state === 'mirroring' || sync.state === 'uploading' || sync.state === 'reclaiming') && !jobRunning) {
+        sync = { ...sync, state: 'stopped', detail: '上次同步已中断，可点击继续同步' }
+      } else if (!sync && manifest) {
+        sync = this.summarizeManifest(serial, manifest, live?.lastClockSyncAtMs ?? null)
+      }
+      pendantUsbBySerial[serial] = {
+        recorderId: serial,
+        portPresent,
+        firmwareVersion: live?.firmwareVersion ?? cached?.firmwareVersion ?? null,
+        storage: live?.storage ?? cached?.storage ?? null,
+        audioGain: live?.audioGain ?? cached?.audioGain ?? null,
+        sync,
+        updatedAtMs: Math.max(live?.updatedAtMs ?? 0, cached?.updatedAtMillis ?? 0, manifest?.updatedAtMs ?? 0),
+      }
+    }
+
+    const presentRecorderSerials = [...presentSerialSet].sort()
     await this.guard(account)
-    return { supported, ...(reason ? { reason } : {}), devices, recorderPortsPresent, recoveryPortsPresent }
+    return {
+      supported,
+      ...(reason ? { reason } : {}),
+      devices,
+      recorderPortsPresent,
+      recoveryPortsPresent,
+      presentRecorderSerials,
+      pendantUsbBySerial,
+    }
   }
   async discover(signal: AbortSignal): Promise<LocalRecorderSnapshot> {
     if (!this.supported) return this.snapshot()
@@ -558,13 +695,543 @@ export class LocalRecorderOwner {
       options.signal?.removeEventListener('abort', onExternalAbort)
     }
   }
+  private async openBoundPendantConnection(
+    account: Account,
+    serial: string,
+    signal: AbortSignal,
+    label: string,
+  ): Promise<{ transport: RecorderTransport; protocol: RecorderProtocol; lease: UsbPortLeaseHandle; port: RecorderPort }> {
+    if (!this.supported) throw fail('本地设备目前支持 Windows 和 macOS 桌面端')
+    const groups = recorderPortGroups(await this.serial.list())
+    const group = groups.find(ports => ports.some(p => normalizePendantSerial(p.serialNumber) === serial))
+    if (!group || group.length === 0) throw fail('未检测到该吊坠的 USB 连接，请确认数据线已插牢')
+    try {
+      await this.serial.assertAvailable?.(group)
+    } catch (error) {
+      throw fail(error instanceof RecorderPortUnavailableError ? error.message : '无法访问吊坠串口，请检查是否被其他程序占用')
+    }
+    await this.guard(account)
+    const lease = this.acquireRecorderLease(group, label)
+    let transferred = false
+    try {
+      const preferredPath = this.pendantPorts.get(serial)
+      const ordered = preferredPath
+        ? [...group.filter(p => p.path === preferredPath), ...group.filter(p => p.path !== preferredPath)]
+        : [...group]
+      let lastError: unknown
+      for (const candidate of ordered) {
+        signal.throwIfAborted()
+        let transport: RecorderTransport | undefined
+        try {
+          transport = await this.serial.open(candidate)
+          await this.guard(account)
+          const protocol = new RecorderProtocol(transport)
+          const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(4000)])
+          await protocol.info(probeSignal)
+          this.pendantPorts.set(serial, candidate.path)
+          transferred = true
+          return { transport, protocol, lease, port: candidate }
+        } catch (error) {
+          await transport?.close().catch(() => undefined)
+          lastError = error
+          if (signal.aborted) {
+            throw error
+          }
+        }
+      }
+      throw fail(lastError instanceof RecorderPortUnavailableError
+        ? lastError.message
+        : '已检测到吊坠 USB 端口，但未能建立通信，请重新拔插数据线后重试')
+    } finally {
+      if (!transferred) {
+        lease.release()
+      }
+    }
+  }
+
+  private updatePendantLiveCache(account: Account, serial: string, patch: Partial<PendantLiveCache>): PendantLiveCache {
+    const key = `${account.scope}:${serial}`
+    const prev = this.pendantStates.get(key) ?? {
+      firmwareVersion: null,
+      storage: null,
+      audioGain: null,
+      sync: null,
+      lastClockSyncAtMs: null,
+      updatedAtMs: Date.now(),
+    }
+    const next: PendantLiveCache = {
+      ...prev,
+      ...patch,
+      updatedAtMs: Date.now(),
+    }
+    this.pendantStates.set(key, next)
+    return next
+  }
+
+  /** Read-only probe of a bound USB-connected pendant (0x02 INFO, 0x04 STORAGE, 0x0B AUDIO_GAIN, DEVICE_IDENTITY). */
+  async probeBoundPendant(recorderId: string, signal: AbortSignal): Promise<LocalRecorderSnapshot> {
+    const serial = normalizePendantSerial(recorderId)
+    if (!VALID_PENDANT_SERIAL.test(serial)) throw fail('吊坠序列号无效', 400)
+    const account = await this.account()
+    const key = `${account.scope}:${serial}`
+    if (this.pendantJobs.has(key)) return this.snapshot()
+
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(signal.reason)
+    if (signal.aborted) controller.abort(signal.reason)
+    else signal.addEventListener('abort', onAbort, { once: true })
+    const jobSignal = controller.signal
+
+    const run = (async () => {
+      const opened = await this.openBoundPendantConnection(account, serial, jobSignal, `pendant-probe:${serial}`)
+      try {
+        const probeSignal = AbortSignal.any([jobSignal, AbortSignal.timeout(5000)])
+        let storage: LocalRecorderStorage | null = null
+        try { storage = await opened.protocol.storage(probeSignal) } catch { jobSignal.throwIfAborted() }
+        let audioGain: LocalRecorderAudioGain | null = null
+        try { audioGain = await opened.protocol.audioGain(probeSignal) } catch { jobSignal.throwIfAborted() }
+        let firmwareVersion: string | null = null
+        if (opened.protocol.capabilities !== 0) {
+          try {
+            const identity = await opened.protocol.queryDeviceIdentity(probeSignal)
+            firmwareVersion = identity?.firmwareVersion ?? null
+          } catch { jobSignal.throwIfAborted() }
+        }
+        await this.guard(account)
+        this.updatePendantLiveCache(account, serial, {
+          ...(storage ? { storage } : {}),
+          ...(audioGain ? { audioGain } : {}),
+          ...(firmwareVersion ? { firmwareVersion } : {}),
+        })
+      } finally {
+        await opened.transport.close().catch(() => undefined)
+        opened.lease.release()
+      }
+    })()
+
+    this.pendantJobs.set(key, { scope: account.scope, controller, promise: run.catch(() => undefined) })
+    try {
+      await run
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+      if (this.pendantJobs.get(key)?.controller === controller) {
+        this.pendantJobs.delete(key)
+      }
+    }
+    return this.snapshot()
+  }
+
+  /** Starts 2-phase USB bridge sync for a bound pendant: ① mirror blocks locally (zero flash erase), ② package & upload via desktop_usb. */
+  async startBoundPendantSync(recorderId: string, tzOffsetMs = -new Date().getTimezoneOffset() * 60_000): Promise<LocalRecorderSnapshot> {
+    const serial = normalizePendantSerial(recorderId)
+    if (!VALID_PENDANT_SERIAL.test(serial)) throw fail('吊坠序列号无效', 400)
+    const rpc = this.assertDeviceRpc()
+    const account = await this.account()
+    const key = `${account.scope}:${serial}`
+    if (this.pendantJobs.has(key)) throw fail('该吊坠正在同步中，请稍候')
+
+    const controller = new AbortController()
+    const prev = this.pendantStates.get(key)
+    const initialSync: PendantUsbSyncStatus = {
+      recorderId: serial,
+      state: 'mirroring',
+      phase: 'connecting',
+      detail: '正在连接吊坠并建立安全通道…',
+      mirroredBlocks: prev?.sync?.mirroredBlocks ?? 0,
+      totalBlocks: prev?.sync?.totalBlocks ?? 0,
+      mirroredBytes: prev?.sync?.mirroredBytes ?? 0,
+      totalBytes: prev?.sync?.totalBytes ?? 0,
+      bytesPerSec: null,
+      capturesTotal: 0,
+      capturesUploaded: 0,
+      capturesSkipped: 0,
+      capturesFailed: 0,
+      reclaimableBlocks: prev?.sync?.reclaimableBlocks ?? 0,
+      reclaimableBytes: prev?.sync?.reclaimableBytes ?? 0,
+      lastClockSyncAtMs: prev?.lastClockSyncAtMs ?? null,
+      updatedAtMs: Date.now(),
+    }
+    this.updatePendantLiveCache(account, serial, { sync: initialSync })
+
+    const promise = this.runBoundPendantSync(account, serial, rpc, tzOffsetMs, controller.signal)
+      .finally(() => {
+        if (this.pendantJobs.get(key)?.controller === controller) {
+          this.pendantJobs.delete(key)
+        }
+      })
+    this.pendantJobs.set(key, { scope: account.scope, controller, promise })
+    return this.snapshot()
+  }
+
+  private async runBoundPendantSync(
+    account: Account,
+    serial: string,
+    rpc: PendantUsbDeviceRpcPort,
+    tzOffsetMs: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const mirrorDir = this.pendantMirrorDirectory(account, serial)
+    const publishProgress = (p: PendantUsbSyncStatus) => {
+      this.updatePendantLiveCache(account, serial, { sync: p })
+    }
+    try {
+      // Phase 1: Open CDC0, refresh read-only metadata, and mirror encrypted blocks to local disk.
+      let manifest: PendantMirrorManifest
+      const opened = await this.openBoundPendantConnection(account, serial, signal, `pendant-sync:${serial}`)
+      try {
+        const metaSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)])
+        try {
+          const storage = await opened.protocol.storage(metaSignal)
+          this.updatePendantLiveCache(account, serial, { storage })
+        } catch { signal.throwIfAborted() }
+        if (opened.protocol.capabilities !== 0) {
+          try {
+            const identity = await opened.protocol.queryDeviceIdentity(metaSignal)
+            if (identity?.firmwareVersion) {
+              this.updatePendantLiveCache(account, serial, { firmwareVersion: identity.firmwareVersion })
+            }
+          } catch { signal.throwIfAborted() }
+        }
+        manifest = await mirrorBoundPendantViaUsbBridge({
+          transport: opened.transport,
+          rpc,
+          recorderId: serial,
+          mirrorDir,
+          signal,
+          checkGuard: () => this.guard(account),
+          onProgress: p => {
+            publishProgress({
+              recorderId: serial,
+              state: 'mirroring',
+              phase: p.phase,
+              detail: p.detail,
+              mirroredBlocks: p.mirroredBlocks,
+              totalBlocks: p.totalBlocks,
+              mirroredBytes: p.mirroredBytes,
+              totalBytes: p.totalBytes,
+              bytesPerSec: p.bytesPerSec,
+              capturesTotal: p.capturesTotal,
+              capturesUploaded: p.capturesUploaded,
+              capturesSkipped: p.capturesSkipped,
+              capturesFailed: p.capturesFailed,
+              reclaimableBlocks: p.reclaimableBlocks,
+              reclaimableBytes: p.reclaimableBytes,
+              lastClockSyncAtMs: this.pendantStates.get(`${account.scope}:${serial}`)?.lastClockSyncAtMs ?? null,
+              updatedAtMs: Date.now(),
+            })
+          },
+        })
+      } finally {
+        await opened.transport.close().catch(() => undefined)
+        opened.lease.release()
+      }
+
+      // Phase 2: Package locally & upload to cloud via desktop_usb (serial port is already released!).
+      await this.guard(account)
+      const result = await packageAndUploadMirroredPendant({
+        rpc,
+        manifest,
+        mirrorDir,
+        tzOffsetMs,
+        signal,
+        checkGuard: () => this.guard(account),
+        onProgress: p => {
+          publishProgress({
+            recorderId: serial,
+            state: 'uploading',
+            phase: p.phase,
+            detail: p.detail,
+            mirroredBlocks: p.mirroredBlocks,
+            totalBlocks: p.totalBlocks,
+            mirroredBytes: p.mirroredBytes,
+            totalBytes: p.totalBytes,
+            bytesPerSec: p.bytesPerSec,
+            capturesTotal: p.capturesTotal,
+            capturesUploaded: p.capturesUploaded,
+            capturesSkipped: p.capturesSkipped,
+            capturesFailed: p.capturesFailed,
+            reclaimableBlocks: p.reclaimableBlocks,
+            reclaimableBytes: p.reclaimableBytes,
+            lastClockSyncAtMs: this.pendantStates.get(`${account.scope}:${serial}`)?.lastClockSyncAtMs ?? null,
+            updatedAtMs: Date.now(),
+          })
+        },
+      })
+
+      const eligibleCaptures = result.captures.filter(c => c.complete && c.startAtMs !== null && c.endAtMs !== null)
+      const failedPackageCaptures = result.captures.filter(c => !c.complete && !c.isLegacy)
+      const totalTrackedCaptures = eligibleCaptures.length + failedPackageCaptures.length
+      let uploadedCount = 0
+      let skippedCount = 0
+      let deletedCount = 0
+      let uploadFailedCount = 0
+      for (const cap of eligibleCaptures) {
+        const receipt = result.manifest.receipts[cap.captureId]
+        if (!receipt) {
+          uploadFailedCount++
+        } else if (receipt.state === 'deleted') {
+          deletedCount++
+        } else if (receipt.carrierKind === 'desktop_usb') {
+          uploadedCount++
+        } else {
+          skippedCount++
+        }
+      }
+      const failedCount = uploadFailedCount + failedPackageCaptures.length
+      const firstPackageError = failedPackageCaptures.find(c => c.errorReason)?.errorReason ?? null
+      const accountedOkCount = uploadedCount + skippedCount + deletedCount
+
+      const detail =
+        totalTrackedCaptures === 0
+          ? '同步完成：吊坠中暂无可上传的新录音'
+          : failedCount > 0
+            ? (firstPackageError
+              ? `已保全本机，${accountedOkCount}/${totalTrackedCaptures} 段已对账，${failedCount} 段未入云（${firstPackageError}）`
+              : `已保全本机，${accountedOkCount}/${totalTrackedCaptures} 段已对账，${failedCount} 段待重试`)
+            : deletedCount > 0
+              ? `已完成对账：${uploadedCount + skippedCount} 段已入云，${deletedCount} 段云端已删除${result.reclaimableBlocks > 0 ? '，可按需释放已确认空间' : ''}`
+              : result.reclaimableBlocks > 0
+                ? `全部 ${eligibleCaptures.length} 段已入云转写，可按需释放吊坠空间`
+                : `全部 ${eligibleCaptures.length} 段已上传并进入云端转写`
+
+      publishProgress({
+        recorderId: serial,
+        state: failedCount > 0 ? 'failed' : 'completed',
+        phase: 'completed',
+        detail,
+        mirroredBlocks: result.manifest.blocks.length,
+        totalBlocks: result.manifest.totalBlocks,
+        mirroredBytes: result.manifest.blocks.length * BLOCK_SIZE,
+        totalBytes: result.manifest.totalBlocks * BLOCK_SIZE,
+        bytesPerSec: null,
+        capturesTotal: totalTrackedCaptures,
+        capturesUploaded: uploadedCount,
+        capturesSkipped: skippedCount + deletedCount,
+        capturesFailed: failedCount,
+        reclaimableBlocks: result.reclaimableBlocks,
+        reclaimableBytes: result.reclaimableBytes,
+        lastClockSyncAtMs: this.pendantStates.get(`${account.scope}:${serial}`)?.lastClockSyncAtMs ?? null,
+        updatedAtMs: Date.now(),
+      })
+    } catch (error) {
+      const prev = this.pendantStates.get(`${account.scope}:${serial}`)?.sync
+      const aborted = signal.aborted
+      publishProgress({
+        recorderId: serial,
+        state: aborted ? 'stopped' : 'failed',
+        detail: aborted
+          ? '已暂停，本机已读取的录音镜像已安全保留，可随时继续同步'
+          : error instanceof Error && error.message
+            ? error.message
+            : 'USB 同步中断，已读取数据保留在本机，请检查连接后重试',
+        mirroredBlocks: prev?.mirroredBlocks ?? 0,
+        totalBlocks: prev?.totalBlocks ?? 0,
+        mirroredBytes: prev?.mirroredBytes ?? 0,
+        totalBytes: prev?.totalBytes ?? 0,
+        bytesPerSec: null,
+        capturesTotal: prev?.capturesTotal ?? 0,
+        capturesUploaded: prev?.capturesUploaded ?? 0,
+        capturesSkipped: prev?.capturesSkipped ?? 0,
+        capturesFailed: prev?.capturesFailed ?? 0,
+        reclaimableBlocks: prev?.reclaimableBlocks ?? 0,
+        reclaimableBytes: prev?.reclaimableBytes ?? 0,
+        lastClockSyncAtMs: this.pendantStates.get(`${account.scope}:${serial}`)?.lastClockSyncAtMs ?? null,
+        updatedAtMs: Date.now(),
+      })
+    }
+  }
+
+  async stopBoundPendantSync(recorderId: string): Promise<LocalRecorderSnapshot> {
+    const serial = normalizePendantSerial(recorderId)
+    if (!VALID_PENDANT_SERIAL.test(serial)) throw fail('吊坠序列号无效', 400)
+    const account = await this.account()
+    this.pendantJobs.get(`${account.scope}:${serial}`)?.controller.abort()
+    return this.snapshot()
+  }
+
+  /** Syncs server trusted clock to a bound USB-connected pendant via usb-bridge 0x0E. */
+  async syncBoundPendantTime(recorderId: string, signal: AbortSignal): Promise<{ serverTimeMs: number; snapshot: LocalRecorderSnapshot }> {
+    const serial = normalizePendantSerial(recorderId)
+    if (!VALID_PENDANT_SERIAL.test(serial)) throw fail('吊坠序列号无效', 400)
+    const rpc = this.assertDeviceRpc()
+    const account = await this.account()
+    const key = `${account.scope}:${serial}`
+    if (this.pendantJobs.has(key)) throw fail('吊坠正在执行同步或维护任务，请稍候再校准时间')
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(signal.reason)
+    if (signal.aborted) controller.abort(signal.reason)
+    else signal.addEventListener('abort', onAbort, { once: true })
+    const jobSignal = controller.signal
+
+    let serverTimeMs = 0
+    const run = (async () => {
+      const opened = await this.openBoundPendantConnection(account, serial, jobSignal, `pendant-time:${serial}`)
+      try {
+        const res = await syncBoundPendantClockViaUsbBridge({
+          transport: opened.transport,
+          rpc,
+          recorderId: serial,
+          signal: jobSignal,
+        })
+        serverTimeMs = res.serverTimeMs
+        await this.guard(account)
+        const prev = this.pendantStates.get(key)
+        this.updatePendantLiveCache(account, serial, {
+          lastClockSyncAtMs: serverTimeMs,
+          ...(prev?.sync ? { sync: { ...prev.sync, lastClockSyncAtMs: serverTimeMs, updatedAtMs: Date.now() } } : {}),
+        })
+      } finally {
+        await opened.transport.close().catch(() => undefined)
+        opened.lease.release()
+      }
+    })()
+    this.pendantJobs.set(key, { scope: account.scope, controller, promise: run.catch(() => undefined) })
+    try {
+      await run
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+      if (this.pendantJobs.get(key)?.controller === controller) {
+        this.pendantJobs.delete(key)
+      }
+    }
+    return { serverTimeMs, snapshot: await this.snapshot() }
+  }
+
+  /**
+   * Reclaims ONLY server-confirmed uploaded blocks on a bound USB-connected pendant
+   * via 0x13 ACCEPT_HANDOFF (server-gated) + 0x15 MAINTAIN, then refreshes 0x04 STORAGE.
+   */
+  async reclaimBoundPendantSpace(
+    recorderId: string,
+    options: { allowDeleted?: boolean },
+    signal: AbortSignal,
+  ): Promise<{ acceptedBlocks: number; reclaimedBlocks: number; snapshot: LocalRecorderSnapshot }> {
+    const serial = normalizePendantSerial(recorderId)
+    if (!VALID_PENDANT_SERIAL.test(serial)) throw fail('吊坠序列号无效', 400)
+    const rpc = this.assertDeviceRpc()
+    const account = await this.account()
+    const key = `${account.scope}:${serial}`
+    if (this.pendantJobs.has(key)) throw fail('吊坠正在执行同步或维护任务，请等待完成后再释放空间')
+
+    const mirrorDir = this.pendantMirrorDirectory(account, serial)
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(signal.reason)
+    if (signal.aborted) controller.abort(signal.reason)
+    else signal.addEventListener('abort', onAbort, { once: true })
+    const jobSignal = controller.signal
+
+    let acceptedBlocks = 0
+    let reclaimedBlocks = 0
+    // Register synchronously BEFORE any await (loadMirrorManifest) to eliminate concurrent-reclaim race windows.
+    const run = (async () => {
+      const manifest = await loadMirrorManifest(mirrorDir)
+      if (!manifest) throw fail('尚未完成本机镜像与云端确认，暂不可释放吊坠空间')
+      const eligible = computeReclaimableBlocks(manifest, { allowDeleted: options.allowDeleted })
+      if (eligible.length === 0) throw fail('当前没有已完成云端确认对账的可释放录音块')
+
+      const prevSync = this.pendantStates.get(key)?.sync
+      this.updatePendantLiveCache(account, serial, {
+        sync: {
+          ...(prevSync ?? this.summarizeManifest(serial, manifest, this.pendantStates.get(key)?.lastClockSyncAtMs ?? null)),
+          state: 'reclaiming',
+          phase: 'reclaiming',
+          detail: `正在安全释放 ${eligible.length} 个已入云区块…`,
+          updatedAtMs: Date.now(),
+        },
+      })
+
+      const opened = await this.openBoundPendantConnection(account, serial, jobSignal, `pendant-reclaim:${serial}`)
+      try {
+        const result = await reclaimConfirmedBlocksViaUsbBridge({
+          transport: opened.transport,
+          rpc,
+          manifest,
+          mirrorDir,
+          signal: jobSignal,
+          allowDeleted: options.allowDeleted,
+          checkGuard: () => this.guard(account),
+        })
+        acceptedBlocks = result.acceptedBlocks
+        reclaimedBlocks = result.reclaimedBlocks
+        const acceptedSeqSet = new Set(result.acceptedBlockSequences)
+        const filesToRemove = manifest.blocks
+          .filter(b => acceptedSeqSet.has(b.blockSequence) && /^blk_\d+_\d+\.bin$/.test(b.fileName))
+          .map(b => b.fileName)
+        manifest.blocks = manifest.blocks.filter(b => !acceptedSeqSet.has(b.blockSequence))
+        if (manifest.blockCoverage) {
+          manifest.blockCoverage = manifest.blockCoverage.filter(b => !acceptedSeqSet.has(b.blockSequence))
+        }
+        manifest.totalBlocks = Math.max(0, manifest.totalBlocks - result.acceptedBlocks)
+        manifest.updatedAtMs = Date.now()
+        // Persist updated manifest BEFORE unlinking local block files so a crash never leaves dangling manifest entries.
+        await saveMirrorManifest(mirrorDir, manifest)
+        const blocksDir = join(mirrorDir, 'blocks')
+        for (const fileName of filesToRemove) {
+          await unlink(join(blocksDir, fileName)).catch(() => undefined)
+        }
+
+        let storage: LocalRecorderStorage | null = null
+        try { storage = await opened.protocol.storage(AbortSignal.any([jobSignal, AbortSignal.timeout(5000)])) } catch { /* best-effort */ }
+        await this.guard(account)
+        const remainingReclaimable = computeReclaimableBlocks(manifest, { allowDeleted: options.allowDeleted })
+        this.updatePendantLiveCache(account, serial, {
+          ...(storage ? { storage } : {}),
+          sync: {
+            ...(prevSync ?? this.summarizeManifest(serial, manifest, this.pendantStates.get(key)?.lastClockSyncAtMs ?? null)),
+            state: 'completed',
+            phase: 'completed',
+            detail: `已安全释放 ${result.acceptedBlocks} 个区块（吊坠回收 ${result.reclaimedBlocks} 块）`,
+            mirroredBlocks: manifest.blocks.length,
+            totalBlocks: manifest.totalBlocks,
+            mirroredBytes: manifest.blocks.length * BLOCK_SIZE,
+            totalBytes: manifest.totalBlocks * BLOCK_SIZE,
+            reclaimableBlocks: remainingReclaimable.length,
+            reclaimableBytes: remainingReclaimable.length * BLOCK_SIZE,
+            updatedAtMs: Date.now(),
+          },
+        })
+      } catch (error) {
+        const cur = this.pendantStates.get(key)?.sync
+        if (cur) {
+          this.updatePendantLiveCache(account, serial, {
+            sync: {
+              ...cur,
+              state: jobSignal.aborted ? 'stopped' : 'failed',
+              detail: error instanceof Error && error.message ? error.message : '释放吊坠空间未完成，请重试',
+              updatedAtMs: Date.now(),
+            },
+          })
+        }
+        throw error
+      } finally {
+        await opened.transport.close().catch(() => undefined)
+        opened.lease.release()
+      }
+    })()
+
+    this.pendantJobs.set(key, { scope: account.scope, controller, promise: run.catch(() => undefined) })
+    try {
+      await run
+      return {
+        acceptedBlocks,
+        reclaimedBlocks,
+        snapshot: await this.snapshot(),
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+      if (this.pendantJobs.get(key)?.controller === controller) {
+        this.pendantJobs.delete(key)
+      }
+    }
+  }
+
   hasActiveWork(): boolean {
-    return this.discovering || this.jobs.size > 0 || this.portLease.hasAnyLease() || this.preparing.size > 0 || this.importing.size > 0
+    return this.discovering || this.jobs.size > 0 || this.pendantJobs.size > 0 || this.portLease.hasAnyLease() || this.preparing.size > 0 || this.importing.size > 0
   }
   async dispose() {
     this.closed = true
     this.cancelActive()
-    await Promise.allSettled([...this.jobs.values()].map(job => job.promise))
+    await Promise.allSettled([...this.jobs.values(), ...this.pendantJobs.values()].map(job => job.promise))
     await Promise.allSettled([...this.preparing.values(), ...this.importing.values()])
   }
   cancelActive() {
@@ -572,6 +1239,7 @@ export class LocalRecorderOwner {
     for (const batch of this.batchControllers) batch.abort()
     this.batchControllers.clear()
     for (const job of this.jobs.values()) job.controller.abort()
+    for (const job of this.pendantJobs.values()) job.controller.abort()
     this.media.clear()
   }
 }
