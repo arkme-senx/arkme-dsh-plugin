@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.176",
+  "version": "3.0.177",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.176 更新",
-      "summary": "release: 优化小程序桥接过低升级提示文案、短消息发送防闪烁及团队考勤挂载桥接",
-      "publishedAt": "2026-12-31T08:19:06.586Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.176"
+      "title": "Arkme 插件 3.0.177 更新",
+      "summary": "release: merge dev to master (desktop USB pendant sync + CI fix)",
+      "publishedAt": "2026-12-31T08:57:15.992Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.177"
     },
     "localHistory": {
       "version": 1
