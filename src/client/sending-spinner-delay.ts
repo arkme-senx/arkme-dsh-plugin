@@ -16,6 +16,24 @@ export function resolveSendingSpinnerDelayMs(
   return delayMs
 }
 
+export function resolveConversationSendingTiming(
+  itemUid: string,
+  itemSendAtMillis: number,
+  pendingTask?: { recordUid?: string; taskRef: string; createdAtMillis: number; content?: { sendAtMillis?: number } },
+): { sendingKey: string; sendingStartedAtMillis: number | undefined } {
+  const sendingKey = pendingTask ? (pendingTask.recordUid || pendingTask.taskRef) : itemUid
+  const taskSendAtMillis = pendingTask?.content?.sendAtMillis
+  const sendingStartedAtMillis =
+    typeof taskSendAtMillis === 'number' && Number.isFinite(taskSendAtMillis) && taskSendAtMillis > 0
+      ? taskSendAtMillis
+      : Number.isFinite(itemSendAtMillis) && itemSendAtMillis > 0
+        ? itemSendAtMillis
+        : pendingTask && Number.isFinite(pendingTask.createdAtMillis) && pendingTask.createdAtMillis > 0
+          ? pendingTask.createdAtMillis
+          : undefined
+  return { sendingKey, sendingStartedAtMillis }
+}
+
 /**
  * Delays showing a message sending spinner for `delayMs` (500ms) from send start so
  * fast requests never flash a spinner, while preserving the original deadline across

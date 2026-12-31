@@ -26,6 +26,7 @@ import { ArkmeConversationDate } from './ArkmeConversationDate.js'
 import { ArkmeConversationMessageBubble } from './ArkmeConversationMessageBubble.js'
 import { ArkmeExtensionParentPreview } from './ArkmeExtensionParentPreview.js'
 import { ArkmeMessageAuditStatus, ArkmeMessageReadReceiptLine } from './ArkmeMessageReadReceipt.js'
+import { resolveConversationSendingTiming } from './sending-spinner-delay.js'
 import { ArkmeGroupMemberPresenceDot } from './ArkmePresenceDot.js'
 import { ArkmeReactionPreview, ArkmeReactionSelections } from './ArkmeReactionPreview.js'
 import { ArkmeRecallPolicyCard, ArkmeRecalledMessage, recallPolicyUpdatedText } from './ArkmeConversationRecall.js'
@@ -757,10 +758,11 @@ const MessageItemTimelineRow = memo(function MessageItemTimelineRow(props: Conve
               ? tr(pendingTask.state === 'queued' ? '等待发送' : '正在发送…')
               : chatSendAccessory && !messageFileTasks.length && defaultUnread && item.status === 0
                 ? tr('正在发送…') : undefined
-            const sendingKey = sendingLabel === undefined ? undefined : (pendingTask?.taskRef ?? item.itemUid)
-            const sendingStartedAtMillis = sendingLabel === undefined ? undefined
-              : pendingTask && pendingTask.createdAtMillis > 0 ? pendingTask.createdAtMillis
-              : item.sendAtMillis > 0 ? item.sendAtMillis : undefined
+            const sendingTiming = sendingLabel === undefined
+              ? undefined
+              : resolveConversationSendingTiming(item.itemUid, item.sendAtMillis, pendingTask)
+            const sendingKey = sendingTiming?.sendingKey
+            const sendingStartedAtMillis = sendingTiming?.sendingStartedAtMillis
             const hideReceipt = chatSendAccessory && messageFileTasks.some(task => task.state !== 'sent'
               && task.result?.localState !== 'synced')
             const fileSendStatus = messageFileTasks

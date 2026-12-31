@@ -4133,6 +4133,92 @@ describe('conversation send directory projection', () => {
     expect(renderer!.root.findByProps({ 'data-arkme-send-recovery-trigger': true }).props.title).toBe('连接中断')
   })
 
+  it('keeps the 500ms spinner deadline across durable text send handoff at 300ms and 650ms', async () => {
+    for (const handoffAtMs of [300, 650]) {
+      activeSource = group
+      arkmeChatDirectory.publish([group])
+      arkmeUi.selectSource(group)
+      const baseCall = mocks.callArkme.getMockImplementation()!
+      const sendDeferred = deferred<import('../src/file-transfer-contract.js').ArkmeFileSendTask>()
+      let queuedTask: import('../src/file-transfer-contract.js').ArkmeFileSendTask | undefined
+      let capturedParams: Record<string, unknown> | undefined
+      mocks.callArkme.mockImplementation(async (operation, params, signal) => {
+        if (operation === 'files.capabilities') return { version: 1, textMessagesVersion: 1 }
+        if (operation === 'files.send') {
+          capturedParams = params as Record<string, unknown>
+          return await sendDeferred.promise
+        }
+        if (operation === 'files.send.tasks') return queuedTask ? [queuedTask] : []
+        return baseCall(operation, params, signal)
+      })
+      await act(async () => {
+        renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+        await Promise.resolve()
+      })
+      const draftKey = arkmeSourceComposerDraftKey(42, group)!
+      act(() => arkmeComposerDraftStore.setText(draftKey, `持久交接验证-${handoffAtMs}`))
+      vi.useFakeTimers()
+      const startAt = 300_000 + handoffAtMs * 10
+      vi.setSystemTime(startAt)
+      try {
+        await act(async () => {
+          renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+          await vi.advanceTimersByTimeAsync(0)
+        })
+        expect(renderer!.root.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)).toHaveLength(0)
+
+        if (handoffAtMs < 500) {
+          await act(async () => { await vi.advanceTimersByTimeAsync(handoffAtMs) })
+          expect(renderer!.root.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)).toHaveLength(0)
+          queuedTask = {
+            taskRef: `arkme-send-v1.handoff-${handoffAtMs}`,
+            sourceRef: String(capturedParams!.sourceRef),
+            recordUid: String(capturedParams!.recordUid),
+            relationUid: String(capturedParams!.relationUid),
+            content: { textContent: String(capturedParams!.textContent), sendAtMillis: Number(capturedParams!.sendAtMillis) },
+            fileRefs: [],
+            files: [],
+            createdAtMillis: startAt + handoffAtMs,
+            state: 'queued',
+          }
+          await act(async () => {
+            sendDeferred.resolve(queuedTask!)
+            await vi.advanceTimersByTimeAsync(0)
+          })
+          await act(async () => { await vi.advanceTimersByTimeAsync(500 - handoffAtMs - 1) })
+          expect(renderer!.root.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)).toHaveLength(0)
+          await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+          expect(renderer!.root.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)).toHaveLength(1)
+        } else {
+          await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+          expect(renderer!.root.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)).toHaveLength(1)
+          await act(async () => { await vi.advanceTimersByTimeAsync(handoffAtMs - 500) })
+          queuedTask = {
+            taskRef: `arkme-send-v1.handoff-${handoffAtMs}`,
+            sourceRef: String(capturedParams!.sourceRef),
+            recordUid: String(capturedParams!.recordUid),
+            relationUid: String(capturedParams!.relationUid),
+            content: { textContent: String(capturedParams!.textContent), sendAtMillis: Number(capturedParams!.sendAtMillis) },
+            fileRefs: [],
+            files: [],
+            createdAtMillis: startAt + handoffAtMs,
+            state: 'queued',
+          }
+          await act(async () => {
+            sendDeferred.resolve(queuedTask!)
+            await vi.advanceTimersByTimeAsync(0)
+          })
+          expect(renderer!.root.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)).toHaveLength(1)
+        }
+      } finally {
+        vi.useRealTimers()
+        await act(async () => { renderer!.unmount() })
+        renderer = undefined
+        mocks.callArkme.mockImplementation(baseCall)
+      }
+    }
+  })
+
   it.each([target, group])('uses a chat receipt without starting another full-window read ($kind)', async source => {
     activeSource = source
     arkmeChatDirectory.publish([source])

@@ -1,7 +1,11 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ArkmeReadReceiptControl } from '../../src/client/ArkmeReadReceiptControl.js'
-import { MESSAGE_SENDING_SPINNER_DELAY_MS, resolveSendingSpinnerDelayMs } from '../../src/client/sending-spinner-delay.js'
+import {
+  MESSAGE_SENDING_SPINNER_DELAY_MS,
+  resolveConversationSendingTiming,
+  resolveSendingSpinnerDelayMs,
+} from '../../src/client/sending-spinner-delay.js'
 
 function sendingSpinners(renderer: ReactTestRenderer) {
   return renderer.root.findAll(node => node.type === 'svg' && node.props['data-arkme-message-send-loading'] === true)
@@ -135,5 +139,104 @@ describe('sending spinner 500ms delay', () => {
 
     await act(async () => { renderer.unmount() })
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('preserves sendingKey and frozen sendAtMillis when optimistic bubble hands off to durable send task at 300ms and 650ms', async () => {
+    const startMillis = Date.now()
+    const recordUid = 'rec-durable-handoff-1'
+
+    // 1. Handoff at 300ms (before 500ms reveal): must still reveal at exact t0 + 500ms.
+    let renderer!: ReactTestRenderer
+    const initialTiming = resolveConversationSendingTiming(recordUid, startMillis, undefined)
+    expect(initialTiming).toEqual({ sendingKey: recordUid, sendingStartedAtMillis: startMillis })
+    await act(async () => {
+      renderer = create(
+        <ArkmeReadReceiptControl
+          state="sending"
+          label="正在发送…"
+          sendingKey={initialTiming.sendingKey}
+          sendingStartedAtMillis={initialTiming.sendingStartedAtMillis}
+        />,
+      )
+    })
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(300) })
+    expect(sendingSpinners(renderer)).toHaveLength(0)
+
+    const handoffAt300 = resolveConversationSendingTiming(recordUid, startMillis, {
+      recordUid,
+      taskRef: 'arkme-send-v1.task-300',
+      createdAtMillis: startMillis + 300,
+      content: { sendAtMillis: startMillis },
+    })
+    expect(handoffAt300).toEqual({ sendingKey: recordUid, sendingStartedAtMillis: startMillis })
+    await act(async () => {
+      renderer.update(
+        <ArkmeReadReceiptControl
+          state="sending"
+          label="等待发送"
+          sendingKey={handoffAt300.sendingKey}
+          sendingStartedAtMillis={handoffAt300.sendingStartedAtMillis}
+        />,
+      )
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(199) })
+    expect(sendingSpinners(renderer)).toHaveLength(0)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    expect(sendingSpinners(renderer)).toHaveLength(1)
+    await act(async () => { renderer.unmount() })
+
+    // 2. Handoff at 650ms (after spinner already revealed): must stay visible without hiding again.
+    const secondStart = Date.now()
+    const secondRecordUid = 'rec-durable-handoff-2'
+    const secondInitial = resolveConversationSendingTiming(secondRecordUid, secondStart, undefined)
+    await act(async () => {
+      renderer = create(
+        <ArkmeReadReceiptControl
+          state="sending"
+          label="正在发送…"
+          sendingKey={secondInitial.sendingKey}
+          sendingStartedAtMillis={secondInitial.sendingStartedAtMillis}
+        />,
+      )
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(sendingSpinners(renderer)).toHaveLength(1)
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+    const handoffAt650 = resolveConversationSendingTiming(secondRecordUid, secondStart, {
+      recordUid: secondRecordUid,
+      taskRef: 'arkme-send-v1.task-650',
+      createdAtMillis: secondStart + 650,
+      content: { sendAtMillis: secondStart },
+    })
+    expect(handoffAt650).toEqual({ sendingKey: secondRecordUid, sendingStartedAtMillis: secondStart })
+    await act(async () => {
+      renderer.update(
+        <ArkmeReadReceiptControl
+          state="sending"
+          label="等待发送"
+          sendingKey={handoffAt650.sendingKey}
+          sendingStartedAtMillis={handoffAt650.sendingStartedAtMillis}
+        />,
+      )
+    })
+    expect(sendingSpinners(renderer)).toHaveLength(1)
+
+    // 3. Legacy task without content.sendAtMillis falls back to item.sendAtMillis, then task.createdAtMillis.
+    expect(resolveConversationSendingTiming(secondRecordUid, secondStart, {
+      recordUid: secondRecordUid,
+      taskRef: 'arkme-send-v1.legacy-1',
+      createdAtMillis: secondStart + 650,
+      content: {},
+    })).toEqual({ sendingKey: secondRecordUid, sendingStartedAtMillis: secondStart })
+    expect(resolveConversationSendingTiming(secondRecordUid, 0, {
+      recordUid: secondRecordUid,
+      taskRef: 'arkme-send-v1.legacy-2',
+      createdAtMillis: secondStart + 650,
+      content: {},
+    })).toEqual({ sendingKey: secondRecordUid, sendingStartedAtMillis: secondStart + 650 })
+
+    await act(async () => { renderer.unmount() })
   })
 })
