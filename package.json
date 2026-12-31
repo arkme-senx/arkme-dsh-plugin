@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.184",
+  "version": "3.0.185",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.184 更新",
-      "summary": "release: 新增私聊与团队通道个人联系人备注能力及 Arko 代办备注工具",
-      "publishedAt": "2026-12-31T13:34:37.124Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.184"
+      "title": "Arkme 插件 3.0.185 更新",
+      "summary": "release: 修复小程序 Arko 浮窗长任务卡死在后台处理中与模型超时引导",
+      "publishedAt": "2026-12-31T14:30:15.337Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.185"
     },
     "localHistory": {
       "version": 1
