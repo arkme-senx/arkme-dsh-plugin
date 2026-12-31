@@ -162,7 +162,7 @@ describe('Desktop Tag Space v1.1.0 & tag:manage bridge', () => {
       ],
       allowed_external_urls: [],
     })
-    expect(lowBridge.errors).toEqual([])
+    expect(lowBridge.errors.some((e) => e.code === 'manifest_tag_manage_min_bridge_too_low')).toBe(true)
 
     const strictIsolated = validateMiniAppManifest({
       format: 'arkme-miniapp',

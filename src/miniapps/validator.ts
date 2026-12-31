@@ -744,6 +744,14 @@ export function validateMiniAppManifest(
           message: 'tag:manage 权限必须声明为可选（required: false），禁止强制索取标签整理权限',
         })
       }
+      if (typeof obj.min_bridge_version !== 'string' || !semver.valid(obj.min_bridge_version) || semver.lt(obj.min_bridge_version, '2.11.0')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_tag_manage_min_bridge_too_low',
+          path: 'manifest.json#min_bridge_version',
+          message: '声明 tag:manage 权限的小程序要求 min_bridge_version >= 2.11.0',
+        })
+      }
     }
     if (seen.has('location:attest')) {
       if (requiredByScope.get('location:attest') === true) {
@@ -752,6 +760,14 @@ export function validateMiniAppManifest(
           code: 'manifest_location_attest_must_be_optional',
           path: 'manifest.json#permissions',
           message: 'location:attest 权限必须声明为可选（required: false），禁止强制索取前台定位证明权限',
+        })
+      }
+      if (typeof obj.min_bridge_version !== 'string' || !semver.valid(obj.min_bridge_version) || semver.lt(obj.min_bridge_version, '2.12.0')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_location_attest_min_bridge_too_low',
+          path: 'manifest.json#min_bridge_version',
+          message: '声明 location:attest 权限的小程序要求 min_bridge_version >= 2.12.0',
         })
       }
     }
