@@ -6,6 +6,7 @@ import type { TeamWorldRequest, TeamWorldReceipt, TeamWorldOriginal, TeamWorldCo
 import type { WorldPublishOrigin } from '../world-publish-source.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, objectValue as obj, stringValue as str, type ServiceRuntime } from './service.js'
 import type { ArkmeImageBytes, ArkmeImageMediaType } from '../types.js'
+import { deriveGalleryThumbnail } from './media-thumbnail-deriver.js'
 
 const invalid = () => new ArkmePluginError('team-world-invalid', '团队世界请求或返回无效，请刷新后重试', false, 409)
 const owner = (v: unknown): RecordOwnerId => { const id = recordOwnerId(v); if (!id) throw invalid(); return id }
@@ -58,7 +59,7 @@ export class TeamWorldService {
       assets: await Promise.all(rows(v.assets).map(async a => ({ imageRef: await this.seal('image', actor, { team, uid, revision: positive(v.revision), asset: { file_asset_uid: id(a.file_asset_uid), owner_user_id: owner(a.owner_user_id), upload_uid: id(a.upload_uid) } }), mimeType: str(a.mime_type), size: positive(a.size) }))),
       deleted: v.deleted === true, publicRequested: v.public_requested === true, pending: v.pending === true, updatedAt: positive(v.updated_at) }
   }
-  async readImage(ref: string, options: { maxBytes?: number; signal?: AbortSignal; cacheOnly?: boolean } = {}): Promise<ArkmeImageBytes> {
+  async readImage(ref: string, options: { maxBytes?: number; signal?: AbortSignal; cacheOnly?: boolean; thumbnail?: boolean } = {}): Promise<ArkmeImageBytes> {
     if (options.cacheOnly) throw new ArkmePluginError('image-cache-miss', '团队原稿图片必须重新检查当前权限', false, 404)
     if (this.imageReads >= 2) throw new ArkmePluginError('team-world-image-busy', '团队图片正在读取，请稍后重试', true, 429)
     this.imageReads++
@@ -72,7 +73,12 @@ export class TeamWorldService {
       options.signal?.throwIfAborted()
       const current = await this.runtime.requireSession()
       if (current.userId !== session.userId || current.refreshToken !== session.refreshToken) throw invalid()
-      return { mediaType: response.headers.get('content-type') as ArkmeImageMediaType, bytes: data.length, data }
+      const raw: ArkmeImageBytes = { mediaType: response.headers.get('content-type') as ArkmeImageMediaType, bytes: data.length, data }
+      if (options.thumbnail === true) {
+        const derived = await deriveGalleryThumbnail(raw, { ...(options.signal ? { signal: options.signal } : {}) }).catch(() => undefined)
+        if (derived) return { mediaType: derived.mediaType, bytes: derived.bytes, data: derived.data }
+      }
+      return raw
     } finally { this.imageReads-- }
   }
   private async receipt(v: Record<string, unknown>, actor: number, team: RecordOwnerId, requestUid: string): Promise<TeamWorldReceipt> {

@@ -16,7 +16,7 @@ export type TeamAppOperation = `team.app.${
   | 'recall-policy.query' | 'recall-policy.change' | 'recall-snapshot'
   | 'notification-policy.get' | 'notification-policy.set' | 'notification.open'
   | 'entries.cached' | 'entries.query' | 'entries.list' | 'entries.change'
-  | 'attention' | 'join.status' | 'applications' | 'application.decide' | 'image' | 'image-cache.batch' | 'image-manifest'
+  | 'attention' | 'join.status' | 'applications' | 'application.decide' | 'image' | 'image-cache.batch' | 'image-manifest' | 'media-thumb.batch'
   | 'mark.capabilities' | 'mark.list' | 'mark.change' | 'official.membership'
   | 'visitor.private.open' | 'person.private.open' | 'visitor.world-target' | 'person.world-target' | 'people.remarks' | 'outbound.open'
   | 'group.context' | 'group.join' | 'group.directory' | 'group.invites' | 'group.request' | 'group.join-context' | 'group.command' | 'group.status' | 'group.participants' | 'group.approvals'
@@ -32,7 +32,10 @@ export type TeamAppOperation = `team.app.${
 export type TeamSide = 'team' | 'external'
 export const TEAM_AVATAR_CACHE_BATCH_SIZE = 32
 export const TEAM_AVATAR_MANIFEST_LIMIT = 48
+export const TEAM_MEDIA_THUMB_BATCH_SIZE = 12
+export const TEAM_MEDIA_THUMB_BATCH_MAX_BYTES = 512 * 1024
 export interface TeamAvatarCacheHit { base64: string; mimeType: string; imageKey: string }
+export interface TeamMediaThumbCacheHit { base64: string; mimeType: string; mediaKey: string; width?: number; height?: number }
 export interface TeamAvatarDescriptor { ref: string; key: string }
 /** Presentation-only status; current membership is resolved against the official target by the Host. */
 export interface TeamOfficialMembership { jotmoId: string; isMember: boolean }
@@ -114,7 +117,7 @@ export function hasTeamDirectEntry(conversation: TeamConversation): boolean {
 }
 export interface TeamMention { personRef: string; displayName: string; startIndex: number; length: number }
 export interface TeamContent { mentions?: TeamMention[]; text_content: string; title?: string; template_kind: number; display_kind?: number; content_payload?: Record<string, unknown> }
-export interface TeamMedia { inlineRef?: string; ref: string; key: string; url: string; name: string; mimeType: string; size: number; kind: number }
+export interface TeamMedia { inlineRef?: string; ref: string; key: string; url: string; name: string; mimeType: string; size: number; kind: number; width?: number; height?: number }
 export interface TeamMessage {
   /** Verified author-only send acknowledgement; absent is unknown. */
   metadataSaved?: boolean

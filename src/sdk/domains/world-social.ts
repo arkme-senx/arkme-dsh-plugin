@@ -216,9 +216,19 @@ export class ArkmeSdkWorldSocial extends ArkmeSdkRecordingsCalls {
   }
 
   /** Resolve one Provider-issued World image ref without exposing its signed source URL. */
-  async readWorldImage(imageRef: string, signal?: AbortSignal): Promise<ArkmeImagePayload> {
+  async readWorldImage(
+    imageRef: string,
+    signalOrOptions?: AbortSignal | { signal?: AbortSignal; thumbnail?: boolean },
+  ): Promise<ArkmeImagePayload> {
     if (imageRef.trim() === '') throw new TypeError('Arkme World image reference must not be empty')
-    return await this.call<ArkmeImagePayload>('world.image.read', { imageRef }, signal)
+    const isSignal = signalOrOptions !== undefined && typeof (signalOrOptions as AbortSignal).aborted === 'boolean'
+    const signal = isSignal ? signalOrOptions as AbortSignal : (signalOrOptions as { signal?: AbortSignal } | undefined)?.signal
+    const thumbnail = !isSignal && (signalOrOptions as { thumbnail?: boolean } | undefined)?.thumbnail === true
+    return await this.call<ArkmeImagePayload>(
+      'world.image.read',
+      thumbnail ? { imageRef, thumbnail: true } : { imageRef },
+      signal,
+    )
   }
 
   async publicSocialRead(input: PublicSocialReadInput, signal?: AbortSignal): Promise<PublicSocialReadResult> { if ((await this.capabilities(signal)).features.publicSocialV1 !== true) throw new ArkmeClientError({code:'CAPABILITY_UNSUPPORTED',message:'当前 Arkme Provider 不支持公开社交，请升级',retryable:false}); return await this.call('social.read', { ...input }, signal) }

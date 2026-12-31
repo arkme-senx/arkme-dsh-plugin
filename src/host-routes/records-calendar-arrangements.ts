@@ -1201,8 +1201,14 @@ return await service.createWorldTextInteraction({
     })
   },
   'world.image.read': async (ctx) => {
-const { service, params } = ctx
-const image = await service.readWorldImage(stringParam(params, 'imageRef'))
+const { service, params, requestSignal } = ctx
+const thumbnail = params.thumbnail === true
+const image = (thumbnail || requestSignal)
+      ? await service.readWorldImage(stringParam(params, 'imageRef'), {
+          ...(thumbnail ? { thumbnail: true } : {}),
+          ...(requestSignal ? { signal: requestSignal } : {}),
+        })
+      : await service.readWorldImage(stringParam(params, 'imageRef'))
       return {
         mediaType: image.mediaType,
         bytes: image.bytes,

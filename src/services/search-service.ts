@@ -549,6 +549,12 @@ export class SearchService {
             mimeType: mimeType || 'application/octet-stream',
             fileName,
             size: Math.max(0, Math.trunc(asset.size ?? 0)),
+            refreshTarget: {
+              kind: 'record',
+              recordUid: record.recordUid,
+              fileAssetUid: asset.fileAssetUid,
+              preferPreview: true,
+            },
           }, asset.fileAssetUid),
           recordUid: record.recordUid,
           sendAtMillis: record.sendAtMillis,

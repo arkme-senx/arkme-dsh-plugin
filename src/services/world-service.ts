@@ -15,6 +15,7 @@ import {
   type ArkmeWorldShareResult,
 } from '../types.js'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import { deriveGalleryThumbnail } from './media-thumbnail-deriver.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
   ArkmeImageBytes,
@@ -1847,10 +1848,27 @@ export class WorldService {
 
   async readWorldImage(
     imageRef: string,
-    options: { maxBytes?: number; signal?: AbortSignal } = {},
+    options: { maxBytes?: number; signal?: AbortSignal; thumbnail?: boolean } = {},
   ): Promise<ArkmeImageBytes> {
     const session = await this.runtime.requireSession()
     const entry = await this.openWorldImageRef(imageRef, session.userId)
+    const token = imageRef.trim().split('.')[1] ?? ''
+    const thumbStore = this.runtime.stateStore.mediaThumbnails
+    const env = this.runtime.config.environment
+    const thumbKey = token !== '' ? `world_thumb:${token}` : ''
+    if (options.thumbnail === true && thumbStore && thumbKey !== '') {
+      const cached = await thumbStore.read(env, session.userId, thumbKey).catch(() => undefined)
+      if (cached) {
+        options.signal?.throwIfAborted()
+        if ((await this.runtime.requireSession()).userId !== session.userId) {
+          throw new ArkmePluginError('world-image-ref-invalid', '账号已变化，请重新加载图片', false, 403)
+        }
+        return { mediaType: cached.mediaType, bytes: cached.bytes, data: cached.data }
+      }
+    }
+    const fence = options.thumbnail === true && thumbStore && thumbKey !== ''
+      ? thumbStore.captureFence(env, session.userId, [`world:${token}`])
+      : undefined
     const byteLimit = Math.min(
       ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES,
       Math.max(1, Math.trunc(options.maxBytes ?? ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES)),
@@ -1868,6 +1886,15 @@ export class WorldService {
       this.runtime.requestScope(session.userId),
     )
     if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('world-image-ref-invalid', '账号已变化，请重新加载图片', false, 403)
+    if (options.thumbnail === true) {
+      const derived = await deriveGalleryThumbnail(result, { ...(options.signal ? { signal: options.signal } : {}) }).catch(() => undefined)
+      if (derived) {
+        if (thumbStore && thumbKey !== '' && fence && thumbStore.isFenceValid(fence)) {
+          await thumbStore.write(env, session.userId, thumbKey, [`world:${token}`], derived, fence).catch(() => false)
+        }
+        return { mediaType: derived.mediaType, bytes: derived.bytes, data: derived.data }
+      }
+    }
     return result
   }
 

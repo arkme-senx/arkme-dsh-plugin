@@ -29,7 +29,9 @@ import type { TeamMemberAvatarPort, TeamServicePort } from './team-service.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type { ArkmeTeam, ArkmeTeamRole, ArkmeDirectoryPage } from '../types.js'
 import type { TeamAvatarDescriptor, TeamChannel, TeamConversation, TeamConversationPreview, TeamIdentity, TeamMessage, TeamPeerTeam, TeamSide, TeamTimeline, TeamWorldPost, TeamAppOperation, TeamMembers } from '../team-app-contract.js'
-import { TEAM_AVATAR_CACHE_BATCH_SIZE, TEAM_AVATAR_MANIFEST_LIMIT, TEAM_MEMBER_NICKNAME_MAX_RUNES, isBlankTeamNicknameInput, sanitizeTeamMemberNickname, type TeamAvatarCacheHit, type TeamMemberNicknameUpdateResult } from '../team-app-contract.js'
+import { TEAM_AVATAR_CACHE_BATCH_SIZE, TEAM_AVATAR_MANIFEST_LIMIT, TEAM_MEDIA_THUMB_BATCH_MAX_BYTES, TEAM_MEDIA_THUMB_BATCH_SIZE, TEAM_MEMBER_NICKNAME_MAX_RUNES, isBlankTeamNicknameInput, sanitizeTeamMemberNickname, type TeamAvatarCacheHit, type TeamMediaThumbCacheHit, type TeamMemberNicknameUpdateResult } from '../team-app-contract.js'
+import { InMemoryMediaThumbnailCache, type MediaThumbnailEntry, type MediaThumbnailStorePort } from '../media-thumbnail-cache.js'
+import { GALLERY_THUMBNAIL_MAX_INPUT_BYTES, deriveGalleryThumbnail } from './media-thumbnail-deriver.js'
 import { validTeamOutboundRecipient } from '../team-outbound-contract.js'
 import type { TeamGroupContext, TeamGroupPending, TeamGroupJoinContext, TeamGroupCommandResult, TeamPublicCard } from '../team-group-contract.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, fetchWithRuntimePool, objectValue, stringValue, type ServiceRuntime } from './service.js'
@@ -199,6 +201,13 @@ export class TeamAppService {
   private readonly teamAvatarValidatorScopesLoaded = new Set<string>()
   private readonly teamAvatarRevalidations = new Map<string, Promise<void>>()
   private readonly groupAvatarBackgroundFetches = new Map<string, Promise<void>>()
+  private readonly fallbackMediaThumbnails = new InMemoryMediaThumbnailCache()
+  private readonly onlineVerifiedConversations = new Set<string>()
+  private readonly inFlightThumbDerivations = new Map<string, {
+    controller: AbortController
+    joiners: number
+    promise: Promise<{ data: Uint8Array; mimeType: string; width: number; height: number; variant: 'thumb' | 'original' }>
+  }>()
   private teamDirectory?: Pick<TeamServicePort, 'listMembers'>
   private selfNicknameListener?: (event: { teamKey: string }) => void
   constructor(private readonly runtime: ServiceRuntime, private readonly avatars: TeamMemberAvatarPort,
@@ -215,6 +224,68 @@ export class TeamAppService {
   }
   attachSelfNicknameListener(listener: (event: { teamKey: string }) => void): void {
     this.selfNicknameListener = listener
+  }
+  clearAccountMediaState(userIds: readonly number[]): void {
+    const env = this.runtime.config.environment
+    for (const userId of userIds) {
+      const convPrefix = `conv:${env}:${String(userId)}:`
+      const extPrefix = `ext:${env}:${String(userId)}:`
+      for (const key of this.onlineVerifiedConversations) {
+        if (key.startsWith(convPrefix) || key.startsWith(extPrefix)) this.onlineVerifiedConversations.delete(key)
+      }
+      const flightPrefix = `${env}:${String(userId)}:`
+      for (const [key, entry] of this.inFlightThumbDerivations) {
+        if (key.startsWith(flightPrefix)) {
+          entry.controller.abort()
+          this.inFlightThumbDerivations.delete(key)
+        }
+      }
+      this.fallbackMediaThumbnails.invalidateAccount(env, userId)
+    }
+  }
+  private mediaThumbStore(): MediaThumbnailStorePort {
+    return this.runtime.stateStore.mediaThumbnails ?? this.fallbackMediaThumbnails
+  }
+  private markOnlineVerified(verifyKey: string): void {
+    this.onlineVerifiedConversations.delete(verifyKey)
+    this.onlineVerifiedConversations.add(verifyKey)
+    while (this.onlineVerifiedConversations.size > 512) {
+      const oldest = this.onlineVerifiedConversations.values().next().value as string | undefined
+      if (oldest === undefined) break
+      this.onlineVerifiedConversations.delete(oldest)
+    }
+  }
+  private teamMediaCacheDescriptor(ref: Record<string, unknown>, actor: number): {
+    cacheKey: string
+    scopes: string[]
+    verifyKey: string
+    isExternal: boolean
+  } {
+    const env = this.runtime.config.environment
+    if (ref.share_uid) {
+      const shareUid = str(ref.share_uid)
+      return {
+        cacheKey: `team_ext:${shareUid}:${String(num(ref.seq))}:${String(num(ref.record_version))}:${str(ref.file_asset_uid)}:${str(ref.file_uid)}`,
+        scopes: [`team_ext:${shareUid}`],
+        verifyKey: `ext:${env}:${String(actor)}:${shareUid}`,
+        isExternal: true,
+      }
+    }
+    const side: TeamSide = ref.side === 'external' ? 'external' : 'team'
+    const convUid = str(ref.conversation_uid)
+    const msgUid = str(ref.message_uid)
+    const snapTag = ref.private_snapshot === true ? 'snap' : 'live'
+    const tid = recordOwnerId(ref.team_id)
+    return {
+      cacheKey: `team_media:${snapTag}:${convUid}:${side}:${msgUid}:${String(num(ref.record_version))}:${str(ref.file_asset_uid)}`,
+      scopes: [
+        `team_conv:${convUid}:${side}`,
+        `team_msg:${msgUid}`,
+        ...(tid ? [`team:${String(tid)}`] : []),
+      ],
+      verifyKey: `conv:${env}:${String(actor)}:${convUid}:${side}`,
+      isExternal: false,
+    }
   }
   private async ref(kind: string, value: Record<string, unknown>, actor: number): Promise<string> {
     return await this.codec.seal(`team-app-${kind}`, { ...value, viewer: actor, environment: this.runtime.config.environment })
@@ -756,10 +827,22 @@ export class TeamAppService {
     }
   }
   private async mediaItems(raw:unknown,actor:number,locator:Record<string,unknown>,version:number) {
+    const env = this.runtime.config.environment
+    const side: TeamSide = locator.side === 'external' ? 'external' : 'team'
+    const convUid = str(locator.conversation_uid)
+    const msgUid = str(locator.message_uid)
+    const snapTag = locator.private_snapshot === true ? 'snap' : 'live'
+    const store = this.mediaThumbStore()
     return await Promise.all(list(raw).map(async f => {
-      const ref=await this.ref('media',{...locator,record_version:version,file_asset_uid:str(f.file_asset_uid),file_name:str(f.file_name),mime_type:str(f.mime_type),size:num(f.size)},actor)
-      return {key:await this.key(`media:${str(locator.message_uid)}:${version}:${str(f.file_asset_uid)}`,actor),ref,
-        url:`${this.runtime.config.routePath}/team/media?ref=${encodeURIComponent(ref)}`,name:str(f.file_name)||'附件',mimeType:str(f.mime_type),size:num(f.size),kind:num(f.file_kind)}
+      const assetUid = str(f.file_asset_uid)
+      const mimeType = str(f.mime_type)
+      const ref=await this.ref('media',{...locator,record_version:version,file_asset_uid:assetUid,file_name:str(f.file_name),mime_type:mimeType,size:num(f.size)},actor)
+      const dims = mimeType.startsWith('image/')
+        ? store.peekDimensions(env, actor, `team_media:${snapTag}:${convUid}:${side}:${msgUid}:${String(version)}:${assetUid}`)
+        : undefined
+      return {key:await this.key(`media:${msgUid}:${version}:${assetUid}`,actor),ref,
+        url:`${this.runtime.config.routePath}/team/media?ref=${encodeURIComponent(ref)}`,name:str(f.file_name)||'附件',mimeType,size:num(f.size),kind:num(f.file_kind),
+        ...(dims ? { width: dims.width, height: dims.height } : {})}
     }))
   }
   private async message(raw: unknown, actor: number, context: Record<string, unknown>): Promise<TeamMessage> {
@@ -1579,7 +1662,11 @@ export class TeamAppService {
       }
       case 'team.app.external.unshare': {
         const v = await this.open('external-share', p.shareRef, actor)
-        return await post('external-chats/unshare', { share_uid: v.share_uid })
+        const result = await post('external-chats/unshare', { share_uid: v.share_uid })
+        const shareUid = str(v.share_uid)
+        this.onlineVerifiedConversations.delete(`ext:${this.runtime.config.environment}:${String(actor)}:${shareUid}`)
+        try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_ext:${shareUid}`) } catch {}
+        return result
       }
       case 'team.app.external.list': {
         const data = await post('external-chats/list', { team_id: await teamID(), limit: 50,
@@ -1590,6 +1677,7 @@ export class TeamAppService {
       case 'team.app.external.page': {
         const grant = await this.open('external-share', p.shareRef, actor)
         const data = await post('external-chats/page', { share_uid: grant.share_uid, before_seq: num(p.beforeSeq), limit: 50 }, true)
+        this.markOnlineVerified(`ext:${this.runtime.config.environment}:${String(actor)}:${str(grant.share_uid)}`)
         const mediaUrls: Record<string,string> = {}
         const items = await Promise.all(list(data.items).map(async v => {
           const rel = obj(v.relation), record = obj(v.record), body = num(record.status) === 1 ? obj(record.payload) : {}
@@ -2035,7 +2123,12 @@ export class TeamAppService {
       }
       case 'team.app.member.remove': {
         const ref = await this.open('member', p.userRef, actor)
-        return await post('members/remove', { team_id: ref.team_id, target_user_id: ref.user_id })
+        const result = await post('members/remove', { team_id: ref.team_id, target_user_id: ref.user_id })
+        if (String(recordOwnerId(ref.user_id)) === String(actor)) {
+          const tid = recordOwnerId(ref.team_id)
+          if (tid) try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team:${String(tid)}`) } catch {}
+        }
+        return result
       }
       case 'team.app.member.set-role': {
         const ref = await this.open('member', p.userRef, actor)
@@ -2117,7 +2210,16 @@ export class TeamAppService {
         this.selfNicknameListener?.({ teamKey })
         return result
       }
-      case 'team.app.leave': return await post('members/leave', { team_id: await teamID() })
+      case 'team.app.leave': {
+        const id = await teamID()
+        const result = await post('members/leave', { team_id: id })
+        const convPrefix = `conv:${this.runtime.config.environment}:${String(actor)}:`
+        for (const key of this.onlineVerifiedConversations) {
+          if (key.startsWith(convPrefix)) this.onlineVerifiedConversations.delete(key)
+        }
+        try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team:${String(id)}`) } catch {}
+        return result
+      }
       case 'team.app.create.check': return await this.checkTeamJotmoId(str(p.jotmoId).trim(), session, signal)
       case 'team.app.create': {
         const scene = normalizeTeamScene(p.scene)
@@ -2523,10 +2625,21 @@ export class TeamAppService {
             caught instanceof ArkmeUpstreamResponseError && (str(obj(caught.responseData).reason) === 'not_accessible' || caught.httpStatus === 401 || caught.httpStatus === 403)
             || caught instanceof ArkmePluginError && ['team-not_accessible', 'auth-http-401', 'auth-http-403'].includes(caught.code)
           )) {
+            this.onlineVerifiedConversations.delete(`conv:${this.runtime.config.environment}:${String(actor)}:${uid}:${side}`)
+            try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_conv:${uid}:${side}`) } catch {}
             try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, uid, side, 'deny') } catch {}
             try { this.runtime.stateStore.readReceipts?.denyTeamConversation(this.runtime.config.environment, actor, uid, side) } catch {}
           }
           throw caught
+        }
+        if (uid) {
+          this.markOnlineVerified(`conv:${this.runtime.config.environment}:${String(actor)}:${uid}:${side}`)
+          for (const rawRow of list(data.messages)) {
+            const rowUid = str(rawRow.message_uid).trim()
+            if (rowUid && (rawRow.state === 'recalled' || obj(rawRow.record).status !== 'available')) {
+              try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_msg:${rowUid}`) } catch {}
+            }
+          }
         }
         let rows = list(data.messages)
         if (p.personRef !== undefined) {
@@ -2700,6 +2813,7 @@ export class TeamAppService {
         }
         const updated = await post('conversations/messages/update', {message_uid:m.message_uid,side:m.side,expected_record_version:num(p.version),content,
           ...(p.metadataRef ? await this.frozenMetadata(p.metadataRef,actor,m,str(p.revisionUid),'edit',m.message_uid) : p.revisionUid ? {revision_uid:str(p.revisionUid)} : {})})
+        try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_msg:${str(m.message_uid)}`) } catch {}
         try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(m.conversation_uid), m.side === 'external' ? 'external' : 'team', 'evict') } catch {}
         return updated
       }
@@ -2732,6 +2846,7 @@ export class TeamAppService {
         if (m.conversation_uid!==context.conversation_uid || m.side!==context.side) throw invalid()
         try {
           const data=await post('conversations/messages/recall',{...context,message_uid:m.message_uid})
+          try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_msg:${str(m.message_uid)}`) } catch {}
           try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
           try { this.runtime.stateStore.readReceipts?.purgeTeamMessages(this.runtime.config.environment, actor, str(context.conversation_uid), str(m.message_uid), context.side === 'external' ? 'external' : 'team') } catch {}
           return {message:await this.message(data.message,actor,projection),changed:data.changed===true}
@@ -2741,6 +2856,7 @@ export class TeamAppService {
           signal?.throwIfAborted()
           const current=await post('conversations/messages/send-status',{message_uid:m.message_uid,side:m.side})
           if (current.state !== 'recalled') throw error
+          try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_msg:${str(m.message_uid)}`) } catch {}
           try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
           try { this.runtime.stateStore.readReceipts?.purgeTeamMessages(this.runtime.config.environment, actor, str(context.conversation_uid), str(m.message_uid), context.side === 'external' ? 'external' : 'team') } catch {}
           return {message:await this.message(current,actor,projection),changed:false}
@@ -2752,6 +2868,7 @@ export class TeamAppService {
         const data = await post('conversations/messages/delete/v2', { ...context, message_uid: m.message_uid })
         const changedAtMillis = num(data.deleted_at)
         if (data.conversation_uid !== context.conversation_uid || data.message_uid !== m.message_uid || !Number.isSafeInteger(changedAtMillis) || changedAtMillis <= 0) throw invalid()
+        try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_msg:${str(m.message_uid)}`) } catch {}
         try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
         try { this.runtime.stateStore.readReceipts?.purgeTeamMessages(this.runtime.config.environment, actor, str(context.conversation_uid), str(m.message_uid), context.side === 'external' ? 'external' : 'team') } catch {}
         return { changedAtMillis }
@@ -2943,7 +3060,12 @@ export class TeamAppService {
       case 'team.app.block': {
         const context = await conversation()
         const result = await post('conversations/block', { conversation_uid: context.conversation_uid, blocked: p.blocked === true })
-        try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'stale') } catch {}
+        const side: TeamSide = context.side === 'external' ? 'external' : 'team'
+        if (p.blocked === true) {
+          this.onlineVerifiedConversations.delete(`conv:${this.runtime.config.environment}:${String(actor)}:${str(context.conversation_uid)}:${side}`)
+          try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_conv:${str(context.conversation_uid)}:${side}`) } catch {}
+        }
+        try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), side, 'stale') } catch {}
         return result
       }
       case 'team.app.applications': {
@@ -2987,6 +3109,43 @@ export class TeamAppService {
         const [team, external] = await Promise.all([read('team'), read('external')])
         return [...new Map([...team, ...external].map(image => [image.key, image])).values()]
       }
+      case 'team.app.media-thumb.batch': {
+        if (!Array.isArray(p.mediaRefs) || p.mediaRefs.length > TEAM_MEDIA_THUMB_BATCH_SIZE) throw invalid()
+        const env = this.runtime.config.environment
+        const store = this.mediaThumbStore()
+        const results: Array<TeamMediaThumbCacheHit | null> = []
+        let remaining = TEAM_MEDIA_THUMB_BATCH_MAX_BYTES
+        for (const mediaRef of p.mediaRefs) {
+          signal?.throwIfAborted()
+          let hit: TeamMediaThumbCacheHit | null = null
+          if (typeof mediaRef === 'string' && mediaRef.length <= 8192 && mediaRef.startsWith('team-app-media.')) {
+            const opened = await this.open('media', mediaRef, actor).catch(() => undefined)
+            if (opened && opened.private_snapshot !== true && str(opened.mime_type).startsWith('image/')) {
+              const desc = this.teamMediaCacheDescriptor(opened, actor)
+              if (this.onlineVerifiedConversations.has(desc.verifyKey)) {
+                const entry = await store.read(env, actor, desc.cacheKey).catch(() => undefined)
+                if (entry && entry.bytes <= remaining) {
+                  const mediaKey = desc.isExternal
+                    ? await this.key(`ext-media:${str(opened.share_uid)}:${String(num(opened.seq))}:${String(num(opened.record_version))}:${str(opened.file_asset_uid)}`, actor)
+                    : await this.key(`media:${str(opened.message_uid)}:${String(num(opened.record_version))}:${str(opened.file_asset_uid)}`, actor)
+                  remaining -= entry.bytes
+                  hit = {
+                    mediaKey,
+                    mimeType: entry.mediaType,
+                    base64: Buffer.from(entry.data).toString('base64'),
+                    ...(entry.width > 0 && entry.height > 0 ? { width: entry.width, height: entry.height } : {}),
+                  }
+                }
+              }
+            }
+          }
+          results.push(hit)
+        }
+        signal?.throwIfAborted()
+        const current = await this.runtime.accountScopedSession()
+        if (!current || current.userId !== actor || current.refreshToken !== session.refreshToken) throw invalid()
+        return results
+      }
       default: throw new ArkmePluginError('operation-unsupported', '不支持该团队操作', false)
     }
   }
@@ -3003,41 +3162,175 @@ export class TeamAppService {
     } } finally { await reader.cancel().catch(() => {}) }
     return Buffer.concat(chunks)
   }
-  async fetchMedia(mediaRef: string, range: string | undefined, signal: AbortSignal): Promise<{ response: Response; fileName: string; mimeType: string;size:number }> {
+  async fetchMedia(
+    mediaRef: string,
+    range: string | undefined,
+    signal: AbortSignal,
+    options?: { variant?: 'original' | 'thumb' },
+  ): Promise<{
+    response: Response
+    fileName: string
+    mimeType: string
+    size: number
+    width?: number
+    height?: number
+    resolvedVariant?: 'original' | 'thumb'
+  }> {
     const initial = await this.runtime.requireSession()
     const ref = await this.open('media', mediaRef, initial.userId)
-    if (ref.share_uid) {
-      const data = obj(await this.runtime.authenticatedTeamPost('/api/v1/team/external-chats/page', { share_uid: ref.share_uid, before_seq: num(ref.seq) + 1, limit: 1 }, initial, signal, true))
-      const item = list(data.items).find(v => num(obj(v.relation).seq) === num(ref.seq))
-      const record = obj(obj(item).record)
-      const asset = num(record.status) === 1 && num(obj(record.payload).version) === num(ref.record_version)
-        ? sharedAttachmentAt(obj(record.payload), ref.media_path) : undefined
-      if (!asset || str(asset.file_asset_uid) !== str(ref.file_asset_uid) || str(asset.file_uid) !== str(ref.file_uid)) throw invalid()
-      const url = str(asset?.download_url) || str(asset?.preview_url)
-      if (!url) throw invalid()
-      const response = await fetchWithRuntimePool(this.runtime, 'background', authorizedStorageURL(url), { signal, redirect: 'error', retryOnStaleSocket: true, backgroundPriority: 'bulk', ...(range ? { headers: { Range: range } } : {}) })
+    const env = this.runtime.config.environment
+    const fileName = str(ref.file_name) || (ref.share_uid ? '附件' : 'attachment')
+    const declaredMime = str(ref.mime_type) || 'application/octet-stream'
+    const wantThumb = options?.variant === 'thumb' && !range && declaredMime.startsWith('image/') && ref.private_snapshot !== true
+    const desc = this.teamMediaCacheDescriptor(ref, initial.userId)
+    const store = this.mediaThumbStore()
+
+    if (wantThumb && this.onlineVerifiedConversations.has(desc.verifyKey)) {
+      const cached = await store.read(env, initial.userId, desc.cacheKey).catch(() => undefined)
+      if (cached) {
+        signal.throwIfAborted()
+        const current = await this.runtime.accountScopedSession()
+        if (!current || current.userId !== initial.userId || current.refreshToken !== initial.refreshToken) throw invalid()
+        return {
+          response: new Response(Buffer.from(cached.data), {
+            status: 200,
+            headers: { 'Content-Type': cached.mediaType, 'Content-Length': String(cached.bytes) },
+          }),
+          fileName,
+          mimeType: cached.mediaType,
+          size: cached.bytes,
+          ...(cached.width > 0 && cached.height > 0 ? { width: cached.width, height: cached.height } : {}),
+          resolvedVariant: 'thumb',
+        }
+      }
+    }
+
+    const fetchUpstream = async (upstreamSignal: AbortSignal): Promise<{ response: Response; size: number; mimeType: string }> => {
+      if (ref.share_uid) {
+        const data = obj(await this.runtime.authenticatedTeamPost('/api/v1/team/external-chats/page', { share_uid: ref.share_uid, before_seq: num(ref.seq) + 1, limit: 1 }, initial, upstreamSignal, true))
+        const item = list(data.items).find(v => num(obj(v.relation).seq) === num(ref.seq))
+        const record = obj(obj(item).record)
+        const asset = num(record.status) === 1 && num(obj(record.payload).version) === num(ref.record_version)
+          ? sharedAttachmentAt(obj(record.payload), ref.media_path) : undefined
+        if (!asset || str(asset.file_asset_uid) !== str(ref.file_asset_uid) || str(asset.file_uid) !== str(ref.file_uid)) {
+          try { store.invalidateScope(env, initial.userId, desc.scopes[0]!) } catch {}
+          throw invalid()
+        }
+        const url = wantThumb ? (str(asset?.preview_url) || str(asset?.download_url)) : (str(asset?.download_url) || str(asset?.preview_url))
+        if (!url) throw invalid()
+        const response = await fetchWithRuntimePool(this.runtime, 'background', authorizedStorageURL(url), { signal: upstreamSignal, redirect: 'error', retryOnStaleSocket: true, backgroundPriority: 'bulk', ...(range ? { headers: { Range: range } } : {}) })
+        const current = await this.runtime.accountScopedSession()
+        if (!response.ok || !current || current.userId !== initial.userId || current.refreshToken !== initial.refreshToken) { await response.body?.cancel(); throw invalid() }
+        return { response, size: num(asset.size), mimeType: declaredMime }
+      }
+      const body = { message_uid: ref.message_uid, side: ref.side, file_asset_uid: ref.file_asset_uid, record_version: ref.record_version, preview: false, ...(ref.private_snapshot === true ? { private_snapshot: true } : {}) }
+      if (!this.runtime.config.teamBaseUrl) throw invalid()
+      let session = initial
+      const runFetch = () => fetchWithRuntimePool(this.runtime, 'background', `${this.runtime.config.teamBaseUrl}/api/v1/team/conversations/messages/media`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.accessToken}`, ...(range ? { Range: range } : {}) },
+        body: stringifyOwnerJson(body), redirect: 'error', signal: upstreamSignal, backgroundPriority: 'bulk',
+      })
+      let response = await runFetch()
+      if (response.status === 401 || response.status === 403) { await response.body?.cancel(); session = await this.runtime.refreshAccessToken(session, upstreamSignal); response = await runFetch() }
       const current = await this.runtime.accountScopedSession()
-      if (!response.ok || !current || current.userId !== initial.userId || current.refreshToken !== initial.refreshToken) { await response.body?.cancel(); throw invalid() }
-      return { response, fileName: str(ref.file_name) || '附件', mimeType: str(ref.mime_type) || 'application/octet-stream', size: num(asset.size) }
+      if (upstreamSignal.aborted || !current || current.userId !== initial.userId || current.refreshToken !== initial.refreshToken) { await response.body?.cancel(); throw invalid() }
+      if (response.headers.get('content-type')?.includes('application/json')) {
+        const failure = obj(await response.json())
+        if (obj(failure.data).reason === 'message_recalled') {
+          try { store.invalidateScope(env, initial.userId, `team_msg:${str(ref.message_uid)}`) } catch {}
+          throw new ArkmePluginError('team-message_recalled', '消息已撤回', false, 409)
+        }
+        try { store.invalidateScope(env, initial.userId, `team_msg:${str(ref.message_uid)}`) } catch {}
+        throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
+      }
+      if (!response.ok) {
+        await response.body?.cancel()
+        if (response.status === 403 || response.status === 404 || response.status === 409) {
+          try { store.invalidateScope(env, initial.userId, `team_msg:${str(ref.message_uid)}`) } catch {}
+        }
+        throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
+      }
+      return { response, size: num(ref.size), mimeType: declaredMime }
     }
-    const body = { message_uid: ref.message_uid, side: ref.side, file_asset_uid: ref.file_asset_uid, record_version: ref.record_version, preview: false, ...(ref.private_snapshot === true ? {private_snapshot:true} : {}) }
-    if (!this.runtime.config.teamBaseUrl) throw invalid()
-    let session = initial
-    const fetchMedia = () => fetchWithRuntimePool(this.runtime, 'background', `${this.runtime.config.teamBaseUrl}/api/v1/team/conversations/messages/media`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.accessToken}`, ...(range ? { Range: range } : {}) },
-      body: stringifyOwnerJson(body), redirect: 'error', signal, backgroundPriority: 'bulk',
-    })
-    let response = await fetchMedia()
-    if (response.status === 401 || response.status === 403) { await response.body?.cancel(); session = await this.runtime.refreshAccessToken(session, signal); response = await fetchMedia() }
-    const current = await this.runtime.accountScopedSession()
-    if (signal.aborted || !current || current.userId !== initial.userId || current.refreshToken !== initial.refreshToken) { await response.body?.cancel(); throw invalid() }
-    if (response.headers.get('content-type')?.includes('application/json')) {
-      const failure=obj(await response.json())
-      if(obj(failure.data).reason==='message_recalled') throw new ArkmePluginError('team-message_recalled','消息已撤回',false,409)
-      throw new ArkmePluginError('team-not_accessible','附件已失效或无权访问，请刷新消息',false,403)
+
+    if (!wantThumb) {
+      const { response, size, mimeType } = await fetchUpstream(signal)
+      return { response, fileName, mimeType, size, resolvedVariant: 'original' }
     }
-    if (!response.ok) {await response.body?.cancel();throw new ArkmePluginError('team-not_accessible','附件已失效或无权访问，请刷新消息',false,403)}
-    return { response, fileName: str(ref.file_name) || 'attachment', mimeType: str(ref.mime_type) || 'application/octet-stream',size:num(ref.size) }
+
+    // Single-flight thumbnail fetch + derivation with ref-counted shared abort controller
+    // so one caller detaching never aborts another active joiner.
+    const flightKey = `${env}:${String(initial.userId)}:${desc.cacheKey}`
+    let flight = this.inFlightThumbDerivations.get(flightKey)
+    if (!flight) {
+      const sharedController = new AbortController()
+      const fence = store.captureFence(env, initial.userId, desc.scopes)
+      const promise = (async () => {
+        const { response, mimeType } = await fetchUpstream(sharedController.signal)
+        const contentLen = Number(response.headers.get('content-length') ?? '0')
+        if (contentLen > GALLERY_THUMBNAIL_MAX_INPUT_BYTES) {
+          await response.body?.cancel().catch(() => undefined)
+          throw new ArkmePluginError('team-thumb-oversized', 'oversized', true, 413)
+        }
+        const raw = await this.readBytes(response, GALLERY_THUMBNAIL_MAX_INPUT_BYTES)
+        sharedController.signal.throwIfAborted()
+        const currentAfterRead = await this.runtime.accountScopedSession()
+        if (!currentAfterRead || currentAfterRead.userId !== initial.userId || currentAfterRead.refreshToken !== initial.refreshToken) throw invalid()
+        const derived = await deriveGalleryThumbnail(
+          { data: Uint8Array.from(raw), bytes: raw.byteLength, mediaType: mimeType as import('../types.js').ArkmeImageMediaType },
+          { signal: sharedController.signal },
+        )
+        const currentAfterDerive = await this.runtime.accountScopedSession()
+        if (!currentAfterDerive || currentAfterDerive.userId !== initial.userId || currentAfterDerive.refreshToken !== initial.refreshToken) throw invalid()
+        if (derived && store.isFenceValid(fence)) {
+          await store.write(env, initial.userId, desc.cacheKey, desc.scopes, derived satisfies MediaThumbnailEntry, fence).catch(() => false)
+          return { data: derived.data, mimeType: derived.mediaType, width: derived.width, height: derived.height, variant: 'thumb' as const }
+        }
+        return { data: Uint8Array.from(raw), mimeType, width: 0, height: 0, variant: 'original' as const }
+      })()
+      flight = { controller: sharedController, joiners: 0, promise }
+      this.inFlightThumbDerivations.set(flightKey, flight)
+      void promise.finally(() => {
+        if (this.inFlightThumbDerivations.get(flightKey) === flight) this.inFlightThumbDerivations.delete(flightKey)
+      }).catch(() => undefined)
+    }
+
+    flight.joiners += 1
+    let detached = false
+    const detach = () => {
+      if (detached) return
+      detached = true
+      flight!.joiners = Math.max(0, flight!.joiners - 1)
+      if (flight!.joiners === 0) flight!.controller.abort()
+    }
+    try {
+      const result = await new Promise<{ data: Uint8Array; mimeType: string; width: number; height: number; variant: 'thumb' | 'original' }>((resolve, reject) => {
+        if (signal.aborted) { detach(); reject(signal.reason); return }
+        const onAbort = () => { detach(); reject(signal.reason) }
+        signal.addEventListener('abort', onAbort, { once: true })
+        flight!.promise.then(
+          val => { signal.removeEventListener('abort', onAbort); detach(); resolve(val) },
+          err => { signal.removeEventListener('abort', onAbort); detach(); reject(err) },
+        )
+      })
+      return {
+        response: new Response(Buffer.from(result.data), {
+          status: 200,
+          headers: { 'Content-Type': result.mimeType, 'Content-Length': String(result.data.byteLength) },
+        }),
+        fileName,
+        mimeType: result.mimeType,
+        size: result.data.byteLength,
+        ...(result.width > 0 && result.height > 0 ? { width: result.width, height: result.height } : {}),
+        resolvedVariant: result.variant,
+      }
+    } catch (error) {
+      if (error instanceof ArkmePluginError && error.code === 'team-thumb-oversized') {
+        const { response, size, mimeType } = await fetchUpstream(signal)
+        return { response, fileName, mimeType, size, resolvedVariant: 'original' }
+      }
+      throw error
+    }
   }
   private async image(p: Record<string, unknown>, session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<{ base64: string; mimeType: string; imageKey?: string }> {
     if(str(p.imageRef).startsWith('team-app-profile-image.')){

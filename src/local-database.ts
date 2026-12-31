@@ -19,6 +19,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { CommonGroupDatabase } from './common-group-database.js'
 import { LocalReadReceiptCache } from './local-read-receipts.js'
 import { TeamTimelineCache } from './team-timeline-cache.js'
+import { MediaThumbnailCache } from './media-thumbnail-cache.js'
 import { stripArkmeSourceTransientPresence } from './presence.js'
 import type { BotDisplayCacheEntry } from './chat-sender-display.js'
 import { recordOwnerId } from './record-owner-id.js'
@@ -160,6 +161,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
   readonly commonGroups: CommonGroupDatabase
   readonly teamTimeline: TeamTimelineCache
   readonly readReceipts: LocalReadReceiptCache
+  readonly mediaThumbnails: MediaThumbnailCache
   private readonly path: string
   private readonly database: DatabaseSync
   private readonly migrations = new Map<number, Promise<void>>()
@@ -364,6 +366,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     this.commonGroups = new CommonGroupDatabase(this.database, work => this.transaction(work))
     this.teamTimeline = new TeamTimelineCache(this.database, work => this.transaction(work))
     this.readReceipts = new LocalReadReceiptCache(this.database, work => this.transaction(work))
+    this.mediaThumbnails = new MediaThumbnailCache(this.database, work => this.transaction(work), directory)
     this.selfRoleSync = new SelfRoleSyncStore(this.database, action => this.transaction(action))
     const recordColumns = this.database.prepare('PRAGMA table_info(record_cache)').all() as unknown as Array<{ name: string }>
     if (!recordColumns.some(column => column.name === 'sender_avatar_ref')) {
@@ -1328,6 +1331,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
           this.flushPendingMediaRefTouches()
         })
       }
+      this.mediaThumbnails.flushTouches()
     } catch { /* Best-effort LRU touch flush on shutdown. */ }
     this.database.close()
   }
@@ -2103,6 +2107,9 @@ function isValidPersistedMediaRefRecovery(value: unknown): value is PersistedMed
   }
   if (t.kind === 'record') {
     return typeof t.recordUid === 'string' && t.recordUid.trim() !== '' && t.recordUid.length <= 256
+  }
+  if (t.kind === 'file_asset') {
+    return true
   }
   return false
 }

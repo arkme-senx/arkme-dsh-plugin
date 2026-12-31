@@ -501,18 +501,40 @@ export class MediaService {
       if (descriptor.purpose === 'thumbnail' && method === 'GET' && range === undefined && descriptor.stableKey) {
         const key = `source-thumbnail:${descriptor.stableKey}`
         const cached = this.avatarMedia.cachedImage(key)
+        const thumbStore = this.runtime.stateStore?.mediaThumbnails
+        const env = this.runtime.config.environment
+        const delegationScope = `delegation:${stringValue(descriptor.chatSource.chat_session_uid).trim()}`
+        const thumbKey = `chat_source_thumb:${descriptor.stableKey}`
         try {
           const value = await this.runtime.authenticatedRecordSourceThumbnail(descriptor.chatSource, session.userId, key, cached?.etag, signal)
           const bytes = value.data
-          if (bytes && imageMediaType(bytes) === 'image/webp') {
-            const image = { data: bytes, bytes: bytes.byteLength, mediaType: 'image/webp' as const, etag: value.etag }
+          const detectedType = bytes ? imageMediaType(bytes) : undefined
+          if (bytes && (detectedType === 'image/webp' || detectedType === 'image/jpeg' || detectedType === 'image/png')) {
+            const image = { data: bytes, bytes: bytes.byteLength, mediaType: detectedType, etag: value.etag }
             this.avatarMedia.cacheImage(key, image)
+            if (thumbStore && bytes.byteLength <= 192 * 1024) {
+              const fence = thumbStore.captureFence(env, session.userId, [delegationScope])
+              void thumbStore.write(env, session.userId, thumbKey, [delegationScope], {
+                data: bytes, mediaType: detectedType, bytes: bytes.byteLength, width: 0, height: 0,
+              }, fence).catch(() => false)
+            }
             return this.avatarMedia.sourceThumbnailResponse(descriptor, image)
           }
           if (!bytes && cached) return this.avatarMedia.sourceThumbnailResponse(descriptor, cached)
+          if (!bytes && thumbStore) {
+            const persisted = await thumbStore.read(env, session.userId, thumbKey).catch(() => undefined)
+            if (persisted) {
+              const image = { data: persisted.data, bytes: persisted.bytes, mediaType: persisted.mediaType }
+              this.avatarMedia.cacheImage(key, image)
+              return this.avatarMedia.sourceThumbnailResponse(descriptor, image)
+            }
+          }
         } catch (error) {
           signal?.throwIfAborted()
-          if (!(error instanceof ArkmePluginError && [404, 415, 502].includes(error.upstreamStatus ?? error.httpStatus))) throw error
+          if (!(error instanceof ArkmePluginError && [404, 415, 502].includes(error.upstreamStatus ?? error.httpStatus))) {
+            if (thumbStore) try { thumbStore.invalidateScope(env, session.userId, delegationScope) } catch {}
+            throw error
+          }
         }
       }
       const response = await this.runtime.authenticatedRecordSourceStream(descriptor.chatSource, {
