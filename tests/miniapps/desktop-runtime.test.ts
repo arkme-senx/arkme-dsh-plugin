@@ -170,6 +170,9 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
           revoked: false,
         }
       }
+      if (endpoint === '/api/v1/miniapps/grants/get') {
+        throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+      }
       if (endpoint === '/api/v1/miniapps/storage/set') {
         return { key_count: 1, total_bytes: 12, stored_schema_version: 4 }
       }
@@ -202,7 +205,7 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
     returnBadSig = false
     const session = await runtime.openCloud({ extensionId: extId })
     expect(session.grantsConfirmed).toBe(false)
-    expect(publishCalls.some((c) => c.endpoint === '/api/v1/miniapps/grants/upsert')).toBe(false)
+    expect(publishCalls.some((c) => c.endpoint === '/api/v1/miniapps/grants/upsert-conditional')).toBe(false)
 
     // 3. Explicit user grant writes to server
     await runtime.confirmGrants({
@@ -213,7 +216,7 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
         { scope: 'arrangement:delete', range: 'created_by_app' },
       ],
     })
-    expect(publishCalls.some((c) => c.endpoint === '/api/v1/miniapps/grants/upsert')).toBe(true)
+    expect(publishCalls.some((c) => c.endpoint === '/api/v1/miniapps/grants/upsert-conditional')).toBe(true)
 
     // 4. Storage uses manifest schema_version=4 and real commitMigration endpoint
     await runtime.handleBridgeCall({
@@ -272,13 +275,21 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
   })
 
   it('supports mp.collection.* under storage:private and never exposes mp.collection.clear', async () => {
-    const extensionPost = vi.fn(async () => ({
-      stored_schema_version: 2,
-      latest_seq: 1,
-      doc_count: 1,
-      total_bytes: 16,
-      results: [{ collection: 'expenses', doc_id: 'e1', status: 'applied', version: 1, seq: 1 }],
-    }) as never)
+    const extensionPost = vi.fn(async (endpoint: string) => {
+      if (endpoint === '/api/v1/miniapps/grants/get') {
+        throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+      }
+      if (endpoint === '/api/v1/miniapps/grants/upsert-conditional') {
+        return { ok: true, grant_revision: 1 } as never
+      }
+      return {
+        stored_schema_version: 2,
+        latest_seq: 1,
+        doc_count: 1,
+        total_bytes: 16,
+        results: [{ collection: 'expenses', doc_id: 'e1', status: 'applied', version: 1, seq: 1 }],
+      } as never
+    })
     const runtime = new ArkmeDesktopMiniAppRuntime({
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       extensionPost,
@@ -417,6 +428,9 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
   it('guards waitCollectionChanges by session/grant state, clamps timeout, and forwards AbortSignal to events/wait', async () => {
     const extId = 'mp-fedcba9876543210fedcba9876543210'
     const extensionPost = vi.fn(async (endpoint: string) => {
+      if (endpoint === '/api/v1/miniapps/grants/get') {
+        throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+      }
       if (endpoint === '/api/v1/miniapps/collection/events/wait') {
         return { changed: true, latest_seq: 9, collections: ['expenses'] }
       }
@@ -604,7 +618,10 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
     const runtime = new ArkmeDesktopMiniAppRuntime({
       webPort: 18123,
       currentUserId: async () => 101,
-      extensionPost: async () => ({}) as never,
+      extensionPost: async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      },
       runtimeInvoke: async (params) => {
         invoked.push({
           operation_id: String(params.operation_id ?? ''),
@@ -989,9 +1006,12 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
           signature: sig,
         } as never
       }
-      if (apiPath === '/api/v1/miniapps/grants/upsert') {
+      if (apiPath === '/api/v1/miniapps/grants/get') {
+        throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+      }
+      if (apiPath === '/api/v1/miniapps/grants/upsert-conditional') {
         upsertedGrants = body.grants
-        return { ok: true } as never
+        return { ok: true, grant_revision: 1 } as never
       }
       return { ok: true } as never
     })
@@ -1124,6 +1144,7 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
             },
           } as never
         }
+        if (apiPath === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
         return { ok: true } as never
       })
       const runtime = new ArkmeDesktopMiniAppRuntime({

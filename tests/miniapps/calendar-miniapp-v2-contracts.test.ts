@@ -173,7 +173,10 @@ describe('Calendar MiniApp v2.0 (14 primitives, chat:read range safety, single-i
       result: { operation_id: req.operation_id, echoed: req.input },
     }))
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke,
       currentUserId: async () => 11,
     })
@@ -242,7 +245,10 @@ describe('Calendar MiniApp v2.0 (14 primitives, chat:read range safety, single-i
       result: { operation_id: req.operation_id },
     }))
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke,
       currentUserId: async () => 11,
     })
@@ -305,7 +311,10 @@ describe('Calendar MiniApp v2.0 (14 primitives, chat:read range safety, single-i
 
     const rt1 = new ArkmeDesktopMiniAppRuntime({
       cacheDirectory: cacheDir,
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 11,
     })
@@ -339,7 +348,10 @@ describe('Calendar MiniApp v2.0 (14 primitives, chat:read range safety, single-i
     // Restart runtime from the same cacheDirectory and verify exact restoration
     const rt2 = new ArkmeDesktopMiniAppRuntime({
       cacheDirectory: cacheDir,
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 11,
     })

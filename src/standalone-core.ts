@@ -615,6 +615,9 @@ const CLOUD_FALLBACK_READ_OPERATIONS = new Set([
   'extensions.classification.items',
   'extensions.my-list',
   'miniapps.team.list',
+  'miniapps.team.data-spaces.list',
+  'miniapps.team.data-spaces.get',
+  'miniapps.team.data-spaces.bindings.list',
   'miniapps.recent.list',
   'miniapps.installers.list',
   'miniapps.conversation.resolve',
@@ -650,6 +653,9 @@ function canFallbackOperationToCloud(operation: unknown, error: NodeJS.ErrnoExce
     operation === 'remote.session.command'
     || operation === 'miniapps.conversation.hide'
     || operation === 'miniapps.team.publish'
+    || operation === 'miniapps.team.data-spaces.adopt'
+    || operation === 'miniapps.team.data-spaces.bindings.grant'
+    || operation === 'miniapps.team.data-spaces.bindings.revoke'
     || operation === 'miniapps.visibility.unpublish'
     || operation.startsWith('external-ai.antigravity-remote.')
   ) {
@@ -2924,6 +2930,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                     parsedOp.startsWith('miniapps.')
                     && !parsedOp.startsWith('miniapps.desktop.')
                     && !parsedOp.startsWith('miniapps.conversation.')
+                    && !parsedOp.startsWith('miniapps.team.data-spaces.')
                   )
                   || parsedOp.startsWith('records.import-manifest.')
                 )) {

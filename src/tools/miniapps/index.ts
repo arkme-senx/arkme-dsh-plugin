@@ -9,6 +9,9 @@ import {
   resolveDesktopCreationContext,
   type ExtractCreationContextFn,
 } from '../../creation-context.js'
+import { createTeamDataSpaceHostOwner } from '../../extensions/team-data-spaces.js'
+import type { ArkmeTeamDataSpaceCollectionGrant } from '../../extensions/types.js'
+import { ExtensionPublishClient } from '../../extensions/publish-client.js'
 import type { ArkmeMiniAppNotificationPort } from '../../miniapp-notification-contract.js'
 import type { ArkmeToolProfile } from '../contract/module.js'
 import {
@@ -45,6 +48,7 @@ export const ARKME_MINIAPP_AUTHORING_PROMPT = [
   '- `arkme_miniapp_publish`: deterministically pack a verified bundle directory into a Contract v4 ZIP and publish it to Jiwo, automatically recording owner-private `desktop_dsh` `origin_context` from the current Agent session. Follow the frozen "改一改" 3-branch rules: (A1) updating owner\'s private MiniApp -> pass `extension_id` with `channel="stable"`; (A2) updating owner\'s OR team collaborator\'s (`can_update_team=true`) already-public MiniApp -> pass `extension_id` with `channel="draft"` to create an isolated preview draft (team preview draft for team-published MiniApps) without impacting public users — NEVER refuse draft publishing as "non-owner" when `can_update_team=true`; (B) customizing ("改一改") another user\'s public MiniApp where `is_owner=false` and `can_update_team!=true` -> omit `extension_id` and pass `derived_from_extension_id` + `derived_from_version` to create a brand-new private MiniApp with immutable attribution.',
   '- `arkme_miniapp_publish_public` / `arkme_miniapp_unpublish`: promote an owner\'s private MiniApp (or public draft `version`) to `public` after mandatory safety audit, or return a public MiniApp to `private` ("设为私有/下架"). Both enforce two-turn conversational confirmation (`status="confirmation_required"` on first call; execute only after a later direct human confirmation message).',
   '- `arkme_miniapp_notifications_list` / `arkme_miniapp_notifications_read` / `arkme_miniapp_notification_rules_list` / `arkme_miniapp_notification_rule_manage`: inspect the signed-in user\'s MiniApp notification inbox and cloud reminder rules, or after explicit user confirmation mark notifications read / toggle or delete a cloud reminder rule.',
+  '- `arkme_miniapp_team_data_spaces_list` / `arkme_miniapp_team_data_spaces_get` / `arkme_miniapp_team_data_spaces_bindings_list` / `arkme_miniapp_team_data_spaces_adopt` / `arkme_miniapp_team_data_spaces_binding_grant` / `arkme_miniapp_team_data_spaces_binding_revoke`: inspect or govern Team Data Spaces and read-only cross-app mounts using opaque `team_ref` (writes enforce two-turn conversational confirmation).',
   '',
   ARKME_MINIAPP_ARKO_SKILL_MD,
 ].join('\n')
@@ -143,10 +147,22 @@ export function registerArkmeMiniAppTools(
   desktopRuntime?: ArkmeDesktopMiniAppRuntime,
   extractCreationContext?: ExtractCreationContextFn,
   notificationsPort?: ArkmeMiniAppNotificationPort,
+  teamDataSpaceDeps?: {
+    resolveTeamRefs(teamRefs: readonly string[], signal?: AbortSignal): Promise<{ teamIds: number[] }>
+  },
 ): void {
   if (profile === 'disabled') return
 
   const publisher = new MiniAppPublishClient(post, fetchImpl)
+  const teamDataSpaceOwner = teamDataSpaceDeps
+    ? createTeamDataSpaceHostOwner({
+      resolveTeamRefs: teamDataSpaceDeps.resolveTeamRefs,
+      client: new ExtensionPublishClient(
+        async <T>(p: string, body: Record<string, unknown>, signal?: AbortSignal) => await post<T>(p, body, signal),
+        fetchImpl,
+      ),
+    })
+    : undefined
   const visibilityConfirmation = new ArkmeConversationalConfirmation()
   bindConversationalConfirmationLifecycle(ctx, visibilityConfirmation)
 
@@ -769,6 +785,211 @@ export function registerArkmeMiniAppTools(
           return JSON.stringify(confirmed, null, 2)
         }
         return taggedJSON('小程序通知规则变更', confirmed)
+      },
+    }))
+  }
+
+  if (teamDataSpaceOwner) {
+    ctx.tools.register(defineTool({
+      name: 'arkme_miniapp_team_data_spaces_list',
+      description: 'List active team-owned shared data spaces for one team using its opaque team_ref (read-only; never exposes raw team_id or backing_namespace_key).',
+      parameters: {
+        team_ref: { type: 'string', required: true, description: 'Opaque teamRef obtained from team listing tools.' },
+        limit: { type: 'number', description: 'Page size 1..100 (default 50).' },
+        cursor: { type: 'string', description: 'Opaque next_cursor from previous page.' },
+      },
+      output: TEXT_OUTPUT,
+      isConcurrencySafe: () => true,
+      async execute(args, exec) {
+        const res = await teamDataSpaceOwner.list({
+          teamRef: args.team_ref,
+          ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+          ...(args.cursor?.trim() ? { cursor: args.cursor.trim() } : {}),
+        }, exec.signal)
+        return taggedJSON('团队共享数据空间列表', res)
+      },
+    }))
+
+    ctx.tools.register(defineTool({
+      name: 'arkme_miniapp_team_data_spaces_get',
+      description: 'Get details and stats for one team-owned shared data space by opaque team_ref plus space_id, slug, or source_extension_id (read-only).',
+      parameters: {
+        team_ref: { type: 'string', required: true, description: 'Opaque teamRef.' },
+        space_id: { type: 'string', description: 'Space ID (tds_<32hex>).' },
+        slug: { type: 'string', description: 'Space slug.' },
+        source_extension_id: { type: 'string', description: 'Adopted source MiniApp ID (mp-<32hex>).' },
+      },
+      output: TEXT_OUTPUT,
+      isConcurrencySafe: () => true,
+      async execute(args, exec) {
+        const res = await teamDataSpaceOwner.get({
+          teamRef: args.team_ref,
+          ...(args.space_id?.trim() ? { spaceId: args.space_id.trim() } : {}),
+          ...(args.slug?.trim() ? { slug: args.slug.trim() } : {}),
+          ...(args.source_extension_id?.trim() ? { sourceExtensionId: args.source_extension_id.trim() } : {}),
+        }, exec.signal)
+        return taggedJSON('团队共享数据空间详情', res)
+      },
+    }))
+
+    ctx.tools.register(defineTool({
+      name: 'arkme_miniapp_team_data_spaces_bindings_list',
+      description: 'List mount bindings on team-owned shared data spaces for one team using its opaque team_ref (read-only).',
+      parameters: {
+        team_ref: { type: 'string', required: true, description: 'Opaque teamRef.' },
+        space_id: { type: 'string', description: 'Optional space ID filter (tds_<32hex>).' },
+        extension_id: { type: 'string', description: 'Optional consumer MiniApp ID filter (mp-<32hex>).' },
+        include_revoked: { type: 'boolean', description: 'Include revoked bindings when true.' },
+        limit: { type: 'number', description: 'Page size 1..100 (default 50).' },
+        cursor: { type: 'string', description: 'Opaque next_cursor from previous page.' },
+      },
+      output: TEXT_OUTPUT,
+      isConcurrencySafe: () => true,
+      async execute(args, exec) {
+        const res = await teamDataSpaceOwner.listBindings({
+          teamRef: args.team_ref,
+          ...(args.space_id?.trim() ? { spaceId: args.space_id.trim() } : {}),
+          ...(args.extension_id?.trim() ? { extensionId: args.extension_id.trim() } : {}),
+          includeRevoked: args.include_revoked === true,
+          ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+          ...(args.cursor?.trim() ? { cursor: args.cursor.trim() } : {}),
+        }, exec.signal)
+        return taggedJSON('团队共享数据空间绑定列表', res)
+      },
+    }))
+
+    ctx.tools.register(defineTool({
+      name: 'arkme_miniapp_team_data_spaces_adopt',
+      description: 'Adopt an existing team MiniApp storage partition in-place as a team-owned shared data space (team admin only, zero data migration). First call returns status=confirmation_required.',
+      parameters: {
+        team_ref: { type: 'string', required: true, description: 'Opaque teamRef.' },
+        source_extension_id: { type: 'string', required: true, description: 'Source team MiniApp ID (mp-<32hex>).' },
+        slug: { type: 'string', required: true, description: 'Unique space slug (2..48 lowercase letters, digits, _, -).' },
+        display_name: { type: 'string', description: 'Optional display name (<=40 chars).' },
+        description: { type: 'string', description: 'Optional description (<=160 chars).' },
+      },
+      output: TEXT_OUTPUT,
+      async execute(args, exec) {
+        const agent = requireToolAgent(exec as { agent?: Agent })
+        const teamRef = args.team_ref.trim()
+        const sourceExtensionId = args.source_extension_id.trim()
+        const slug = args.slug.trim()
+        const displayName = args.display_name?.trim()
+        const description = args.description?.trim()
+        const confirmed = await visibilityConfirmation.prepareOrExecute({
+          agent,
+          callId: exec.callId,
+          rootCallId: exec.rootCallId,
+          operationKey: 'arkme_miniapp_team_data_spaces_adopt',
+          allowedActions: ['认领', '确认'],
+          arguments: {
+            team_ref: teamRef,
+            source_extension_id: sourceExtensionId,
+            slug,
+            ...(displayName ? { display_name: displayName } : {}),
+            ...(description ? { description } : {}),
+          },
+          question: `是否确认将小程序 ${sourceExtensionId} 的现有团队数据原地认领为共享数据空间「${displayName || slug}」（slug: ${slug}）？`,
+          execute: async () => await teamDataSpaceOwner.adopt({
+            teamRef,
+            sourceExtensionId,
+            slug,
+            ...(displayName ? { displayName } : {}),
+            ...(description ? { description } : {}),
+          }, exec.signal),
+        })
+        if ('status' in confirmed && confirmed.status === 'confirmation_required') {
+          return JSON.stringify(confirmed, null, 2)
+        }
+        return taggedJSON('团队共享数据空间认领结果', confirmed)
+      },
+    }))
+
+    ctx.tools.register(defineTool({
+      name: 'arkme_miniapp_team_data_spaces_binding_grant',
+      description: 'Grant a read-only mount binding from a shared data space to a consumer MiniApp declaring team_data_mounts (team admin only). First call returns status=confirmation_required.',
+      parameters: {
+        team_ref: { type: 'string', required: true, description: 'Opaque teamRef.' },
+        space_id: { type: 'string', required: true, description: 'Space ID (tds_<32hex>).' },
+        extension_id: { type: 'string', required: true, description: 'Consumer MiniApp ID (mp-<32hex>).' },
+        mount_key: { type: 'string', required: true, description: 'Declared mount_key from consumer manifest.json#team_data_mounts.' },
+        approved_version: { type: 'string', description: 'Optional pinned consumer version.' },
+        collections: { type: 'array', items: { type: 'string' }, required: true, description: 'Read-only collection names to grant (1..32).' },
+      },
+      output: TEXT_OUTPUT,
+      async execute(args, exec) {
+        const agent = requireToolAgent(exec as { agent?: Agent })
+        const teamRef = args.team_ref.trim()
+        const spaceId = args.space_id.trim()
+        const extensionId = args.extension_id.trim()
+        const mountKey = args.mount_key.trim()
+        const approvedVersion = args.approved_version?.trim()
+        const collections = [...new Set((args.collections ?? []).map(c => c.trim()).filter(Boolean))]
+        const collectionGrants: Record<string, ArkmeTeamDataSpaceCollectionGrant> = {}
+        for (const col of collections) collectionGrants[col] = { read: true }
+        const confirmed = await visibilityConfirmation.prepareOrExecute({
+          agent,
+          callId: exec.callId,
+          rootCallId: exec.rootCallId,
+          operationKey: 'arkme_miniapp_team_data_spaces_binding_grant',
+          allowedActions: ['授权', '绑定', '确认'],
+          arguments: {
+            team_ref: teamRef,
+            space_id: spaceId,
+            extension_id: extensionId,
+            mount_key: mountKey,
+            ...(approvedVersion ? { approved_version: approvedVersion } : {}),
+            collections,
+          },
+          question: `是否确认向小程序 ${extensionId} 的挂载槽「${mountKey}」授予共享数据空间 ${spaceId} 中集合 [${collections.join(', ')}] 的只读权限？`,
+          execute: async () => await teamDataSpaceOwner.grantBinding({
+            teamRef,
+            spaceId,
+            extensionId,
+            mountKey,
+            ...(approvedVersion ? { approvedVersion } : {}),
+            collectionGrants,
+          }, exec.signal),
+        })
+        if ('status' in confirmed && confirmed.status === 'confirmation_required') {
+          return JSON.stringify(confirmed, null, 2)
+        }
+        return taggedJSON('团队共享数据空间授权结果', confirmed)
+      },
+    }))
+
+    ctx.tools.register(defineTool({
+      name: 'arkme_miniapp_team_data_spaces_binding_revoke',
+      description: 'Immediately revoke an existing shared data space mount binding (team admin only). First call returns status=confirmation_required.',
+      parameters: {
+        team_ref: { type: 'string', required: true, description: 'Opaque teamRef.' },
+        binding_id: { type: 'string', required: true, description: 'Binding ID (tdsb_<32hex>).' },
+      },
+      output: TEXT_OUTPUT,
+      async execute(args, exec) {
+        const agent = requireToolAgent(exec as { agent?: Agent })
+        const teamRef = args.team_ref.trim()
+        const bindingId = args.binding_id.trim()
+        const confirmed = await visibilityConfirmation.prepareOrExecute({
+          agent,
+          callId: exec.callId,
+          rootCallId: exec.rootCallId,
+          operationKey: 'arkme_miniapp_team_data_spaces_binding_revoke',
+          allowedActions: ['撤销', '撤权', '解除'],
+          arguments: {
+            team_ref: teamRef,
+            binding_id: bindingId,
+          },
+          question: `是否确认立即撤销共享数据空间绑定 ${bindingId}？撤销后对应小程序将立即失去只读访问权限。`,
+          execute: async () => await teamDataSpaceOwner.revokeBinding({
+            teamRef,
+            bindingId,
+          }, exec.signal),
+        })
+        if ('status' in confirmed && confirmed.status === 'confirmation_required') {
+          return JSON.stringify(confirmed, null, 2)
+        }
+        return taggedJSON('团队共享数据空间撤权结果', confirmed)
       },
     }))
   }

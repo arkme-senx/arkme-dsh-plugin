@@ -415,9 +415,14 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
     }
   }
   const send = async () => {
-    if (!current() || busy.current || !selected.size) return
+    if (!current() || busy.current) return
     const pendingEntries = [...selected].filter(([key]) => !isKeySent(key))
-    if (pendingEntries.length === 0) return
+    if (pendingEntries.length === 0) {
+      if (sentDeliverablesRef.current.size > 0) {
+        onComplete([...sentDeliverablesRef.current.values()])
+      }
+      return
+    }
     const startPrivacyRevision = arkmeUi.getSelfPrivacyRevision()
     const startPersonalInvalidation = personalInvalidationRef.current
     busy.current = true; setSending(true); setError(''); let complete = true
@@ -529,8 +534,10 @@ export function UnifiedForwardDialog({ accountKey, attempt, previewTitle, previe
       }
     } finally { busy.current = false; if (current()) setSending(false) }
   }
-  const hasPendingSelection = [...selected.keys()].some(key => !isKeySent(key))
-  const avatars: ReactNode = selected.size && hasPendingSelection ? <>{[...selected.values()].map(target => <ForwardTargetAvatar key={forwardTargetKey(target)} target={latest.get(forwardTargetKey(target)) ?? target} size={26}/>)}</> : undefined
+  const pendingTargets = [...selected.values()].filter(target => !isKeySent(forwardTargetKey(target)))
+  const confirmedTargets = [...sentDeliverablesRef.current.values()]
+  const avatarTargets = pendingTargets.length > 0 ? pendingTargets : confirmedTargets
+  const avatars: ReactNode = avatarTargets.length > 0 ? <>{avatarTargets.map(target => <ForwardTargetAvatar key={forwardTargetKey(target)} target={latest.get(forwardTargetKey(target)) ?? target} size={26}/>)}</> : undefined
   const renderedRows = rows.map(row => row.kind === 'folder' ? <li key={`folder:${row.group.key}`}><button type="button" style={styles.forwardTargetRow} disabled={sending} aria-label={tr('展开团队 {v0}', { v0: row.group.channel.name })} onClick={() => { setFolder({ kind: 'team', key: row.group.key }); setKeyword('') }}>
         {row.pinned && <ArkmePinnedCorner/>}<span style={styles.forwardTargetCheck} aria-hidden>›</span><ArkmeTeamChannelAvatar channel={row.group.channel} size={38}/><span style={styles.forwardTargetText}><span style={styles.forwardTargetName}>{row.group.channel.name}</span><span style={styles.forwardTargetMeta}>{tr('选择具体团队会话')}</span></span><span aria-hidden>›</span>
       </button></li> : (() => {

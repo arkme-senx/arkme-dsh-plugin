@@ -410,6 +410,7 @@ export interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSumm
   rootDir: string
   webSha256: string
   installationId: string
+  cloudGrantRevision?: number
   display?: MiniAppDisplayDeclaration
   shareRef?: string
   userId?: number

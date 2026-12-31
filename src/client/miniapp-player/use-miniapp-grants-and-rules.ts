@@ -266,6 +266,44 @@ export function useMiniAppGrantsAndRules({
       return updated
     } catch (err) {
       if (activeSessionIdRef.current !== callSessionId) return undefined
+      const errObj = err as { status?: unknown; httpStatus?: unknown; body?: { code?: unknown; reason?: unknown } } | null
+      const errCode = typeof errObj?.body?.code === 'string' ? errObj.body.code : ''
+      const errReason = typeof errObj?.body?.reason === 'string' ? errObj.body.reason : ''
+      const isConflict = errObj?.status === 409
+        || errObj?.httpStatus === 409
+        || errCode === 'miniapp-grant-conflict'
+        || errCode === 'grant_conflict'
+        || errReason === 'grant_conflict'
+      if (isConflict) {
+        try {
+          const refreshed = await callArkme<DesktopMiniAppSessionSummary | null>('miniapps.desktop.latest', { sessionId: callSessionId })
+          if (activeSessionIdRef.current !== callSessionId) return undefined
+          if (refreshed && refreshed.sessionId === callSessionId) {
+            let nextSession = refreshed
+            if (refreshed.permissions.some((p) => isTeamRangeGrantScope(p.scope))) {
+              try {
+                const projection = await callArkme<{
+                  grantedTeamRefsByScope?: Record<string, string[]>
+                }>('miniapps.desktop.grant-teams', { sessionId: callSessionId })
+                if (activeSessionIdRef.current !== callSessionId) return undefined
+                if (projection?.grantedTeamRefsByScope) {
+                  nextSession = {
+                    ...refreshed,
+                    grantedPermissions: refreshed.grantedPermissions.map((g) => {
+                      const refs = projection.grantedTeamRefsByScope?.[g.scope]
+                      return refs ? { ...g, allowedTeamRefs: refs, allowedTeamCount: refs.length } : g
+                    }),
+                  }
+                }
+              } catch { /* keep refreshed session summary even if team projection is temporarily unavailable */ }
+            }
+            setActiveSession(nextSession)
+            setSelectedGrants(buildInitialSelectedGrants(nextSession))
+            setSettingsTeamDirty(false)
+            manuallyEditedTeamScopesRef.current = new Set()
+          }
+        } catch { /* preserve conflict error message */ }
+      }
       setGrantError(err instanceof Error ? err.message : (opts?.fallbackError ?? tr('权限更新失败')))
       return undefined
     } finally {

@@ -242,7 +242,10 @@ describe('ArkmeDesktopMiniAppRuntime notifications, launchParams, and permission
     runtime = new ArkmeDesktopMiniAppRuntime({
       extensionPost: async <T,>(reqPath: string, body: Record<string, unknown>) => {
         grantCalls.push({ path: reqPath, body })
-        return {} as T
+        if (reqPath === '/api/v1/miniapps/grants/get') {
+          throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        }
+        return { ok: true, grant_revision: grantCalls.length } as T
       },
       runtimeInvoke: async (body) => {
         invokeCalls.push(body)
@@ -301,7 +304,7 @@ describe('ArkmeDesktopMiniAppRuntime notifications, launchParams, and permission
     expect((approved.reply as any).result.ok).toBe(true)
     expect((approved.reply as any).result.data.granted).toBe(true)
     expect(approved.session?.grantedPermissions).toContainEqual({ scope: 'notification:send', range: 'all' })
-    expect(grantCalls.at(-1)?.path).toBe('/api/v1/miniapps/grants/upsert')
+    expect(grantCalls.at(-1)?.path).toBe('/api/v1/miniapps/grants/upsert-conditional')
 
     const upsertRes = await runtime.handleBridgeCall({
       sessionId: session.sessionId,
@@ -907,8 +910,11 @@ describe('Desktop Notification Center MiniApp aggregation & Player Modal rules U
 
       const upsertPayloads: Array<Record<string, unknown>> = []
       const extensionPost = vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
-        if (endpoint === '/api/v1/miniapps/grants/upsert') upsertPayloads.push(body)
-        return { ok: true }
+        if (endpoint === '/api/v1/miniapps/grants/get') {
+          throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        }
+        if (endpoint === '/api/v1/miniapps/grants/upsert-conditional') upsertPayloads.push(body)
+        return { ok: true, grant_revision: upsertPayloads.length }
       })
       const runtime = new ArkmeDesktopMiniAppRuntime({
         extensionPost: extensionPost as never,
@@ -1046,7 +1052,10 @@ describe('Desktop Notification Center MiniApp aggregation & Player Modal rules U
       writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html><head></head><body>OK</body></html>')
       writeFileSync(path.join(dir, 'icon.png'), Buffer.from(MINIAPP_PLACEHOLDER_ICON_PNG_BASE64, 'base64'))
 
-      const extensionPost = vi.fn(async () => ({ ok: true }))
+      const extensionPost = vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true }
+      })
       const runtime1 = new ArkmeDesktopMiniAppRuntime({
         extensionPost: extensionPost as never,
         runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),

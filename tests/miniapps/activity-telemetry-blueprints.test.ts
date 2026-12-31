@@ -449,7 +449,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
     await harness.ledger.syncPolicy({ force: true })
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({ ok: true }) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 5001,
       webPort: 34567,
@@ -628,7 +631,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
     await runtime.close()
 
     const restarted = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({ ok: true }) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 5001,
       webPort: 34567,
@@ -744,7 +750,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
 
     const makeRuntime = () => {
       const rt = new ArkmeDesktopMiniAppRuntime({
-        extensionPost: vi.fn(async () => ({ ok: true }) as never),
+        extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
         runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
         currentUserId: async () => 5001,
         webPort: 34567,
@@ -835,7 +844,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
 
     const makeRuntime = () => {
       const rt = new ArkmeDesktopMiniAppRuntime({
-        extensionPost: vi.fn(async () => ({ ok: true }) as never),
+        extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
         runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
         currentUserId: async () => 5001,
         webPort: 34567,
@@ -934,7 +946,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
 
     const makeRuntime = () => {
       const rt = new ArkmeDesktopMiniAppRuntime({
-        extensionPost: vi.fn(async () => ({ ok: true }) as never),
+        extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
         runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
         currentUserId: async () => 5001,
         webPort: 34567,
@@ -1032,7 +1047,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
 
     const makeRuntime = () => {
       const rt = new ArkmeDesktopMiniAppRuntime({
-        extensionPost: vi.fn(async () => ({ ok: true }) as never),
+        extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
         runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
         currentUserId: async () => 5001,
         webPort: 34567,
@@ -1105,7 +1123,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
     )
     const makeRuntime2 = () => {
       const r = new ArkmeDesktopMiniAppRuntime({
-        extensionPost: vi.fn(async () => ({ ok: true }) as never),
+        extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
         runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
         currentUserId: async () => 5001,
         webPort: 34567,
@@ -1179,7 +1200,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
     expect(harness.policyGetCalls()).toBe(1)
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({ ok: true }) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 5001,
       webPort: 34567,
@@ -1226,7 +1250,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
     await harness.ledger.syncPolicy({ force: true })
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({ ok: true }) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 5001,
       webPort: 34567,
@@ -1342,7 +1369,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
     await harness.ledger.syncPolicy({ force: true })
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({ ok: true }) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 5001,
       webPort: 34567,
@@ -1434,7 +1464,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
     await harness.ledger.syncPolicy({ force: true })
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({ ok: true }) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 5001,
       webPort: 34567,
@@ -1539,7 +1572,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
     const harness = createLedgerHarness()
     await harness.ledger.syncPolicy({ force: true })
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({ ok: true }) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 5001,
       webPort: 34568,
@@ -1663,7 +1699,10 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
     const harness = createLedgerHarness()
     await harness.ledger.syncPolicy({ force: true })
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({ ok: true }) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { ok: true } as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 5001,
       webPort: 34569,

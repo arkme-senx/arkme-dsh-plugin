@@ -688,6 +688,9 @@ describe('Desktop unified MiniApp cache, mp.local disk persistence, and Local-Fi
             },
           } as never
         }
+        if (endpoint === '/api/v1/miniapps/grants/get') {
+          throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        }
         return { ok: true } as never
       },
       fetchImpl: (async (url: string | URL) => {
@@ -864,6 +867,9 @@ describe('Desktop unified MiniApp cache, mp.local disk persistence, and Local-Fi
               prompt_scopes: ['conversation:mount', 'chat:read'],
             },
           } as never
+        }
+        if (endpoint === '/api/v1/miniapps/grants/get') {
+          throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
         }
         return { ok: true } as never
       },

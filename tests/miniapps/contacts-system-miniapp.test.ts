@@ -301,12 +301,15 @@ describe('Desktop System Contacts MiniApp host runtime', () => {
             signature: commSig,
           } as T
         }
-        if (apiPath === '/api/v1/miniapps/grants/upsert') {
+        if (apiPath === '/api/v1/miniapps/grants/get') {
+          throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        }
+        if (apiPath === '/api/v1/miniapps/grants/upsert-conditional') {
           if (failNextGrantUpsert) {
             throw new Error('simulated grant upsert failure')
           }
           grantsUpserted.push(body)
-          return { ok: true } as T
+          return { ok: true, grant_revision: grantsUpserted.length } as T
         }
         throw new Error(`unexpected path: ${apiPath}`)
       },
