@@ -2,9 +2,14 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { TeamMessageContent } from '../src/client/TeamMessageContent.js'
+import { TeamMessageContent, teamAttachmentNavigationEntries } from '../src/client/TeamMessageContent.js'
+import { TeamExternalChats } from '../src/client/TeamExternalChatBrowser.js'
 import { ArkmeMessageContent } from '../src/client/ArkmeRichContent.js'
+import { WorldStructuredDetailFallback } from '../src/client/ArkmeTimelinePublicNote.js'
 import { TeamWorldImages } from '../src/client/TeamWorldImages.js'
+import { ArkmeAttachmentNavigationProvider } from '../src/client/attachment-preview-navigation.js'
+import { closeAttachmentPreview } from '../src/client/attachment-preview-window.js'
+import { bindAttachmentPreviewAccount } from '../src/client/attachment-preview-auth-binding.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { invalidateTeamMessages, refreshPublishedTeamMessages } from '../src/client/team-messaging-events.js'
 import { invalidateWorldImages } from '../src/client/world-image-cache.js'
@@ -214,5 +219,217 @@ describe('TeamWorldImages focus non-blanking and thumbnail mode', () => {
     // Revocation clears immediately
     await act(async () => { invalidateWorldImages(['team-world-image.abc']) })
     expect(host.querySelector('img')).toBeNull()
+  })
+
+  it('evicts cached thumbnail and clears card + lightbox immediately when full preview returns 403/revoked', async () => {
+    call.mockImplementation(async (_op: string, params: { thumbnail?: boolean }) => {
+      if (params.thumbnail === true) return { mediaType: 'image/png', bytes: 67, dataBase64: TINY_PNG_B64 }
+      throw Object.assign(new Error('forbidden'), { status: 403, body: { code: 'team-world-not-accessible' } })
+    })
+    await act(async () => root.render(<TeamWorldImages imageRefs={['team-world-image.revoked']} />))
+    await vi.waitFor(() => expect(host.querySelector('img')?.getAttribute('src')).toMatch(/^blob:/))
+    expect(mediaPresentationStore.current('test:11', 'team-world:team-world-image.revoked')).toBeDefined()
+
+    // Open full preview lightbox -> 403 revokes both lightbox and card thumbnail immediately.
+    await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="预览图片 1"]')!.click() })
+    await vi.waitFor(() => expect(mediaPresentationStore.current('test:11', 'team-world:team-world-image.revoked')).toBeUndefined())
+    expect(host.querySelector('img')).toBeNull()
+    expect(host.textContent).toContain('图片暂不可访问')
+  })
+})
+
+describe('Client R1 security and UX regression guards', () => {
+  it('isolates TeamExternalChatBrowser items that share synthetic fileAssetUid media-0 across messages and clears L1 on 403', async () => {
+    vi.stubGlobal('IntersectionObserver', class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    })
+    // Pre-populate L1 ONLY for item-a
+    mediaPresentationStore.putBase64('test:11', 'team-ext:share-1:item-a:1:0:media-0', ['team-ext:share-1', 'team-ext-item:item-a'], TINY_PNG_B64, {
+      mediaType: 'image/png', width: 200, height: 150, variant: 'thumb',
+    })
+    call.mockImplementation(async (op: string) => {
+      if (op === 'team.app.external.list') {
+        return {
+          items: [{
+            key: 'share-1', ref: 'share-ref-1', sharerKey: 's1', sharerName: 'Alice', peerName: 'Bob', own: true,
+          }],
+          hasMore: false,
+        }
+      }
+      if (op === 'team.app.external.page') {
+        return {
+          hasMore: false,
+          beforeSeq: 0,
+          mediaUrls: {
+            'ext-ref-a': '/arkme-self/api/team/media?ref=ext-ref-a',
+            'ext-ref-b': '/arkme-self/api/team/media?ref=ext-ref-b',
+          },
+          items: [
+            {
+              itemUid: 'item-b', status: 1, version: 1, isMe: false, senderSide: 'peer', senderName: 'Bob', sendAtMillis: 2000, title: '', textContent: '',
+              contentBlocks: [{ kind: 'image', fileAssetUid: 'media-0', mediaRef: 'ext-ref-b', fileName: 'b.png', mimeType: 'image/png', size: 100, sortOrder: 0 }],
+            },
+            {
+              itemUid: 'item-a', status: 1, version: 1, isMe: false, senderSide: 'sharer', senderName: 'Alice', sendAtMillis: 1000, title: '', textContent: '',
+              contentBlocks: [{ kind: 'image', fileAssetUid: 'media-0', mediaRef: 'ext-ref-a', fileName: 'a.png', mimeType: 'image/png', size: 100, sortOrder: 0 }],
+            },
+          ],
+        }
+      }
+      return {}
+    })
+
+    await act(async () => root.render(<TeamExternalChats teamRef="team-ref" teamKey="team-1" teamName="Team" onClose={() => {}} />))
+    await vi.waitFor(() => expect(document.querySelectorAll('article[data-message-key]').length).toBe(2))
+
+    const articleA = document.querySelector('article[data-message-key="item-a"]')!
+    const articleB = document.querySelector('article[data-message-key="item-b"]')!
+    expect(articleA.querySelector('img')?.getAttribute('src')).toMatch(/^blob:/)
+    expect(articleA.querySelector('[data-arkme-image-loading]')).toBeNull()
+    expect(articleB.querySelector('img')?.getAttribute('src')).toBeNull()
+    expect(articleB.querySelector('[data-arkme-image-loading]')).not.toBeNull()
+  })
+
+  it('hands off both variant=thumb and L1 blob mounted team images across click and prev/next standalone preview navigation', async () => {
+    const unbind = bindAttachmentPreviewAccount()
+    vi.stubGlobal('arkmeAttachmentPreview', { version: 1, focus() {}, close() {} })
+    const doc = document.implementation.createHTMLDocument('preview')
+    const events = new EventTarget()
+    const child = {
+      document: doc,
+      closed: false,
+      focus() {},
+      close() { this.closed = true; events.dispatchEvent(new Event('beforeunload')) },
+      addEventListener: events.addEventListener.bind(events),
+      removeEventListener: events.removeEventListener.bind(events),
+    }
+    vi.spyOn(window, 'open').mockReturnValue(child as unknown as Window)
+    const draw = vi.fn()
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: draw } as never)
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+
+    const pending: Array<{ resolve: (v: unknown) => void }> = []
+    call.mockImplementation(() => new Promise(resolve => pending.push({ resolve })))
+
+    const msgA = makeTeamMessage('a', 'r1')
+    const msgB = makeTeamMessage('b', 'r1')
+    // Pre-populate L1 blob for msgB; msgA loads live /team/media?ref=...&variant=thumb.
+    mediaPresentationStore.putBase64('test:11', 'team:asset-b', ['team-conv:conv-1', 'team-msg:b'], TINY_PNG_B64, {
+      mediaType: 'image/png', width: 800, height: 600, variant: 'thumb',
+    })
+
+    const conversation = { key: 'conv-1', ref: 'conv-ref' }
+    await act(async () => root.render(
+      <ArkmeAttachmentNavigationProvider scopeKey="test:11:conv-1" entries={teamAttachmentNavigationEntries([msgA, msgB], conversation, 'test:11')}>
+        <TeamMessageContent message={msgA} conversationRef="conv-ref" conversationKey="conv-1" attachmentNavigationKey="a" />
+        <TeamMessageContent message={msgB} conversationRef="conv-ref" conversationKey="conv-1" attachmentNavigationKey="b" />
+      </ArkmeAttachmentNavigationProvider>,
+    ))
+
+    const imgA = host.querySelector<HTMLImageElement>('img[alt="a.png"]')!
+    const imgB = host.querySelector<HTMLImageElement>('img[alt="b.png"]')!
+    expect(imgA.getAttribute('src')).toBe('/arkme-self/api/team/media?ref=team-app-media.a.r1&variant=thumb')
+    expect(imgB.getAttribute('src')).toMatch(/^blob:/)
+    for (const img of [imgA, imgB]) {
+      Object.defineProperties(img, {
+        complete: { configurable: true, value: true },
+        naturalWidth: { configurable: true, value: 800 },
+        naturalHeight: { configurable: true, value: 600 },
+        currentSrc: { configurable: true, get() { return img.src } },
+      })
+    }
+
+    try {
+      await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="预览图片 a.png"]')!.click() })
+      expect(draw).toHaveBeenLastCalledWith(imgA, 0, 0, 640, 480)
+      await act(async () => {
+        pending[0]!.resolve([msgA])
+        doc.querySelector<HTMLImageElement>('img[alt="a.png"]')!.dispatchEvent(new Event('load'))
+      })
+
+      await act(async () => { doc.querySelector<HTMLButtonElement>('button[aria-label="下一个媒体"]')!.click() })
+      expect(doc.querySelector('[data-arkme-presented-image]')?.getAttribute('aria-label')).toBe('b.png')
+      expect(draw).toHaveBeenLastCalledWith(imgB, 0, 0, 640, 480)
+    } finally {
+      await act(async () => { closeAttachmentPreview(); unbind() })
+    }
+  })
+
+  it('rejects stale pre-switch fences across A -> B -> A account round-trips', async () => {
+    const staleFence = mediaPresentationStore.captureFence('test:11', ['team-conv:conv-1'], 'team:asset-m1')
+    expect(mediaPresentationStore.isFenceValid(staleFence)).toBe(true)
+
+    await act(async () => arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 22 }))
+    await act(async () => arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 11 }))
+
+    expect(mediaPresentationStore.isFenceValid(staleFence)).toBe(false)
+    expect(mediaPresentationStore.putBase64('test:11', 'team:asset-m1', ['team-conv:conv-1'], TINY_PNG_B64, {
+      mediaType: 'image/png', width: 100, height: 100, variant: 'thumb',
+    }, staleFence)).toBeUndefined()
+  })
+
+  it('invalidates per-item fences via invalidateItem even while hydrateTeamMessages is in flight', async () => {
+    const fenceA = mediaPresentationStore.captureFence('test:11', ['team-conv:conv-1'], 'team:asset-m1')
+    const fenceB = mediaPresentationStore.captureFence('test:11', ['team-conv:conv-1'], 'team:asset-m2')
+    mediaPresentationStore.invalidateItem('test:11', 'team:asset-m1')
+    expect(mediaPresentationStore.isFenceValid(fenceA)).toBe(false)
+    expect(mediaPresentationStore.isFenceValid(fenceB)).toBe(true)
+
+    let resolveBatch!: (v: unknown) => void
+    call.mockImplementationOnce(() => new Promise(resolve => { resolveBatch = resolve }))
+    const hydratePromise = mediaPresentationStore.hydrateTeamMessages('test:11', 'conv-1', [
+      makeTeamMessage('m1', 'r1'),
+      makeTeamMessage('m2', 'r1'),
+    ])
+    // Invalidate ONLY m1 while batch request is in flight (hydrateTeamMessages iterates newest-first: [m2, m1])
+    mediaPresentationStore.invalidateItem('test:11', 'team:asset-m1')
+    resolveBatch([
+      { mediaKey: 'asset-m2', mimeType: 'image/png', base64: TINY_PNG_B64, width: 100, height: 100 },
+      { mediaKey: 'asset-m1', mimeType: 'image/png', base64: TINY_PNG_B64, width: 100, height: 100 },
+    ])
+    const count = await hydratePromise
+    expect(count).toBe(1)
+    expect(mediaPresentationStore.current('test:11', 'team:asset-m1')).toBeUndefined()
+    expect(mediaPresentationStore.current('test:11', 'team:asset-m2')).toBeDefined()
+  })
+
+  it('invalidates pre-compaction fences when scopeGenerations exceeds 4096 entries', () => {
+    const earlyFence = mediaPresentationStore.captureFence('test:11', ['team-conv:target'], 'team:asset-x')
+    expect(mediaPresentationStore.isFenceValid(earlyFence)).toBe(true)
+    for (let i = 0; i < 4100; i += 1) {
+      mediaPresentationStore.invalidateScope('test:11', `ephemeral-scope-${String(i)}`)
+    }
+    expect(mediaPresentationStore.isFenceValid(earlyFence)).toBe(false)
+  })
+
+  it('renders ArkmeTimelinePublicNote loading placeholder with arkme-media-shimmer and no inline background override', async () => {
+    vi.stubGlobal('IntersectionObserver', class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    })
+    await act(async () => root.render(
+      <WorldStructuredDetailFallback item={{
+        recordRef: 'world-rec-1',
+        authorName: 'Alice',
+        occurredAtMillis: 1000,
+        headline: '',
+        textContent: '',
+        imageRefs: [],
+        replyCount: 0,
+        musicPublication: {
+          title: 'Song',
+          description: '',
+          lyricPreview: '',
+          coverRef: 'world-cover-ref-1',
+        },
+      } as never} />,
+    ))
+    const shimmer = host.querySelector<HTMLElement>('.arkme-media-shimmer')!
+    expect(shimmer).not.toBeNull()
+    expect(shimmer.style.background).toBe('')
   })
 })

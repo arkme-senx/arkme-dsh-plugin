@@ -505,8 +505,12 @@ export class MediaService {
         const env = this.runtime.config.environment
         const delegationScope = `delegation:${stringValue(descriptor.chatSource.chat_session_uid).trim()}`
         const thumbKey = `chat_source_thumb:${descriptor.stableKey}`
+        const persisted = cached === undefined && thumbStore
+          ? await thumbStore.read(env, session.userId, thumbKey).catch(() => undefined)
+          : undefined
+        const validator = cached?.etag ?? persisted?.etag
         try {
-          const value = await this.runtime.authenticatedRecordSourceThumbnail(descriptor.chatSource, session.userId, key, cached?.etag, signal)
+          const value = await this.runtime.authenticatedRecordSourceThumbnail(descriptor.chatSource, session.userId, key, validator, signal)
           const bytes = value.data
           const detectedType = bytes ? imageMediaType(bytes) : undefined
           if (bytes && (detectedType === 'image/webp' || detectedType === 'image/jpeg' || detectedType === 'image/png')) {
@@ -516,18 +520,16 @@ export class MediaService {
               const fence = thumbStore.captureFence(env, session.userId, [delegationScope])
               void thumbStore.write(env, session.userId, thumbKey, [delegationScope], {
                 data: bytes, mediaType: detectedType, bytes: bytes.byteLength, width: 0, height: 0,
+                ...(value.etag ? { etag: value.etag } : {}),
               }, fence).catch(() => false)
             }
             return this.avatarMedia.sourceThumbnailResponse(descriptor, image)
           }
           if (!bytes && cached) return this.avatarMedia.sourceThumbnailResponse(descriptor, cached)
-          if (!bytes && thumbStore) {
-            const persisted = await thumbStore.read(env, session.userId, thumbKey).catch(() => undefined)
-            if (persisted) {
-              const image = { data: persisted.data, bytes: persisted.bytes, mediaType: persisted.mediaType }
-              this.avatarMedia.cacheImage(key, image)
-              return this.avatarMedia.sourceThumbnailResponse(descriptor, image)
-            }
+          if (!bytes && persisted) {
+            const image = { data: persisted.data, bytes: persisted.bytes, mediaType: persisted.mediaType, ...(persisted.etag ? { etag: persisted.etag } : {}) }
+            this.avatarMedia.cacheImage(key, image)
+            return this.avatarMedia.sourceThumbnailResponse(descriptor, image)
           }
         } catch (error) {
           signal?.throwIfAborted()

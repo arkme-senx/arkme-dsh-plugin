@@ -117,6 +117,7 @@ export function teamGalleryThumbnailUrl(rawUrl: string): string {
 class MediaPresentationStoreImpl {
   private readonly buckets = new Map<string, AccountBucket>()
   private readonly inFlightBatchKeys = new Set<string>()
+  private nextBucketGeneration = 1
   private subscribed = false
   private observedAuthScope: string | undefined
 
@@ -148,7 +149,7 @@ class MediaPresentationStoreImpl {
     let found = this.buckets.get(accountScope)
     if (found === undefined && create) {
       found = {
-        generation: 1,
+        generation: ++this.nextBucketGeneration,
         scopeGenerations: new Map(),
         entries: new Map(),
         listeners: new Map(),
@@ -172,8 +173,11 @@ class MediaPresentationStoreImpl {
     const next = (bucket.scopeGenerations.get(scopeKey) ?? 0) + 1
     bucket.scopeGenerations.set(scopeKey, next)
     if (bucket.scopeGenerations.size > 4_096) {
-      const oldest = bucket.scopeGenerations.keys().next().value as string | undefined
-      if (oldest !== undefined) bucket.scopeGenerations.delete(oldest)
+      // Advance bucket generation atomically before compacting scope entries so
+      // no pre-compaction fence captured at default scope generation 0 can ever become valid again.
+      bucket.generation = ++this.nextBucketGeneration
+      bucket.scopeGenerations.clear()
+      bucket.scopeGenerations.set(scopeKey, next)
     }
   }
 
@@ -218,10 +222,11 @@ class MediaPresentationStoreImpl {
     this.invalidatePrefix(accountScope, 'team:')
   }
 
-  captureFence(accountScope: string, scopeKeys: readonly string[]): MediaPresentationFence {
+  captureFence(accountScope: string, scopeKeys: readonly string[], cacheKey?: string): MediaPresentationFence {
     const bucket = this.bucket(accountScope, true)
     const map = new Map<string, number>()
-    for (const scope of normalizeScopeKeys(scopeKeys)) {
+    const allScopes = cacheKey ? [...scopeKeys, `item:${cacheKey}`] : scopeKeys
+    for (const scope of normalizeScopeKeys(allScopes)) {
       map.set(scope, bucket.scopeGenerations.get(scope) ?? 0)
     }
     return {
@@ -299,7 +304,7 @@ class MediaPresentationStoreImpl {
     const activeAuth = currentAuthScope()
     if (activeAuth !== undefined && activeAuth !== accountScope) return undefined
     const scopes = normalizeScopeKeys(scopeKeys)
-    const activeFence = fence ?? this.captureFence(accountScope, scopes)
+    const activeFence = fence ?? this.captureFence(accountScope, scopes, cacheKey)
     if (!this.isFenceValid(activeFence)) return undefined
     if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return undefined
 
@@ -383,7 +388,7 @@ class MediaPresentationStoreImpl {
     if (image.src.startsWith('blob:') || this.current(accountScope, cacheKey) !== undefined) return
     if (typeof document === 'undefined' || typeof HTMLCanvasElement === 'undefined') return
     const scopes = normalizeScopeKeys(scopeKeys)
-    const fence = options?.fence ?? this.captureFence(accountScope, scopes)
+    const fence = options?.fence ?? this.captureFence(accountScope, scopes, cacheKey)
     if (!this.isFenceValid(fence)) return
 
     const naturalWidth = image.naturalWidth
@@ -458,7 +463,7 @@ class MediaPresentationStoreImpl {
     if (!accountScope || !prefix) return
     const bucket = this.bucket(accountScope, false)
     if (bucket === undefined) return
-    bucket.generation += 1
+    bucket.generation = ++this.nextBucketGeneration
     const keys: string[] = []
     for (const key of bucket.entries.keys()) {
       if (key.startsWith(prefix)) keys.push(key)
@@ -471,8 +476,9 @@ class MediaPresentationStoreImpl {
   resetAll(): void {
     clearGalleryImageDimensions()
     this.inFlightBatchKeys.clear()
+    this.nextBucketGeneration += 1
     for (const bucket of this.buckets.values()) {
-      bucket.generation += 1
+      bucket.generation = ++this.nextBucketGeneration
       bucket.scopeGenerations.clear()
       const keys = [...bucket.entries.keys()]
       for (const key of keys) {
@@ -546,8 +552,7 @@ class MediaPresentationStoreImpl {
       }
     }
     if (candidates.length === 0) return 0
-    const allScopes = [...new Set(candidates.flatMap(item => item.scopes))]
-    const fence = this.captureFence(accountScope, allScopes)
+    const itemFences = candidates.map(item => this.captureFence(accountScope, item.scopes, item.cacheKey))
     for (const item of candidates) this.inFlightBatchKeys.add(item.flightKey)
     try {
       const hits = await callArkme<Array<TeamMediaThumbCacheHit | null>>(
@@ -555,19 +560,20 @@ class MediaPresentationStoreImpl {
         { mediaRefs: candidates.map(item => item.mediaRef) },
         signal,
       )
-      if (signal?.aborted || !this.isFenceValid(fence) || !Array.isArray(hits)) return 0
+      if (signal?.aborted || !Array.isArray(hits)) return 0
       let hydrated = 0
       for (let i = 0; i < candidates.length; i += 1) {
         const hit = hits[i]
         const item = candidates[i]!
+        const itemFence = itemFences[i]!
         if (!hit || hit.mediaKey !== item.mediaKey || !hit.base64) continue
-        if (!this.isFenceValid(fence)) break
+        if (!this.isFenceValid(itemFence)) continue
         const stored = this.putBase64(accountScope, item.cacheKey, item.scopes, hit.base64, {
           mediaType: hit.mimeType,
           ...(hit.width ? { width: hit.width } : {}),
           ...(hit.height ? { height: hit.height } : {}),
           variant: 'thumb',
-        }, fence)
+        }, itemFence)
         if (stored !== undefined) hydrated += 1
       }
       return hydrated

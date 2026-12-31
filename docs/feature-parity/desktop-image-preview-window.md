@@ -1,6 +1,6 @@
-# 桌面端图片独立预览窗口交互与移动端对齐契约 v1
+# 桌面端图片独立预览窗口交互与移动端对齐契约 v2
 
-> 最新编辑时间：2026-12-28 08:32 (UTC-08:00)
+> 最新编辑时间：2026-12-31 15:28 (UTC+08:00)
 
 本契约定义桌面端（`arkme-dsh-plugin`）图片独立预览窗口与 iOS 移动端（`NativePhotoGalleryController`）在缩放、旋转、自适应窗口贴合、附言、发送者及定位原消息上的统一口径与避坑红线。
 
@@ -10,6 +10,7 @@
 - **[DO NOT]** 严禁让 `computeImageZoomBounds(fitScale)` 出现 `minScale > fitScale` 或 `maxScale < fitScale`（否则超长图缩小会反向放大、小图放大按钮被误禁用）。
 - **[DO NOT]** 严禁在 `ArkmeMessageContent` 每次时间线渲染时急切解析预览元数据（需延迟至 `openPreview` 与实际弹层挂载时计算）。
 - **[DO NOT]** 严禁在 Team 授权预检未完成或撤权后暴露附言、发送者或定位回调；授权失效必须与 `img.src` 同步清除。
+- **[DO NOT]** 严禁让独立窗首次点击（`openSessionAttachmentPreview`）与上下切换（`registerPresentation`）使用两套不一致的源图 URL 校验逻辑：两处必须共用 `isAuthorizedPresentedImageElement`，同时认可原图 URL、`variant=thumb` 缩略图 URL 及当前账号 L1 `MediaPresentationStore` 的活跃 `blob:` URL（仍严格要求 `isConnected && complete && naturalWidth > 0 && src === currentSrc`，且点击至 canvas 绘制之间被篡改 `src` 仍必须立即中止交接）。
 
 ## 2. 功能与跨端对齐口径
 - **连续缩放**：对数滑条（`0..1000` 映射 `[minScale, maxScale]`）、`+`/`-` 按钮、百分比重置、`wheel` 滚轮缩放、macOS 触摸板双指捏合（`ctrlKey + wheel` 与 `gesture*` 互斥防双倍）、指针锚点缩放、缩放后 2D 拖拽平移与快捷键 `+`/`-`/`0`/`R`。

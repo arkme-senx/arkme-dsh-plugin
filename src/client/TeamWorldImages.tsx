@@ -4,7 +4,7 @@ import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { WorldImagePreviewDialog } from './ArkmeWorldSurface.js'
 import { mediaPresentationStore } from './media-presentation-store.js'
-import { subscribeWorldImageInvalidation } from './world-image-cache.js'
+import { invalidateWorldImages, subscribeWorldImageInvalidation } from './world-image-cache.js'
 import { withArkmeReadDeadline } from './read-deadline.js'
 import { arkmeTheme as c } from './arkme-theme.js'
 import { tr } from './locale.js'
@@ -37,6 +37,12 @@ function drain() { while (active < 2 && waiting.length) waiting.shift()!.start()
 function teamWorldAccountScope(): string | undefined {
   const auth = arkmeAuthStore.getSnapshot().auth
   return auth?.status === 'authenticated' ? `${auth.environment}:${String(auth.userId)}` : undefined
+}
+function isTeamWorldAccessDenied(error: unknown): boolean {
+  const status = (error as { status?: unknown; httpStatus?: unknown })?.status ?? (error as { httpStatus?: unknown })?.httpStatus
+  const code = String((error as { body?: { code?: string }; code?: string })?.body?.code ?? (error as { code?: string })?.code ?? '')
+  return status === 401 || status === 403 || status === 404 || status === 409
+    || /^(team-world-not-accessible|team-world-invalid|team-not_accessible|login-)/.test(code)
 }
 function Image({ imageRef, large = false, zoomed = false, thumbnailSize = 120 }: { imageRef: string; large?: boolean; zoomed?: boolean; thumbnailSize?: number }) {
   const node = useRef<HTMLSpanElement>(null)
@@ -75,7 +81,7 @@ function Image({ imageRef, large = false, zoomed = false, thumbnailSize = 120 }:
     if (!large && cachedThumb !== undefined) return
     const controller = new AbortController()
     let objectURL = ''
-    const fence = scope ? mediaPresentationStore.captureFence(scope, [`team-world:${imageRef}`]) : undefined
+    const fence = scope ? mediaPresentationStore.captureFence(scope, [`team-world:${imageRef}`], cacheKey) : undefined
     const stop = subscribeWorldImageInvalidation(imageRef, () => {
       controller.abort()
       setRevoked(true)
@@ -95,7 +101,17 @@ function Image({ imageRef, large = false, zoomed = false, thumbnailSize = 120 }:
       }
       objectURL = URL.createObjectURL(new Blob([Uint8Array.from(atob(image.dataBase64), ch => ch.charCodeAt(0))], { type: image.mediaType }))
       setFullUrl(objectURL)
-    }).catch(() => { if (!controller.signal.aborted) setError(true) })
+    }).catch(caught => {
+      if (controller.signal.aborted) return
+      if (isTeamWorldAccessDenied(caught)) {
+        setRevoked(true)
+        setFullUrl('')
+        setError(true)
+        invalidateWorldImages([imageRef])
+        return
+      }
+      setError(true)
+    })
     return () => { controller.abort(); stop(); if (objectURL) URL.revokeObjectURL(objectURL) }
   }, [imageRef, visible, large, scope, cacheKey, cachedThumb !== undefined, revoked])
   const displayUrl = revoked ? '' : (large ? (fullUrl || cachedThumb?.src || '') : (cachedThumb?.src || fullUrl))

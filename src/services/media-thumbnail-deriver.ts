@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：桌面端 EXIF 校正有界 WebP 缩略图派生与安全回退契约)
 import type { ArkmeImageBytes, ArkmeImageMediaType } from '../types.js'
 import { loadOptionalSharp, requestDesktopImageBridge } from './sharp-loader.js'
 import { imageMediaType } from './media-service/shared.js'
@@ -296,14 +297,20 @@ export async function deriveGalleryThumbnail(
       }
     }
 
-    // Small valid image fallback (no re-encode needed when already within thumbnail cap).
-    if (image.bytes <= maxBytes) {
+    // Small valid image fallback only when intrinsic dimensions are verified and already within maxSide.
+    if (
+      detectedType !== 'image/gif'
+      && image.bytes <= maxBytes
+      && originalDimensions !== undefined
+      && originalDimensions.width <= maxSide
+      && originalDimensions.height <= maxSide
+    ) {
       return {
         data: Uint8Array.from(image.data),
         mediaType: detectedType,
         bytes: image.bytes,
-        width: originalDimensions?.width ?? 0,
-        height: originalDimensions?.height ?? 0,
+        width: originalDimensions.width,
+        height: originalDimensions.height,
       }
     }
     return undefined

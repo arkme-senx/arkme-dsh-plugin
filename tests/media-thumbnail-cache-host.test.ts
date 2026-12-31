@@ -7,7 +7,10 @@ import { MediaThumbnailCache } from '../src/media-thumbnail-cache.js'
 import { parseImageDimensions, deriveGalleryThumbnail } from '../src/services/media-thumbnail-deriver.js'
 import { ArkmeLocalDatabase } from '../src/local-database.js'
 import { ArkmeStateStore } from '../src/state-store.js'
+import { ArkmePluginError } from '../src/services/service.js'
+import { MediaService } from '../src/services/media-service.js'
 import { TeamAppService } from '../src/services/team-app-service.js'
+import { TeamWorldService } from '../src/services/team-world-service.js'
 import { WorldService } from '../src/services/world-service.js'
 import { createArkmeTeamMediaHandler } from '../src/rich-media-routes.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -87,6 +90,24 @@ describe('parseImageDimensions & deriveGalleryThumbnail', () => {
     expect(derived!.height).toBe(1)
     expect(derived!.bytes).toBeGreaterThan(0)
   })
+
+  it('never falls back to unencoded oversized-dimension PNG or GIF bytes when encoders fail', async () => {
+    // Corrupted/truncated 24-byte PNG claiming 1024x1024 (> 512 maxSide): sharp fails, fallback must reject.
+    const oversizedHeader = makePngHeader(1024, 1024)
+    expect(await deriveGalleryThumbnail({
+      data: oversizedHeader,
+      bytes: oversizedHeader.byteLength,
+      mediaType: 'image/png',
+    })).toBeUndefined()
+
+    // Truncated GIF header (64x64): sharp fails, fallback must NOT return GIF raw bytes.
+    const truncatedGif = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x40, 0x00, 0x40, 0x00])
+    expect(await deriveGalleryThumbnail({
+      data: truncatedGif,
+      bytes: truncatedGif.byteLength,
+      mediaType: 'image/gif',
+    })).toBeUndefined()
+  })
 })
 
 describe('MediaThumbnailCache (SQLite + private file storage)', () => {
@@ -138,6 +159,51 @@ describe('MediaThumbnailCache (SQLite + private file storage)', () => {
     await expect(stat(orphanPath)).rejects.toThrow()
 
     cache.flushTouches()
+    db.close()
+  })
+
+  it('isolates long cache keys (>128 chars) with shared prefix and migrates legacy tables missing etag column', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-long-key-'))
+    tempDirs.push(dir)
+    const db = new DatabaseSync(join(dir, 'index.sqlite3'))
+    // Pre-create legacy schema without `etag` column to verify ALTER TABLE migration.
+    db.exec(`
+      CREATE TABLE media_thumbnail_index (
+        environment TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        cache_key TEXT NOT NULL,
+        file_id TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        width INTEGER NOT NULL DEFAULT 0,
+        height INTEGER NOT NULL DEFAULT 0,
+        touched_at INTEGER NOT NULL,
+        PRIMARY KEY (environment, user_id, cache_key)
+      );
+    `)
+    const tx = (work: () => void): void => {
+      db.exec('BEGIN')
+      try { work(); db.exec('COMMIT') } catch (e) { db.exec('ROLLBACK'); throw e }
+    }
+    const cache = new MediaThumbnailCache(db, tx, dir)
+
+    const longPrefix = `team_ext:${'x'.repeat(160)}`
+    const keyA = `${longPrefix}:asset-a`
+    const keyB = `${longPrefix}:asset-b`
+    const fence = cache.captureFence('prod', 11, ['team_ext:share-1'])
+    expect(await cache.write('prod', 11, keyA, ['team_ext:share-1'], {
+      data: TINY_PNG, mediaType: 'image/png', bytes: TINY_PNG.byteLength, width: 111, height: 222, etag: '"etag-a"',
+    }, fence)).toBe(true)
+    expect(await cache.write('prod', 11, keyB, ['team_ext:share-1'], {
+      data: TINY_PNG, mediaType: 'image/png', bytes: TINY_PNG.byteLength, width: 333, height: 444, etag: '"etag-b"',
+    }, fence)).toBe(true)
+
+    const hitA = await cache.read('prod', 11, keyA)
+    const hitB = await cache.read('prod', 11, keyB)
+    expect(hitA?.width).toBe(111)
+    expect(hitA?.etag).toBe('"etag-a"')
+    expect(hitB?.width).toBe(333)
+    expect(hitB?.etag).toBe('"etag-b"')
     db.close()
   })
 })
@@ -340,6 +406,324 @@ describe('WorldService thumbnail persistent caching', () => {
     const second = await world.readWorldImage(ref, { thumbnail: true })
     expect(second.bytes).toBe(first.bytes)
     expect(downloads).toBe(1)
+
+    db.close()
+  })
+
+  it('rejects WorldService and TeamWorldService thumbnail reads on account switch or abort after download', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-world-race-'))
+    tempDirs.push(dir)
+    const stateStore = new ArkmeStateStore(dir)
+    const db = new ArkmeLocalDatabase(dir, stateStore)
+
+    let activeSession = { userId: 11, accessToken: 'tok11', refreshToken: 'ref11', expiresAtMillis: Date.now() + 3600_000 }
+    const world = new WorldService(
+      {
+        config: { environment: 'test' as const, worldBaseUrl: 'https://world.test' },
+        stateStore: db,
+        requireSession: vi.fn(async () => activeSession),
+        requestScope: () => `test:${String(activeSession.userId)}`,
+      } as never,
+      {} as never,
+      {
+        downloadSignedImage: vi.fn(async () => {
+          // Simulate account switch completing right before thumbnail derivation finishes.
+          const img = { data: TINY_PNG, bytes: TINY_PNG.byteLength, mediaType: 'image/png' as const }
+          queueMicrotask(() => {
+            activeSession = { userId: 22, accessToken: 'tok22', refreshToken: 'ref22', expiresAtMillis: Date.now() + 3600_000 }
+          })
+          return img
+        }),
+      } as never,
+      {} as never,
+    )
+    const ref = await (world as unknown as {
+      sealWorldImageRef: (uid: number, url: string, id: string) => Promise<string>
+    }).sealWorldImageRef(11, 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/b.png', 'world-item-2')
+
+    await expect(world.readWorldImage(ref, { thumbnail: true })).rejects.toMatchObject({ code: 'world-image-ref-invalid' })
+
+    // TeamWorldService: abort during thumbnail read must throw AbortError (not fall back to raw bytes).
+    const controller = new AbortController()
+    const teamSession = { userId: 11, accessToken: 'tok11', refreshToken: 'ref11', expiresAtMillis: Date.now() + 3600_000 }
+    const teamWorld = new TeamWorldService(
+      {
+        config: { environment: 'test' as const },
+        stateStore: db,
+        requireSession: vi.fn(async () => teamSession),
+        authenticatedRecordImage: vi.fn(async () => {
+          controller.abort(new DOMException('cancelled', 'AbortError'))
+          return new Response(Buffer.from(TINY_PNG), { status: 200, headers: { 'Content-Type': 'image/png' } })
+        }),
+      } as never,
+      { recordRef: vi.fn(async () => 'rec-ref') } as never,
+    )
+    const twRef = await (teamWorld as unknown as {
+      seal: (k: string, a: number, v: Record<string, unknown>) => Promise<string>
+    }).seal('image', 11, {
+      team: 100,
+      uid: 'content-1',
+      revision: 1,
+      asset: { file_asset_uid: 'asset-1', owner_user_id: 11, upload_uid: 'up-1' },
+    })
+    await expect(teamWorld.readImage(twRef, { thumbnail: true, signal: controller.signal })).rejects.toThrow(/cancelled|abort/i)
+
+    db.close()
+  })
+})
+
+describe('Host R1 security, concurrency, and delegation persistence regressions', () => {
+  it('enforces asset-version online verification, revokes on read-states/non-head 403/SSE changeHint, rejects mid-flight revocation, handles >20MiB stream fallback, and avoids aborted flight join', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-team-r1-'))
+    tempDirs.push(dir)
+    const stateStore = new ArkmeStateStore(dir)
+    const db = new ArkmeLocalDatabase(dir, stateStore)
+
+    const makeRawMsg = (uid: string, seq: number, version: number, assetUid: string) => ({
+      message_uid: uid,
+      seq,
+      revision: version,
+      side: 'team',
+      actor_user_id: 11,
+      own: true,
+      state: 'published',
+      created_at: 1_700_000_000_000 + seq,
+      record: {
+        status: 'available',
+        version,
+        text_content: uid,
+        template_kind: 1,
+        media: [{
+          file_asset_uid: assetUid,
+          file_name: `${uid}.png`,
+          mime_type: 'image/png',
+          size: TINY_PNG.byteLength,
+          file_kind: 1,
+        }],
+      },
+    })
+    const rawConv = {
+      conversation_uid: 'conv-1',
+      side: 'team',
+      last_seq: 2,
+      my_read_seq: 2,
+      unread: 0,
+      revision: 1,
+      updated_at: 1_700_000_000_000,
+      channel: { team_id: 100, name: 'Test Team', jotmo_id: 'team1', enabled: true, revision: 1, can_manage: true },
+    }
+
+    let timelineMessages = [makeRawMsg('msg-1', 1, 1, 'asset-1'), makeRawMsg('msg-2', 2, 1, 'asset-2')]
+    let timelineShould403 = false
+    let readStatesAccessible = true
+    let mediaUpstreamCalls = 0
+    let customFetchHandler: ((url: string, init?: RequestInit) => Promise<Response>) | undefined
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      mediaUpstreamCalls += 1
+      if (customFetchHandler) return await customFetchHandler(url, init)
+      return new Response(Buffer.from(TINY_PNG), {
+        status: 200,
+        headers: { 'Content-Type': 'image/png', 'Content-Length': String(TINY_PNG.byteLength) },
+      })
+    })
+    const session = { userId: 11, accessToken: 'tok', refreshToken: 'ref', expiresAtMillis: Date.now() + 3600_000 }
+    const runtime = {
+      config: { environment: 'test' as const, routePath: '/arkme-self/api', teamBaseUrl: 'https://team.test' },
+      stateStore: db,
+      fetchImpl: fetchMock,
+      requireSession: vi.fn(async () => session),
+      accountScopedSession: vi.fn(async () => session),
+      refreshAccessToken: vi.fn(async () => session),
+      authenticatedTeamPost: vi.fn(async (path: string) => {
+        if (path.includes('conversations/timeline/page')) {
+          if (timelineShould403) throw new ArkmePluginError('team-not_accessible', '无权访问', false, 403)
+          return { conversation: rawConv, messages: timelineMessages, has_more: false, before_seq: 0 }
+        }
+        if (path.includes('conversations/read-state/query-list')) {
+          return { items: [{ conversation_uid: 'conv-1', accessible: readStatesAccessible, unread: 0, last_seq: 2, my_read_seq: 2 }] }
+        }
+        if (path.includes('conversations/messages/recall')) {
+          return { changed: true, message: { ...makeRawMsg('msg-1', 1, 1, 'asset-1'), state: 'recalled' } }
+        }
+        return {}
+      }),
+    }
+
+    const svc1 = new TeamAppService(runtime as never, { listMembers: vi.fn(async () => ({ items: [] })) } as never)
+    const convRef = await (svc1 as unknown as { ref: (k: string, v: Record<string, unknown>, a: number) => Promise<string> })
+      .ref('conversation', { conversation_uid: 'conv-1', side: 'team' }, 11)
+
+    // Populate disk cache for both msg-1 (v1) and msg-2 (v1).
+    const tl1 = await svc1.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' }) as {
+      messages: Array<{ ref: string; media: Array<{ ref: string; key: string }> }>
+    }
+    const msg1v1Ref = tl1.messages[0]!.media[0]!.ref
+    const msg2v1Ref = tl1.messages[1]!.media[0]!.ref
+    await svc1.fetchMedia(msg1v1Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    await svc1.fetchMedia(msg2v1Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    expect(mediaUpstreamCalls).toBe(2)
+
+    // F1: Fresh service after restart; timeline returns ONLY msg-1 (v1), NOT msg-2.
+    const svc2 = new TeamAppService(runtime as never, { listMembers: vi.fn(async () => ({ items: [] })) } as never)
+    timelineMessages = [makeRawMsg('msg-1', 1, 1, 'asset-1')]
+    await svc2.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' })
+    // Batch MUST return hit for msg-1 and null for unverified msg-2!
+    const batch1 = await svc2.execute('team.app.media-thumb.batch', { mediaRefs: [msg1v1Ref, msg2v1Ref] }) as Array<{ mediaKey: string } | null>
+    expect(batch1[0]).not.toBeNull()
+    expect(batch1[1]).toBeNull()
+
+    // F1b: When msg-1 is edited to record.version=2, old v1 ref is rejected & evicted.
+    timelineMessages = [makeRawMsg('msg-1', 1, 2, 'asset-1')]
+    await svc2.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' })
+    const batchStale = await svc2.execute('team.app.media-thumb.batch', { mediaRefs: [msg1v1Ref] }) as Array<unknown>
+    expect(batchStale).toEqual([null])
+
+    // Populate msg-1 (v2) into cache, then test F2: read-states accessible=false revokes scope.
+    const tlV2 = await svc2.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' }) as {
+      messages: Array<{ ref: string; media: Array<{ ref: string; key: string }> }>
+    }
+    const msg1v2Ref = tlV2.messages[0]!.media[0]!.ref
+    await svc2.fetchMedia(msg1v2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    expect((await svc2.execute('team.app.media-thumb.batch', { mediaRefs: [msg1v2Ref] }) as Array<unknown>)[0]).not.toBeNull()
+    readStatesAccessible = false
+    await svc2.execute('team.app.read-states', { conversationRefs: [convRef] })
+    expect(await svc2.execute('team.app.media-thumb.batch', { mediaRefs: [msg1v2Ref] })).toEqual([null])
+
+    // F2b: Re-populate, then non-head timeline (beforeSeq > 0) 403 revokes scope.
+    await svc2.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' })
+    await svc2.fetchMedia(msg1v2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    expect((await svc2.execute('team.app.media-thumb.batch', { mediaRefs: [msg1v2Ref] }) as Array<unknown>)[0]).not.toBeNull()
+    timelineShould403 = true
+    await expect(svc2.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 10, expectedAccountKey: 'test:11' })).rejects.toMatchObject({ code: 'team-not_accessible' })
+    expect(await svc2.execute('team.app.media-thumb.batch', { mediaRefs: [msg1v2Ref] })).toEqual([null])
+    timelineShould403 = false
+
+    // F2c: SSE changeHint (team.message.changed) immediately purges disk thumbnail.
+    await svc2.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' })
+    await svc2.fetchMedia(msg1v2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    expect((await svc2.execute('team.app.media-thumb.batch', { mediaRefs: [msg1v2Ref] }) as Array<unknown>)[0]).not.toBeNull()
+    await svc2.changeHint({ kind: 'team.message.changed', conversationUid: 'conv-1', messageUid: 'msg-1' }, 11)
+    expect(await svc2.execute('team.app.media-thumb.batch', { mediaRefs: [msg1v2Ref] })).toEqual([null])
+
+    // F3: Mid-flight revocation during fetchMedia(variant=thumb) MUST reject with 403/abort and never persist.
+    let resolveInFlight!: (res: Response) => void
+    customFetchHandler = () => new Promise<Response>(resolve => { resolveInFlight = resolve })
+    const inFlightPromise = svc2.fetchMedia(msg1v2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    await vi.waitFor(() => expect(resolveInFlight).toBeDefined())
+    await svc2.changeHint({ kind: 'team.message.changed', conversationUid: 'conv-1', messageUid: 'msg-1' }, 11)
+    resolveInFlight(new Response(Buffer.from(TINY_PNG), { status: 200, headers: { 'Content-Type': 'image/png', 'Content-Length': String(TINY_PNG.byteLength) } }))
+    await expect(inFlightPromise).rejects.toThrow()
+    expect(await svc2.execute('team.app.media-thumb.batch', { mediaRefs: [msg1v2Ref] })).toEqual([null])
+
+    // F6: Rapid cancel (joiners===0) + immediate re-request starts fresh flight instead of joining aborted flight.
+    let flightAttempt = 0
+    customFetchHandler = (_url, init) => {
+      flightAttempt += 1
+      if (flightAttempt === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+        })
+      }
+      return Promise.resolve(new Response(Buffer.from(TINY_PNG), {
+        status: 200,
+        headers: { 'Content-Type': 'image/png', 'Content-Length': String(TINY_PNG.byteLength) },
+      }))
+    }
+    const c1 = new AbortController()
+    const p1 = svc2.fetchMedia(msg1v2Ref, undefined, c1.signal, { variant: 'thumb' })
+    await vi.waitFor(() => expect(flightAttempt).toBe(1))
+    c1.abort(new DOMException('caller1 cancelled', 'AbortError'))
+    const p2 = svc2.fetchMedia(msg1v2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    await expect(p1).rejects.toThrow(/cancelled|abort/i)
+    const r2 = await p2
+    expect(r2.resolvedVariant).toBe('thumb')
+    expect(flightAttempt).toBe(2)
+
+    // F5: Stream without Content-Length exceeding 20 MiB throws team-media-too-large and falls back to original stream.
+    await svc2.changeHint({ kind: 'team.message.changed', conversationUid: 'conv-1', messageUid: 'msg-1' }, 11)
+    let oversizeCalls = 0
+    const oneMiB = new Uint8Array(1024 * 1024)
+    customFetchHandler = async () => {
+      oversizeCalls += 1
+      if (oversizeCalls === 1) {
+        let sent = 0
+        const stream = new ReadableStream<Uint8Array>({
+          pull(ctrl) {
+            if (sent < 21) { sent += 1; ctrl.enqueue(oneMiB) } else ctrl.close()
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'image/png' } })
+      }
+      return new Response(Buffer.from(TINY_PNG), { status: 200, headers: { 'Content-Type': 'image/png', 'Content-Length': String(TINY_PNG.byteLength) } })
+    }
+    const fallbackRes = await svc2.fetchMedia(msg1v2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    expect(fallbackRes.resolvedVariant).toBe('original')
+    expect(oversizeCalls).toBe(2)
+
+    db.close()
+  })
+
+  it('reuses persisted delegation chatSource thumbnail + etag on 304 after cold RAM restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-deleg-thumb-'))
+    tempDirs.push(dir)
+    const stateStore = new ArkmeStateStore(dir)
+    const db = new ArkmeLocalDatabase(dir, stateStore)
+
+    const session = { userId: 11, accessToken: 'tok', refreshToken: 'ref', expiresAtMillis: Date.now() + 3600_000 }
+    const validatorsSeen: Array<string | undefined> = []
+    let streamFallbacks = 0
+    const makeRuntime = () => ({
+      config: { environment: 'test' as const },
+      stateStore: db,
+      requireSession: vi.fn(async () => session),
+      authenticatedRecordSourceThumbnail: vi.fn(async (_cs: unknown, _uid: number, _k: string, validator?: string) => {
+        validatorsSeen.push(validator)
+        if (validator === '"etag-deleg-1"') return { data: undefined, etag: '"etag-deleg-1"' }
+        return { data: TINY_PNG, etag: '"etag-deleg-1"' }
+      }),
+      authenticatedRecordSourceStream: vi.fn(async () => {
+        streamFallbacks += 1
+        return new Response(Buffer.from(TINY_PNG), { status: 200 })
+      }),
+    })
+
+    const issueThumbRef = (svc: MediaService) => (svc as unknown as {
+      refBroker: {
+        issue: (uid: number, desc: Record<string, unknown>, stableKey?: string) => string
+      }
+    }).refBroker.issue(11, {
+      chatSource: { chat_session_uid: 'deleg-chat-1', record_uid: 'rec-1', version: 1, attachment: 'att-1' },
+      sourceBound: true,
+      purpose: 'thumbnail',
+      mimeType: 'image/png',
+      fileName: 'deleg.png',
+      size: TINY_PNG.byteLength,
+    }, 'deleg-stable-1')
+
+    // Cold run #1: upstream returns 200 + etag -> persisted to SQLite+disk
+    const svc1 = new MediaService(makeRuntime() as never, {} as never, {} as never, {} as never)
+    const ref1 = issueThumbRef(svc1)
+    const stableKey1 = (svc1 as unknown as { refBroker: { get: (ref: string) => { stableKey?: string } | undefined } }).refBroker.get(ref1)?.stableKey
+    expect(stableKey1).toBeTruthy()
+    const res1 = await svc1.fetchMedia(ref1)
+    expect(res1.response.status).toBe(200)
+    expect((await res1.response.arrayBuffer()).byteLength).toBe(TINY_PNG.byteLength)
+    // Allow best-effort fire-and-forget write to flush
+    await vi.waitFor(async () => {
+      const stored = await db.mediaThumbnails.read('test', 11, `chat_source_thumb:${stableKey1!}`)
+      expect(stored?.etag).toBe('"etag-deleg-1"')
+    })
+
+    // Cold run #2 (fresh MediaService -> empty RAM avatarMedia cache): passes persisted etag & serves disk on 304!
+    const svc2 = new MediaService(makeRuntime() as never, {} as never, {} as never, {} as never)
+    const ref2 = issueThumbRef(svc2)
+    const res2 = await svc2.fetchMedia(ref2)
+    expect(res2.response.status).toBe(200)
+    expect((await res2.response.arrayBuffer()).byteLength).toBe(TINY_PNG.byteLength)
+    expect(validatorsSeen).toEqual([undefined, '"etag-deleg-1"'])
+    expect(streamFallbacks).toBe(0)
 
     db.close()
   })

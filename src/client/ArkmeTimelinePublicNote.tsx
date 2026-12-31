@@ -337,7 +337,7 @@ function TimelineWorldImage({ imageRef, alt, style, avatar = false }: {
   }, [failed, imageRef, readyToLoad, source])
 
   if (failed || source === '') {
-    return <span ref={placeholderRef} className={!failed ? 'arkme-media-shimmer' : undefined} data-world-image-loading={!failed ? 'true' : undefined} style={{ ...style, display: 'block', background: arkmeTheme.subtle }} aria-hidden />
+    return <span ref={placeholderRef} className={!failed ? 'arkme-media-shimmer' : undefined} data-world-image-loading={!failed ? 'true' : undefined} style={{ ...style, display: 'block', ...(failed ? { background: arkmeTheme.subtle } : {}) }} aria-hidden />
   }
   return <img src={source} alt={avatar ? alt : ''} loading={avatar ? 'eager' : 'lazy'} draggable={false} style={style} />
 }

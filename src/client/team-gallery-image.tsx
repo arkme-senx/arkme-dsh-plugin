@@ -75,7 +75,7 @@ export const TeamGalleryImage=forwardRef<HTMLImageElement,ImgHTMLAttributes<HTML
     const activeScope=accountScope()
     if(!activeScope)return
     const controller=new AbortController(),nextAttempt={identity,sequence:++sequence.current}
-    const fence=cacheKey?mediaPresentationStore.captureFence(activeScope,latestScopeKeys.current??[]):undefined
+    const fence=cacheKey?mediaPresentationStore.captureFence(activeScope,latestScopeKeys.current??[],cacheKey):undefined
     activeFence.current=fence
     let disposed=false,ownCompletion:ImageCompletion|undefined
     const clear=()=>{

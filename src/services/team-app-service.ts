@@ -202,9 +202,11 @@ export class TeamAppService {
   private readonly teamAvatarRevalidations = new Map<string, Promise<void>>()
   private readonly groupAvatarBackgroundFetches = new Map<string, Promise<void>>()
   private readonly fallbackMediaThumbnails = new InMemoryMediaThumbnailCache()
-  private readonly onlineVerifiedConversations = new Set<string>()
+  /** Asset-version-level online verification: `${env}:${actor}:${cacheKey}` -> scope keys. */
+  private readonly onlineVerifiedAssets = new Map<string, ReadonlySet<string>>()
   private readonly inFlightThumbDerivations = new Map<string, {
     controller: AbortController
+    scopes: ReadonlySet<string>
     joiners: number
     promise: Promise<{ data: Uint8Array; mimeType: string; width: number; height: number; variant: 'thumb' | 'original' }>
   }>()
@@ -228,16 +230,14 @@ export class TeamAppService {
   clearAccountMediaState(userIds: readonly number[]): void {
     const env = this.runtime.config.environment
     for (const userId of userIds) {
-      const convPrefix = `conv:${env}:${String(userId)}:`
-      const extPrefix = `ext:${env}:${String(userId)}:`
-      for (const key of this.onlineVerifiedConversations) {
-        if (key.startsWith(convPrefix) || key.startsWith(extPrefix)) this.onlineVerifiedConversations.delete(key)
+      const prefix = `${env}:${String(userId)}:`
+      for (const key of this.onlineVerifiedAssets.keys()) {
+        if (key.startsWith(prefix)) this.onlineVerifiedAssets.delete(key)
       }
-      const flightPrefix = `${env}:${String(userId)}:`
       for (const [key, entry] of this.inFlightThumbDerivations) {
-        if (key.startsWith(flightPrefix)) {
-          entry.controller.abort()
+        if (key.startsWith(prefix)) {
           this.inFlightThumbDerivations.delete(key)
+          entry.controller.abort()
         }
       }
       this.fallbackMediaThumbnails.invalidateAccount(env, userId)
@@ -246,44 +246,64 @@ export class TeamAppService {
   private mediaThumbStore(): MediaThumbnailStorePort {
     return this.runtime.stateStore.mediaThumbnails ?? this.fallbackMediaThumbnails
   }
-  private markOnlineVerified(verifyKey: string): void {
-    this.onlineVerifiedConversations.delete(verifyKey)
-    this.onlineVerifiedConversations.add(verifyKey)
-    while (this.onlineVerifiedConversations.size > 512) {
-      const oldest = this.onlineVerifiedConversations.values().next().value as string | undefined
+  private verifiedAssetKey(actor: number, cacheKey: string): string {
+    return `${this.runtime.config.environment}:${String(actor)}:${cacheKey}`
+  }
+  private markOnlineAssetVerified(actor: number, cacheKey: string, scopes: readonly string[]): void {
+    const key = this.verifiedAssetKey(actor, cacheKey)
+    this.onlineVerifiedAssets.delete(key)
+    this.onlineVerifiedAssets.set(key, new Set(scopes))
+    while (this.onlineVerifiedAssets.size > 4_096) {
+      const oldest = this.onlineVerifiedAssets.keys().next().value as string | undefined
       if (oldest === undefined) break
-      this.onlineVerifiedConversations.delete(oldest)
+      this.onlineVerifiedAssets.delete(oldest)
     }
+  }
+  private isOnlineAssetVerified(actor: number, cacheKey: string): boolean {
+    return this.onlineVerifiedAssets.has(this.verifiedAssetKey(actor, cacheKey))
+  }
+  private revokeTeamThumbScope(actor: number, scopeKey: string): void {
+    const env = this.runtime.config.environment
+    const prefix = `${env}:${String(actor)}:`
+    for (const [key, scopes] of this.onlineVerifiedAssets) {
+      if (key.startsWith(prefix) && scopes.has(scopeKey)) this.onlineVerifiedAssets.delete(key)
+    }
+    for (const [key, flight] of this.inFlightThumbDerivations) {
+      if (key.startsWith(prefix) && flight.scopes.has(scopeKey)) {
+        this.inFlightThumbDerivations.delete(key)
+        flight.controller.abort()
+      }
+    }
+    try { this.mediaThumbStore().invalidateScope(env, actor, scopeKey) } catch {}
   }
   private teamMediaCacheDescriptor(ref: Record<string, unknown>, actor: number): {
     cacheKey: string
     scopes: string[]
-    verifyKey: string
     isExternal: boolean
   } {
-    const env = this.runtime.config.environment
     if (ref.share_uid) {
       const shareUid = str(ref.share_uid)
+      const seq = String(num(ref.seq))
       return {
-        cacheKey: `team_ext:${shareUid}:${String(num(ref.seq))}:${String(num(ref.record_version))}:${str(ref.file_asset_uid)}:${str(ref.file_uid)}`,
-        scopes: [`team_ext:${shareUid}`],
-        verifyKey: `ext:${env}:${String(actor)}:${shareUid}`,
+        cacheKey: `team_ext:${shareUid}:${seq}:${String(num(ref.record_version))}:${str(ref.file_asset_uid)}:${str(ref.file_uid)}`,
+        scopes: [`team_ext:${shareUid}`, `team_ext_seq:${shareUid}:${seq}`],
         isExternal: true,
       }
     }
     const side: TeamSide = ref.side === 'external' ? 'external' : 'team'
     const convUid = str(ref.conversation_uid)
     const msgUid = str(ref.message_uid)
+    const version = String(num(ref.record_version))
     const snapTag = ref.private_snapshot === true ? 'snap' : 'live'
     const tid = recordOwnerId(ref.team_id)
     return {
-      cacheKey: `team_media:${snapTag}:${convUid}:${side}:${msgUid}:${String(num(ref.record_version))}:${str(ref.file_asset_uid)}`,
+      cacheKey: `team_media:${snapTag}:${convUid}:${side}:${msgUid}:${version}:${str(ref.file_asset_uid)}`,
       scopes: [
         `team_conv:${convUid}:${side}`,
         `team_msg:${msgUid}`,
+        `team_msg_ver:${msgUid}:${version}`,
         ...(tid ? [`team:${String(tid)}`] : []),
       ],
-      verifyKey: `conv:${env}:${String(actor)}:${convUid}:${side}`,
       isExternal: false,
     }
   }
@@ -635,6 +655,27 @@ export class TeamAppService {
         }
       } catch { /* Local read receipt cache invalidation is best-effort. */ }
     }
+    try {
+      if (hint.kind === 'team.access.revoked') {
+        if (hint.conversationUid) {
+          this.revokeTeamThumbScope(actor, `team_conv:${hint.conversationUid}:team`)
+          this.revokeTeamThumbScope(actor, `team_conv:${hint.conversationUid}:external`)
+        } else {
+          this.clearAccountMediaState([actor])
+          this.mediaThumbStore().invalidateAccount(env, actor)
+        }
+      } else if (hint.kind === 'team.message.changed') {
+        if (hint.messageUid) {
+          this.revokeTeamThumbScope(actor, `team_msg:${hint.messageUid}`)
+        } else if (hint.conversationUid) {
+          this.revokeTeamThumbScope(actor, `team_conv:${hint.conversationUid}:team`)
+          this.revokeTeamThumbScope(actor, `team_conv:${hint.conversationUid}:external`)
+        } else {
+          this.clearAccountMediaState([actor])
+          this.mediaThumbStore().invalidateAccount(env, actor)
+        }
+      }
+    } catch { /* Local thumbnail cache invalidation is best-effort. */ }
     return {kind:hint.kind,
       ...(hint.groupUid&&this.contacts?.chatDirectorySourceKey?{canonicalChatSourceKey:await this.contacts.chatDirectorySourceKey(actor,hint.groupUid)}:{}),
       ...(hint.messageRevision?{messageRevision:hint.messageRevision}:{}),
@@ -1663,9 +1704,7 @@ export class TeamAppService {
       case 'team.app.external.unshare': {
         const v = await this.open('external-share', p.shareRef, actor)
         const result = await post('external-chats/unshare', { share_uid: v.share_uid })
-        const shareUid = str(v.share_uid)
-        this.onlineVerifiedConversations.delete(`ext:${this.runtime.config.environment}:${String(actor)}:${shareUid}`)
-        try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_ext:${shareUid}`) } catch {}
+        this.revokeTeamThumbScope(actor, `team_ext:${str(v.share_uid)}`)
         return result
       }
       case 'team.app.external.list': {
@@ -1676,14 +1715,41 @@ export class TeamAppService {
       }
       case 'team.app.external.page': {
         const grant = await this.open('external-share', p.shareRef, actor)
-        const data = await post('external-chats/page', { share_uid: grant.share_uid, before_seq: num(p.beforeSeq), limit: 50 }, true)
-        this.markOnlineVerified(`ext:${this.runtime.config.environment}:${String(actor)}:${str(grant.share_uid)}`)
+        let data: Record<string, unknown>
+        try {
+          data = await post('external-chats/page', { share_uid: grant.share_uid, before_seq: num(p.beforeSeq), limit: 50 }, true)
+        } catch (caught) {
+          const denied = caught instanceof ArkmeUpstreamResponseError && (str(obj(caught.responseData).reason) === 'not_accessible' || caught.httpStatus === 401 || caught.httpStatus === 403 || caught.httpStatus === 404)
+            || caught instanceof ArkmePluginError && ['team-not_accessible', 'auth-http-401', 'auth-http-403'].includes(caught.code)
+          if (denied) this.revokeTeamThumbScope(actor, `team_ext:${str(grant.share_uid)}`)
+          throw caught
+        }
         const mediaUrls: Record<string,string> = {}
         const items = await Promise.all(list(data.items).map(async v => {
           const rel = obj(v.relation), record = obj(v.record), body = num(record.status) === 1 ? obj(record.payload) : {}
+          const shareUid = str(grant.share_uid), seqNum = num(rel.seq)
+          if (num(record.status) !== 1) {
+            this.revokeTeamThumbScope(actor, `team_ext_seq:${shareUid}:${String(seqNum)}`)
+          } else {
+            const seqScope = `team_ext_seq:${shareUid}:${String(seqNum)}`
+            const verPrefix = `${this.runtime.config.environment}:${String(actor)}:team_ext:${shareUid}:${String(seqNum)}:${String(num(body.version))}:`
+            let sawStaleExtVersion = false
+            for (const [vKey, vScopes] of this.onlineVerifiedAssets) {
+              if (vScopes.has(seqScope) && !vKey.startsWith(verPrefix)) {
+                sawStaleExtVersion = true
+                break
+              }
+            }
+            if (sawStaleExtVersion) this.revokeTeamThumbScope(actor, seqScope)
+          }
           const attachments = sharedAttachments(body)
           const blocks = await Promise.all(attachments.map(async ({file: f, path}, sortOrder) => {
-            const ref = await this.ref('media', { share_uid: grant.share_uid, seq: num(rel.seq), media_path: path, record_version: num(body.version), file_asset_uid: str(f.file_asset_uid), file_uid: str(f.file_uid), file_name: str(f.file_name) || str(f.name), mime_type: str(f.mime_type) }, actor)
+            const payload = { share_uid: grant.share_uid, seq: seqNum, media_path: path, record_version: num(body.version), file_asset_uid: str(f.file_asset_uid), file_uid: str(f.file_uid), file_name: str(f.file_name) || str(f.name), mime_type: str(f.mime_type) }
+            const ref = await this.ref('media', payload, actor)
+            if (num(record.status) === 1 && str(f.mime_type).startsWith('image/')) {
+              const desc = this.teamMediaCacheDescriptor(payload, actor)
+              this.markOnlineAssetVerified(actor, desc.cacheKey, desc.scopes)
+            }
             mediaUrls[ref] = `${this.runtime.config.routePath}/team/media?ref=${encodeURIComponent(ref)}`
             return sharedContentBlock(f, ref, sortOrder)
           }))
@@ -2126,7 +2192,7 @@ export class TeamAppService {
         const result = await post('members/remove', { team_id: ref.team_id, target_user_id: ref.user_id })
         if (String(recordOwnerId(ref.user_id)) === String(actor)) {
           const tid = recordOwnerId(ref.team_id)
-          if (tid) try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team:${String(tid)}`) } catch {}
+          if (tid) this.revokeTeamThumbScope(actor, `team:${String(tid)}`)
         }
         return result
       }
@@ -2213,11 +2279,7 @@ export class TeamAppService {
       case 'team.app.leave': {
         const id = await teamID()
         const result = await post('members/leave', { team_id: id })
-        const convPrefix = `conv:${this.runtime.config.environment}:${String(actor)}:`
-        for (const key of this.onlineVerifiedConversations) {
-          if (key.startsWith(convPrefix)) this.onlineVerifiedConversations.delete(key)
-        }
-        try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team:${String(id)}`) } catch {}
+        this.revokeTeamThumbScope(actor, `team:${String(id)}`)
         return result
       }
       case 'team.app.create.check': return await this.checkTeamJotmoId(str(p.jotmoId).trim(), session, signal)
@@ -2621,23 +2683,53 @@ export class TeamAppService {
         try {
           data = await post(operation === 'team.app.locate' ? 'conversations/timeline/locate' : 'conversations/timeline/page', { ...context, ...(target ? {message_uid:target.message_uid} : {before_seq:beforeSeq}), limit }, true)
         } catch (caught) {
-          if (canPersistHead && uid && (
+          const accessDenied = uid && (
             caught instanceof ArkmeUpstreamResponseError && (str(obj(caught.responseData).reason) === 'not_accessible' || caught.httpStatus === 401 || caught.httpStatus === 403)
             || caught instanceof ArkmePluginError && ['team-not_accessible', 'auth-http-401', 'auth-http-403'].includes(caught.code)
-          )) {
-            this.onlineVerifiedConversations.delete(`conv:${this.runtime.config.environment}:${String(actor)}:${uid}:${side}`)
-            try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_conv:${uid}:${side}`) } catch {}
+          )
+          if (accessDenied) {
+            this.revokeTeamThumbScope(actor, `team_conv:${uid}:${side}`)
+          }
+          if (canPersistHead && accessDenied) {
             try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, uid, side, 'deny') } catch {}
             try { this.runtime.stateStore.readReceipts?.denyTeamConversation(this.runtime.config.environment, actor, uid, side) } catch {}
           }
           throw caught
         }
         if (uid) {
-          this.markOnlineVerified(`conv:${this.runtime.config.environment}:${String(actor)}:${uid}:${side}`)
+          const tid = recordOwnerId(obj(obj(data.conversation).channel).team_id)
+          const envPrefix = `${this.runtime.config.environment}:${String(actor)}:`
           for (const rawRow of list(data.messages)) {
             const rowUid = str(rawRow.message_uid).trim()
-            if (rowUid && (rawRow.state === 'recalled' || obj(rawRow.record).status !== 'available')) {
-              try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_msg:${rowUid}`) } catch {}
+            if (!rowUid) continue
+            const rec = obj(rawRow.record)
+            const recVersion = num(rec.version)
+            if (rawRow.state !== 'published' || rec.status !== 'available' || recVersion <= 0) {
+              this.revokeTeamThumbScope(actor, `team_msg:${rowUid}`)
+              continue
+            }
+            const currentVerScope = `team_msg_ver:${rowUid}:${String(recVersion)}`
+            // If an older record_version for this message was previously cached/verified, purge it before marking the current version verified.
+            let sawStaleVersion = false
+            for (const [vKey, vScopes] of this.onlineVerifiedAssets) {
+              if (vKey.startsWith(envPrefix) && vScopes.has(`team_msg:${rowUid}`) && !vScopes.has(currentVerScope)) {
+                sawStaleVersion = true
+                break
+              }
+            }
+            if (sawStaleVersion) this.revokeTeamThumbScope(actor, `team_msg:${rowUid}`)
+            for (const f of list(rec.media)) {
+              const assetUid = str(f.file_asset_uid)
+              if (!assetUid || !str(f.mime_type).startsWith('image/')) continue
+              const desc = this.teamMediaCacheDescriptor({
+                conversation_uid: uid,
+                side,
+                message_uid: rowUid,
+                record_version: recVersion,
+                file_asset_uid: assetUid,
+                ...(tid ? { team_id: tid } : {}),
+              }, actor)
+              this.markOnlineAssetVerified(actor, desc.cacheKey, desc.scopes)
             }
           }
         }
@@ -2813,7 +2905,7 @@ export class TeamAppService {
         }
         const updated = await post('conversations/messages/update', {message_uid:m.message_uid,side:m.side,expected_record_version:num(p.version),content,
           ...(p.metadataRef ? await this.frozenMetadata(p.metadataRef,actor,m,str(p.revisionUid),'edit',m.message_uid) : p.revisionUid ? {revision_uid:str(p.revisionUid)} : {})})
-        try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_msg:${str(m.message_uid)}`) } catch {}
+        this.revokeTeamThumbScope(actor, `team_msg:${str(m.message_uid)}`)
         try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(m.conversation_uid), m.side === 'external' ? 'external' : 'team', 'evict') } catch {}
         return updated
       }
@@ -2846,7 +2938,7 @@ export class TeamAppService {
         if (m.conversation_uid!==context.conversation_uid || m.side!==context.side) throw invalid()
         try {
           const data=await post('conversations/messages/recall',{...context,message_uid:m.message_uid})
-          try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_msg:${str(m.message_uid)}`) } catch {}
+          this.revokeTeamThumbScope(actor, `team_msg:${str(m.message_uid)}`)
           try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
           try { this.runtime.stateStore.readReceipts?.purgeTeamMessages(this.runtime.config.environment, actor, str(context.conversation_uid), str(m.message_uid), context.side === 'external' ? 'external' : 'team') } catch {}
           return {message:await this.message(data.message,actor,projection),changed:data.changed===true}
@@ -2856,7 +2948,7 @@ export class TeamAppService {
           signal?.throwIfAborted()
           const current=await post('conversations/messages/send-status',{message_uid:m.message_uid,side:m.side})
           if (current.state !== 'recalled') throw error
-          try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_msg:${str(m.message_uid)}`) } catch {}
+          this.revokeTeamThumbScope(actor, `team_msg:${str(m.message_uid)}`)
           try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
           try { this.runtime.stateStore.readReceipts?.purgeTeamMessages(this.runtime.config.environment, actor, str(context.conversation_uid), str(m.message_uid), context.side === 'external' ? 'external' : 'team') } catch {}
           return {message:await this.message(current,actor,projection),changed:false}
@@ -2868,7 +2960,7 @@ export class TeamAppService {
         const data = await post('conversations/messages/delete/v2', { ...context, message_uid: m.message_uid })
         const changedAtMillis = num(data.deleted_at)
         if (data.conversation_uid !== context.conversation_uid || data.message_uid !== m.message_uid || !Number.isSafeInteger(changedAtMillis) || changedAtMillis <= 0) throw invalid()
-        try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_msg:${str(m.message_uid)}`) } catch {}
+        this.revokeTeamThumbScope(actor, `team_msg:${str(m.message_uid)}`)
         try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
         try { this.runtime.stateStore.readReceipts?.purgeTeamMessages(this.runtime.config.environment, actor, str(context.conversation_uid), str(m.message_uid), context.side === 'external' ? 'external' : 'team') } catch {}
         return { changedAtMillis }
@@ -2918,8 +3010,10 @@ export class TeamAppService {
           if (!row || typeof row.accessible !== 'boolean') throw invalid()
           const key = await this.key(`${id}:${str(first.side)}`, actor)
           if (!row.accessible) {
-            try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, id, first.side === 'external' ? 'external' : 'team', 'deny') } catch {}
-            try { this.runtime.stateStore.readReceipts?.denyTeamConversation(this.runtime.config.environment, actor, id, first.side === 'external' ? 'external' : 'team') } catch {}
+            const revokedSide: TeamSide = first.side === 'external' ? 'external' : 'team'
+            this.revokeTeamThumbScope(actor, `team_conv:${id}:${revokedSide}`)
+            try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, id, revokedSide, 'deny') } catch {}
+            try { this.runtime.stateStore.readReceipts?.denyTeamConversation(this.runtime.config.environment, actor, id, revokedSide) } catch {}
             return {key, accessible: false}
           }
           if (['last_seq', 'my_read_seq', 'unread'].some(k => !Number.isSafeInteger(row[k]) || Number(row[k]) < 0)) throw invalid()
@@ -3062,8 +3156,7 @@ export class TeamAppService {
         const result = await post('conversations/block', { conversation_uid: context.conversation_uid, blocked: p.blocked === true })
         const side: TeamSide = context.side === 'external' ? 'external' : 'team'
         if (p.blocked === true) {
-          this.onlineVerifiedConversations.delete(`conv:${this.runtime.config.environment}:${String(actor)}:${str(context.conversation_uid)}:${side}`)
-          try { this.mediaThumbStore().invalidateScope(this.runtime.config.environment, actor, `team_conv:${str(context.conversation_uid)}:${side}`) } catch {}
+          this.revokeTeamThumbScope(actor, `team_conv:${str(context.conversation_uid)}:${side}`)
         }
         try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), side, 'stale') } catch {}
         return result
@@ -3122,9 +3215,10 @@ export class TeamAppService {
             const opened = await this.open('media', mediaRef, actor).catch(() => undefined)
             if (opened && opened.private_snapshot !== true && str(opened.mime_type).startsWith('image/')) {
               const desc = this.teamMediaCacheDescriptor(opened, actor)
-              if (this.onlineVerifiedConversations.has(desc.verifyKey)) {
+              if (this.isOnlineAssetVerified(actor, desc.cacheKey)) {
+                const fence = store.captureFence(env, actor, desc.scopes)
                 const entry = await store.read(env, actor, desc.cacheKey).catch(() => undefined)
-                if (entry && entry.bytes <= remaining) {
+                if (entry && entry.bytes <= remaining && store.isFenceValid(fence) && this.isOnlineAssetVerified(actor, desc.cacheKey)) {
                   const mediaKey = desc.isExternal
                     ? await this.key(`ext-media:${str(opened.share_uid)}:${String(num(opened.seq))}:${String(num(opened.record_version))}:${str(opened.file_asset_uid)}`, actor)
                     : await this.key(`media:${str(opened.message_uid)}:${String(num(opened.record_version))}:${str(opened.file_asset_uid)}`, actor)
@@ -3185,12 +3279,16 @@ export class TeamAppService {
     const desc = this.teamMediaCacheDescriptor(ref, initial.userId)
     const store = this.mediaThumbStore()
 
-    if (wantThumb && this.onlineVerifiedConversations.has(desc.verifyKey)) {
+    if (wantThumb && this.isOnlineAssetVerified(initial.userId, desc.cacheKey)) {
+      const readFence = store.captureFence(env, initial.userId, desc.scopes)
       const cached = await store.read(env, initial.userId, desc.cacheKey).catch(() => undefined)
       if (cached) {
         signal.throwIfAborted()
         const current = await this.runtime.accountScopedSession()
         if (!current || current.userId !== initial.userId || current.refreshToken !== initial.refreshToken) throw invalid()
+        if (!store.isFenceValid(readFence) || !this.isOnlineAssetVerified(initial.userId, desc.cacheKey)) {
+          throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
+        }
         return {
           response: new Response(Buffer.from(cached.data), {
             status: 200,
@@ -3213,7 +3311,7 @@ export class TeamAppService {
         const asset = num(record.status) === 1 && num(obj(record.payload).version) === num(ref.record_version)
           ? sharedAttachmentAt(obj(record.payload), ref.media_path) : undefined
         if (!asset || str(asset.file_asset_uid) !== str(ref.file_asset_uid) || str(asset.file_uid) !== str(ref.file_uid)) {
-          try { store.invalidateScope(env, initial.userId, desc.scopes[0]!) } catch {}
+          this.revokeTeamThumbScope(initial.userId, `team_ext_seq:${str(ref.share_uid)}:${String(num(ref.seq))}`)
           throw invalid()
         }
         const url = wantThumb ? (str(asset?.preview_url) || str(asset?.download_url)) : (str(asset?.download_url) || str(asset?.preview_url))
@@ -3237,16 +3335,16 @@ export class TeamAppService {
       if (response.headers.get('content-type')?.includes('application/json')) {
         const failure = obj(await response.json())
         if (obj(failure.data).reason === 'message_recalled') {
-          try { store.invalidateScope(env, initial.userId, `team_msg:${str(ref.message_uid)}`) } catch {}
+          this.revokeTeamThumbScope(initial.userId, `team_msg:${str(ref.message_uid)}`)
           throw new ArkmePluginError('team-message_recalled', '消息已撤回', false, 409)
         }
-        try { store.invalidateScope(env, initial.userId, `team_msg:${str(ref.message_uid)}`) } catch {}
+        this.revokeTeamThumbScope(initial.userId, `team_msg:${str(ref.message_uid)}`)
         throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
       }
       if (!response.ok) {
         await response.body?.cancel()
         if (response.status === 403 || response.status === 404 || response.status === 409) {
-          try { store.invalidateScope(env, initial.userId, `team_msg:${str(ref.message_uid)}`) } catch {}
+          this.revokeTeamThumbScope(initial.userId, `team_msg:${str(ref.message_uid)}`)
         }
         throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
       }
@@ -3259,10 +3357,12 @@ export class TeamAppService {
     }
 
     // Single-flight thumbnail fetch + derivation with ref-counted shared abort controller
-    // so one caller detaching never aborts another active joiner.
+    // so one caller detaching never aborts another active joiner, while scope revocation
+    // aborts and rejects delivery immediately.
     const flightKey = `${env}:${String(initial.userId)}:${desc.cacheKey}`
+    const callerFence = store.captureFence(env, initial.userId, desc.scopes)
     let flight = this.inFlightThumbDerivations.get(flightKey)
-    if (!flight) {
+    if (!flight || flight.controller.signal.aborted) {
       const sharedController = new AbortController()
       const fence = store.captureFence(env, initial.userId, desc.scopes)
       const promise = (async () => {
@@ -3276,43 +3376,62 @@ export class TeamAppService {
         sharedController.signal.throwIfAborted()
         const currentAfterRead = await this.runtime.accountScopedSession()
         if (!currentAfterRead || currentAfterRead.userId !== initial.userId || currentAfterRead.refreshToken !== initial.refreshToken) throw invalid()
+        if (!store.isFenceValid(fence)) throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
         const derived = await deriveGalleryThumbnail(
           { data: Uint8Array.from(raw), bytes: raw.byteLength, mediaType: mimeType as import('../types.js').ArkmeImageMediaType },
           { signal: sharedController.signal },
         )
+        sharedController.signal.throwIfAborted()
         const currentAfterDerive = await this.runtime.accountScopedSession()
         if (!currentAfterDerive || currentAfterDerive.userId !== initial.userId || currentAfterDerive.refreshToken !== initial.refreshToken) throw invalid()
-        if (derived && store.isFenceValid(fence)) {
-          await store.write(env, initial.userId, desc.cacheKey, desc.scopes, derived satisfies MediaThumbnailEntry, fence).catch(() => false)
+        if (!store.isFenceValid(fence)) throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
+        if (derived) {
+          const committed = await store.write(env, initial.userId, desc.cacheKey, desc.scopes, derived satisfies MediaThumbnailEntry, fence).catch(() => false)
+          const currentAfterWrite = await this.runtime.accountScopedSession()
+          if (!currentAfterWrite || currentAfterWrite.userId !== initial.userId || currentAfterWrite.refreshToken !== initial.refreshToken) throw invalid()
+          if (!store.isFenceValid(fence)) throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
+          if (committed) this.markOnlineAssetVerified(initial.userId, desc.cacheKey, desc.scopes)
           return { data: derived.data, mimeType: derived.mediaType, width: derived.width, height: derived.height, variant: 'thumb' as const }
         }
         return { data: Uint8Array.from(raw), mimeType, width: 0, height: 0, variant: 'original' as const }
       })()
-      flight = { controller: sharedController, joiners: 0, promise }
+      flight = { controller: sharedController, scopes: new Set(desc.scopes), joiners: 0, promise }
       this.inFlightThumbDerivations.set(flightKey, flight)
       void promise.finally(() => {
         if (this.inFlightThumbDerivations.get(flightKey) === flight) this.inFlightThumbDerivations.delete(flightKey)
       }).catch(() => undefined)
     }
 
-    flight.joiners += 1
+    const activeFlight = flight
+    activeFlight.joiners += 1
     let detached = false
     const detach = () => {
       if (detached) return
       detached = true
-      flight!.joiners = Math.max(0, flight!.joiners - 1)
-      if (flight!.joiners === 0) flight!.controller.abort()
+      activeFlight.joiners = Math.max(0, activeFlight.joiners - 1)
+      if (activeFlight.joiners === 0) {
+        if (this.inFlightThumbDerivations.get(flightKey) === activeFlight) {
+          this.inFlightThumbDerivations.delete(flightKey)
+        }
+        activeFlight.controller.abort()
+      }
     }
     try {
       const result = await new Promise<{ data: Uint8Array; mimeType: string; width: number; height: number; variant: 'thumb' | 'original' }>((resolve, reject) => {
         if (signal.aborted) { detach(); reject(signal.reason); return }
         const onAbort = () => { detach(); reject(signal.reason) }
         signal.addEventListener('abort', onAbort, { once: true })
-        flight!.promise.then(
+        activeFlight.promise.then(
           val => { signal.removeEventListener('abort', onAbort); detach(); resolve(val) },
           err => { signal.removeEventListener('abort', onAbort); detach(); reject(err) },
         )
       })
+      signal.throwIfAborted()
+      const finalSession = await this.runtime.accountScopedSession()
+      if (!finalSession || finalSession.userId !== initial.userId || finalSession.refreshToken !== initial.refreshToken) throw invalid()
+      if (!store.isFenceValid(callerFence)) {
+        throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
+      }
       return {
         response: new Response(Buffer.from(result.data), {
           status: 200,
@@ -3325,7 +3444,12 @@ export class TeamAppService {
         resolvedVariant: result.variant,
       }
     } catch (error) {
-      if (error instanceof ArkmePluginError && error.code === 'team-thumb-oversized') {
+      if (
+        error instanceof ArkmePluginError
+        && (error.code === 'team-thumb-oversized' || error.code === 'team-media-too-large')
+        && !signal.aborted
+        && store.isFenceValid(callerFence)
+      ) {
         const { response, size, mimeType } = await fetchUpstream(signal)
         return { response, fileName, mimeType, size, resolvedVariant: 'original' }
       }

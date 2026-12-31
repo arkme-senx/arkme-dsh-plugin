@@ -630,7 +630,7 @@ function CachedGalleryMediaImage({
 
   useEffect(() => {
     if (useL1 || !scope || !cacheKey) return
-    activeFence.current = mediaPresentationStore.captureFence(scope, scopeKeys ?? [])
+    activeFence.current = mediaPresentationStore.captureFence(scope, scopeKeys ?? [], cacheKey)
   }, [useL1, scope, cacheKey, effectiveSrc])
 
   if (useL1 && cached) {
@@ -2227,6 +2227,25 @@ export interface ArkmeMailCardContext {
   canReply?: boolean
 }
 
+function isAuthorizedPresentedImageElement(
+  image: HTMLImageElement,
+  block: ArkmeContentBlock,
+  mediaAccess: ArkmeMediaAccess,
+): boolean {
+  if (!image.isConnected || !image.complete || image.naturalWidth <= 0 || image.naturalHeight <= 0) return false
+  if (image.src !== image.currentSrc) return false
+  const rawUrl = mediaAccess.url(block)
+  if (!rawUrl) return false
+  const expected = new URL(rawUrl, image.ownerDocument.baseURI).href
+  if (image.src === expected) return true
+  const expectedThumb = new URL(teamGalleryThumbnailUrl(rawUrl), image.ownerDocument.baseURI).href
+  if (image.src === expectedThumb) return true
+  const scopeKey = galleryAccountScope()
+  const assetIdentity = mediaAccess.imageIdentity?.(block)
+  const cachedBlobUrl = scopeKey && assetIdentity ? mediaPresentationStore.current(scopeKey, assetIdentity)?.src : undefined
+  return cachedBlobUrl !== undefined && image.src === cachedBlobUrl
+}
+
 export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachmentNavigationKey, item, sourceRef, sourceIdentityKey, sourceDisplayName, onLongArticleUpdated, highlightMentions = false, collapseText = true, presentation = 'bubble', readOnly = false, shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, entitySpans, onEntityMentionClick, mediaSelectionIsExplicit = false, onCallDetailOpen, onArticleOpen, onForwardDetailOpen, onStickerClick, onStickerForward, onOpenStickerAuthorProfile, onLaunchStickerWorkshop, onMediaRetry, selectionTarget, mailContext }: {
   sessionAttachmentPreview?: boolean
   attachmentNavigationKey?:string|undefined
@@ -2291,8 +2310,7 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
       const selected=current.blocks.find(block=>block.kind==='image'&&attachmentNavigationBlocksEqual(entry,block,target))
       if(!selected)return undefined
       try{
-        const expected=new URL(access.url(selected),element.ownerDocument.baseURI).href
-        const image=Array.from(element.querySelectorAll('img')).find(value=>value.isConnected&&value.complete&&value.naturalWidth>0&&value.naturalHeight>0&&value.src===expected&&value.currentSrc===expected)
+        const image=Array.from(element.querySelectorAll('img')).find(value=>isAuthorizedPresentedImageElement(value,selected,access))
         if(image)return {blocks:current.blocks,selected,mediaAccess:access,image}
       }catch{/* An unavailable presentation keeps the ordinary authorized read. */}
       return undefined
@@ -2740,20 +2758,9 @@ export function openSessionAttachmentPreview(blocks: ArkmeContentBlock[], select
     images.select(imageReuseKey===undefined?undefined:`${imageReuseKey}:0`,neighborKeys)
     let presented:HTMLImageElement|undefined
     let presentedUrl:string|undefined
-    if(!forceDownload&&selected.kind==='image'&&image?.isConnected&&image.complete&&image.naturalWidth>0&&image.naturalHeight>0&&mediaAccess?.imagePresentation?.current()){
+    if(!forceDownload&&selected.kind==='image'&&image&&mediaAccess?.imagePresentation?.current()){
       try {
-        const rawUrl = mediaAccess.url(selected)
-        const expected = new URL(rawUrl, image.ownerDocument.baseURI).href
-        const expectedThumb = new URL(teamGalleryThumbnailUrl(rawUrl), image.ownerDocument.baseURI).href
-        const scopeKey = galleryAccountScope()
-        const assetIdentity = mediaAccess.imageIdentity?.(selected)
-        const cachedBlobUrl = scopeKey && assetIdentity ? mediaPresentationStore.current(scopeKey, assetIdentity)?.src : undefined
-        const authorizedSrc = image.src === image.currentSrc && (
-          image.src === expected
-          || image.src === expectedThumb
-          || (cachedBlobUrl !== undefined && image.src === cachedBlobUrl)
-        )
-        if (authorizedSrc) { presented = image; presentedUrl = image.src }
+        if (isAuthorizedPresentedImageElement(image, selected, mediaAccess)) { presented = image; presentedUrl = image.src }
       } catch {/* No presentation handoff for an invalid URL. */}
     }
     doc.title = selected.fileName || '文件预览'

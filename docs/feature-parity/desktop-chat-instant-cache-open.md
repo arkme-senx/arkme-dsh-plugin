@@ -1,6 +1,6 @@
-# 桌面端对话秒开本地缓存、未读非阻塞定位与受控空闲预热契约 v5
+# 桌面端对话秒开本地缓存、图片瞬时呈现、未读非阻塞定位与受控空闲预热契约 v6
 
-> 最新编辑时间：2026-12-24 11:25 (UTC+08:00)
+> 最新编辑时间：2026-12-31 15:28 (UTC+08:00)
 
 本契约沉淀桌面端（`arkme-dsh-plugin`）彻底消除「打开已有本地缓存对话仍白屏骨架等待数秒」的端到端架构边界、产品拍板与实测避坑项，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
@@ -23,7 +23,12 @@
   - L1 内存缓存（`team-timeline-cache.ts`，按账号隔离、每账号 ≤40 会话、单会话 ≤80 条）全局监听 `subscribeTeamMessageChanges`（即使面板卸载亦即时脱敏/驱逐），并随 `clearLastNavigationCache` / `reconcileNavigationProviderInstance` 全清；
   - L2 Host SQLite 缓存（`TeamTimelineCache`，按 `(environment, user_id, conversation_uid, side)` 隔离、≤100 会话/账号、单条 ≤256 KiB、总量 ≤8 MiB、纯只读 `read()` + 单调 `ticket` 围栏防旧网络包覆盖新失效），通过同一 Host owner `TeamAppService` 同步覆盖 UI / SDK（`readTeamMessages({ cacheOnly })`）/ Tools（`arkme_team_messages(cache_only)`）；
   - 冷态无 L1/L2 缓存时使用 `120ms` 延迟气泡骨架屏（`data-team-timeline-skeleton="true"`）取代白屏文字，并将 `TeamGroupSourceCards` 错峰至首帧后以 `priority: 'background'` 加载。
-- **严禁将仅存于进程内存的随机 `mediaRef` 写入 SQLite 时间线缓存后缺乏跨重启/驱逐恢复能力**：
+- **团队通道及全桌面端图片加载严禁在每次重进会话时反复出现灰底「图片加载中…」阻塞等待，亦严禁为了缓存绕过团队撤权/撤回/切换账号安全红线**：
+  - **稳定资产身份与双层缓存**：浏览器侧 `MediaPresentationStore`（L1，按 `(environment, userId)` 隔离、上限 160 条 / 24 MiB 压缩 / 64 MiB 解码像素、`useSyncExternalStore` + 引用计数 + 三级单调失效围栏）以稳定 `assetKey`（如 `team:<media.key>`、`media:<fileAssetUid>`、`team-world:<imageRef>`）提供同会话切走重进 **0ms 首帧 `blob:` 直出**，彻底屏蔽刷新旋转 `mediaRef` 导致的浏览器缓存失效；Host 侧 `MediaThumbnailCache`（L2，SQLite 元数据索引 `media_thumbnail_index`/`media_thumbnail_scopes` + 私有 `0o600` 原子落盘文件 `media-thumbs-v1`，单账号 128 MiB / 2000 条、全局 512 MiB / 4000 条、纯只读 `read()` + 内存触达合批 + 孤儿文件巡检）保存插件自派生的 EXIF 校正等比 `≤512px` WebP 缩略图；
+  - **团队通道重启后先核权再水合（严禁离线/未核权读盘）**：`/api/team/media?variant=thumb` 强制保留 `Cache-Control: private, no-store`；全重启后仅当在线 `team.app.timeline` / `team.app.locate` / `team.app.external.page` 明确确认具体 `(asset, record_version)` 仍可访问后，才允许通过 `team.app.media-thumb.batch` 批量从本地 L2 水合（0 次图片上游请求），未出现在当次在线响应中的旧历史消息或旧 `record_version` 一律拒绝返回；
+  - **全路径瞬时撤权清屏**：`recall`、`edit`、`delete`、离队、退群、停止外部分享、`read-states(accessible=false)`、任意页 `timeline`/`locate`/`external.page` 401/403、SSE `changeHint`（`team.access.revoked` / `team.message.changed`）与切换账号必须同步推进单调围栏、中止在途下载/派生、以 403 拒绝在途返回、删盘并 `URL.revokeObjectURL()`；仅新消息到达（`team.message.published`）不驱逐已有图片；
+  - **柔和微光占位替代硬文字**：消息列表图片冷加载使用低对比 `.arkme-media-shimmer`（遵守 `prefers-reduced-motion`、`aria-label="图片加载中…"` 保留可访问性，不再展示硬邦邦灰底文字），同时保留独立预览窗 `[role="status"]` 文案契约与回环 2 槽流控不变量；
+  - **全场景统一覆盖**：除团队通道私聊/内部群/转发详情/对外私聊外，同步覆盖普通私聊/群聊/发给自己/快记/日历/归档/相关记录/长文（`CachedGalleryMediaImage`）、`TeamWorldImages`（移除 `window.focus` 清屏重拉 + 列表走 `thumbnail: true` + 全图 403 即刻双清）、个人世界与时间线世界卡片（`WorldService` 持久化缩略图 + L1 + `ArkmeTimelinePublicNote` 柔和微光）、团队委派群 `chatSource` 缩略图（L2 持久化 + `etag` 跨重启 304 复用），以及 Arko 附件与搜索图片持久化 `media_ref_recovery` 跨重启续签。
   - 普通聊天（`UnifiedTimelineCache`、`ChatMessageSyncStore`）与「发给自己」（`SelfFeedCache`）的 `arkme-media-v1.*` 图片/视频/原文件句柄必须将无凭据的 `refreshTarget` 元数据异步合批持久化到 `ArkmeLocalDatabase.media_ref_recovery`（按 `(environment, user_id, media_ref)` 隔离、单账号上限 20,000 / 全局 40,000、绝不落盘签名 URL 或 Token），`MediaService.fetchMedia()` 内存未命中时透明恢复并经在线后端重签（单飞合并同消息兄弟项、隐私锁 `content_access_state === 2` 与撤权 fail-closed、瞬时网络错误返回可重试 `502` 且不删盘）；
   - `ChatService.projectChatTimelineItems` 对非委派统一时间线必须显式传 `mediaRefresh`，`ChatMessageSyncService` 后台投影传 `backgroundMediaProjection: true` 防止挤掉前台 `mediaRefs`（上限 4,000，命中升 MRU）；
   - `UnifiedChatTimelineService.read(cacheOnly: true)` 与 `SelfFeedCache` 本地读取前通过 `MediaService.ensureTimelinePageMediaRecoverable` 校验句柄存活，对存量旧缓存页从 `excerptSource`/`fileAssetUid` 现场合成可恢复 `refreshTarget`（同时在返回副本中剔除无法合成的旧死 `thumbnailRef` 消除 404 闪烁），且对含不可恢复句柄（含旧缩略图、转发快照、`team_delegation` `sourceBound`）的缓存页标记 `cache.stale = true`，确保在线 `older`/`newer` 翻页回源升级 SQLite，不再永久裂图。
@@ -60,6 +65,10 @@
 - **大未读手动滚动防误消守卫**：`locateFirstUnread` 检测到用户已手动滚动、将顶部提示从 `'locating'` 切换为 `'ready'`（`已定位到首条未读 · 点击跳转`）并提前返回时，必须同步调用 `activateUnreadFallbackGuard(visibleUnreadLocateKey, after)`，防止热内存缓存会话在 `'locating'` 锁解除后于尾部滚动误发 `source.mark-read` 消掉深层未读。
 - **团队通道私聊首帧单次 `team.app.timeline` 兼容边界**：`TeamConversationPane` 首帧冷读先发 `team.app.timeline(cacheOnly: true)`；仅当响应显式携带 `cache.origin === 'local'` 或抛出 `team-timeline-cache-miss` 时再继续发网络读，避免旧宿主或单测 Mock 返回普通响应时触发双倍请求。
 - **`requestKey` 必须剥离 `optimisticDelegationPreview`**：`UnifiedChatTimelineService` 计算 SQLite `requestKey` 时必须剔除 `optimisticDelegationPreview`，否则与网络写盘的 `requestKey` 失配导致缓存永远 miss。
+- **对外私聊（`TeamExternalChatBrowser`）`fileAssetUid` 非全局唯一**：`team-external-chat-presentation.ts` 按每条消息从 `media-0` 起合成占位 UID，浏览器 `imageIdentity` 必须包含 `share.key + item.itemUid + item.version + block.sortOrder + fileAssetUid`，绝不可仅用 `fileAssetUid` 作缓存键。
+- **`TeamWorldImages` 撤权回调禁发二次请求 & 全图 403 同步清卡**：收到 `invalidateWorldImages` 时必须切至独立 `revoked` 状态，禁止仅清 L1 触发 `useEffect` 再次调用 `image.read`；灯箱大图遇到 401/403/404/409/`team-world-not-accessible` 时必须主动 `invalidateWorldImages([imageRef])` 同步清空卡片与灯箱。
+- **长缓存键截断碰撞 & `scopeGenerations` 压缩围栏回绕**：L2 缓存键 `>128` 字符必须做 SHA-256 哈希防截断撞键；L1/L2 清理 `scopeGenerations` 上限时必须先递增全局/账号级代次，且 L1 账号桶代次必须全局单调递增（防止 A → B → A 切号复用到旧代次 1）。
+- **`deriveGalleryThumbnail` 回退与大流兜底**：编码器不可用时严禁把未验证超尺寸 PNG 或 GIF 原样当作缩略图回退；无 `Content-Length` 超 20 MiB 流抛出 `team-media-too-large` 须与 `team-thumb-oversized` 一同走原图流回退；单飞派生最后一位取消（`joiners === 0`）必须同步移出 `inFlightThumbDerivations` 防止后继请求误搭已中止航班。
 
 ## 4. 跨端验收检查项
 
@@ -68,4 +77,4 @@
 - [ ] 刚打开会话时顶栏日历图标不再反复转圈，`calendar.chat-statistics` 与 `sticker-packs` 均延后至首帧后以低优先级/错峰执行。
 - [ ] `UnifiedTimelineCache.read()` / `readLocal()` 零 SQLite 写入；500 会话 `refreshHint` 突发不阻塞前台 `cacheOnly`；后台 P2.2 同步写入满载时前台 `read-local` 仍能越队抢占预留槽位秒出。
 - [ ] 进入团队通道后，点开已缓存的**团队私聊**与**团队群聊**（含切走再切回、冷重启后首次点开）：均毫秒级直出本地消息无白屏/骨架长等；冷开首次加载 120ms 后呈现一致的气泡骨架屏；撤回/编辑/删除/撤权后本地缓存即刻失效不回流。
-- [ ] 冷重启或触发大量后台消息同步后，打开已缓存的私聊/群聊/「发给自己」并上滑历史分页：图片、原图预览与下载均自动重签加载成功（无 `404 media-ref-invalid` 裂图），存量旧缓存页自动自愈且团队委派群聊重试可触发窗口刷新恢复。
+- [ ] 团队通道（私聊/群聊/对外私聊）与普通对话/世界/Arko 切走再重进：已看过的图片 0ms 瞬时直出无灰底「图片加载中…」，冷重启后在线确认权限后经本地缩略图缓存秒出（0 次图片远端重拉）；撤回/编辑/离队/403/切号立即清空无残留；点击及独立窗上下翻图无缝衔接缩略图/L1 像素至高清原图。

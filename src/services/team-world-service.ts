@@ -75,7 +75,15 @@ export class TeamWorldService {
       if (current.userId !== session.userId || current.refreshToken !== session.refreshToken) throw invalid()
       const raw: ArkmeImageBytes = { mediaType: response.headers.get('content-type') as ArkmeImageMediaType, bytes: data.length, data }
       if (options.thumbnail === true) {
-        const derived = await deriveGalleryThumbnail(raw, { ...(options.signal ? { signal: options.signal } : {}) }).catch(() => undefined)
+        let derived: Awaited<ReturnType<typeof deriveGalleryThumbnail>> | undefined
+        try {
+          derived = await deriveGalleryThumbnail(raw, { ...(options.signal ? { signal: options.signal } : {}) })
+        } catch (error) {
+          if (options.signal?.aborted) throw error
+        }
+        options.signal?.throwIfAborted()
+        const currentAfterDerive = await this.runtime.requireSession()
+        if (currentAfterDerive.userId !== session.userId || currentAfterDerive.refreshToken !== session.refreshToken) throw invalid()
         if (derived) return { mediaType: derived.mediaType, bytes: derived.bytes, data: derived.data }
       }
       return raw

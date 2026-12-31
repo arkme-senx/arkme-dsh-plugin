@@ -74,7 +74,7 @@ function ArkoMessageImage({ block, single, onOpen }: { block: ArkmeContentBlock;
 
   useEffect(() => {
     if (useL1 || !scope || !stableKey) return
-    activeFence.current = mediaPresentationStore.captureFence(scope, [])
+    activeFence.current = mediaPresentationStore.captureFence(scope, [], stableKey)
   }, [useL1, scope, stableKey, src])
 
   if (failed) return <button type="button" onClick={event => {

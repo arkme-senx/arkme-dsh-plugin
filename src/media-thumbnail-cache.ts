@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：桌面端私有可撤销缩略图持久化存储、撤权围栏与跨重启校验契约)
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, mkdirSync } from 'node:fs'
 import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises'
@@ -28,6 +29,7 @@ export interface MediaThumbnailEntry {
   readonly bytes: number
   readonly width: number
   readonly height: number
+  readonly etag?: string
 }
 
 export interface MediaThumbnailWriteFence {
@@ -65,7 +67,10 @@ function isValidUserId(userId: number): boolean {
 }
 
 function normalizeKey(value: string): string {
-  return value.trim().slice(0, 256)
+  const trimmed = value.trim()
+  if (trimmed === '') return ''
+  if (trimmed.length <= 128) return trimmed
+  return `h:${createHash('sha256').update(trimmed).digest('hex')}`
 }
 
 function normalizeScopes(scopeKeys: readonly string[]): string[] {
@@ -135,8 +140,17 @@ class FenceTracker {
     const key = this.scopeId(env, userId, clean)
     this.scopeGenerations.set(key, (this.scopeGenerations.get(key) ?? 0) + 1)
     if (this.scopeGenerations.size > 16_384) {
-      const oldest = this.scopeGenerations.keys().next().value as string | undefined
-      if (oldest !== undefined) this.scopeGenerations.delete(oldest)
+      // Advance every tracked account generation before compacting scope entries so
+      // no in-flight fence captured at default scope generation 0 can ever become valid again.
+      const seenAccounts = new Set<string>()
+      for (const existingKey of this.scopeGenerations.keys()) {
+        const parts = existingKey.split(':')
+        if (parts.length >= 2) seenAccounts.add(`${parts[0]!}:${parts[1]!}`)
+      }
+      for (const acct of seenAccounts) {
+        this.accountGenerations.set(acct, (this.accountGenerations.get(acct) ?? 0) + 1)
+      }
+      this.scopeGenerations.clear()
     }
   }
 
@@ -185,6 +199,7 @@ export class MediaThumbnailCache implements MediaThumbnailStorePort {
         bytes INTEGER NOT NULL,
         width INTEGER NOT NULL DEFAULT 0,
         height INTEGER NOT NULL DEFAULT 0,
+        etag TEXT,
         touched_at INTEGER NOT NULL,
         PRIMARY KEY (environment, user_id, cache_key)
       );
@@ -202,6 +217,10 @@ export class MediaThumbnailCache implements MediaThumbnailStorePort {
       CREATE INDEX IF NOT EXISTS media_thumbnail_scopes_cache
         ON media_thumbnail_scopes (environment, user_id, cache_key);
     `)
+    const columns = this.database.prepare('PRAGMA table_info(media_thumbnail_index)').all() as unknown as Array<{ name: string }>
+    if (!columns.some(column => column.name === 'etag')) {
+      this.database.exec('ALTER TABLE media_thumbnail_index ADD COLUMN etag TEXT')
+    }
   }
 
   private accountDir(environment: string, userId: number): string {
@@ -236,9 +255,9 @@ export class MediaThumbnailCache implements MediaThumbnailStorePort {
     const key = normalizeKey(cacheKey)
     if (!isValidUserId(userId) || key === '') return undefined
     const row = this.database.prepare(
-      'SELECT file_id, media_type, bytes, width, height FROM media_thumbnail_index WHERE environment=? AND user_id=? AND cache_key=?',
+      'SELECT file_id, media_type, bytes, width, height, etag FROM media_thumbnail_index WHERE environment=? AND user_id=? AND cache_key=?',
     ).get(env, userId, key) as {
-      file_id: string; media_type: string; bytes: number; width: number; height: number
+      file_id: string; media_type: string; bytes: number; width: number; height: number; etag: string | null
     } | undefined
     if (row === undefined || !SAFE_FILE_ID_RE.test(row.file_id) || !VALID_MEDIA_TYPES.has(row.media_type)) {
       return undefined
@@ -270,6 +289,7 @@ export class MediaThumbnailCache implements MediaThumbnailStorePort {
         bytes: buffer.byteLength,
         width: row.width,
         height: row.height,
+        ...(typeof row.etag === 'string' && row.etag !== '' ? { etag: row.etag } : {}),
       }
     } catch {
       return undefined
@@ -330,16 +350,17 @@ export class MediaThumbnailCache implements MediaThumbnailStorePort {
         this.flushTouchesInTransaction()
         const now = Date.now()
         this.database.prepare(`
-          INSERT INTO media_thumbnail_index (environment, user_id, cache_key, file_id, media_type, bytes, width, height, touched_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO media_thumbnail_index (environment, user_id, cache_key, file_id, media_type, bytes, width, height, etag, touched_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(environment, user_id, cache_key) DO UPDATE SET
             file_id = excluded.file_id,
             media_type = excluded.media_type,
             bytes = excluded.bytes,
             width = excluded.width,
             height = excluded.height,
+            etag = excluded.etag,
             touched_at = excluded.touched_at
-        `).run(env, userId, key, fileId, entry.mediaType, entry.bytes, entry.width, entry.height, now)
+        `).run(env, userId, key, fileId, entry.mediaType, entry.bytes, entry.width, entry.height, entry.etag ?? null, now)
         this.database.prepare(
           'DELETE FROM media_thumbnail_scopes WHERE environment=? AND user_id=? AND cache_key=?',
         ).run(env, userId, key)
