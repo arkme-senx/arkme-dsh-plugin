@@ -185,7 +185,7 @@ export async function handleCommonWorkspaceHostAction(
 }
 
 export interface UseScopedMiniAppWorkspaceOptions {
-  systemSlug: 'mail' | 'contacts'
+  systemSlug: 'mail' | 'contacts' | 'hardware-devices'
   accountKey: string
   supportedActions: readonly string[]
   loadFailedMessage: string
@@ -195,6 +195,7 @@ export interface UseScopedMiniAppWorkspaceOptions {
   allowLegacyOpenMiniAppUiMethod?: boolean | undefined
   observeThemeChanges?: boolean | undefined
   onIframeReady?: ((sessionId: string) => void) | undefined
+  onHardwareNativeFlow?: ((flow: { flow: string; caseId?: string; pendantId?: string; recorderId?: string }) => void) | undefined
   onHostAction: (
     sessionId: string,
     action: string,
@@ -221,6 +222,7 @@ export function useScopedMiniAppWorkspace({
   allowLegacyOpenMiniAppUiMethod = false,
   observeThemeChanges = true,
   onIframeReady,
+  onHardwareNativeFlow,
   onHostAction,
 }: UseScopedMiniAppWorkspaceOptions) {
   const [session, setSession] = useState<DesktopMiniAppSessionSummary>()
@@ -240,6 +242,8 @@ export function useScopedMiniAppWorkspace({
 
   const onHostActionRef = useRef(onHostAction)
   onHostActionRef.current = onHostAction
+  const onHardwareNativeFlowRef = useRef(onHardwareNativeFlow)
+  onHardwareNativeFlowRef.current = onHardwareNativeFlow
   const handleCloseRef = useRef(handleCloseUiMethod)
   handleCloseRef.current = handleCloseUiMethod
   const onIframeReadyRef = useRef(onIframeReady)
@@ -464,6 +468,9 @@ export function useScopedMiniAppWorkspace({
               syncThemeToIframe(sid)
               onIframeReadyRef.current?.(sid)
             }
+          }
+          if (res.hardwareNativeFlow) {
+            onHardwareNativeFlowRef.current?.(res.hardwareNativeFlow)
           }
         }).catch((err) => {
           if (sessionRef.current?.sessionId !== sid || !reqId) return

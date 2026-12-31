@@ -646,6 +646,7 @@ export function apply(ctx: Context, config: Config): void {
   configurePersistentArkmeTrustedSigningKeys(
     resolveExtensionTrustedSigningKeys(config.environment, config.extensionTrustedSigningKeys),
   )
+  let localHardwareOwnersRef: { localCase?: ReturnType<typeof createArkmeLocalHardwareOwners>['localCase']; localRecorder?: ReturnType<typeof createArkmeLocalHardwareOwners>['localRecorder'] } = {}
   const { runtime: miniAppDesktopRuntime, unsubscribe: stopMiniAppAccountScope } = createArkmeDesktopMiniAppRuntime({
     service,
     sessionStore,
@@ -654,6 +655,7 @@ export function apply(ctx: Context, config: Config): void {
     stateDirectory,
     cacheOwner: 'dsh-plugin',
     trustedSigningKeysInput: config.extensionTrustedSigningKeys,
+    getLocalHardwareOwners: () => localHardwareOwnersRef,
   })
   registerArkmeMiniAppTools(
     ctx,
@@ -1029,6 +1031,7 @@ export function apply(ctx: Context, config: Config): void {
     audioBaseUrl: config.audioBaseUrl,
     ...(config.deviceBaseUrl === undefined ? {} : { deviceBaseUrl: config.deviceBaseUrl }),
   })
+  localHardwareOwnersRef = { localCase, localRecorder }
   localRecorderReady = true
   ctx.effect(() => stopRecorderScope, 'dsh-arkme: recorder account lifetime')
   const antigravityRemoteController = createArkmeAntigravityRemoteController({

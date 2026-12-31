@@ -2015,6 +2015,10 @@ function createArkmeCoreRuntime(params: {
         trustedSigningKeysInput: ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
         ...(params.openExternalUrl === undefined ? {} : { openExternalUrl: params.openExternalUrl }),
         fetchImpl: fetchImpl as typeof fetch,
+        getLocalHardwareOwners: () => ({
+          ...(localCase ? { localCase } : {}),
+          ...(localRecorder ? { localRecorder } : {}),
+        }),
       })
       ownedStandaloneMiniAppRuntime = handle.runtime
       stopMiniAppAccountScope = handle.unsubscribe

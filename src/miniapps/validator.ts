@@ -121,6 +121,7 @@ const SYSTEM_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'system:contacts',
   'system:mail',
   'system:docs',
+  'system:hardware.devices',
 ])
 
 const ROOM_SCOPES = new Set<string>(['room:session', 'room:state'])
@@ -1935,6 +1936,7 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamIntake(?:${dot})manage\b|['"]mp\.data\.teamIntake\.manage['"]`, 'g'), 'team_intake:manage'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})contacts(?:${dot})(?:query|mutate)\b|['"]mp\.data\.contacts\.(?:query|mutate)['"]`, 'g'), 'system:contacts'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})mail(?:${dot})(?:query|mutate)\b|['"]mp\.data\.mail\.(?:query|mutate)['"]`, 'g'), 'system:mail'],
+    [new RegExp(String.raw`\bmp(?:${dot})systemHardware(?:${dot})(?:getCapabilities|getSnapshot|invoke)\b|['"]mp\.systemHardware\.(?:getCapabilities|getSnapshot|invoke)['"]`, 'g'), 'system:hardware.devices'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})dingtalkArchive(?:${dot})(?:bindQuery|bindMutate)\b|['"]mp\.data\.dingtalkArchive\.(?:bindQuery|bindMutate)['"]`, 'g'), 'dingtalk_archive:bind'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})dingtalkArchive(?:${dot})(?:boundQuery|boundMutate)\b|['"]mp\.data\.dingtalkArchive\.(?:boundQuery|boundMutate)['"]`, 'g'), 'dingtalk_archive:bound_read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})wechatImport(?:${dot})query\b|['"]mp\.data\.wechatImport\.query['"]`, 'g'), 'wechat_import:read'],

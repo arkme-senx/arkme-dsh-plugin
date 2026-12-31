@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v144
+# 跨端功能契约与避坑索引 v145
 
-> 最新编辑时间：2026-12-31 16:58 (UTC+08:00)
+> 最新编辑时间：2026-12-31 18:30 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端「本地设备」官方系统小程序并行验证与 `mp.systemHardware.*` 薄语义宿主桥（`system_slug="hardware-devices"`、`system:hardware.devices`、`bridge 2.17.0`、零自动开 CP210x 串口、`doNotUnplug` 原生横幅常驻与 `「体验新版」` 可逆切换）** | 🧪 Phase 1 开发、单测与跨模型评审验证中（`feat/c20261231-hardware-devices-miniapp`，配套 `jotmo-extension-publish` + `jotmo-frontend-web` + `jotmo-frontend-ios`） | v1 | [hardware-devices-system-miniapp.md](./hardware-devices-system-miniapp.md) | `src/miniapps/{types,validator,self-heal,openapi-sync,system-hardware-host-bridge,desktop-runtime.ts,desktop-runtime/*}.ts`, `src/client/{hardware-devices-miniapp-pref,use-scoped-miniapp-workspace}.ts`, `src/client/recordings/{HardwareDevicesMiniAppPanel,LocalRecorderEntry}.tsx`, `src/{platform-runtime-factory,standalone-core,index}.ts` | 2026-12-31 18:30 |
 | **团队归属小程序全生命周期管理（创建者/管理员四面覆盖：`TeamMiniAppManageModal` 4 状态管理台、详情页服务端 `can_*` 治理栏、`teamMiniAppAdminV1` 11 项 SDK、DSH Tools 与 CLI、零裸 `team_id` 泄露）** | 🟢 3 轮跨模型交叉评审收敛 + 双 `tsc`/`build`/全量测试门禁通过，合入 `dev` → `master` 发布（`codex/c20261231-team-miniapp-admin`） | v1 | [team-miniapp-admin.md](./team-miniapp-admin.md) | `src/extensions/team-miniapp-admin.ts`, `src/host-routes/extensions-miniapps-remote.ts`, `src/sdk/domains/extensions-remote.ts`, `src/tools/miniapps/index.ts`, `src/miniapps/{publisher,openapi-client,cli}.ts`, `src/client/{team-phase1/TeamMiniAppManageModal,team-phase1/TeamSpacePanel,ArkmeExtensionDetailModal,ArkmeExtensionPublishDialog,ArkmeUnifiedMarketPage}.tsx` | 2026-12-31 15:58 |
 | **团队通用外部邀请链接二维码分享 & 成员自助门禁人脸与策略受控远程开门（Host/SDK/DSH Tools/UI 全覆盖、E2EE 密钥隔离、多门 `doorNo` 严检、跨弹窗未知结果锁定与显式确认钩子）** | 🔵 开发验证与多模型交叉评审收敛中（`feat/c20261231-team-invite-face`） | v1 | [team-invite-and-face-enroll.md](./team-invite-and-face-enroll.md) | `src/services/team-app-service.ts`, `src/sdk/domains/teams-contacts.ts`, `src/tools/business/contacts/team-members.ts`, `src/client/redesign/contacts/{TeamDetailPane,TeamInviteShareDialog,TeamHardwareAccessDialog}.tsx` | 2026-12-31 13:22 |
 | **跨端统一转发目标目录与个人 Bot 可达性（4→1 收口至 `UnifiedForwardDialog` + `useUnifiedForwardDirectory`、合并 Chat-owned 个人 Bot、搜索穿透隐藏/分页与 `openBotChat` 延迟解析、免社交手机门禁误拦）** | 🟢 3 轮交叉评审收敛 + 16 套件单测/双 `tsc`/`build`/`.tgz` 验证通过，合入 `dev` → `master` 发布（`codex/c20261230-unified-forward-directory`） | v4 | [unified-forward-target-directory.md](./unified-forward-target-directory.md) | `src/client/{unified-forward-targets,unified-forward-directory}.ts`, `src/client/{UnifiedForwardDialog,TeamForwardDialog,ArkmeSidebar,ArkmeMessageActions,recordings/RecordingTranscriptForward}.tsx`, `src/services/bot-service.ts` | 2026-12-31 00:16 |

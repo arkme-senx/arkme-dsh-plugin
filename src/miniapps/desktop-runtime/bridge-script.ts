@@ -1571,6 +1571,11 @@ ${strictFlagSnippet}${bootstrapSnippet}${bootEpochSnippet}${bootCacheSnippet}
         listEvents: function (p) { return call('mp.systemAccount.listEvents', p || {}); },
         listTrusted: function (p) { return call('mp.systemAccount.listTrusted', p || {}); },
         openFileTransfer: function (p) { return call('mp.systemAccount.openFileTransfer', p || {}); }
+      },
+      systemHardware: {
+        getCapabilities: function (p) { return call('mp.systemHardware.getCapabilities', p || {}); },
+        getSnapshot: function (p) { return call('mp.systemHardware.getSnapshot', p || {}, 60000); },
+        invoke: function (p) { return call('mp.systemHardware.invoke', p || {}, 120000); }
       }` : ''}
     };
   }

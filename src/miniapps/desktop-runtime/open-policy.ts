@@ -325,6 +325,9 @@ export const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.systemAccount.listEvents': 'system:account.devices',
   'mp.systemAccount.listTrusted': 'system:account.devices',
   'mp.systemAccount.openFileTransfer': 'system:account.devices',
+  'mp.systemHardware.getCapabilities': 'system:hardware.devices',
+  'mp.systemHardware.getSnapshot': 'system:hardware.devices',
+  'mp.systemHardware.invoke': 'system:hardware.devices',
 }
 
 /** Official first-party MiniApps verified by Ed25519 signature that auto-confirm strictly allowlisted default_range grants on first open. */

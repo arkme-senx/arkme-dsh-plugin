@@ -3588,7 +3588,7 @@ export class ArkmeDesktopMiniAppRuntime {
   }): Promise<DesktopMiniAppSessionSummary> {
     const expectedAccountEpoch = this.accountEpoch
     const slug = input.systemSlug.trim()
-    if (slug !== 'contacts' && slug !== 'mail') {
+    if (slug !== 'contacts' && slug !== 'mail' && slug !== 'hardware-devices') {
       throw new Error(`不支持的系统小程序标识：${slug}`)
     }
     interface ResolveSystemInstallPayload {
@@ -3615,7 +3615,7 @@ export class ArkmeDesktopMiniAppRuntime {
         '/api/v1/extensions/resolve-install',
         {
           system_slug: slug,
-          client_bridge_version: '1.0.0',
+          client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
           ...(input.version?.trim() ? { version: input.version.trim() } : {}),
         },
         input.signal,
@@ -3705,7 +3705,14 @@ export class ArkmeDesktopMiniAppRuntime {
         required: p.required !== false,
       }
     })
-    const expectedScope = slug === 'contacts' ? 'system:contacts' : slug === 'mail' ? 'system:mail' : ''
+    const expectedScope =
+      slug === 'contacts'
+        ? 'system:contacts'
+        : slug === 'mail'
+          ? 'system:mail'
+          : slug === 'hardware-devices'
+            ? 'system:hardware.devices'
+            : ''
     if (!expectedScope || !normalizedPermissions.some((p) => p.scope === expectedScope)) {
       throw new Error(`系统组件 manifest 未声明必需权限 ${expectedScope}`)
     }
@@ -3730,7 +3737,11 @@ export class ArkmeDesktopMiniAppRuntime {
       systemSlug: slug,
       name: typeof manifest.name === 'string' && manifest.name.trim() !== ''
         ? manifest.name.trim()
-        : slug === 'mail' ? '即我邮箱' : '联系人',
+        : slug === 'mail'
+          ? '即我邮箱'
+          : slug === 'hardware-devices'
+            ? '我的设备'
+            : '联系人',
       description: typeof manifest.description === 'string' ? manifest.description : '',
       version,
       entry,
