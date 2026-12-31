@@ -3124,4 +3124,17 @@ Arko 随身快捷窗|Arko Quick Window
 仅文本|Text only
 切换支持图片的模型|Switch to a vision model
 关闭错误提示|Dismiss error
+恢复 Arko 会话失败：{v0}|Failed to restore Arko session: {v0}
+读取待发送消息失败：{v0}|Failed to load pending message: {v0}
+放弃待发送消息失败：{v0}|Failed to discard pending message: {v0}
+加载模型目录失败：{v0}|Failed to load model catalog: {v0}
+发送消息失败：{v0}|Failed to send message: {v0}
+新建 Arko 对话失败：{v0}|Failed to start a new Arko conversation: {v0}
+创建分支对话失败：{v0}|Failed to create branch conversation: {v0}
+向远程电脑派发任务失败：{v0}|Failed to dispatch task to remote computer: {v0}
+向本机电脑派发任务失败：{v0}|Failed to dispatch task to this computer: {v0}
+{v0}：{v1}（点击重试）|{v0}: {v1} (Click to retry)
+当前请求较多，请稍后重试|Too many requests right now, please try again shortly
+网络连接失败，请稍后重试|Network connection failed, please try again shortly
+请求已取消，请重试|Request was cancelled, please try again
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))
