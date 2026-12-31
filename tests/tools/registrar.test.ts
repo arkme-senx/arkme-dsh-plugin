@@ -411,7 +411,7 @@ describe('registerArkmeTools', () => {
       'arkme_dsh_annotations_read', 'arkme_dsh_annotations_write',
       'arkme_message_sync_status', 'arkme_message_sync_retry',
       'arkme_self_roles_list', 'arkme_self_roles_write',
-      'arkme_official_notifications_list', 'arkme_official_notification_detail', 'arkme_official_notifications_read', 'arkme_team_profile', 'arkme_team_profile_update', 'arkme_team_member_candidates', 'arkme_team_members_add', 'arkme_team_member_set_role', 'arkme_team_external_chats', 'arkme_team_external_chat_share', 'arkme_team_message_delete', 'arkme_team_message_recall', 'arkme_team_message_edit', 'arkme_team_message_forward', 'arkme_team_message_copy_link', 'arkme_team_message_report', 'arkme_team_send_task', 'arkme_team_marks', 'arkme_team_mark_change', 'arkme_team_history', 'arkme_team_messages', 'arkme_team_message_send',
+      'arkme_official_notifications_list', 'arkme_official_notification_detail', 'arkme_official_notifications_read', 'arkme_team_profile', 'arkme_team_profile_update', 'arkme_team_member_candidates', 'arkme_team_members_add', 'arkme_team_member_set_role', 'arkme_team_self_nickname_set', 'arkme_team_invite_get', 'arkme_team_invite_manage', 'arkme_team_hardware_status', 'arkme_team_hardware_door_open', 'arkme_team_hardware_door_job', 'arkme_team_hardware_door_policy', 'arkme_team_external_chats', 'arkme_team_external_chat_share', 'arkme_team_message_delete', 'arkme_team_message_recall', 'arkme_team_message_edit', 'arkme_team_message_forward', 'arkme_team_message_copy_link', 'arkme_team_message_report', 'arkme_team_send_task', 'arkme_team_marks', 'arkme_team_mark_change', 'arkme_team_history', 'arkme_team_messages', 'arkme_team_message_send',
       'arkme_team_notification_conversations',
       'arkme_team_notification_policy',
       'arkme_team_notification_policy_set',
@@ -1712,5 +1712,292 @@ it('enforces exact branch-specific allowedActions across opposing branches and a
     expect((await run(`ok-${index}`)).isError, `${item.name} / ${item.matchingReply}`).toBe(false)
     expect(item.spy).toHaveBeenCalledOnce()
   }
+  await mounted.dispose()
+})
+
+it('sanitizes arkme_team_self_nickname_set confirmation prompts and blocks control-char-only clears', async () => {
+  const ctx = await setup()
+  const setMyTeamNickname = vi.fn(async () => ({
+    teamRef: 'team-1', teamNickname: '小明 研发', arkmeNickname: '张三', displayName: '小明 研发', updatedAtMillis: 1,
+  }))
+  const mounted = await mountArkmeTools(ctx, 'business', { ...ports, setMyTeamNickname } as unknown as ArkmeToolPorts)
+
+  const ctrlEvents = sessionEvents()
+  const ctrlAgent = { id: SessionId('nick-ctrl'), session: { events: ctrlEvents } } as unknown as Agent
+  const ctrlPrep = await ctx.tools.execute({
+    callId: CallId('nick-ctrl-1'),
+    name: 'arkme_team_self_nickname_set',
+    arguments: { team_ref: 'team-1', nickname: '\u0000\u007f' },
+    agent: ctrlAgent,
+    signal: new AbortController().signal,
+  })
+  const ctrlQuestion = JSON.stringify(ctrlPrep.value)
+  expect(ctrlQuestion).toContain('无效控制字符')
+  expect(ctrlQuestion).not.toContain('清空')
+  ctrlEvents.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认清空' }] } })
+  const ctrlBlocked = await ctx.tools.execute({
+    callId: CallId('nick-ctrl-2'),
+    name: 'arkme_team_self_nickname_set',
+    arguments: { team_ref: 'team-1', nickname: '\u0000\u007f' },
+    agent: ctrlAgent,
+    signal: new AbortController().signal,
+  })
+  expect(JSON.stringify(ctrlBlocked.value)).toContain('confirmation_required')
+  expect(setMyTeamNickname).not.toHaveBeenCalled()
+
+  const setEvents = sessionEvents()
+  const setAgent = { id: SessionId('nick-set'), session: { events: setEvents } } as unknown as Agent
+  const setPrep = await ctx.tools.execute({
+    callId: CallId('nick-set-1'),
+    name: 'arkme_team_self_nickname_set',
+    arguments: { team_ref: 'team-1', nickname: '  小明\t研发\u0000  ' },
+    agent: setAgent,
+    signal: new AbortController().signal,
+  })
+  expect(JSON.stringify(setPrep.value)).toContain('修改为“小明 研发”')
+  setEvents.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认修改' }] } })
+  const setOk = await ctx.tools.execute({
+    callId: CallId('nick-set-2'),
+    name: 'arkme_team_self_nickname_set',
+    arguments: { team_ref: 'team-1', nickname: '  小明\t研发\u0000  ' },
+    agent: setAgent,
+    signal: new AbortController().signal,
+  })
+  expect(setOk.isError).toBe(false)
+  expect(setMyTeamNickname).toHaveBeenCalledWith('team-1', '  小明\t研发\u0000  ', expect.any(AbortSignal))
+
+  const nelEvents = sessionEvents()
+  const nelAgent = { id: SessionId('nick-nel'), session: { events: nelEvents } } as unknown as Agent
+  const nelPrep = await ctx.tools.execute({
+    callId: CallId('nick-nel-1'),
+    name: 'arkme_team_self_nickname_set',
+    arguments: { team_ref: 'team-1', nickname: '\u0085' },
+    agent: nelAgent,
+    signal: new AbortController().signal,
+  })
+  expect(JSON.stringify(nelPrep.value)).toContain('清空')
+
+  const bomEvents = sessionEvents()
+  const bomAgent = { id: SessionId('nick-bom'), session: { events: bomEvents } } as unknown as Agent
+  const bomPrep = await ctx.tools.execute({
+    callId: CallId('nick-bom-1'),
+    name: 'arkme_team_self_nickname_set',
+    arguments: { team_ref: 'team-1', nickname: '\ufeff' },
+    agent: bomAgent,
+    signal: new AbortController().signal,
+  })
+  const bomText = JSON.stringify(bomPrep.value)
+  expect(bomText).toContain('修改为“⟨BOM⟩”')
+  expect(bomText).not.toContain('清空')
+
+  await mounted.dispose()
+})
+
+it('enforces rich conversational confirmation and argument binding for team invite & hardware write tools', async () => {
+  const ctx = await setup()
+  const manageTeamExternalInvite = vi.fn(async () => ({ invite: null }))
+  const getTeamHardwareAccessStatus = vi.fn(async () => ({
+    isAdmin: true,
+    webFaceEnrollUrl: 'https://jiwo.cc/team/face-enroll?team_id=24',
+    devices: [{
+      deviceId: 'hw_d11s',
+      name: '海康考勤机',
+      location: '门口',
+      online: true,
+      bindingEpoch: 1,
+      capabilitiesVersion: 'v2:e1:abc',
+      supportsSelfEnroll: true,
+      supportsSelfDelete: true,
+      supportsDoorOpen: true,
+      doorOpenRequiresDoorNo: true,
+      canOpenDoor: true,
+      doorOpenPolicy: 'admin_only' as const,
+      faceStatus: 'not_enrolled' as const,
+      displayName: '',
+      enrolledAt: 0,
+      lastErrorCode: '',
+      lastErrorMessage: '',
+    }],
+  }))
+  const openTeamHardwareDoor = vi.fn(async () => ({
+    job: { jobId: 'hwj_1', deviceId: 'hw_d11s', action: 'door.open', status: 'queued', errorCode: '', errorMessage: '', deadlineAt: 0, createdAt: 0, updatedAt: 0 },
+  }))
+  const setTeamHardwareDoorPolicy = vi.fn(async () => ({
+    deviceId: 'hw_d11s', doorOpenPolicy: 'whitelist', doorOpenAllowedUserIds: [11, 22],
+  }))
+  const getTeamProfileByRef = vi.fn(async () => ({ name: '森果云', jotmoId: 'senguoyun' }))
+  const mounted = await mountArkmeTools(ctx, 'business', {
+    ...ports,
+    getTeamProfileByRef,
+    manageTeamExternalInvite,
+    getTeamHardwareAccessStatus,
+    openTeamHardwareDoor,
+    setTeamHardwareDoorPolicy,
+  } as unknown as ArkmeToolPorts)
+
+  const sig = new AbortController().signal
+
+  // 1. arkme_team_invite_manage: rejects expires_days > 30 before confirmation; binds team + limits in prompt
+  const invEvents = sessionEvents()
+  const invAgent = { id: SessionId('inv-1'), session: { events: invEvents } } as unknown as Agent
+  const badInv = await ctx.tools.execute({
+    callId: CallId('inv-bad'),
+    name: 'arkme_team_invite_manage',
+    arguments: { team_ref: 'team-24', action: 'update', expires_days: 90 },
+    agent: invAgent,
+    signal: sig,
+  })
+  expect(badInv.isError).toBe(true)
+  expect(manageTeamExternalInvite).not.toHaveBeenCalled()
+
+  const invPrep = await ctx.tools.execute({
+    callId: CallId('inv-p1'),
+    name: 'arkme_team_invite_manage',
+    arguments: { team_ref: 'team-24', action: 'update', expires_days: 14, max_uses: 500 },
+    agent: invAgent,
+    signal: sig,
+  })
+  const invPrompt = JSON.stringify(invPrep.value)
+  expect(invPrompt).toContain('森果云')
+  expect(invPrompt).toContain('有效期 14 天')
+  expect(invPrompt).toContain('人数上限 500 人')
+  invEvents.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认更新' }] } })
+  // Argument change invalidates confirmation
+  const invChanged = await ctx.tools.execute({
+    callId: CallId('inv-c2'),
+    name: 'arkme_team_invite_manage',
+    arguments: { team_ref: 'team-24', action: 'update', expires_days: 30, max_uses: 500 },
+    agent: invAgent,
+    signal: sig,
+  })
+  expect(JSON.stringify(invChanged.value)).toContain('confirmation_required')
+  expect(manageTeamExternalInvite).not.toHaveBeenCalled()
+  invEvents.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认更新' }] } })
+  const invExec = await ctx.tools.execute({
+    callId: CallId('inv-c3'),
+    name: 'arkme_team_invite_manage',
+    arguments: { team_ref: 'team-24', action: 'update', expires_days: 30, max_uses: 500 },
+    agent: invAgent,
+    signal: sig,
+  })
+  expect(invExec.isError).toBe(false)
+  expect(manageTeamExternalInvite).toHaveBeenCalledWith(
+    { teamRef: 'team-24', action: 'update', expiresDays: 30, maxUses: 500 },
+    expect.any(AbortSignal),
+  )
+
+  // 2. arkme_team_hardware_door_open: rejects invalid door_no & missing required door_no; shows team + device + door_no
+  const doorEvents = sessionEvents()
+  const doorAgent = { id: SessionId('door-1'), session: { events: doorEvents } } as unknown as Agent
+  const badDoor = await ctx.tools.execute({
+    callId: CallId('door-bad'),
+    name: 'arkme_team_hardware_door_open',
+    arguments: { team_ref: 'team-24', device_id: 'hw_d11s', expected_capabilities_version: 'v2:e1:abc', door_no: 0 },
+    agent: doorAgent,
+    signal: sig,
+  })
+  expect(badDoor.isError).toBe(true)
+  const missingDoorNo = await ctx.tools.execute({
+    callId: CallId('door-miss'),
+    name: 'arkme_team_hardware_door_open',
+    arguments: { team_ref: 'team-24', device_id: 'hw_d11s', expected_capabilities_version: 'v2:e1:abc' },
+    agent: doorAgent,
+    signal: sig,
+  })
+  expect(missingDoorNo.isError).toBe(true)
+
+  // Unknown device_id & status-lookup failures fail closed before confirmation
+  const unknownDevice = await ctx.tools.execute({
+    callId: CallId('door-unknown'),
+    name: 'arkme_team_hardware_door_open',
+    arguments: { team_ref: 'team-24', device_id: 'hw_nonexistent', expected_capabilities_version: 'v2:e1:abc' },
+    agent: doorAgent,
+    signal: sig,
+  })
+  expect(unknownDevice.isError).toBe(true)
+  getTeamHardwareAccessStatus.mockRejectedValueOnce(new Error('upstream status unavailable'))
+  const statusFailed = await ctx.tools.execute({
+    callId: CallId('door-status-err'),
+    name: 'arkme_team_hardware_door_open',
+    arguments: { team_ref: 'team-24', device_id: 'hw_d11s', expected_capabilities_version: 'v2:e1:abc', door_no: 2 },
+    agent: doorAgent,
+    signal: sig,
+  })
+  expect(statusFailed.isError).toBe(true)
+
+  const doorPrep = await ctx.tools.execute({
+    callId: CallId('door-p1'),
+    name: 'arkme_team_hardware_door_open',
+    arguments: { team_ref: 'team-24', device_id: 'hw_d11s', expected_capabilities_version: 'v2:e1:abc', door_no: 2 },
+    agent: doorAgent,
+    signal: sig,
+  })
+  const doorPrompt = JSON.stringify(doorPrep.value)
+  expect(doorPrompt).toContain('森果云')
+  expect(doorPrompt).toContain('海康考勤机')
+  expect(doorPrompt).toContain('第 2 号门')
+  doorEvents.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认开门' }] } })
+  const doorExec = await ctx.tools.execute({
+    callId: CallId('door-c2'),
+    name: 'arkme_team_hardware_door_open',
+    arguments: { team_ref: 'team-24', device_id: 'hw_d11s', expected_capabilities_version: 'v2:e1:abc', door_no: 2 },
+    agent: doorAgent,
+    signal: sig,
+  })
+  expect(doorExec.isError).toBe(false)
+  expect(openTeamHardwareDoor).toHaveBeenCalledWith(
+    expect.objectContaining({ teamRef: 'team-24', deviceId: 'hw_d11s', expectedCapabilitiesVersion: 'v2:e1:abc', doorNo: 2 }),
+    expect.any(AbortSignal),
+  )
+
+  // 3. arkme_team_hardware_door_policy: includes team, device, and explicit whitelist user IDs
+  const polEvents = sessionEvents()
+  const polAgent = { id: SessionId('pol-1'), session: { events: polEvents } } as unknown as Agent
+  const polPrep = await ctx.tools.execute({
+    callId: CallId('pol-p1'),
+    name: 'arkme_team_hardware_door_policy',
+    arguments: {
+      team_ref: 'team-24',
+      device_id: 'hw_d11s',
+      expected_binding_epoch: 1,
+      expected_capabilities_version: 'v2:e1:abc',
+      policy: 'whitelist',
+      allowed_user_ids: [11, 22],
+    },
+    agent: polAgent,
+    signal: sig,
+  })
+  const polPrompt = JSON.stringify(polPrep.value)
+  expect(polPrompt).toContain('森果云')
+  expect(polPrompt).toContain('海康考勤机')
+  expect(polPrompt).toContain('[11, 22]')
+  polEvents.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认修改' }] } })
+  const polExec = await ctx.tools.execute({
+    callId: CallId('pol-c2'),
+    name: 'arkme_team_hardware_door_policy',
+    arguments: {
+      team_ref: 'team-24',
+      device_id: 'hw_d11s',
+      expected_binding_epoch: 1,
+      expected_capabilities_version: 'v2:e1:abc',
+      policy: 'whitelist',
+      allowed_user_ids: [11, 22],
+    },
+    agent: polAgent,
+    signal: sig,
+  })
+  expect(polExec.isError).toBe(false)
+  expect(setTeamHardwareDoorPolicy).toHaveBeenCalledWith(
+    expect.objectContaining({
+      teamRef: 'team-24',
+      deviceId: 'hw_d11s',
+      expectedBindingEpoch: 1,
+      expectedCapabilitiesVersion: 'v2:e1:abc',
+      policy: 'whitelist',
+      allowedUserIds: [11, 22],
+    }),
+    expect.any(AbortSignal),
+  )
+
   await mounted.dispose()
 })

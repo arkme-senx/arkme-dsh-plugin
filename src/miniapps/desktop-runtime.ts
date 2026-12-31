@@ -12,11 +12,12 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-event-platform-desktop.md (跨端对齐必读：桌面端事件平台 16 项原语、event:* 权限隔离与原生确认门禁)
 // PARITY_SPEC: docs/feature-parity/device-security-system-miniapp.md (跨端对齐必读：官方系统小程序 trust_tier=system 验签、system_slug 解析、自动授权与 mp.systemAccount.* 安全门禁)
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import semver from 'semver'
 import { buildDesktopAppShellBaselineCSS } from './audit-probe.js'
 import { auditMiniAppDirectory, type MiniAppAuditIssue } from './audit.js'
 import {
@@ -103,6 +104,7 @@ import {
   SHA256_RE,
   STRICT_ISOLATED_FORBIDDEN_SCOPES,
   SYSTEM_SLUG_RE,
+  stableCanonicalJson,
   extractManifestActionMetricAgg,
   launchSystemBrowserUrl,
   normalizePlatformCapabilities,
@@ -245,6 +247,8 @@ export class ArkmeDesktopMiniAppRuntime {
   private readonly grantRevisions = new Map<string, number>()
   private readonly grantMutationQueue = new Map<string, Promise<void>>()
   private persistedGrantsLoaded = false
+  private persistedGrantsMtimeMs = -1
+  private persistedGrantsSize = -1
   private latestSessionId: string | undefined
   private readonly cacheDir: string
   private readonly bundleCacheOwnerLease: BundleCacheOwnerLease
@@ -348,7 +352,28 @@ export class ArkmeDesktopMiniAppRuntime {
       hasActivityWriteGrant: (session) => this.hasActivityWriteGrant(session),
       discardTrackedActivities: (session, targetVisitId) => this.discardTrackedActivities(session, targetVisitId),
       authoritativeGrantsForSession: (session) => this.authoritativeGrantsForSession(session),
+      assertSessionArtifactMatchesInstallation: (session) => this.assertSessionArtifactMatchesInstallation(session),
       confirmGrants: (confirmInput) => this.confirmGrants(confirmInput),
+    }
+  }
+
+  /**
+   * Fail-closed guard for shared `installation_id` windows: prevents a superseded old-version
+   * window from calling cloud `mp.teamCollection.*` after another window updated the installation.
+   */
+  private assertSessionArtifactMatchesInstallation(session: DesktopMiniAppSessionInternal): void {
+    if (!MINIAPP_ID_RE.test(session.extensionId)) return
+    this.ensurePersistedGrantsLoaded()
+    const saved = this.persistedGrants.get(session.installationId)
+    if (
+      saved &&
+      saved.extensionId === session.extensionId &&
+      (saved.version !== session.version || saved.webSha256.toLowerCase() !== session.webSha256.toLowerCase())
+    ) {
+      throw Object.assign(
+        new Error('该小程序已在其他窗口更新到新版本，当前旧窗口已暂停访问团队数据，请重新打开最新版本'),
+        { code: 'team_data_space_mount_reapproval_required' },
+      )
     }
   }
 
@@ -685,11 +710,37 @@ export class ArkmeDesktopMiniAppRuntime {
   }
 
   private ensurePersistedGrantsLoaded(): void {
-    if (this.persistedGrantsLoaded) return
-    this.persistedGrantsLoaded = true
-    if (!this.persistGrantsToDisk) return
+    if (!this.persistGrantsToDisk) {
+      this.persistedGrantsLoaded = true
+      return
+    }
     const filePath = this.grantsStorePath()
-    if (!existsSync(filePath)) return
+    let stat: { mtimeMs: number; size: number } | undefined
+    try {
+      stat = statSync(filePath)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        if (this.persistedGrantsLoaded && this.persistedGrantsMtimeMs !== -1) {
+          this.persistedGrants.clear()
+        }
+        this.persistedGrantsLoaded = true
+        this.persistedGrantsMtimeMs = -1
+        this.persistedGrantsSize = -1
+        return
+      }
+      return
+    }
+    if (
+      this.persistedGrantsLoaded &&
+      stat.mtimeMs === this.persistedGrantsMtimeMs &&
+      stat.size === this.persistedGrantsSize
+    ) {
+      return
+    }
+    this.persistedGrantsLoaded = true
+    this.persistedGrantsMtimeMs = stat.mtimeMs
+    this.persistedGrantsSize = stat.size
+    this.persistedGrants.clear()
     try {
       const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
@@ -804,6 +855,9 @@ export class ArkmeDesktopMiniAppRuntime {
       })
       writeFileSync(tmpPath, payload, { mode: 0o600 })
       renameSync(tmpPath, filePath)
+      const stat = statSync(filePath)
+      this.persistedGrantsMtimeMs = stat.mtimeMs
+      this.persistedGrantsSize = stat.size
     } catch {
       // Non-fatal: in-memory grant cache still protects current process reopens
     }
@@ -991,6 +1045,676 @@ export class ArkmeDesktopMiniAppRuntime {
       grantsConfirmed: exactPackageMatch && allRequiredSatisfied,
       ...(resolvedPrevDeclared !== undefined ? { previouslyDeclaredScopes: [...resolvedPrevDeclared] } : {}),
       ...(historyIncomplete ? { priorDeclaredScopesUnknown: true } : {}),
+    }
+  }
+
+  private static parseGrantInputs(raw: unknown, strict = false): DesktopMiniAppGrantInput[] | null {
+    if (!Array.isArray(raw)) return strict ? null : []
+    const grants: DesktopMiniAppGrantInput[] = []
+    for (const item of raw) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        if (strict) return null
+        continue
+      }
+      const g = item as Record<string, unknown>
+      const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
+      const range = g.range === 'all' ||
+        g.range === 'topics' ||
+        g.range === 'created_by_app' ||
+        g.range === 'room' ||
+        g.range === 'conversation' ||
+        g.range === 'selected_teams' ||
+        g.range === 'direct_only' ||
+        g.range === 'group_only' ||
+        g.range === 'selected_chats'
+        ? g.range
+        : undefined
+      if (!scope || !range) {
+        if (strict) return null
+        continue
+      }
+      const allowedTopics = Array.isArray(g.allowed_topic_uids)
+        ? g.allowed_topic_uids.filter((t): t is string => typeof t === 'string' && t.trim() !== '').map((t) => t.trim())
+        : undefined
+      const allowedTeamIds = range === 'selected_teams' ? sanitizeAllowedTeamIds(g.allowed_team_ids) : undefined
+      if (range === 'selected_teams' && !allowedTeamIds) {
+        if (strict) return null
+        continue
+      }
+      const allowedChatUids = range === 'selected_chats' ? sanitizeAllowedChatSessionUids(g.allowed_chat_session_uids) : undefined
+      if (range === 'selected_chats' && !allowedChatUids) {
+        if (strict) return null
+        continue
+      }
+      grants.push({
+        scope,
+        range,
+        ...(range === 'topics' && allowedTopics && allowedTopics.length > 0 ? { allowed_topic_uids: allowedTopics } : {}),
+        ...(range === 'selected_teams' && allowedTeamIds ? { allowed_team_ids: allowedTeamIds } : {}),
+        ...(range === 'selected_chats' && allowedChatUids ? { allowed_chat_session_uids: allowedChatUids } : {}),
+      })
+    }
+    return grants
+  }
+
+  private static isGrantNotFoundError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false
+    const e = error as { code?: unknown; httpStatus?: unknown; upstreamStatus?: unknown; status?: unknown; statusCode?: unknown }
+    const code = typeof e.code === 'string' ? e.code.trim().toLowerCase() : ''
+    if (code === 'grant_not_found' || code === 'not_found' || code === 'arkme-code-404') return true
+    const status = Number(e.upstreamStatus ?? e.status ?? e.statusCode ?? e.httpStatus ?? 0)
+    return status === 404
+  }
+
+  private static isGrantConflictError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false
+    const e = error as { code?: unknown; httpStatus?: unknown; upstreamStatus?: unknown; status?: unknown; statusCode?: unknown }
+    const code = typeof e.code === 'string' ? e.code.trim().toLowerCase() : ''
+    if (code === 'grant_conflict') return true
+    const status = Number(e.upstreamStatus ?? e.status ?? e.statusCode ?? e.httpStatus ?? 0)
+    return status === 409
+  }
+
+  private static extractNextCloudGrantRevision(writeRes: unknown, expectedGrantRevision: number): number {
+    if (
+      writeRes
+      && typeof writeRes === 'object'
+      && !Array.isArray(writeRes)
+      && typeof (writeRes as { grant_revision?: unknown }).grant_revision === 'number'
+      && Number.isSafeInteger((writeRes as { grant_revision: number }).grant_revision)
+      && (writeRes as { grant_revision: number }).grant_revision >= 0
+    ) {
+      return (writeRes as { grant_revision: number }).grant_revision
+    }
+    return expectedGrantRevision < 0 ? 1 : expectedGrantRevision + 1
+  }
+
+  /**
+   * Projects authoritative cloud grants into Desktop's view while preserving explicit local
+   * opt-outs of `activity:write` (the backend may auto-fill baseline `activity:write`).
+   */
+  private static doesCloudGrantMatchSessionArtifact(
+    cloudAuth: Pick<PersistedDesktopGrantRecord, 'version' | 'webSha256'>,
+    session: Pick<DesktopMiniAppSessionInternal, 'version' | 'webSha256'>,
+  ): boolean {
+    const cloudVersion = cloudAuth.version.trim()
+    const cloudSha = cloudAuth.webSha256.trim().toLowerCase()
+    if (cloudVersion === '' && cloudSha === '') return true
+    if (cloudVersion !== '' && cloudVersion !== session.version) return false
+    if (cloudSha !== '' && cloudSha !== session.webSha256.toLowerCase()) return false
+    return true
+  }
+
+  private static canSessionWriteOverCloudArtifact(
+    cloudAuth: Pick<PersistedDesktopGrantRecord, 'version' | 'webSha256'> | undefined,
+    target: Pick<DesktopMiniAppSessionInternal, 'version' | 'webSha256'>,
+    allowForwardUpgrade: boolean,
+  ): boolean {
+    if (!cloudAuth) return true
+    if (ArkmeDesktopMiniAppRuntime.doesCloudGrantMatchSessionArtifact(cloudAuth, target)) {
+      return true
+    }
+    if (!allowForwardUpgrade) return false
+    const cloudVersion = cloudAuth.version.trim()
+    return cloudVersion !== ''
+      && semver.valid(target.version) !== null
+      && semver.valid(cloudVersion) !== null
+      && semver.gt(target.version, cloudVersion)
+  }
+
+  private static clearSingleCardPlan(session: DesktopMiniAppSessionInternal): void {
+    if (session.openPlanMode === 'single_card') {
+      session.openPlanMode = 'legacy'
+    } else if (session.openPlanMode === 'one_time_social') {
+      if (session.permissions.length > 0) {
+        session.openPlanMode = 'legacy'
+      } else {
+        session.singleCardBaseGrants = []
+        return
+      }
+    }
+    delete session.singleCardSummary
+    delete session.singleCardUsesAI
+    delete session.singleCardHasHighSensitivity
+    delete session.singleCardDeferredScopes
+    delete session.singleCardBaseGrants
+    delete session.singleCardPickerScopes
+  }
+
+  private resolveLocalDeclaredScopes(saved: PersistedDesktopGrantRecord | undefined): string[] | undefined {
+    if (!saved) return undefined
+    return saved.declaredScopes ?? this.recoverLegacyDeclaredScopes(saved)
+  }
+
+  private projectCloudGrantsForDesktop(
+    cloudGrants: readonly DesktopMiniAppGrantInput[],
+    localPriorSaved: PersistedDesktopGrantRecord | undefined,
+    normalizedPermissions: DesktopMiniAppSessionSummary['permissions'],
+    installationId: string,
+    extensionId: string,
+  ): { all: DesktopMiniAppGrantInput[]; forSession: DesktopMiniAppGrantInput[]; localOptedOutActivity: boolean } {
+    const localEffectiveDeclared = localPriorSaved
+      && localPriorSaved.installationId === installationId
+      && localPriorSaved.extensionId === extensionId
+      ? this.resolveLocalDeclaredScopes(localPriorSaved)
+      : undefined
+    const localOptedOutActivity = Boolean(
+      localPriorSaved
+      && Array.isArray(localEffectiveDeclared)
+      && localEffectiveDeclared.includes('activity:write')
+      && !localPriorSaved.grants.some((g) => g.scope === 'activity:write'),
+    )
+    const all = cloudGrants
+      .filter((g) => !(localOptedOutActivity && g.scope === 'activity:write'))
+      .map((g) => cloneWireGrant(g))
+    const declaredSet = new Set(normalizedPermissions.map((p) => p.scope))
+    const forSession = all.filter((g) => declaredSet.has(g.scope)).map((g) => cloneWireGrant(g))
+    return { all, forSession, localOptedOutActivity }
+  }
+
+  private static canonicalGrantsKey(grants: readonly DesktopMiniAppGrantInput[]): string {
+    return stableCanonicalJson(
+      [...grants]
+        .map((g) => ({
+          scope: g.scope,
+          range: g.range,
+          ...(g.allowed_team_ids ? { allowed_team_ids: [...g.allowed_team_ids].sort((a, b) => a - b) } : {}),
+          ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids].sort() } : {}),
+          ...(g.allowed_chat_session_uids ? { allowed_chat_session_uids: [...g.allowed_chat_session_uids].sort() } : {}),
+        }))
+        .sort((a, b) => (a.scope < b.scope ? -1 : a.scope > b.scope ? 1 : 0)),
+    )
+  }
+
+  private static buildToggledGrants(
+    session: DesktopMiniAppSessionInternal,
+    declaredByScope: ReadonlyMap<string, DesktopMiniAppSessionSummary['permissions'][number]>,
+    toggle: { scope: string; enabled: boolean; range?: DesktopMiniAppGrantInput['range']; allowed_team_ids?: number[] },
+    baseGrants: readonly DesktopMiniAppGrantInput[],
+  ): DesktopMiniAppGrantInput[] {
+    const targetScope = String(toggle.scope ?? '').trim()
+    const targetPerm = declaredByScope.get(targetScope)
+    if (!targetPerm) {
+      throw new Error(`权限 ${targetScope} 未在小程序 manifest.json 中声明`)
+    }
+    if (targetPerm.required && !toggle.enabled) {
+      throw new Error(`必需权限 ${targetScope} 不可关闭`)
+    }
+    const authByScope = new Map(baseGrants.map((g) => [g.scope, g]))
+    const out: DesktopMiniAppGrantInput[] = []
+    for (const p of session.permissions) {
+      const isTarget = p.scope === targetScope
+      const existing = authByScope.get(p.scope)
+      if (!isTarget) {
+        if (existing !== undefined) {
+          out.push(cloneWireGrant(existing))
+        }
+        continue
+      }
+      if (!toggle.enabled) continue
+      if (isDesktopTeamRangeGrantScope(p.scope)) {
+        if (toggle.range === 'all') {
+          out.push({ scope: p.scope, range: 'all' })
+          continue
+        }
+        if (toggle.range === 'selected_teams') {
+          const teamIds = sanitizeAllowedTeamIds(toggle.allowed_team_ids)
+          if (!teamIds) {
+            throw new Error(`${p.scope} 使用 range="selected_teams" 时必须提供 1..200 个合法正整数 allowed_team_ids`)
+          }
+          out.push({ scope: p.scope, range: 'selected_teams', allowed_team_ids: teamIds })
+          continue
+        }
+        if (existing !== undefined) {
+          out.push(cloneWireGrant(existing))
+          continue
+        }
+        if (p.default_range === 'all') {
+          out.push({ scope: p.scope, range: 'all' })
+        } else {
+          throw new Error(`开启 ${p.scope} 权限前请先选择授权团队`)
+        }
+        continue
+      }
+      if (existing !== undefined) {
+        out.push(cloneWireGrant(existing))
+        continue
+      }
+      const range: 'created_by_app' | 'all' | 'room' | 'conversation' =
+        p.scope === 'room:session' || p.scope === 'room:state'
+          ? 'room'
+          : p.scope === 'conversation:mount' || p.scope === 'conversation:state'
+            ? 'conversation'
+            : (isDesktopAllOnlyGrantScope(p.scope) || p.default_range === 'all' ? 'all' : 'created_by_app')
+      out.push({ scope: p.scope, range })
+    }
+    return out
+  }
+
+  private static validateSanitizedGrantInvariants(
+    session: DesktopMiniAppSessionInternal,
+    sanitized: DesktopMiniAppGrantInput[],
+    isStrictScopeReductionToggle: boolean,
+  ): void {
+    const sanitizedIntakeRead = sanitized.find((g) => g.scope === 'team_intake:read')
+    if (
+      sanitized.some((g) => g.scope === 'team_intake:write' || g.scope === 'team_intake:manage')
+      && !sanitizedIntakeRead
+    ) {
+      throw new Error('授予 team_intake:write 或 team_intake:manage 权限前必须同时授予 team_intake:read')
+    }
+    if (sanitized.some((g) => teamIntakeGrantExceedsRead(g, sanitizedIntakeRead))) {
+      throw new Error('team_intake_scope_exceeds_read: team_intake:write / team_intake:manage 授权团队范围不可超出 team_intake:read')
+    }
+    if (session.privacyTier === 'strict_isolated') {
+      for (let i = sanitized.length - 1; i >= 0; i -= 1) {
+        if (STRICT_ISOLATED_FORBIDDEN_SCOPES.has(sanitized[i]!.scope)) {
+          sanitized.splice(i, 1)
+        }
+      }
+    }
+    const hasWechatGrant = sanitized.some((g) => g.scope === 'wechat_import:read' || g.scope === 'wechat_import:manage')
+    const hasDingGrant = sanitized.some((g) => g.scope === 'dingtalk_archive:read' || g.scope === 'dingtalk_archive:manage')
+    if (hasWechatGrant && hasDingGrant) {
+      throw new Error('wechat_import:* 与 dingtalk_archive:* 权限不可同时授予')
+    }
+    if (sanitized.some((g) => g.scope === 'wechat_import:manage') && !sanitized.some((g) => g.scope === 'wechat_import:read')) {
+      throw new Error('授予 wechat_import:manage 前必须同时授予 wechat_import:read')
+    }
+    if (sanitized.some((g) => g.scope === 'dingtalk_archive:manage') && !sanitized.some((g) => g.scope === 'dingtalk_archive:read')) {
+      throw new Error('授予 dingtalk_archive:manage 前必须同时授予 dingtalk_archive:read')
+    }
+    if (!isStrictScopeReductionToggle && hasDesktopCrossBoundaryCoexistenceConflict(sanitized.map((g) => g.scope))) {
+      throw new Error('miniapp_cross_boundary_permission_conflict: 跨边界权限不可与个人数据权限同时授予，请先关闭其中一侧权限')
+    }
+  }
+
+  private refreshSessionFromCloudConflict(
+    session: DesktopMiniAppSessionInternal,
+    localPriorForCloud: PersistedDesktopGrantRecord | undefined,
+    currentRevision: number,
+    latest:
+      | { ok: true; exists: false; revoked: false; grantRevision: -1; authoritativePrior: undefined; recoveredPriorDeclared: undefined; priorUnknown: false }
+      | { ok: true; exists: true; revoked: true; grantRevision: number; authoritativePrior: undefined; recoveredPriorDeclared: undefined; priorUnknown: true }
+      | { ok: true; exists: true; revoked: false; grantRevision: number; authoritativePrior: PersistedDesktopGrantRecord; recoveredPriorDeclared?: string[]; priorUnknown: boolean }
+      | { ok: false },
+  ): never {
+    this.grantRevisions.set(session.installationId, currentRevision + 1)
+    if (!latest.ok) {
+      delete session.cloudGrantRevision
+    } else {
+      const refreshedDeclaredBase = latest.recoveredPriorDeclared ?? localPriorForCloud?.declaredScopes ?? session.previouslyDeclaredScopes ?? []
+      if (latest.revoked || !latest.exists) {
+        if (latest.revoked) {
+          delete session.cloudGrantRevision
+          ArkmeDesktopMiniAppRuntime.clearSingleCardPlan(session)
+        } else {
+          session.cloudGrantRevision = latest.grantRevision
+        }
+        session.grantedPermissions = []
+        session.grantsConfirmed = false
+        if (!this.hasActivityWriteGrant(session)) this.discardTrackedActivities(session)
+        this.syncSiblingSessionGrants(
+          session.sessionId,
+          session.installationId,
+          session.extensionId,
+          session.version,
+          session.webSha256,
+          [],
+          refreshedDeclaredBase,
+          latest.priorUnknown,
+          session.permissions,
+          latest.revoked ? undefined : latest.grantRevision,
+        )
+      } else {
+        const cloudAuth = latest.authoritativePrior
+        const projected = this.projectCloudGrantsForDesktop(
+          cloudAuth.grants,
+          localPriorForCloud,
+          session.permissions,
+          session.installationId,
+          session.extensionId,
+        )
+        const preservedDeclared = projected.localOptedOutActivity
+          ? Array.from(new Set([...refreshedDeclaredBase, 'activity:write']))
+          : refreshedDeclaredBase
+        const filteredScopes = new Set(projected.forSession.map((g) => g.scope))
+        const allRequiredSatisfied = !hasDesktopCrossBoundaryCoexistenceConflict(filteredScopes)
+          && session.permissions.every(
+            (p) => !p.required || filteredScopes.has(p.scope) || DESKTOP_PROVISIONAL_DEFERRABLE_SCOPES.has(p.scope),
+          )
+        const exactMatch = ArkmeDesktopMiniAppRuntime.doesCloudGrantMatchSessionArtifact(cloudAuth, session)
+        const canWriteOver = ArkmeDesktopMiniAppRuntime.canSessionWriteOverCloudArtifact(cloudAuth, session, !exactMatch)
+        if (canWriteOver) {
+          session.cloudGrantRevision = latest.grantRevision
+        } else {
+          delete session.cloudGrantRevision
+        }
+        ArkmeDesktopMiniAppRuntime.clearSingleCardPlan(session)
+        session.grantedPermissions = projected.forSession
+        session.grantsConfirmed = exactMatch && allRequiredSatisfied
+        session.previouslyDeclaredScopes = preservedDeclared
+        if (latest.priorUnknown) {
+          session.priorDeclaredScopesUnknown = true
+        } else {
+          delete session.priorDeclaredScopesUnknown
+        }
+        if (!this.hasActivityWriteGrant(session)) this.discardTrackedActivities(session)
+        this.savePersistedGrant({
+          installationId: session.installationId,
+          extensionId: session.extensionId,
+          version: cloudAuth.version || session.version,
+          webSha256: cloudAuth.webSha256 || session.webSha256.toLowerCase(),
+          grants: projected.all,
+          ...(preservedDeclared.length > 0 ? { declaredScopes: preservedDeclared } : {}),
+          ...(latest.priorUnknown ? { declaredScopesIncomplete: true } : {}),
+          updatedAt: Date.now(),
+        })
+        this.syncSiblingSessionGrants(
+          session.sessionId,
+          session.installationId,
+          session.extensionId,
+          cloudAuth.version || session.version,
+          cloudAuth.webSha256 || session.webSha256,
+          projected.all,
+          preservedDeclared,
+          latest.priorUnknown,
+          session.permissions,
+          latest.grantRevision,
+        )
+      }
+    }
+    throw Object.assign(
+      new Error('grant_conflict: 该小程序权限已在其他设备或窗口更新，已刷新为最新权限状态，请确认后再提交'),
+      { code: 'grant_conflict', status: 409 },
+    )
+  }
+
+  /**
+   * Reads the authoritative cloud grant state and revision via `/api/v1/miniapps/grants/get`.
+   * Explicit 404 maps to `grantRevision = -1` (create-only CAS). Legacy active records that
+   * omit `grant_revision` (must carry `extension_id`, array `grants`, and `revoked !== true`)
+   * map to `0`. Non-grant payloads (e.g. `{ ok: true }`) fail closed.
+   */
+  private async fetchCloudGrantState(
+    installationId: string,
+    extensionId: string,
+    localPriorSaved: PersistedDesktopGrantRecord | undefined,
+    signal?: AbortSignal,
+  ): Promise<
+    | {
+        ok: true
+        exists: false
+        revoked: false
+        grantRevision: -1
+        authoritativePrior: undefined
+        recoveredPriorDeclared: undefined
+        priorUnknown: false
+      }
+    | {
+        ok: true
+        exists: true
+        revoked: true
+        grantRevision: number
+        authoritativePrior: undefined
+        recoveredPriorDeclared: undefined
+        priorUnknown: true
+      }
+    | {
+        ok: true
+        exists: true
+        revoked: false
+        grantRevision: number
+        authoritativePrior: PersistedDesktopGrantRecord
+        recoveredPriorDeclared?: string[]
+        priorUnknown: boolean
+      }
+    | { ok: false }
+  > {
+    try {
+      const cloud = await this.options.extensionPost<{
+        extension_id?: unknown
+        grant_revision?: unknown
+        revoked?: unknown
+        version?: unknown
+        web_sha256?: unknown
+        grants?: unknown
+      }>(
+        '/api/v1/miniapps/grants/get',
+        {
+          installation_id: installationId,
+          extension_id: extensionId,
+        },
+        signal,
+      )
+      if (!cloud || typeof cloud !== 'object' || Array.isArray(cloud)) {
+        return { ok: false }
+      }
+      let grantRevision: number
+      if (typeof cloud.grant_revision === 'number' && Number.isSafeInteger(cloud.grant_revision) && cloud.grant_revision >= 0) {
+        grantRevision = cloud.grant_revision
+      } else if (
+        cloud.grant_revision === undefined
+        && typeof cloud.extension_id === 'string'
+        && cloud.extension_id.trim() !== ''
+        && Array.isArray(cloud.grants)
+        && cloud.revoked !== true
+      ) {
+        grantRevision = 0
+      } else {
+        return { ok: false }
+      }
+      if (cloud.revoked === true) {
+        return {
+          ok: true,
+          exists: true,
+          revoked: true,
+          grantRevision,
+          authoritativePrior: undefined,
+          recoveredPriorDeclared: undefined,
+          priorUnknown: true,
+        }
+      }
+      const cloudGrants = ArkmeDesktopMiniAppRuntime.parseGrantInputs(cloud.grants, true)
+      if (!cloudGrants) {
+        return { ok: false }
+      }
+      const cloudVersion = typeof cloud.version === 'string' ? cloud.version.trim() : ''
+      const cloudWebSha256 = typeof cloud.web_sha256 === 'string' ? cloud.web_sha256.trim().toLowerCase() : ''
+
+      const localMatchesCloudArtifact = Boolean(
+        localPriorSaved
+        && localPriorSaved.installationId === installationId
+        && localPriorSaved.extensionId === extensionId
+        && localPriorSaved.declaredScopesIncomplete !== true
+        && cloudVersion !== ''
+        && cloudWebSha256 !== ''
+        && localPriorSaved.version === cloudVersion
+        && localPriorSaved.webSha256.toLowerCase() === cloudWebSha256,
+      )
+      const localDeclared = localMatchesCloudArtifact && localPriorSaved
+        ? (localPriorSaved.declaredScopes ?? this.recoverLegacyDeclaredScopes(localPriorSaved))
+        : undefined
+      const hasLocalDeclared = Array.isArray(localDeclared) && localDeclared.length > 0
+      const recoveredPriorDeclared = hasLocalDeclared ? localDeclared : undefined
+      const priorUnknown = !hasLocalDeclared
+      const authoritativePrior: PersistedDesktopGrantRecord = {
+        installationId,
+        extensionId,
+        version: cloudVersion,
+        webSha256: cloudWebSha256,
+        grants: cloudGrants,
+        ...(recoveredPriorDeclared ? { declaredScopes: recoveredPriorDeclared } : {}),
+        ...(priorUnknown ? { declaredScopesIncomplete: true } : {}),
+        updatedAt: Date.now(),
+      }
+      return {
+        ok: true,
+        exists: true,
+        revoked: false,
+        grantRevision,
+        authoritativePrior,
+        ...(recoveredPriorDeclared ? { recoveredPriorDeclared } : {}),
+        priorUnknown,
+      }
+    } catch (error) {
+      if (!ArkmeDesktopMiniAppRuntime.isGrantNotFoundError(error)) {
+        return { ok: false }
+      }
+      return {
+        ok: true,
+        exists: false,
+        revoked: false,
+        grantRevision: -1,
+        authoritativePrior: undefined,
+        recoveredPriorDeclared: undefined,
+        priorUnknown: false,
+      }
+    }
+  }
+
+  /**
+   * Fetches the authoritative cloud grant record before any silent auto-grant upgrade
+   * and writes back via CAS (`/grants/upsert-conditional`) so a fresh device or cleared
+   * local cache can never widen a narrowed grant or overwrite a revocation/concurrent edit.
+   */
+  private async tryAutoGrantWithCloudCas(input: {
+    installationId: string
+    extensionId: string
+    version: string
+    webSha256: string
+    normalizedPermissions: DesktopMiniAppSessionSummary['permissions']
+    shareRef?: string
+    signal?: AbortSignal
+    resolveAutoGrants: (ctx: {
+      authoritativePrior?: PersistedDesktopGrantRecord
+      recoveredPriorDeclared?: string[]
+      priorUnknown: boolean
+    }) => {
+      autoGrants: DesktopMiniAppGrantInput[]
+      grantMode?: string
+    } | {
+      autoGrants: null
+      fallbackPlan?: VerifiedDesktopOpenPolicyPlan
+    }
+  }): Promise<
+    | {
+        ok: true
+        autoGrants: DesktopMiniAppGrantInput[]
+        cumulativeDeclaredScopes: string[]
+        stillIncomplete: boolean
+        cloudGrantRevision: number
+      }
+    | { ok: false; fallbackPlan?: VerifiedDesktopOpenPolicyPlan }
+  > {
+    this.ensurePersistedGrantsLoaded()
+    const currentRevision = this.currentGrantRevision(input.installationId)
+    const localPriorSaved = this.persistedGrants.get(input.installationId)
+
+    const cloudState = await this.fetchCloudGrantState(
+      input.installationId,
+      input.extensionId,
+      localPriorSaved,
+      input.signal,
+    )
+    if (!cloudState.ok || cloudState.revoked) {
+      return { ok: false }
+    }
+    if (
+      cloudState.exists
+      && cloudState.authoritativePrior
+      && !ArkmeDesktopMiniAppRuntime.canSessionWriteOverCloudArtifact(cloudState.authoritativePrior, input, true)
+    ) {
+      return { ok: false }
+    }
+    const expectedGrantRevision = cloudState.grantRevision
+    let authoritativePrior = cloudState.authoritativePrior
+    const recoveredPriorDeclared = cloudState.recoveredPriorDeclared
+    const priorUnknown = cloudState.priorUnknown
+    let localOptedOutActivity = false
+    if (authoritativePrior) {
+      const projected = this.projectCloudGrantsForDesktop(
+        authoritativePrior.grants,
+        localPriorSaved,
+        input.normalizedPermissions,
+        input.installationId,
+        input.extensionId,
+      )
+      localOptedOutActivity = projected.localOptedOutActivity
+      authoritativePrior = {
+        ...authoritativePrior,
+        grants: projected.all,
+      }
+    }
+
+    const decision = input.resolveAutoGrants({
+      ...(authoritativePrior ? { authoritativePrior } : {}),
+      ...(recoveredPriorDeclared ? { recoveredPriorDeclared } : {}),
+      priorUnknown,
+    })
+    if (decision.autoGrants === null) {
+      return { ok: false, ...(decision.fallbackPlan ? { fallbackPlan: decision.fallbackPlan } : {}) }
+    }
+
+    let writeRes: unknown
+    try {
+      writeRes = await this.options.extensionPost(
+        '/api/v1/miniapps/grants/upsert-conditional',
+        {
+          installation_id: input.installationId,
+          extension_id: input.extensionId,
+          version: input.version,
+          web_sha256: input.webSha256,
+          grants: decision.autoGrants,
+          expected_grant_revision: expectedGrantRevision,
+          ...(decision.grantMode ? { grant_mode: decision.grantMode } : {}),
+          ...(input.shareRef ? { share_ref: input.shareRef } : {}),
+        },
+        input.signal,
+      )
+    } catch {
+      // CAS conflict (409 grant_conflict) or upstream failure: fail closed to explicit consent.
+      return { ok: false }
+    }
+
+    const nextCloudRev = ArkmeDesktopMiniAppRuntime.extractNextCloudGrantRevision(writeRes, expectedGrantRevision)
+    const cumulativeDeclaredScopes = Array.from(
+      new Set([
+        ...(recoveredPriorDeclared ?? []),
+        ...(localOptedOutActivity ? ['activity:write'] : []),
+        ...input.normalizedPermissions.map((p) => p.scope),
+      ]),
+    )
+    const stillIncomplete = priorUnknown
+    this.grantRevisions.set(input.installationId, currentRevision + 1)
+    this.savePersistedGrant({
+      installationId: input.installationId,
+      extensionId: input.extensionId,
+      version: input.version,
+      webSha256: input.webSha256.toLowerCase(),
+      grants: decision.autoGrants.map((g) => cloneWireGrant(g)),
+      declaredScopes: cumulativeDeclaredScopes,
+      ...(stillIncomplete ? { declaredScopesIncomplete: true } : {}),
+      updatedAt: Date.now(),
+    })
+    this.syncSiblingSessionGrants(
+      '',
+      input.installationId,
+      input.extensionId,
+      input.version,
+      input.webSha256,
+      decision.autoGrants,
+      cumulativeDeclaredScopes,
+      stillIncomplete,
+      input.normalizedPermissions,
+      nextCloudRev,
+    )
+    return {
+      ok: true,
+      autoGrants: decision.autoGrants,
+      cumulativeDeclaredScopes,
+      stillIncomplete,
+      cloudGrantRevision: nextCloudRev,
     }
   }
 
@@ -1286,6 +2010,11 @@ export class ArkmeDesktopMiniAppRuntime {
     return session ? this.toSummary(session) : undefined
   }
 
+  getSessionSummary(sessionId: string): DesktopMiniAppSessionSummary | undefined {
+    const session = this.sessions.get(sessionId)
+    return session ? this.toSummary(session) : undefined
+  }
+
   async openLocal(input: {
     distDir: string
     extensionId?: string
@@ -1428,6 +2157,7 @@ export class ArkmeDesktopMiniAppRuntime {
   async pullCloudBundle(input: {
     extensionId: string
     version?: string
+    teamId?: number
     destDir: string
     overwrite?: boolean
     signal?: AbortSignal
@@ -1463,11 +2193,13 @@ export class ArkmeDesktopMiniAppRuntime {
         signature?: string
         revoked?: boolean
       }
+      const pullTeamId = typeof input.teamId === 'number' && Number.isSafeInteger(input.teamId) && input.teamId > 0 ? input.teamId : undefined
       const resolved = await this.options.extensionPost<ResolveInstallPayload>(
         '/api/v1/extensions/resolve-install',
         {
           extension_id: extensionId,
           client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
+          ...(pullTeamId !== undefined ? { team_id: pullTeamId } : {}),
           ...(input.version?.trim() ? { version: input.version.trim() } : {}),
         },
         input.signal,
@@ -1765,8 +2497,15 @@ export class ArkmeDesktopMiniAppRuntime {
       !input.version?.trim() &&
       !input.shareRef?.trim()
 
+    const rawRequestTeamId = input.launchParams?.team_id
+    const numericRequestTeamId = typeof rawRequestTeamId === 'number'
+      ? rawRequestTeamId
+      : (typeof rawRequestTeamId === 'string' && /^\d+$/.test(rawRequestTeamId.trim()) ? Number(rawRequestTeamId.trim()) : NaN)
+    const parsedRequestTeamId = Number.isSafeInteger(numericRequestTeamId) && numericRequestTeamId > 0 ? numericRequestTeamId : undefined
+
     // Synchronous 0ms regulatory compliance gate BEFORE Local-First cache & offline fallback.
-    let allowOfflineFallback = canUseLocalFirstCache
+    // Team-scoped launches (parsedRequestTeamId !== undefined) ALWAYS run live resolve-install with team_id.
+    let allowOfflineFallback = canUseLocalFirstCache && parsedRequestTeamId === undefined
     const activeUserId = (await this.options.currentUserId()) ?? 0
     if (activeUserId > 0 && requestedExtensionId !== '') {
       const complianceState = this.getCachedComplianceState(activeUserId)
@@ -1792,7 +2531,7 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
 
-    if (canUseLocalFirstCache && allowOfflineFallback) {
+    if (canUseLocalFirstCache && allowOfflineFallback && parsedRequestTeamId === undefined) {
       const fast = await this.tryOpenCloudFromLocalCache({
         extensionId: requestedExtensionId,
         expectedAccountEpoch,
@@ -1834,6 +2573,7 @@ export class ArkmeDesktopMiniAppRuntime {
         {
           ...(requestedExtensionId !== '' ? { extension_id: requestedExtensionId } : { system_slug: requestedSystemSlug }),
           client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
+          ...(parsedRequestTeamId !== undefined ? { team_id: parsedRequestTeamId } : {}),
           ...(input.version?.trim() ? { version: input.version.trim() } : {}),
           ...(input.shareRef?.trim() ? { share_ref: input.shareRef.trim() } : {}),
         },
@@ -1963,8 +2703,8 @@ export class ArkmeDesktopMiniAppRuntime {
     const entry = sanitizeRelativeEntryPath(typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry : 'index.html')
     const port = await this.ensureIsolatedServer()
     const userId = (await this.options.currentUserId()) ?? 0
-    const installationId = `dsh-preview-${userId}-${extensionId}`
     const webSha256 = resolved.artifact_sha256!.toLowerCase()
+    const installationId = `dsh-preview-${userId}-${extensionId}`
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
     const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
     const launchParams = sanitizeLaunchParams(input.launchParams)
@@ -2049,6 +2789,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const rawLaunchTeamId = launchParams?.team_id ? Number(launchParams.team_id) : NaN
     const parsedLaunchTeamId = Number.isSafeInteger(rawLaunchTeamId) && rawLaunchTeamId > 0 ? rawLaunchTeamId : undefined
     let evaluatedOpenPlan: VerifiedDesktopOpenPolicyPlan | undefined
+    let autoCloudGrantRevision: number | undefined
 
     // Zero-permission public community MiniApps still trigger the one-time account-level public social notice before first open.
     if (
@@ -2090,12 +2831,14 @@ export class ArkmeDesktopMiniAppRuntime {
           return
         }
         this.ensurePersistedGrantsLoaded()
-        const currentRevision = this.currentGrantRevision(installationId)
         const priorSaved = this.persistedGrants.get(installationId)
-        const recoveredPriorDeclared = priorSaved && priorSaved.extensionId === extensionId
-          ? (priorSaved.declaredScopes ?? this.recoverLegacyDeclaredScopes(priorSaved))
+        const recoveredPriorDeclared = priorSaved && priorSaved.extensionId === extensionId && priorSaved.declaredScopesIncomplete !== true
+          ? this.resolveLocalDeclaredScopes(priorSaved)
           : undefined
-        const plan = evaluateDesktopMiniAppOpenPolicy({
+        const evalPolicy = (
+          prior: PersistedDesktopGrantRecord | undefined,
+          priorDeclared: string[] | undefined,
+        ) => evaluateDesktopMiniAppOpenPolicy({
           appName: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : extensionId,
           trustTier: verifiedIdentity.trustTier,
           firstPartyOfficial: resolvedFirstPartyOfficial,
@@ -2107,64 +2850,51 @@ export class ArkmeDesktopMiniAppRuntime {
           ...(manifestPrivacyTier ? { privacyTier: manifestPrivacyTier } : {}),
           hasAcknowledgedPublicSocial: this.hasAcknowledgedPublicSocial(userId),
           ...(parsedLaunchTeamId !== undefined ? { launchTeamId: parsedLaunchTeamId } : {}),
-          ...(priorSaved ? { priorSaved: { ...priorSaved, ...(recoveredPriorDeclared ? { declaredScopes: recoveredPriorDeclared } : {}) } } : {}),
+          ...(prior ? {
+            priorSaved: (() => {
+              const { declaredScopes: _ignoredDeclared, ...priorRest } = prior
+              return { ...priorRest, ...(priorDeclared ? { declaredScopes: priorDeclared } : {}) }
+            })(),
+          } : {}),
           extensionId,
         })
+        const plan = evalPolicy(priorSaved, recoveredPriorDeclared)
         evaluatedOpenPlan = plan
         if (plan.planMode !== 'direct_open' || !plan.autoGrants) return
-        try {
-          await this.options.extensionPost(
-            '/api/v1/miniapps/grants/upsert',
-            {
-              installation_id: installationId,
-              extension_id: extensionId,
-              version,
-              web_sha256: webSha256,
-              grants: plan.autoGrants,
-              ...(plan.grantMode ? { grant_mode: plan.grantMode } : {}),
-              ...(input.shareRef?.trim() ? { share_ref: input.shareRef.trim() } : {}),
-            },
-            input.signal,
-          )
-        } catch {
-          // Server upsert failed: cleanly downgrade planMode to legacy so summary stays consistent with grantsConfirmed=false.
-          evaluatedOpenPlan = { planMode: 'legacy' }
-          return
-        }
-        const cumulativeDeclaredScopes = Array.from(
-          new Set([
-            ...(recoveredPriorDeclared ?? []),
-            ...normalizedPermissions.map((p) => p.scope),
-          ]),
-        )
-        this.grantRevisions.set(installationId, currentRevision + 1)
-        this.savePersistedGrant({
-          installationId,
-          extensionId,
-          version,
-          webSha256: webSha256.toLowerCase(),
-          grants: plan.autoGrants.map((g) => cloneWireGrant(g)),
-          declaredScopes: cumulativeDeclaredScopes,
-          updatedAt: Date.now(),
-        })
-        this.syncSiblingSessionGrants(
-          '',
+        const shareRef = input.shareRef?.trim() || undefined
+        const casOutcome = await this.tryAutoGrantWithCloudCas({
           installationId,
           extensionId,
           version,
           webSha256,
-          plan.autoGrants,
-          cumulativeDeclaredScopes,
-          false,
           normalizedPermissions,
-        )
+          ...(shareRef ? { shareRef } : {}),
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+          resolveAutoGrants: ({ authoritativePrior, recoveredPriorDeclared: cloudDeclared }) => {
+            const reEvaluated = evalPolicy(authoritativePrior, cloudDeclared)
+            if (reEvaluated.planMode !== 'direct_open' || !reEvaluated.autoGrants) {
+              return { autoGrants: null, fallbackPlan: reEvaluated }
+            }
+            return {
+              autoGrants: reEvaluated.autoGrants,
+              ...(reEvaluated.grantMode ? { grantMode: reEvaluated.grantMode } : {}),
+            }
+          },
+        })
+        if (!casOutcome.ok) {
+          // Cloud lookup failed, record revoked, scope widened/ungranted, or CAS conflicted -> explicit consent.
+          evaluatedOpenPlan = casOutcome.fallbackPlan ?? { planMode: 'legacy' }
+          return
+        }
         restored = {
-          grantedPermissions: plan.autoGrants,
+          grantedPermissions: casOutcome.autoGrants,
           grantsConfirmed: true,
-          previouslyDeclaredScopes: cumulativeDeclaredScopes,
+          previouslyDeclaredScopes: casOutcome.cumulativeDeclaredScopes,
+          ...(casOutcome.stillIncomplete ? { priorDeclaredScopesUnknown: true } : {}),
         }
         finalGrantsConfirmed = true
-        finalGrantedPermissions = plan.autoGrants
+        finalGrantedPermissions = casOutcome.autoGrants
+        autoCloudGrantRevision = casOutcome.cloudGrantRevision
       })
     }
 
@@ -2188,79 +2918,54 @@ export class ArkmeDesktopMiniAppRuntime {
           return
         }
         this.ensurePersistedGrantsLoaded()
-        const currentRevision = this.currentGrantRevision(installationId)
         const priorSaved = this.persistedGrants.get(installationId)
-        const recoveredPriorDeclared = priorSaved && priorSaved.extensionId === extensionId
-          ? (priorSaved.declaredScopes ?? this.recoverLegacyDeclaredScopes(priorSaved))
+        const recoveredPriorDeclared = priorSaved && priorSaved.extensionId === extensionId && priorSaved.declaredScopesIncomplete !== true
+          ? this.resolveLocalDeclaredScopes(priorSaved)
           : undefined
         const priorUnknown = priorSaved && priorSaved.extensionId === extensionId
           ? (priorSaved.declaredScopesIncomplete === true || recoveredPriorDeclared === undefined)
           : false
-        const autoGrantArgs = {
-          extensionId,
-          manifest,
-          normalizedPermissions,
-          ...(priorSaved === undefined ? {} : { savedGrant: priorSaved }),
-          ...(recoveredPriorDeclared === undefined ? {} : { recoveredPriorDeclared }),
-          priorUnknown,
-        }
-        const autoGrants = OFFICIAL_AUTO_GRANT_MINIAPP_IDS.has(extensionId)
-          ? computeOfficialStatisticsAutoGrants(autoGrantArgs)
-          : computeOfficialChatMiniAppAutoGrants(autoGrantArgs)
-        if (autoGrants === null) return
-        try {
-          await this.options.extensionPost(
-            '/api/v1/miniapps/grants/upsert',
-            {
-              installation_id: installationId,
-              extension_id: extensionId,
-              version,
-              web_sha256: webSha256,
-              grants: autoGrants,
-              ...(input.shareRef?.trim() ? { share_ref: input.shareRef.trim() } : {}),
-            },
-            input.signal,
-          )
-          const cumulativeDeclaredScopes = Array.from(
-            new Set([
-              ...(recoveredPriorDeclared ?? []),
-              ...normalizedPermissions.map((p) => p.scope),
-            ]),
-          )
-          const stillIncomplete = priorUnknown && !cumulativeDeclaredScopes.includes('activity:write')
-          this.grantRevisions.set(installationId, currentRevision + 1)
-          this.savePersistedGrant({
-            installationId,
+        const computeLegacyAuto = (
+          savedGrant: PersistedDesktopGrantRecord | undefined,
+          prevDeclared: string[] | undefined,
+          unknown: boolean,
+        ) => {
+          const autoGrantArgs = {
             extensionId,
-            version,
-            webSha256: webSha256.toLowerCase(),
-            grants: autoGrants.map((g) => cloneWireGrant(g)),
-            declaredScopes: cumulativeDeclaredScopes,
-            ...(stillIncomplete ? { declaredScopesIncomplete: true } : {}),
-            updatedAt: Date.now(),
-          })
-          this.syncSiblingSessionGrants(
-            '',
-            installationId,
-            extensionId,
-            version,
-            webSha256,
-            autoGrants,
-            cumulativeDeclaredScopes,
-            stillIncomplete,
+            manifest,
             normalizedPermissions,
-          )
-          restored = {
-            grantedPermissions: autoGrants,
-            grantsConfirmed: true,
-            previouslyDeclaredScopes: cumulativeDeclaredScopes,
-            ...(stillIncomplete ? { priorDeclaredScopesUnknown: true } : {}),
+            ...(savedGrant === undefined ? {} : { savedGrant }),
+            ...(prevDeclared === undefined ? {} : { recoveredPriorDeclared: prevDeclared }),
+            priorUnknown: unknown,
           }
-          finalGrantsConfirmed = true
-          finalGrantedPermissions = autoGrants
-        } catch {
-          // Fall back to standard consent UI if backend grant upsert is unreachable.
+          return OFFICIAL_AUTO_GRANT_MINIAPP_IDS.has(extensionId)
+            ? computeOfficialStatisticsAutoGrants(autoGrantArgs)
+            : computeOfficialChatMiniAppAutoGrants(autoGrantArgs)
         }
+        if (computeLegacyAuto(priorSaved, recoveredPriorDeclared, priorUnknown) === null) return
+        const shareRef = input.shareRef?.trim() || undefined
+        const casOutcome = await this.tryAutoGrantWithCloudCas({
+          installationId,
+          extensionId,
+          version,
+          webSha256,
+          normalizedPermissions,
+          ...(shareRef ? { shareRef } : {}),
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+          resolveAutoGrants: ({ authoritativePrior, recoveredPriorDeclared: cloudDeclared, priorUnknown: cloudUnknown }) => ({
+            autoGrants: computeLegacyAuto(authoritativePrior, cloudDeclared, cloudUnknown),
+          }),
+        })
+        if (!casOutcome.ok) return
+        restored = {
+          grantedPermissions: casOutcome.autoGrants,
+          grantsConfirmed: true,
+          previouslyDeclaredScopes: casOutcome.cumulativeDeclaredScopes,
+          ...(casOutcome.stillIncomplete ? { priorDeclaredScopesUnknown: true } : {}),
+        }
+        finalGrantsConfirmed = true
+        finalGrantedPermissions = casOutcome.autoGrants
+        autoCloudGrantRevision = casOutcome.cloudGrantRevision
       })
     }
     const launchSource = input.launchSource?.trim()
@@ -2309,6 +3014,7 @@ export class ArkmeDesktopMiniAppRuntime {
       rootDir,
       webSha256,
       installationId,
+      ...(autoCloudGrantRevision !== undefined ? { cloudGrantRevision: autoCloudGrantRevision } : {}),
       trustTier: verifiedIdentity.trustTier,
       ...(verifiedIdentity.systemSlug ? { systemSlug: verifiedIdentity.systemSlug } : {}),
       ...(manifestPrivacyTier ? { privacyTier: manifestPrivacyTier } : {}),
@@ -2453,6 +3159,7 @@ export class ArkmeDesktopMiniAppRuntime {
       return undefined
     }
     if (manifest.privacy_tier === 'strict_isolated') return undefined
+    if (Array.isArray(manifest.team_data_mounts) && manifest.team_data_mounts.length > 0) return undefined
     // First-party online-web system MiniApps MUST NEVER run inside the 127.0.0.1 sandboxed iframe fast-path.
     if (manifest.online_web !== undefined) return undefined
     if (Array.isArray(manifest.permissions) && manifest.permissions.some((p) => String(p?.scope ?? '') === 'system:docs')) {
@@ -2577,7 +3284,12 @@ export class ArkmeDesktopMiniAppRuntime {
     this.scheduleCachePruneAfterOpen(true)
 
     if (!input.skipBackgroundRefresh) {
-      this.refreshCloudInstallInBackground(env, userId, cached, input.expectedAccountEpoch)
+      const rawBgTeamId = input.launchParams?.team_id
+      const numBgTeamId = typeof rawBgTeamId === 'number'
+        ? rawBgTeamId
+        : (typeof rawBgTeamId === 'string' && /^\d+$/.test(rawBgTeamId.trim()) ? Number(rawBgTeamId.trim()) : NaN)
+      const bgTeamId = Number.isSafeInteger(numBgTeamId) && numBgTeamId > 0 ? numBgTeamId : undefined
+      this.refreshCloudInstallInBackground(env, userId, cached, input.expectedAccountEpoch, bgTeamId)
     }
     return summary
     } finally {
@@ -2590,8 +3302,9 @@ export class ArkmeDesktopMiniAppRuntime {
     userId: number,
     cached: DesktopResolvedCloudMeta,
     expectedAccountEpoch: number,
+    teamId?: number,
   ): void {
-    const key = `${env}:${userId}:${cached.extensionId}`
+    const key = `${env}:${userId}:${cached.extensionId}:${teamId ?? 0}`
     if (this.backgroundRefreshInFlight.has(key) || this.closed) return
     this.backgroundRefreshInFlight.add(key)
     void (async () => {
@@ -2620,6 +3333,7 @@ export class ArkmeDesktopMiniAppRuntime {
           {
             extension_id: cached.extensionId,
             client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
+            ...(typeof teamId === 'number' && Number.isSafeInteger(teamId) && teamId > 0 ? { team_id: teamId } : {}),
           },
           this.cacheGcAbortController.signal,
         )
@@ -3155,6 +3869,7 @@ export class ArkmeDesktopMiniAppRuntime {
     cumulativeDeclaredScopes: readonly string[],
     declaredScopesIncomplete: boolean,
     confirmedPermissions: DesktopMiniAppSessionSummary['permissions'],
+    cloudGrantRevision?: number,
   ): void {
     const targetHash = webSha256.toLowerCase()
     const confirmedContractKey = confirmedPermissions
@@ -3169,6 +3884,19 @@ export class ArkmeDesktopMiniAppRuntime {
       ) {
         continue
       }
+      const exactPackageMatch =
+        sibling.version === version && sibling.webSha256.toLowerCase() === targetHash
+      const siblingCanWriteOver = ArkmeDesktopMiniAppRuntime.canSessionWriteOverCloudArtifact(
+        { version, webSha256: targetHash },
+        sibling,
+        !exactPackageMatch,
+      )
+      if (cloudGrantRevision !== undefined && siblingCanWriteOver) {
+        sibling.cloudGrantRevision = cloudGrantRevision
+      } else {
+        delete sibling.cloudGrantRevision
+      }
+      ArkmeDesktopMiniAppRuntime.clearSingleCardPlan(sibling)
       sibling.previouslyDeclaredScopes = [...cumulativeDeclaredScopes]
       if (declaredScopesIncomplete) {
         sibling.priorDeclaredScopesUnknown = true
@@ -3185,8 +3913,6 @@ export class ArkmeDesktopMiniAppRuntime {
       if (filtered.some((g) => g.scope === 'notification:send')) {
         sibling.notificationPromptDismissedInSession = false
       }
-      const exactPackageMatch =
-        sibling.version === version && sibling.webSha256.toLowerCase() === targetHash
       const siblingContractKey = sibling.permissions
         .map((p) => `${p.scope}:${p.required ? '1' : '0'}:${p.default_range}`)
         .sort()
@@ -3195,10 +3921,10 @@ export class ArkmeDesktopMiniAppRuntime {
       const allRequiredSatisfied = !hasDesktopCrossBoundaryCoexistenceConflict(filteredScopes) && sibling.permissions.every(
         (p) => !p.required || filteredScopes.has(p.scope) || DESKTOP_PROVISIONAL_DEFERRABLE_SCOPES.has(p.scope),
       )
-      // Auto-confirm only matching contract siblings; if required scopes are no longer satisfied, require re-consent.
+      // Auto-confirm only matching contract siblings; superseded older artifacts or unsatisfied scopes must fail closed.
       if (exactPackageMatch && siblingContractKey === confirmedContractKey && allRequiredSatisfied) {
         sibling.grantsConfirmed = true
-      } else if (!allRequiredSatisfied) {
+      } else if (!allRequiredSatisfied || !siblingCanWriteOver) {
         sibling.grantsConfirmed = false
       }
       if (!this.hasActivityWriteGrant(sibling)) {
@@ -3264,24 +3990,45 @@ export class ArkmeDesktopMiniAppRuntime {
       }
       const currentRevision = this.currentGrantRevision(session.installationId)
       const declaredByScope = new Map(session.permissions.map((p) => [p.scope, p]))
-      const sanitized: DesktopMiniAppGrantInput[] = []
 
       if (
         typeof input.expectedGrantRevision === 'number' &&
         Number.isFinite(input.expectedGrantRevision) &&
         input.expectedGrantRevision !== currentRevision
       ) {
-        throw new Error('权限已在其他窗口更新，请刷新后重试')
+        throw Object.assign(
+          new Error('权限已在其他窗口更新，请刷新后重试'),
+          { code: 'grant_conflict', status: 409 },
+        )
       }
 
+      const isPublishedCloudApp = MINIAPP_ID_RE.test(session.extensionId)
+      if (isPublishedCloudApp) {
+        this.ensurePersistedGrantsLoaded()
+      }
+      const localPriorForCloud = isPublishedCloudApp
+        ? this.persistedGrants.get(session.installationId)
+        : undefined
+      let expectedCloudRev = session.cloudGrantRevision
+      let prefetchedCloud: Awaited<ReturnType<ArkmeDesktopMiniAppRuntime['fetchCloudGrantState']>> | undefined
+      if (isPublishedCloudApp && expectedCloudRev === undefined) {
+        prefetchedCloud = await this.fetchCloudGrantState(
+          session.installationId,
+          session.extensionId,
+          localPriorForCloud,
+          input.signal,
+        )
+        if (!prefetchedCloud.ok) {
+          throw new Error('无法读取云端权限状态，请稍后重试')
+        }
+      }
+
+      let sanitized: DesktopMiniAppGrantInput[] = []
       if (input.toggle) {
-        if (MINIAPP_ID_RE.test(session.extensionId)) {
-          this.ensurePersistedGrantsLoaded()
-          const saved = this.persistedGrants.get(session.installationId)
+        if (isPublishedCloudApp && localPriorForCloud) {
           if (
-            saved &&
-            saved.extensionId === session.extensionId &&
-            (saved.version !== session.version || saved.webSha256 !== session.webSha256.toLowerCase())
+            localPriorForCloud.extensionId === session.extensionId &&
+            (localPriorForCloud.version !== session.version || localPriorForCloud.webSha256 !== session.webSha256.toLowerCase())
           ) {
             throw new Error('小程序已在其他窗口更新到新版本，请重新打开后再修改权限')
           }
@@ -3289,63 +4036,29 @@ export class ArkmeDesktopMiniAppRuntime {
         if (!session.grantsConfirmed) {
           throw new Error('请先完成小程序权限确认后再调整单个权限')
         }
-        const targetScope = String(input.toggle.scope ?? '').trim()
-        const targetPerm = declaredByScope.get(targetScope)
-        if (!targetPerm) {
-          throw new Error(`权限 ${targetScope} 未在小程序 manifest.json 中声明`)
-        }
-        if (targetPerm.required && !input.toggle.enabled) {
-          throw new Error(`必需权限 ${targetScope} 不可关闭`)
-        }
-        const authoritative = this.authoritativeGrantsForSession(session)
-        const authByScope = new Map(authoritative.map((g) => [g.scope, g]))
-        for (const p of session.permissions) {
-          const isTarget = p.scope === targetScope
-          const existing = authByScope.get(p.scope)
-          if (!isTarget) {
-            // Never auto-grant missing non-target permissions or drop existing ranges during single-scope toggle.
-            if (existing !== undefined) {
-              sanitized.push(cloneWireGrant(existing))
-            }
-            continue
+        let baseGrants = this.authoritativeGrantsForSession(session)
+        if (prefetchedCloud?.ok) {
+          if (prefetchedCloud.revoked) {
+            this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
           }
-          if (!input.toggle.enabled) continue
-          if (isDesktopTeamRangeGrantScope(p.scope)) {
-            if (input.toggle.range === 'all') {
-              sanitized.push({ scope: p.scope, range: 'all' })
-              continue
-            }
-            if (input.toggle.range === 'selected_teams') {
-              const teamIds = sanitizeAllowedTeamIds(input.toggle.allowed_team_ids)
-              if (!teamIds) {
-                throw new Error(`${p.scope} 使用 range="selected_teams" 时必须提供 1..200 个合法正整数 allowed_team_ids`)
-              }
-              sanitized.push({ scope: p.scope, range: 'selected_teams', allowed_team_ids: teamIds })
-              continue
-            }
-            if (existing !== undefined) {
-              sanitized.push(cloneWireGrant(existing))
-              continue
-            }
-            if (p.default_range === 'all') {
-              sanitized.push({ scope: p.scope, range: 'all' })
-            } else {
-              throw new Error(`开启 ${p.scope} 权限前请先选择授权团队`)
-            }
-            continue
+          if (
+            prefetchedCloud.exists
+            && !ArkmeDesktopMiniAppRuntime.doesCloudGrantMatchSessionArtifact(prefetchedCloud.authoritativePrior, session)
+          ) {
+            this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
           }
-          if (existing !== undefined) {
-            sanitized.push(cloneWireGrant(existing))
-            continue
+          expectedCloudRev = prefetchedCloud.grantRevision
+          if (prefetchedCloud.exists) {
+            baseGrants = this.projectCloudGrantsForDesktop(
+              prefetchedCloud.authoritativePrior.grants,
+              localPriorForCloud,
+              session.permissions,
+              session.installationId,
+              session.extensionId,
+            ).forSession
           }
-          const range: 'created_by_app' | 'all' | 'room' | 'conversation' =
-            p.scope === 'room:session' || p.scope === 'room:state'
-              ? 'room'
-              : p.scope === 'conversation:mount' || p.scope === 'conversation:state'
-                ? 'conversation'
-                : (isDesktopAllOnlyGrantScope(p.scope) || p.default_range === 'all' ? 'all' : 'created_by_app')
-          sanitized.push({ scope: p.scope, range })
         }
+        sanitized = ArkmeDesktopMiniAppRuntime.buildToggledGrants(session, declaredByScope, input.toggle, baseGrants)
       } else {
         const rawList = Array.isArray(input.grants) ? input.grants : []
         const seen = new Set<string>()
@@ -3428,56 +4141,120 @@ export class ArkmeDesktopMiniAppRuntime {
             ...(range === 'topics' && g.allowed_topic_uids ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
           })
         }
-      }
-
-      const sanitizedIntakeRead = sanitized.find((g) => g.scope === 'team_intake:read')
-      if (
-        (sanitized.some((g) => g.scope === 'team_intake:write' || g.scope === 'team_intake:manage')) &&
-        !sanitizedIntakeRead
-      ) {
-        throw new Error('授予 team_intake:write 或 team_intake:manage 权限前必须同时授予 team_intake:read')
-      }
-      if (sanitized.some((g) => teamIntakeGrantExceedsRead(g, sanitizedIntakeRead))) {
-        throw new Error('team_intake_scope_exceeds_read: team_intake:write / team_intake:manage 授权团队范围不可超出 team_intake:read')
-      }
-      if (session.privacyTier === 'strict_isolated') {
-        for (let i = sanitized.length - 1; i >= 0; i -= 1) {
-          if (STRICT_ISOLATED_FORBIDDEN_SCOPES.has(sanitized[i]!.scope)) {
-            sanitized.splice(i, 1)
+        // Full-form cold save: NEVER stamp a newly fetched cloud revision onto a stale or mismatched local snapshot.
+        if (prefetchedCloud?.ok) {
+          if (prefetchedCloud.revoked) {
+            this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
           }
+          if (prefetchedCloud.exists && !prefetchedCloud.revoked) {
+            const isFirstInstallFastPlan = session.openPlanMode === 'single_card'
+              || (session.openPlanMode === 'one_time_social' && session.permissions.length > 0)
+            if (isFirstInstallFastPlan) {
+              this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
+            }
+            if (
+              !ArkmeDesktopMiniAppRuntime.canSessionWriteOverCloudArtifact(
+                prefetchedCloud.authoritativePrior,
+                session,
+                !session.grantsConfirmed,
+              )
+            ) {
+              this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
+            }
+            const projectedCloud = this.projectCloudGrantsForDesktop(
+              prefetchedCloud.authoritativePrior.grants,
+              localPriorForCloud,
+              session.permissions,
+              session.installationId,
+              session.extensionId,
+            ).forSession
+            if (
+              ArkmeDesktopMiniAppRuntime.canonicalGrantsKey(projectedCloud)
+              !== ArkmeDesktopMiniAppRuntime.canonicalGrantsKey(session.grantedPermissions)
+            ) {
+              this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, prefetchedCloud)
+            }
+          }
+          expectedCloudRev = prefetchedCloud.grantRevision
         }
       }
-      const hasWechatGrant = sanitized.some((g) => g.scope === 'wechat_import:read' || g.scope === 'wechat_import:manage')
-      const hasDingGrant = sanitized.some((g) => g.scope === 'dingtalk_archive:read' || g.scope === 'dingtalk_archive:manage')
-      if (hasWechatGrant && hasDingGrant) {
-        throw new Error('wechat_import:* 与 dingtalk_archive:* 权限不可同时授予')
-      }
-      if (sanitized.some((g) => g.scope === 'wechat_import:manage') && !sanitized.some((g) => g.scope === 'wechat_import:read')) {
-        throw new Error('授予 wechat_import:manage 前必须同时授予 wechat_import:read')
-      }
-      if (sanitized.some((g) => g.scope === 'dingtalk_archive:manage') && !sanitized.some((g) => g.scope === 'dingtalk_archive:read')) {
-        throw new Error('授予 dingtalk_archive:manage 前必须同时授予 dingtalk_archive:read')
-      }
-      const isStrictScopeReductionToggle = Boolean(input.toggle && input.toggle.enabled === false)
-      if (!isStrictScopeReductionToggle && hasDesktopCrossBoundaryCoexistenceConflict(sanitized.map((g) => g.scope))) {
-        throw new Error('miniapp_cross_boundary_permission_conflict: 跨边界权限不可与个人数据权限同时授予，请先关闭其中一侧权限')
-      }
 
-      const effectiveGrantMode = computeDesktopEffectiveGrantMode(sanitized, session.permissions, session.privacyTier)
-      if (MINIAPP_ID_RE.test(session.extensionId)) {
-        await this.options.extensionPost(
-          '/api/v1/miniapps/grants/upsert',
-          {
-            installation_id: session.installationId,
-            extension_id: session.extensionId,
-            version: session.version,
-            web_sha256: session.webSha256,
-            grants: sanitized,
-            ...(effectiveGrantMode ? { grant_mode: effectiveGrantMode } : {}),
-            ...(session.shareRef ? { share_ref: session.shareRef } : {}),
-          },
-          input.signal,
-        )
+      const isStrictScopeReductionToggle = Boolean(input.toggle && input.toggle.enabled === false)
+      ArkmeDesktopMiniAppRuntime.validateSanitizedGrantInvariants(session, sanitized, isStrictScopeReductionToggle)
+
+      let nextCloudRev: number | undefined
+      if (isPublishedCloudApp) {
+        const writeRev = expectedCloudRev ?? -1
+        const submitConditional = async (grantsToWrite: DesktopMiniAppGrantInput[], expectedRev: number) => {
+          const mode = computeDesktopEffectiveGrantMode(grantsToWrite, session.permissions, session.privacyTier)
+          return await this.options.extensionPost(
+            '/api/v1/miniapps/grants/upsert-conditional',
+            {
+              installation_id: session.installationId,
+              extension_id: session.extensionId,
+              version: session.version,
+              web_sha256: session.webSha256,
+              grants: grantsToWrite,
+              expected_grant_revision: expectedRev,
+              ...(mode ? { grant_mode: mode } : {}),
+              ...(session.shareRef ? { share_ref: session.shareRef } : {}),
+            },
+            input.signal,
+          )
+        }
+        let writeRes: unknown
+        let finalExpectedRev = writeRev
+        try {
+          writeRes = await submitConditional(sanitized, writeRev)
+        } catch (error) {
+          if (!ArkmeDesktopMiniAppRuntime.isGrantConflictError(error)) {
+            throw error
+          }
+          const latest = await this.fetchCloudGrantState(
+            session.installationId,
+            session.extensionId,
+            localPriorForCloud,
+            input.signal,
+          )
+          // Single-scope toggle retries ONCE only if the fresh cloud record still matches this artifact.
+          if (
+            input.toggle
+            && latest.ok
+            && latest.exists
+            && !latest.revoked
+            && ArkmeDesktopMiniAppRuntime.doesCloudGrantMatchSessionArtifact(latest.authoritativePrior, session)
+          ) {
+            const retryBase = this.projectCloudGrantsForDesktop(
+              latest.authoritativePrior.grants,
+              localPriorForCloud,
+              session.permissions,
+              session.installationId,
+              session.extensionId,
+            ).forSession
+            const retrySanitized = ArkmeDesktopMiniAppRuntime.buildToggledGrants(session, declaredByScope, input.toggle, retryBase)
+            ArkmeDesktopMiniAppRuntime.validateSanitizedGrantInvariants(session, retrySanitized, isStrictScopeReductionToggle)
+            try {
+              writeRes = await submitConditional(retrySanitized, latest.grantRevision)
+              sanitized = retrySanitized
+              finalExpectedRev = latest.grantRevision
+            } catch (retryError) {
+              if (!ArkmeDesktopMiniAppRuntime.isGrantConflictError(retryError)) {
+                throw retryError
+              }
+              const newest = await this.fetchCloudGrantState(
+                session.installationId,
+                session.extensionId,
+                localPriorForCloud,
+                input.signal,
+              )
+              this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, newest)
+            }
+          } else {
+            this.refreshSessionFromCloudConflict(session, localPriorForCloud, currentRevision, latest)
+          }
+        }
+        nextCloudRev = ArkmeDesktopMiniAppRuntime.extractNextCloudGrantRevision(writeRes, finalExpectedRev)
+        session.cloudGrantRevision = nextCloudRev
       }
       if (input.acknowledgePublicSocial && typeof session.userId === 'number' && session.userId > 0) {
         this.markPublicSocialAcknowledged(session.userId)
@@ -3535,6 +4312,7 @@ export class ArkmeDesktopMiniAppRuntime {
         cumulativeDeclaredScopes,
         stillIncomplete,
         session.permissions,
+        nextCloudRev,
       )
       return this.toSummary(session)
     })

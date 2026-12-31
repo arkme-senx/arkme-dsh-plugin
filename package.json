@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.172",
+  "version": "3.0.174",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.172 更新",
-      "summary": "release: merge dev to master (PR #2022-#2028 incl. Arko image send feedback & deep links)",
-      "publishedAt": "2026-12-30T08:52:38.348Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.172"
+      "title": "Arkme 插件 3.0.174 更新",
+      "summary": "release: 升级桌面端小程序桥接至 2.15.0（支持团队共享数据空间挂载与考勤定位提示）并新增「我在本团队的名称」设置",
+      "publishedAt": "2026-12-31T05:37:33.301Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.174"
     },
     "localHistory": {
       "version": 1

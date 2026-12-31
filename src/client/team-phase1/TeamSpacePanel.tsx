@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { ArrowSquareOut } from '@phosphor-icons/react/dist/icons/ArrowSquareOut'
 import { ChatCircleText } from '@phosphor-icons/react/dist/icons/ChatCircleText'
+import { Database } from '@phosphor-icons/react/dist/icons/Database'
 import { FileText } from '@phosphor-icons/react/dist/icons/FileText'
 import { GearSix } from '@phosphor-icons/react/dist/icons/GearSix'
 import { GlobeHemisphereWest } from '@phosphor-icons/react/dist/icons/GlobeHemisphereWest'
@@ -26,6 +27,7 @@ import { arkmeTheme as theme } from '../arkme-theme.js'
 import { openDocsTarget } from '../docs-open.js'
 import { ArkmeExternalAgentMiniAppModal } from '../ArkmeExternalAgentMiniAppModal.js'
 import { ArkmeTeamPublishMiniAppModal } from '../ArkmeTeamPublishMiniAppModal.js'
+import { TeamDataSpaceModal } from './TeamDataSpaceModal.js'
 import { isExternalAgentMiniAppGuideEnabled } from '../external-agent-miniapp-guide.js'
 import { useMiniAppCompliancePolicy } from '../miniapp-compliance-store.js'
 import { tr, useArkmeLocale } from '../locale.js'
@@ -89,6 +91,7 @@ export function TeamSpacePanel({
   const [editing, setEditing] = useState(false)
   const [showDevModal, setShowDevModal] = useState(false)
   const [showPublishExistingModal, setShowPublishExistingModal] = useState(false)
+  const [showDataSpaceModal, setShowDataSpaceModal] = useState(false)
   const [draftKind, setDraftKind] = useState<TeamRecommendedEntryKind>('miniapp')
   const [draftTitle, setDraftTitle] = useState('')
   const [draftTarget, setDraftTarget] = useState('')
@@ -149,6 +152,7 @@ export function TeamSpacePanel({
     setEditing(false)
     setShowDevModal(false)
     setShowPublishExistingModal(false)
+    setShowDataSpaceModal(false)
     setSaveError('')
     void loadSpace(controller.signal)
     return () => controller.abort()
@@ -514,36 +518,52 @@ export function TeamSpacePanel({
               <h2 style={{ margin: 0, fontSize: 15, fontWeight: 650 }}>{tr('团队小程序')}</h2>
               <span style={{ fontSize: 12, color: theme.secondary }}>{loading ? tr('加载中…') : `${miniapps.length}`}</span>
             </div>
-            {teamMiniAppCreationEnabled && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  data-team-space-publish-existing="true"
-                  onClick={() => setShowPublishExistingModal(true)}
-                  style={{
-                    height: 28, padding: '0 10px', borderRadius: 8,
-                    border: `1px solid ${theme.borderSoft}`, background: theme.layer1, color: theme.text,
-                    font: 'inherit', fontSize: 12, fontWeight: 550, cursor: 'pointer',
-                  }}
-                >
-                  {tr('发布已有作品')}
-                </button>
-                <button
-                  type="button"
-                  data-team-space-create-miniapp="true"
-                  onClick={() => setShowDevModal(true)}
-                  style={{
-                    height: 28, padding: '0 10px', borderRadius: 8, border: 0,
-                    background: tokens.accentHex, color: '#fff',
-                    display: 'inline-flex', alignItems: 'center', gap: 4,
-                    font: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer',
-                  }}
-                >
-                  <Plus size={13} weight="bold" aria-hidden />
-                  {tr('开发团队小程序')}
-                </button>
-              </div>
-            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                data-team-space-data-spaces="true"
+                onClick={() => setShowDataSpaceModal(true)}
+                style={{
+                  height: 28, padding: '0 10px', borderRadius: 8,
+                  border: `1px solid ${theme.borderSoft}`, background: theme.layer1, color: theme.text,
+                  display: 'inline-flex', alignItems: 'center', gap: 5,
+                  font: 'inherit', fontSize: 12, fontWeight: 550, cursor: 'pointer',
+                }}
+              >
+                <Database size={13} color={tokens.accentHex} aria-hidden />
+                {tr('共享数据空间')}
+              </button>
+              {teamMiniAppCreationEnabled && (
+                <>
+                  <button
+                    type="button"
+                    data-team-space-publish-existing="true"
+                    onClick={() => setShowPublishExistingModal(true)}
+                    style={{
+                      height: 28, padding: '0 10px', borderRadius: 8,
+                      border: `1px solid ${theme.borderSoft}`, background: theme.layer1, color: theme.text,
+                      font: 'inherit', fontSize: 12, fontWeight: 550, cursor: 'pointer',
+                    }}
+                  >
+                    {tr('发布已有作品')}
+                  </button>
+                  <button
+                    type="button"
+                    data-team-space-create-miniapp="true"
+                    onClick={() => setShowDevModal(true)}
+                    style={{
+                      height: 28, padding: '0 10px', borderRadius: 8, border: 0,
+                      background: tokens.accentHex, color: '#fff',
+                      display: 'inline-flex', alignItems: 'center', gap: 4,
+                      font: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                    }}
+                  >
+                    <Plus size={13} weight="bold" aria-hidden />
+                    {tr('开发团队小程序')}
+                  </button>
+                </>
+              )}
+            </div>
           </div>
           {miniappsLoadFailed ? (
             <div
@@ -774,6 +794,18 @@ export function TeamSpacePanel({
           teamJotmoId={team.jotmoId}
           onPublished={() => { void loadSpace() }}
           onClose={() => setShowPublishExistingModal(false)}
+        />
+      )}
+
+      {showDataSpaceModal && (
+        <TeamDataSpaceModal
+          accountKey={accountKey}
+          teamRef={team.teamRef}
+          teamName={team.name}
+          accentColor={tokens.accentHex}
+          initialCanManageTeam={canManage}
+          teamMiniApps={miniapps}
+          onClose={() => setShowDataSpaceModal(false)}
         />
       )}
     </section>

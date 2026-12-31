@@ -5,13 +5,32 @@ import { observeDshAccountSession } from '../../dsh-remote/account-session-obser
 import type { DshDirectoryDelta } from '../../dsh-remote/account-session-directory.js'
 import type { DshAccountSessionCommandOptions, DshAccountSessionPage, DshAccountSessionHistory, DshAccountSessionCursor, DshSessionHistoryCursor } from '../../dsh-remote/account-session-types.js'
 import type { ArkmePluginResponse } from '../../types.js'
-import type { ArkmeExtensionCatalogItem, ArkmeExtensionCatalogPage, ArkmeExtensionCatalogSort, ArkmeExtensionClassificationPage, ArkmeExtensionClassificationTree, ArkmeExtensionCompleteDeleteResult, ArkmeExtensionEnabledResult, ArkmeExtensionEnabledState, ArkmeExtensionIconMediaType, ArkmeExtensionIconResult, ArkmeExtensionInstallPreview, ArkmeExtensionPublishResult, ArkmeInstalledExtensionView, ArkmeExtensionAuditResult, ArkmeExtensionMetadataUpdateInput, ArkmeExtensionPreviewGallery, ArkmeExtensionPreviewMediaType, ArkmeExtensionReviewCreateInput, ArkmeExtensionReviewCreateResult, ArkmeExtensionReviewPage, ArkmeExtensionShare, ArkmeSharedExtensionDetail } from '../../extensions/types.js'
+import type {
+  ArkmeExtensionCatalogItem, ArkmeExtensionCatalogPage, ArkmeExtensionCatalogSort,
+  ArkmeExtensionClassificationPage, ArkmeExtensionClassificationTree,
+  ArkmeExtensionCompleteDeleteResult, ArkmeExtensionEnabledResult, ArkmeExtensionEnabledState,
+  ArkmeExtensionIconMediaType, ArkmeExtensionIconResult, ArkmeExtensionInstallPreview,
+  ArkmeExtensionPublishResult, ArkmeInstalledExtensionView, ArkmeExtensionAuditResult,
+  ArkmeExtensionMetadataUpdateInput, ArkmeExtensionPreviewGallery, ArkmeExtensionPreviewMediaType,
+  ArkmeExtensionReviewCreateInput, ArkmeExtensionReviewCreateResult, ArkmeExtensionReviewPage,
+  ArkmeExtensionShare, ArkmeSharedExtensionDetail,
+  ArkmeTeamDataSpaceAdoptResult, ArkmeTeamDataSpaceBindingGrantResult,
+  ArkmeTeamDataSpaceBindingRevokeResult, ArkmeTeamDataSpaceBindingsListResult,
+  ArkmeTeamDataSpaceCollectionGrant, ArkmeTeamDataSpaceGetResult,
+  ArkmeTeamDataSpacesListResult,
+} from '../../extensions/types.js'
 import type { ArkmeMyExtensionPage, ArkmeMyExtensionPublishInput } from '../../extensions/owned-types.js'
 import { normalizeGitHubRepositoryURL } from '../../extensions/source.js'
 import type { DshRemoteStatus } from '../../dsh-remote/types.js'
 
 async function requireExtensionPublishRecovery(sdk: ArkmeSdkCore, signal?: AbortSignal): Promise<void> {
   if ((await sdk.capabilities(signal)).features.extensionPublishRecovery !== true) throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持发布状态查询与恢复', retryable: false })
+}
+
+async function requireTeamDataSpaces(sdk: ArkmeSdkCore, signal?: AbortSignal): Promise<void> {
+  if ((await sdk.capabilities(signal)).features.teamDataSpacesV1 !== true) {
+    throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持团队共享数据空间，请升级', retryable: false })
+  }
 }
 
 export class ArkmeSdkExtensionsRemote extends ArkmeSdkMediaFiles {
@@ -336,6 +355,111 @@ export class ArkmeSdkExtensionsRemote extends ArkmeSdkMediaFiles {
 		}
 		return await this.call<ArkmeExtensionCatalogItem>('extensions.share.resolve', { shareRef: normalized }, signal)
 	}
+
+  /** List active team-owned shared data spaces through the shared Host owner using opaque teamRef. */
+  async listTeamDataSpaces(
+    input: { teamRef: string; limit?: number; cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<ArkmeTeamDataSpacesListResult> {
+    if (input.teamRef.trim() === '') throw new TypeError('Arkme teamRef must not be empty')
+    await requireTeamDataSpaces(this, signal)
+    return await this.call<ArkmeTeamDataSpacesListResult>('miniapps.team.data-spaces.list', {
+      teamRef: input.teamRef.trim(),
+      ...(input.limit === undefined ? {} : { limit: input.limit }),
+      ...(input.cursor === undefined || input.cursor.trim() === '' ? {} : { cursor: input.cursor.trim() }),
+    }, signal)
+  }
+
+  /** Inspect one team-owned shared data space by opaque teamRef plus spaceId, slug, or sourceExtensionId. */
+  async getTeamDataSpace(
+    input: { teamRef: string; spaceId?: string; slug?: string; sourceExtensionId?: string },
+    signal?: AbortSignal,
+  ): Promise<ArkmeTeamDataSpaceGetResult> {
+    if (input.teamRef.trim() === '') throw new TypeError('Arkme teamRef must not be empty')
+    await requireTeamDataSpaces(this, signal)
+    return await this.call<ArkmeTeamDataSpaceGetResult>('miniapps.team.data-spaces.get', {
+      teamRef: input.teamRef.trim(),
+      ...(input.spaceId === undefined || input.spaceId.trim() === '' ? {} : { spaceId: input.spaceId.trim() }),
+      ...(input.slug === undefined || input.slug.trim() === '' ? {} : { slug: input.slug.trim() }),
+      ...(input.sourceExtensionId === undefined || input.sourceExtensionId.trim() === '' ? {} : { sourceExtensionId: input.sourceExtensionId.trim() }),
+    }, signal)
+  }
+
+  /** Adopt an existing team MiniApp storage partition in-place as a shared data space (admin only; call after explicit human action). */
+  async adoptTeamDataSpace(
+    input: { teamRef: string; sourceExtensionId: string; slug: string; displayName?: string; description?: string },
+    signal?: AbortSignal,
+  ): Promise<ArkmeTeamDataSpaceAdoptResult> {
+    if (input.teamRef.trim() === '' || input.sourceExtensionId.trim() === '' || input.slug.trim() === '') {
+      throw new TypeError('Arkme teamRef, sourceExtensionId, and slug must not be empty')
+    }
+    await requireTeamDataSpaces(this, signal)
+    return await this.call<ArkmeTeamDataSpaceAdoptResult>('miniapps.team.data-spaces.adopt', {
+      teamRef: input.teamRef.trim(),
+      sourceExtensionId: input.sourceExtensionId.trim(),
+      slug: input.slug.trim(),
+      ...(input.displayName === undefined || input.displayName.trim() === '' ? {} : { displayName: input.displayName.trim() }),
+      ...(input.description === undefined || input.description.trim() === '' ? {} : { description: input.description.trim() }),
+    }, signal)
+  }
+
+  /** List mount bindings for one team's shared data spaces using opaque teamRef. */
+  async listTeamDataSpaceBindings(
+    input: { teamRef: string; spaceId?: string; extensionId?: string; includeRevoked?: boolean; limit?: number; cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<ArkmeTeamDataSpaceBindingsListResult> {
+    if (input.teamRef.trim() === '') throw new TypeError('Arkme teamRef must not be empty')
+    await requireTeamDataSpaces(this, signal)
+    return await this.call<ArkmeTeamDataSpaceBindingsListResult>('miniapps.team.data-spaces.bindings.list', {
+      teamRef: input.teamRef.trim(),
+      ...(input.spaceId === undefined || input.spaceId.trim() === '' ? {} : { spaceId: input.spaceId.trim() }),
+      ...(input.extensionId === undefined || input.extensionId.trim() === '' ? {} : { extensionId: input.extensionId.trim() }),
+      ...(input.includeRevoked === true ? { includeRevoked: true } : {}),
+      ...(input.limit === undefined ? {} : { limit: input.limit }),
+      ...(input.cursor === undefined || input.cursor.trim() === '' ? {} : { cursor: input.cursor.trim() }),
+    }, signal)
+  }
+
+  /** Grant a read-only mount binding to a consumer MiniApp (admin only; call after explicit human action). */
+  async grantTeamDataSpaceBinding(
+    input: {
+      teamRef: string
+      spaceId: string
+      extensionId: string
+      mountKey: string
+      approvedVersion?: string
+      collectionGrants: Record<string, ArkmeTeamDataSpaceCollectionGrant>
+    },
+    signal?: AbortSignal,
+  ): Promise<ArkmeTeamDataSpaceBindingGrantResult> {
+    if (input.teamRef.trim() === '' || input.spaceId.trim() === '' || input.extensionId.trim() === '' || input.mountKey.trim() === '') {
+      throw new TypeError('Arkme teamRef, spaceId, extensionId, and mountKey must not be empty')
+    }
+    await requireTeamDataSpaces(this, signal)
+    return await this.call<ArkmeTeamDataSpaceBindingGrantResult>('miniapps.team.data-spaces.bindings.grant', {
+      teamRef: input.teamRef.trim(),
+      spaceId: input.spaceId.trim(),
+      extensionId: input.extensionId.trim(),
+      mountKey: input.mountKey.trim(),
+      ...(input.approvedVersion === undefined || input.approvedVersion.trim() === '' ? {} : { approvedVersion: input.approvedVersion.trim() }),
+      collectionGrants: input.collectionGrants,
+    }, signal)
+  }
+
+  /** Immediately revoke a shared data space mount binding (admin only; call after explicit human action). */
+  async revokeTeamDataSpaceBinding(
+    input: { teamRef: string; bindingId: string },
+    signal?: AbortSignal,
+  ): Promise<ArkmeTeamDataSpaceBindingRevokeResult> {
+    if (input.teamRef.trim() === '' || input.bindingId.trim() === '') {
+      throw new TypeError('Arkme teamRef and bindingId must not be empty')
+    }
+    await requireTeamDataSpaces(this, signal)
+    return await this.call<ArkmeTeamDataSpaceBindingRevokeResult>('miniapps.team.data-spaces.bindings.revoke', {
+      teamRef: input.teamRef.trim(),
+      bindingId: input.bindingId.trim(),
+    }, signal)
+  }
 
   /** Read public reviews and rating summary for one extension. */
   async extensionReviews(

@@ -8,6 +8,13 @@ export const teamHostRoutes: HostRouteTable = {
   'team.app.workspace.request': async ({ service, operation, params, requestSignal }) => await service.executeTeamApp(operation as import('../team-app-contract.js').TeamAppOperation, params, requestSignal),
   'team.app.public-card': async ({ service, operation, params, requestSignal }) => await service.executeTeamApp(operation as import('../team-app-contract.js').TeamAppOperation, params, requestSignal),
   'team.app.member.set-role': async ({ service, operation, params, requestSignal }) => await service.executeTeamApp(operation as import('../team-app-contract.js').TeamAppOperation, params, requestSignal),
+  'team.app.member.self-nickname.set': async ({ service, operation, params, requestSignal }) => await service.executeTeamApp(operation as import('../team-app-contract.js').TeamAppOperation, params, requestSignal),
+  'team.app.invite.get': async ({ service, operation, params, requestSignal }) => await service.executeTeamApp(operation as import('../team-app-contract.js').TeamAppOperation, params, requestSignal),
+  'team.app.invite.manage': async ({ service, operation, params, requestSignal }) => await service.executeTeamApp(operation as import('../team-app-contract.js').TeamAppOperation, params, requestSignal),
+  'team.app.hardware.self-status': async ({ service, operation, params, requestSignal }) => await service.executeTeamApp(operation as import('../team-app-contract.js').TeamAppOperation, params, requestSignal),
+  'team.app.hardware.door-open': async ({ service, operation, params, requestSignal }) => await service.executeTeamApp(operation as import('../team-app-contract.js').TeamAppOperation, params, requestSignal),
+  'team.app.hardware.door-job': async ({ service, operation, params, requestSignal }) => await service.executeTeamApp(operation as import('../team-app-contract.js').TeamAppOperation, params, requestSignal),
+  'team.app.hardware.door-policy': async ({ service, operation, params, requestSignal }) => await service.executeTeamApp(operation as import('../team-app-contract.js').TeamAppOperation, params, requestSignal),
   'team.external': async (ctx) => {
 const { service, params, requestSignal } = ctx
 return await service.externalChats(stringParam(params, 'operation') as import('../team-external-chat-contract.js').ExternalChatOperation, (params.params ?? {}) as Record<string,unknown>, requestSignal)

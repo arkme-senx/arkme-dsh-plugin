@@ -25,7 +25,7 @@ export function teamChangeInConversation(change: TeamMessageChangeHint | undefin
 /** Delivery metadata is only a relevance hint. The existing Host preflight grants reads. */
 export function teamChangeAffectsSource(change:TeamMessageChangeHint|undefined,target:Pick<TeamSourceReadTarget,'conversationKey'|'messageKey'|'revision'>):boolean {
   if (!change) return true // Reconnects must recheck facts missed while disconnected.
-  if (['team.directory.changed','team.entry-preference.changed','team.notification-policy.changed','team.receipt.changed','team.reaction.changed','team.annotation.changed','team.profile.changed','team.channel.changed','team.message.published'].includes(change.kind)) return false
+  if (['team.directory.changed','team.entry-preference.changed','team.notification-policy.changed','team.receipt.changed','team.reaction.changed','team.annotation.changed','team.profile.changed','team.member.nickname.changed','team.channel.changed','team.message.published'].includes(change.kind)) return false
   if (target.conversationKey && !teamChangeInConversation(change, target.conversationKey)) return false
   if (change.messageKey && target.messageKey && change.messageKey !== target.messageKey) return false
   if (change.messageKeys?.length && target.messageKey && !change.messageKeys.includes(target.messageKey)) return false

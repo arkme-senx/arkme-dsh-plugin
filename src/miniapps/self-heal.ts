@@ -103,6 +103,7 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'quick_note:read': '读取已授权主题下的快记内容',
   'quick_note:write': '向已授权主题写入快记内容',
   'person:read': '读取关联联系人展示名称',
+  'location:attest': '在需要外勤定位打卡时提供单次前台位置证明（可选，桌面端暂不支持）',
   'event:read': '读取您的事件广场、事件流与事件详情记录',
   'event:write': '管理事件订阅、记录反馈、手动记一笔与自定义事件规则',
   'event:manage': '管理事件识别数据渠道、分析模型与重新校准任务（高敏）',

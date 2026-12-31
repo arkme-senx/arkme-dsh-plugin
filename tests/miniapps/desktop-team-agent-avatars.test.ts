@@ -152,7 +152,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     })
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: {
@@ -296,7 +299,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     ]
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: { members: payloadMembers.map((member) => ({ member })) },
@@ -375,7 +381,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     const avatarDnsLookup = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }])
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: {
@@ -440,7 +449,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
       headers: { 'content-type': 'image/png' },
     }))
     const blockedRuntime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: {
@@ -482,7 +494,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
       })
     })
     const mixedRuntime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: {
@@ -524,7 +539,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     })
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: {
@@ -578,7 +596,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     })
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: { member: { user_id: 7, avatar_url: sharedUrl } },
@@ -621,7 +642,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
 
     let nextPayload: Record<string, unknown> = {}
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: nextPayload })),
       currentUserId: async () => 18,
       webPort: 4173,
@@ -685,7 +709,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
 
     let nextPayload: Record<string, unknown> = {}
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: nextPayload })),
       currentUserId: async () => 18,
       webPort: 4173,
@@ -748,7 +775,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     })
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: {
@@ -802,7 +832,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     const fetchAvatar = vi.fn(async () => ({ data: VALID_PNG, mimeType: 'image/png' }))
     const totalCount = 140
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: {
@@ -847,7 +880,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     })
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: {
@@ -999,7 +1035,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     const httpRequest = makeMockRequest('http:')
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: {
@@ -1094,7 +1133,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
 
     // 6. Verify caller AbortSignal destroys an in-flight HTTP pinned request cleanly
     const abortRuntime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: { member: { user_id: 77, avatar_url: 'http://abort.example.com/hang.png' } },
@@ -1240,7 +1282,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     const redirDowngradeUrl = 'https://redir-downgrade.example.com/start'
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({
         ok: true as const,
         result: {
@@ -1320,7 +1365,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     })
 
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => {
         poll += 1
         return {
@@ -1388,7 +1436,10 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     })
     let cancelPoll = 0
     const cancelRuntime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => {
         cancelPoll += 1
         return {

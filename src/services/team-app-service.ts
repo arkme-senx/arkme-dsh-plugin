@@ -25,11 +25,11 @@ import {avatarThumbnailStorageKey,createAvatarThumbnail} from './media-service.j
 import { createHash, createHmac } from 'node:crypto'
 import { EncryptedReferenceCodec } from '../encrypted-reference.js'
 import { recordOwnerId, stringifyOwnerJson } from '../record-owner-id.js'
-import type { TeamMemberAvatarPort } from './team-service.js'
+import type { TeamMemberAvatarPort, TeamServicePort } from './team-service.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type { ArkmeTeam, ArkmeTeamRole, ArkmeDirectoryPage } from '../types.js'
 import type { TeamAvatarDescriptor, TeamChannel, TeamConversation, TeamConversationPreview, TeamIdentity, TeamMessage, TeamPeerTeam, TeamSide, TeamTimeline, TeamWorldPost, TeamAppOperation, TeamMembers } from '../team-app-contract.js'
-import { TEAM_AVATAR_CACHE_BATCH_SIZE, TEAM_AVATAR_MANIFEST_LIMIT, type TeamAvatarCacheHit } from '../team-app-contract.js'
+import { TEAM_AVATAR_CACHE_BATCH_SIZE, TEAM_AVATAR_MANIFEST_LIMIT, TEAM_MEMBER_NICKNAME_MAX_RUNES, isBlankTeamNicknameInput, sanitizeTeamMemberNickname, type TeamAvatarCacheHit, type TeamMemberNicknameUpdateResult } from '../team-app-contract.js'
 import { validTeamOutboundRecipient } from '../team-outbound-contract.js'
 import type { TeamGroupContext, TeamGroupPending, TeamGroupJoinContext, TeamGroupCommandResult, TeamPublicCard } from '../team-group-contract.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, fetchWithRuntimePool, objectValue, stringValue, type ServiceRuntime } from './service.js'
@@ -199,6 +199,43 @@ export class TeamAppService {
   private readonly teamAvatarValidatorScopesLoaded = new Set<string>()
   private readonly teamAvatarRevalidations = new Map<string, Promise<void>>()
   private readonly groupAvatarBackgroundFetches = new Map<string, Promise<void>>()
+  private readonly hardwareDoorRequiresNoCache = new Map<string, { capabilitiesVersion: string; doorOpenRequiresDoorNo: boolean }>()
+  private teamDirectory?: Pick<TeamServicePort, 'listMembers'>
+  private selfNicknameListener?: (event: { teamKey: string }) => void
+  private rememberHardwareDoorCapability(
+    actor: number,
+    teamId: number | string,
+    deviceId: string,
+    capabilitiesVersion: string,
+    doorOpenRequiresDoorNo: boolean,
+  ): void {
+    const key = `${this.runtime.config.environment}:${String(actor)}:${String(teamId)}:${deviceId}`
+    if (this.hardwareDoorRequiresNoCache.has(key)) this.hardwareDoorRequiresNoCache.delete(key)
+    this.hardwareDoorRequiresNoCache.set(key, { capabilitiesVersion, doorOpenRequiresDoorNo })
+    while (this.hardwareDoorRequiresNoCache.size > 256) {
+      const oldest = this.hardwareDoorRequiresNoCache.keys().next().value
+      if (oldest === undefined) break
+      this.hardwareDoorRequiresNoCache.delete(oldest)
+    }
+  }
+  private lookupHardwareDoorRequiresNo(
+    actor: number,
+    teamId: number | string,
+    deviceId: string,
+    expectedCapabilitiesVersion: string,
+  ): boolean | undefined {
+    const key = `${this.runtime.config.environment}:${String(actor)}:${String(teamId)}:${deviceId}`
+    const cached = this.hardwareDoorRequiresNoCache.get(key)
+    if (!cached || cached.capabilitiesVersion !== expectedCapabilitiesVersion) return undefined
+    return cached.doorOpenRequiresDoorNo
+  }
+  private forgetHardwareDoorCapability(
+    actor: number,
+    teamId: number | string,
+    deviceId: string,
+  ): void {
+    this.hardwareDoorRequiresNoCache.delete(`${this.runtime.config.environment}:${String(actor)}:${String(teamId)}:${deviceId}`)
+  }
   constructor(private readonly runtime: ServiceRuntime, private readonly avatars: TeamMemberAvatarPort,
     private readonly privateChat?: Pick<ChatService, 'openPrivateChatFromUser'> & Partial<Pick<ChatService, 'chatSharedRecordingPreview'|'readSourceAround'>>,
     private readonly contacts?: Pick<SourceService, 'privateRemarksByUserIds'> & Partial<Pick<SourceService, 'openSourceRef'|'sealSourceRef'|'sourceItem'|'groupDirectoryAvatars'|'cachedGroupDirectoryAvatars'|'chatDirectorySourceKey'>>,
@@ -207,6 +244,12 @@ export class TeamAppService {
     this.codec = new EncryptedReferenceCodec(() => runtime.stateStore.uniqueCode(), invalid)
     this.entryPreferences = new TeamEntryPreferenceService(runtime.stateStore, { open: (kind, ref, actor) => this.open(kind, ref, actor), seal: (kind, value, actor) => this.ref(kind, value, actor) })
 
+  }
+  attachTeamDirectory(port: Pick<TeamServicePort, 'listMembers'>): void {
+    this.teamDirectory = port
+  }
+  attachSelfNicknameListener(listener: (event: { teamKey: string }) => void): void {
+    this.selfNicknameListener = listener
   }
   private async ref(kind: string, value: Record<string, unknown>, actor: number): Promise<string> {
     return await this.codec.seal(`team-app-${kind}`, { ...value, viewer: actor, environment: this.runtime.config.environment })
@@ -1476,7 +1519,7 @@ export class TeamAppService {
     }
     const teamID = async () => {
       const value = await this.open('team', p.teamRef, actor)
-      if ((operation === 'team.app.member-candidates' || operation.startsWith('team.app.members.add')) && value.environment !== this.runtime.config.environment) throw invalid()
+      if ((operation === 'team.app.member-candidates' || operation.startsWith('team.app.members.add') || operation === 'team.app.member.self-nickname.set' || operation.startsWith('team.app.invite.') || operation.startsWith('team.app.hardware.')) && value.environment !== this.runtime.config.environment) throw invalid()
       const id = recordOwnerId(value.team_id)
       if (!id) throw invalid()
       return id
@@ -1839,6 +1882,20 @@ export class TeamAppService {
               : snapshotFallback !== undefined
                 ? { avatarFallback: snapshotFallback }
                 : (cachedOrFresh ?? {})
+            const identityState = v.identity_state === 'ready' ? 'ready' as const : v.identity_state === 'unavailable' ? 'unavailable' as const : 'incomplete' as const
+            const teamNickname = Object.hasOwn(v, 'team_nickname') && typeof v.team_nickname === 'string'
+              ? sanitizeTeamMemberNickname(v.team_nickname)
+              : undefined
+            const explicitArkmeNickname = Object.hasOwn(v, 'arkme_nickname') && typeof v.arkme_nickname === 'string'
+              ? v.arkme_nickname.trim()
+              : ''
+            const rawDisplayName = str(v.display_name).trim()
+            const fallbackGlobalNickname = identityState !== 'unavailable'
+              && rawDisplayName !== ''
+              && !(identityState === 'incomplete' && (rawDisplayName === '用户' || rawDisplayName === '团队成员'))
+              ? rawDisplayName
+              : ''
+            const arkmeNickname = explicitArkmeNickname || fallbackGlobalNickname || undefined
             return {
               ...(memberOwnerId ? {
                 personKey: await this.key(`person:${memberOwnerId}`, actor),
@@ -1849,9 +1906,11 @@ export class TeamAppService {
               } : {}),
               key: await this.key(`member:${String(id)}:${memberOwnerId}`, actor),
               userRef: await this.ref('member', { team_id: id, user_id: memberOwnerId }, actor), displayName: str(v.display_name) || '用户',
+              ...(teamNickname === undefined ? {} : { teamNickname }),
+              ...(arkmeNickname === undefined ? {} : { arkmeNickname }),
               ...(jotmoId !== '' ? { jotmoId } : {}),
               ...avatarPresentation,
-              identityState: v.identity_state === 'ready' ? 'ready' as const : v.identity_state === 'unavailable' ? 'unavailable' as const : 'incomplete' as const,
+              identityState,
               role: role(v.role), joinedAtMillis: num(v.joined_at), canRemove: v.can_remove === true, canSetRole: v.can_set_role === true,
             }
           })),
@@ -2021,7 +2080,346 @@ export class TeamAppService {
         if (targetRole !== 2 && targetRole !== 3) throw invalid()
         return await post('members/set-role', { team_id: String(recordOwnerId(ref.team_id)), target_user_id: targetUserId, role: targetRole }, false, { stringIdFields: ['team_id', 'target_user_id'] })
       }
+      case 'team.app.member.self-nickname.set': {
+        const rawTeamRef = str(p.teamRef).trim()
+        if (rawTeamRef === '') throw invalid()
+        if (typeof p.nickname !== 'string') throw invalid()
+        const sanitized = sanitizeTeamMemberNickname(p.nickname)
+        if (!isBlankTeamNicknameInput(p.nickname) && sanitized === '') {
+          throw new ArkmePluginError('team-nickname-invalid', '我在本团队的名称包含无效控制字符，请重新输入', false, 400)
+        }
+        if (Array.from(sanitized).length > TEAM_MEMBER_NICKNAME_MAX_RUNES) {
+          throw new ArkmePluginError('team-nickname-invalid', `我在本团队的名称不能超过 ${TEAM_MEMBER_NICKNAME_MAX_RUNES} 个字符`, false, 400)
+        }
+        const assertViewerUnchanged = async () => {
+          signal?.throwIfAborted()
+          const current = await this.runtime.accountScopedSession()
+          if (!current || current.userId !== actor || current.refreshToken !== session.refreshToken) {
+            throw new ArkmePluginError('team-account-changed', '登录账号已变化，请重新打开团队消息', false, 409)
+          }
+        }
+        await assertViewerUnchanged()
+        let id: import('../record-owner-id.js').RecordOwnerId
+        if (rawTeamRef.startsWith('team_v1_')) {
+          if (!this.teamDirectory) {
+            throw new ArkmePluginError('team-openapi-unavailable', '团队目录服务尚未就绪，请稍后重试或改用团队资料引用', false, 503)
+          }
+          const page = await this.teamDirectory.listMembers(rawTeamRef, { limit: 1, ...(signal ? { signal } : {}) })
+          await assertViewerUnchanged()
+          const jotmoId = str(page.team?.jotmoId).trim()
+          if (jotmoId === '') throw invalid()
+          const mine = await post('list-mine', {}, true)
+          const matches = list(mine.teams).filter(v => str(v.jotmo_id).trim() === jotmoId)
+          if (matches.length !== 1) throw invalid()
+          const matchedId = recordOwnerId(matches[0]!.team_id)
+          if (!matchedId) throw invalid()
+          id = matchedId
+        } else {
+          id = await teamID()
+        }
+        await assertViewerUnchanged()
+        const raw = await this.runtime.authenticatedTeamPost<unknown>(
+          '/api/v1/team-agent/members/nickname',
+          { team_id: id, nickname: sanitized },
+          session,
+          signal,
+          false,
+          sanitized !== '' ? { extraHeaders: { 'X-Skip-Roster-Hydration': '1' } } : {},
+        )
+        await assertViewerUnchanged()
+        const data = obj(raw)
+        if (
+          (data.team_id !== undefined && String(recordOwnerId(data.team_id)) !== String(id))
+          || (data.user_id !== undefined && String(recordOwnerId(data.user_id)) !== String(actor))
+          || typeof data.team_nickname !== 'string'
+        ) {
+          throw new ArkmePluginError('team-nickname-invalid-response', '团队名称保存响应无效，请刷新后重试', true, 502)
+        }
+        const teamNickname = sanitizeTeamMemberNickname(data.team_nickname)
+        const arkmeNickname = str(data.arkme_nickname).trim()
+        const displayName = str(data.display_name).trim() || teamNickname || arkmeNickname
+        const responseOwnerId = recordOwnerId(data.user_id) || actor
+        const updatedAtMillis = num(data.updated_at)
+        const result: TeamMemberNicknameUpdateResult = {
+          teamRef: rawTeamRef,
+          userRef: await this.ref('member', { team_id: id, user_id: responseOwnerId }, actor),
+          teamNickname,
+          arkmeNickname,
+          displayName,
+          updatedAtMillis,
+        }
+        const teamKey = await this.key(`team:${String(id)}`, actor)
+        this.selfNicknameListener?.({ teamKey })
+        return result
+      }
       case 'team.app.leave': return await post('members/leave', { team_id: await teamID() })
+      case 'team.app.invite.get':
+      case 'team.app.invite.manage': {
+        const id = await teamID()
+        const isManage = operation === 'team.app.invite.manage'
+        const shareOrigin = this.runtime.config.environment === 'prod' ? 'https://jiwo.cc' : 'https://jotmo-app.senguo.me'
+        const body: Record<string, unknown> = { team_id: id }
+        if (isManage) {
+          const action = str(p.action)
+          if (!['create', 'rotate', 'enable', 'disable', 'update'].includes(action)) throw invalid()
+          body.action = action
+          if (p.expiresDays !== undefined) {
+            if (typeof p.expiresDays !== 'number' || !Number.isSafeInteger(p.expiresDays) || p.expiresDays < 1 || p.expiresDays > 30) {
+              throw invalid()
+            }
+            body.expires_days = p.expiresDays
+          }
+          if (p.maxUses !== undefined) {
+            if (typeof p.maxUses !== 'number' || !Number.isSafeInteger(p.maxUses) || p.maxUses < 1 || p.maxUses > 1000) {
+              throw invalid()
+            }
+            body.max_uses = p.maxUses
+          }
+        }
+        const subPath = isManage ? 'invites/manage' : 'invites/get'
+        let raw: Record<string, unknown>
+        try {
+          raw = await post(subPath, body, !isManage)
+        } catch (error) {
+          if (!isBackendRouteUnavailable(error)) throw error
+          raw = obj(await this.runtime.authenticatedTeamPost<unknown>(
+            `/api/v1/team-agent/${subPath}`,
+            body,
+            session,
+            signal,
+            !isManage,
+          ))
+        }
+        if (!('invite' in raw)) {
+          throw new ArkmePluginError('team-invite-invalid-response', '团队邀请链接响应格式异常，请稍后重试', true, 502)
+        }
+        if (raw.invite === null) {
+          if (isManage) {
+            throw new ArkmePluginError('team-invite-invalid-response', '团队邀请链接更新响应缺少有效链接，请刷新确认', true, 502)
+          }
+          return { invite: null } satisfies import('../team-app-contract.js').TeamExternalInviteResponse
+        }
+        if (typeof raw.invite !== 'object' || Array.isArray(raw.invite)) {
+          throw new ArkmePluginError('team-invite-invalid-response', '团队邀请链接响应格式异常，请稍后重试', true, 502)
+        }
+        const inv = obj(raw.invite)
+        const code = str(inv.code).trim()
+        if (!code) {
+          throw new ArkmePluginError('team-invite-invalid-response', '团队邀请链接缺少有效邀请码，请稍后重试', true, 502)
+        }
+        return {
+          invite: {
+            inviteId: str(inv.invite_id),
+            code,
+            shareUrl: `${shareOrigin}/team/join?invite=${encodeURIComponent(code)}`,
+            status: str(inv.status),
+            effectiveStatus: str(inv.effective_status) || str(inv.status),
+            inviterName: str(inv.inviter_name),
+            expiresAt: num(inv.expires_at),
+            maxUses: num(inv.max_uses),
+            usedCount: num(inv.used_count),
+            createdAt: num(inv.created_at),
+            updatedAt: num(inv.updated_at),
+          },
+        } satisfies import('../team-app-contract.js').TeamExternalInviteResponse
+      }
+      case 'team.app.hardware.self-status': {
+        const id = await teamID()
+        const shareOrigin = this.runtime.config.environment === 'prod' ? 'https://jiwo.cc' : 'https://jotmo-app.senguo.me'
+        const raw = obj(await this.runtime.extensionPost<unknown>(
+          '/api/v1/hardware/self-enroll/status',
+          { team_id: id },
+          signal,
+          { expectedUserId: actor, lane: 'interactive-read' },
+        ))
+        const devices = list(raw.devices).map(row => {
+          const d = obj(row)
+          const allowed = Array.isArray(d.door_open_allowed_user_ids)
+            ? d.door_open_allowed_user_ids.map(v => num(v)).filter(v => v > 0)
+            : undefined
+          const mapped = {
+            deviceId: str(d.device_id),
+            name: str(d.name),
+            location: str(d.location),
+            online: d.online === true,
+            bindingEpoch: num(d.binding_epoch),
+            capabilitiesVersion: str(d.capabilities_version),
+            supportsSelfEnroll: d.supports_self_enroll === true,
+            supportsSelfDelete: d.supports_self_delete === true,
+            supportsDoorOpen: d.supports_door_open === true,
+            doorOpenRequiresDoorNo: d.door_open_requires_door_no === true,
+            canOpenDoor: d.can_open_door === true,
+            doorOpenPolicy: str(d.door_open_policy) || 'admin_only',
+            ...(allowed && allowed.length > 0 ? { doorOpenAllowedUserIds: allowed } : {}),
+            faceStatus: str(d.face_status) || 'not_enrolled',
+            displayName: str(d.display_name),
+            enrolledAt: num(d.enrolled_at),
+            lastErrorCode: str(d.last_error_code),
+            lastErrorMessage: str(d.last_error_message),
+          }
+          if (mapped.deviceId !== '') {
+            // Backend Go struct uses `json:"door_open_requires_door_no,omitempty"` (omitted == false),
+            // but non-boolean malformed values or missing capabilities_version must invalidate cache.
+            const rawReqDoor = d.door_open_requires_door_no
+            const validDoorNoCap = mapped.supportsDoorOpen && mapped.capabilitiesVersion !== '' &&
+              (rawReqDoor === undefined || typeof rawReqDoor === 'boolean')
+            if (validDoorNoCap) {
+              this.rememberHardwareDoorCapability(actor, id, mapped.deviceId, mapped.capabilitiesVersion, rawReqDoor === true)
+            } else {
+              this.forgetHardwareDoorCapability(actor, id, mapped.deviceId)
+            }
+          }
+          return mapped
+        }).filter(d => d.deviceId !== '')
+        return {
+          isAdmin: raw.is_admin === true,
+          webFaceEnrollUrl: `${shareOrigin}/team/face-enroll?team_id=${encodeURIComponent(String(id))}`,
+          devices,
+        } satisfies import('../team-app-contract.js').TeamHardwareSelfStatusResult
+      }
+      case 'team.app.hardware.door-open': {
+        const id = await teamID()
+        const deviceId = str(p.deviceId).trim()
+        const idempotencyKey = str(p.idempotencyKey).trim()
+        const expectedCapabilitiesVersion = str(p.expectedCapabilitiesVersion).trim()
+        if (!deviceId || !idempotencyKey || !expectedCapabilitiesVersion) throw invalid()
+        let timeoutMs = 15_000
+        if (p.timeoutMs !== undefined) {
+          if (typeof p.timeoutMs !== 'number' || !Number.isSafeInteger(p.timeoutMs) || p.timeoutMs < 1_000 || p.timeoutMs > 60_000) {
+            throw invalid()
+          }
+          timeoutMs = p.timeoutMs
+        }
+        const body: Record<string, unknown> = {
+          team_id: id,
+          device_id: deviceId,
+          idempotency_key: idempotencyKey,
+          expected_capabilities_version: expectedCapabilitiesVersion,
+          timeout_ms: timeoutMs,
+        }
+        if (p.doorNo !== undefined) {
+          if (typeof p.doorNo !== 'number' || !Number.isSafeInteger(p.doorNo) || p.doorNo < 1 || p.doorNo > 64) {
+            throw invalid()
+          }
+          body.door_no = p.doorNo
+        } else {
+          // Verify trusted device capability before allowing omitted door_no (multi-door controllers MUST specify doorNo).
+          let requiresDoorNo = this.lookupHardwareDoorRequiresNo(actor, id, deviceId, expectedCapabilitiesVersion)
+          if (requiresDoorNo === undefined) {
+            const statusRaw = obj(await this.runtime.extensionPost<unknown>(
+              '/api/v1/hardware/self-enroll/status',
+              { team_id: id },
+              signal,
+              { expectedUserId: actor, lane: 'interactive-read' },
+            ))
+            for (const row of list(statusRaw.devices)) {
+              const d = obj(row)
+              const did = str(d.device_id)
+              if (did !== '') {
+                const capVer = str(d.capabilities_version)
+                const rawReqDoor = d.door_open_requires_door_no
+                if (d.supports_door_open === true && capVer !== '' && (rawReqDoor === undefined || typeof rawReqDoor === 'boolean')) {
+                  this.rememberHardwareDoorCapability(actor, id, did, capVer, rawReqDoor === true)
+                } else {
+                  this.forgetHardwareDoorCapability(actor, id, did)
+                }
+              }
+            }
+            requiresDoorNo = this.lookupHardwareDoorRequiresNo(actor, id, deviceId, expectedCapabilitiesVersion)
+          }
+          if (requiresDoorNo === undefined) {
+            throw new ArkmePluginError('hardware-capability-unverified', '无法确认目标门禁设备能力或版本已过期，请刷新设备状态后重试', false, 409)
+          }
+          if (requiresDoorNo) {
+            throw new ArkmePluginError('hardware-door-no-required', '该多门控制器必须显式指定目标门号（1~64）', false, 400)
+          }
+        }
+        const raw = obj(await this.runtime.extensionPost<unknown>(
+          '/api/v1/hardware/door/open',
+          body,
+          signal,
+          { expectedUserId: actor, lane: 'write' },
+        ))
+        const j = obj(raw.job)
+        return {
+          job: {
+            jobId: str(j.job_id),
+            deviceId: str(j.device_id) || deviceId,
+            action: str(j.action) || 'door.open',
+            status: str(j.status) || 'queued',
+            errorCode: str(j.error_code),
+            errorMessage: str(j.error_message),
+            deadlineAt: num(j.deadline_at),
+            createdAt: num(j.created_at),
+            updatedAt: num(j.updated_at),
+          } satisfies import('../team-app-contract.js').TeamHardwareJobView,
+        }
+      }
+      case 'team.app.hardware.door-job': {
+        const id = await teamID()
+        const jobId = str(p.jobId).trim()
+        if (!jobId) throw invalid()
+        const raw = obj(await this.runtime.extensionPost<unknown>(
+          '/api/v1/hardware/door/job',
+          { team_id: id, job_id: jobId },
+          signal,
+          { expectedUserId: actor, lane: 'interactive-read' },
+        ))
+        const j = obj(raw.job)
+        return {
+          job: {
+            jobId: str(j.job_id) || jobId,
+            deviceId: str(j.device_id),
+            action: str(j.action) || 'door.open',
+            status: str(j.status) || 'queued',
+            errorCode: str(j.error_code),
+            errorMessage: str(j.error_message),
+            deadlineAt: num(j.deadline_at),
+            createdAt: num(j.created_at),
+            updatedAt: num(j.updated_at),
+          } satisfies import('../team-app-contract.js').TeamHardwareJobView,
+        }
+      }
+      case 'team.app.hardware.door-policy': {
+        const id = await teamID()
+        const deviceId = str(p.deviceId).trim()
+        const policy = str(p.policy).trim()
+        const expectedBindingEpoch = num(p.expectedBindingEpoch)
+        const expectedCapabilitiesVersion = str(p.expectedCapabilitiesVersion).trim()
+        if (!deviceId || !Number.isSafeInteger(expectedBindingEpoch) || expectedBindingEpoch <= 0 || !expectedCapabilitiesVersion || !['admin_only', 'whitelist', 'all_members'].includes(policy)) {
+          throw invalid()
+        }
+        const body: Record<string, unknown> = {
+          team_id: id,
+          device_id: deviceId,
+          expected_binding_epoch: expectedBindingEpoch,
+          expected_capabilities_version: expectedCapabilitiesVersion,
+          policy,
+        }
+        if (policy === 'whitelist' && Array.isArray(p.allowedUserIds)) {
+          const validIds: number[] = []
+          for (const v of p.allowedUserIds) {
+            if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0) throw invalid()
+            validIds.push(v)
+          }
+          body.allowed_user_ids = validIds
+        }
+        const raw = obj(await this.runtime.extensionPost<unknown>(
+          '/api/v1/hardware/devices/door-policy/set',
+          body,
+          signal,
+          { expectedUserId: actor, lane: 'write' },
+        ))
+        const dev = raw.device && typeof raw.device === 'object' ? obj(raw.device) : raw
+        const allowed = Array.isArray(dev.door_open_allowed_user_ids)
+          ? dev.door_open_allowed_user_ids.map(v => num(v)).filter(v => v > 0)
+          : undefined
+        return {
+          deviceId: str(dev.device_id) || deviceId,
+          doorOpenPolicy: str(dev.door_open_policy) || policy,
+          ...(allowed && allowed.length > 0 ? { doorOpenAllowedUserIds: allowed } : {}),
+        }
+      }
       case 'team.app.create.check': return await this.checkTeamJotmoId(str(p.jotmoId).trim(), session, signal)
       case 'team.app.create': {
         const scene = normalizeTeamScene(p.scene)

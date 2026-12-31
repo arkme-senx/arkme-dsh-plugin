@@ -258,7 +258,10 @@ describe('official system mail MiniApp (system_slug="mail")', () => {
             system_slug: 'contacts',
           } as T
         }
-        if (apiPath === '/api/v1/miniapps/grants/upsert') return { ok: true } as T
+        if (apiPath === '/api/v1/miniapps/grants/get') {
+          throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        }
+        if (apiPath === '/api/v1/miniapps/grants/upsert-conditional') return { ok: true, grant_revision: 1 } as T
         throw new Error(`unexpected path: ${apiPath}`)
       },
       runtimeInvoke,

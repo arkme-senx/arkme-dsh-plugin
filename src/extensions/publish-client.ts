@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises'
+import { DESKTOP_MINIAPP_BRIDGE_VERSION } from '../miniapps/types.js'
 import { assertHostCapability } from '../host-policy.js'
 import { ArkmePluginError } from '../arkme-service.js'
 import { publishFailure, publishReceipt } from './publish-failure.js'
@@ -501,6 +502,74 @@ export class ExtensionPublishClient {
     return await this.post('/api/v1/miniapps/recent/touch', input, signal)
   }
 
+  async listTeamDataSpaces(input: {
+    team_id: number
+    limit?: number
+    cursor?: string
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpacesListWire> {
+    return options?.expectedUserId === undefined
+      ? await this.post('/api/v1/miniapps/team-data-spaces/list', input, signal)
+      : await this.post('/api/v1/miniapps/team-data-spaces/list', input, signal, options)
+  }
+
+  async getTeamDataSpace(input: {
+    team_id: number
+    space_id?: string
+    slug?: string
+    source_extension_id?: string
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceGetWire> {
+    return options?.expectedUserId === undefined
+      ? await this.post('/api/v1/miniapps/team-data-spaces/get', input, signal)
+      : await this.post('/api/v1/miniapps/team-data-spaces/get', input, signal, options)
+  }
+
+  async adoptTeamDataSpace(input: {
+    team_id: number
+    source_extension_id: string
+    slug: string
+    display_name?: string
+    description?: string
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceAdoptWire> {
+    return options?.expectedUserId === undefined
+      ? await this.post('/api/v1/miniapps/team-data-spaces/adopt', input, signal)
+      : await this.post('/api/v1/miniapps/team-data-spaces/adopt', input, signal, options)
+  }
+
+  async listTeamDataSpaceBindings(input: {
+    team_id: number
+    space_id?: string
+    extension_id?: string
+    include_revoked?: boolean
+    limit?: number
+    cursor?: string
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceBindingsListWire> {
+    return options?.expectedUserId === undefined
+      ? await this.post('/api/v1/miniapps/team-data-spaces/bindings/list', input, signal)
+      : await this.post('/api/v1/miniapps/team-data-spaces/bindings/list', input, signal, options)
+  }
+
+  async grantTeamDataSpaceBinding(input: {
+    team_id: number
+    space_id: string
+    extension_id: string
+    mount_key: string
+    approved_version?: string
+    collection_grants: Record<string, import('./types.js').ArkmeTeamDataSpaceCollectionGrant>
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceBindingGrantWire> {
+    return options?.expectedUserId === undefined
+      ? await this.post('/api/v1/miniapps/team-data-spaces/bindings/grant', input, signal)
+      : await this.post('/api/v1/miniapps/team-data-spaces/bindings/grant', input, signal, options)
+  }
+
+  async revokeTeamDataSpaceBinding(input: {
+    team_id: number
+    binding_id: string
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceBindingRevokeWire> {
+    return options?.expectedUserId === undefined
+      ? await this.post('/api/v1/miniapps/team-data-spaces/bindings/revoke', input, signal)
+      : await this.post('/api/v1/miniapps/team-data-spaces/bindings/revoke', input, signal, options)
+  }
+
   async classificationTree(limit = 30, signal?: AbortSignal): Promise<ArkmeExtensionClassificationTree> {
     return await this.post('/api/public/v1/extensions/classification/tree', { limit }, signal)
   }
@@ -948,10 +1017,12 @@ export class ExtensionPublishClient {
     }
   }
 
-  async resolveInstall(extensionId: string, version?: string, signal?: AbortSignal): Promise<ArkmeExtensionInstallResolution> {
+  async resolveInstall(extensionId: string, version?: string, signal?: AbortSignal, options?: { clientBridgeVersion?: string; teamId?: number }): Promise<ArkmeExtensionInstallResolution> {
+    const teamId = options?.teamId
     return await this.post('/api/v1/extensions/resolve-install', {
       extension_id: extensionId,
-      client_bridge_version: '2.5.0',
+      client_bridge_version: options?.clientBridgeVersion?.trim() || DESKTOP_MINIAPP_BRIDGE_VERSION,
+      ...(typeof teamId === 'number' && Number.isSafeInteger(teamId) && teamId > 0 ? { team_id: teamId } : {}),
       ...(version === undefined || version.trim() === '' ? {} : { version: version.trim() }),
     }, signal)
   }

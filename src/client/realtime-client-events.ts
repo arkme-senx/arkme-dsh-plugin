@@ -16,7 +16,7 @@ import { officialNotifications } from './official-notification-store.js'
 import { miniAppNotifications } from './miniapp-notification-store.js'
 import { publishMiniAppHostEvent } from './miniapp-window.js'
 import { docsNotifications } from './docs-notification-store.js'
-import { invalidateTeamMessages, invalidateTeamWorkspace } from './team-messaging-events.js'
+import { invalidateTeamMessages, invalidateTeamWorkspace, notifyTeamMemberNicknameChanged } from './team-messaging-events.js'
 import { applyTeamGroupReadAck, hasTeamWorkspaceGroup, hasTeamWorkspaceGroupUnread, recordCrossDeviceTeamGroupRead } from './team-conversation-directory.js'
 import { getTeamGroupConfirmedCursor, teamGroupScopeKey } from './team-group-read-sync.js'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
@@ -372,6 +372,15 @@ export function useArkmeRealtimeClientEvents(
           const canonicalKey = update.change.canonicalChatSourceKey
           if (canonicalKey) {
             recordCrossDeviceTeamGroupRead(authenticatedAccountScope, canonicalKey, update.change.sequence)
+          }
+          return
+        }
+        if (update.type === 'team-invalidated' && update.change?.kind === 'team.member.nickname.changed') {
+          if (update.change.teamKey) {
+            notifyTeamMemberNicknameChanged({
+              accountKey: authenticatedAccountScope,
+              teamKey: update.change.teamKey,
+            })
           }
           return
         }

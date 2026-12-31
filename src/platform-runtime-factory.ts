@@ -150,6 +150,9 @@ export function createArkmeDesktopMiniAppRuntime(
         ...(path === '/api/v1/miniapps/collection/events/wait'
           ? { lane: 'background-read', requestTimeoutMs: 35_000 }
           : {}),
+        ...(path.startsWith('/api/v1/miniapps/team-collection/')
+          ? { preserveHttpError: true }
+          : {}),
         ...(reqOpts?.headers ? { extraHeaders: reqOpts.headers } : {}),
       },
     ),

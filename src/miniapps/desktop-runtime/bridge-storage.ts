@@ -16,6 +16,7 @@ export interface BridgeStorageHost {
   readonly localTeamCollections: Map<string, LocalTeamCollectionBucket>
   readonly localStorageManager?: DesktopMiniAppLocalStorageManager
   readonly runtimeEnvironment?: string
+  assertSessionArtifactMatchesInstallation?(session: DesktopMiniAppSessionInternal): void
 }
 
 export function handleLocalStoreMethod(
@@ -415,6 +416,20 @@ export function mapTeamCollectionError(error: unknown): { code: string; message:
       errCode === 'team_access_denied' ||
       errCode === 'miniapp_team_write_forbidden' ||
       errCode === 'miniapp_team_delete_forbidden' ||
+      errCode === 'team_data_space_schema_locked' ||
+      errCode === 'team_data_space_schema_incompatible' ||
+      errCode === 'team_data_space_conflict' ||
+      errCode === 'team_data_space_not_found' ||
+      errCode === 'team_data_space_adopt_disabled' ||
+      errCode === 'team_data_space_binding_not_found' ||
+      errCode === 'team_data_space_binding_conflict' ||
+      errCode === 'team_data_space_mount_read_only' ||
+      errCode === 'team_data_space_mount_not_bound' ||
+      errCode === 'team_data_space_mount_reapproval_required' ||
+      errCode === 'team_data_space_mount_collection_denied' ||
+      errCode === 'team_data_space_store_unavailable' ||
+      errCode === 'resync_truncated' ||
+      errCode === 'full_resync_required' ||
       errCode === 'version_conflict' ||
       errCode === 'quota_exceeded'
     ) {
@@ -454,27 +469,120 @@ export async function handleTeamCollectionMethod(
     'mp.teamCollection.delete': { action: 'delete', path: '/api/v1/miniapps/team-collection/delete', isWrite: true },
     'mp.teamCollection.query': { action: 'query', path: '/api/v1/miniapps/team-collection/query', isWrite: false },
     'mp.teamCollection.sync': { action: 'sync', path: '/api/v1/miniapps/team-collection/sync', isWrite: false },
+    'mp.teamCollection.listMounts': { action: 'mounts', path: '/api/v1/miniapps/team-collection/mounts', isWrite: false },
+    'mp.teamCollection.attendanceRemind': { action: 'attendance/remind', path: '/api/v1/miniapps/team-collection/attendance/remind', isWrite: false },
   }
   const spec = actionMap[method]
   if (!spec) {
     throw Object.assign(new Error(`不支持的 teamCollection 方法: ${method}`), { code: 'invalid_request' })
   }
   if (MINIAPP_ID_RE.test(session.extensionId)) {
-    const payload: Record<string, unknown> = {
-      ...params,
-      team_id: teamId,
-      installation_id: session.installationId,
-      extension_id: session.extensionId,
+    // Fail closed if another window updated the shared installation_id to a newer artifact version/hash.
+    host.assertSessionArtifactMatchesInstallation?.(session)
+    let payload: Record<string, unknown>
+    if (method === 'mp.teamCollection.listMounts') {
+      // Strict allowlist for `/api/v1/miniapps/team-collection/mounts`: only server-authenticated
+      // installation/extension/team fields are sent in JSON body; artifact identity rides in
+      // host-exclusive HTTP headers (`X-Arkme-MiniApp-Version`, `X-Arkme-MiniApp-Web-SHA256`).
+      payload = {
+        installation_id: session.installationId,
+        extension_id: session.extensionId,
+        team_id: teamId,
+      }
+    } else if (method === 'mp.teamCollection.attendanceRemind') {
+      const targetUserId = typeof params.target_user_id === 'number' && Number.isSafeInteger(params.target_user_id) && params.target_user_id > 0
+        ? params.target_user_id
+        : 0
+      if (!targetUserId) {
+        throw Object.assign(new Error('attendanceRemind 需要正整数 target_user_id'), { code: 'invalid_request' })
+      }
+      if (typeof session.userId === 'number' && session.userId > 0 && targetUserId === session.userId) {
+        throw Object.assign(new Error('不能向本人发送打卡提醒'), { code: 'invalid_request' })
+      }
+      const dateStr = typeof params.date === 'string' ? params.date.trim() : ''
+      const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr)
+      if (!dateMatch) {
+        throw Object.assign(new Error('date 必须为有效日期（YYYY-MM-DD）'), { code: 'invalid_request' })
+      }
+      const y = Number(dateMatch[1]), m = Number(dateMatch[2]), d = Number(dateMatch[3])
+      const probe = new Date(Date.UTC(y, m - 1, d))
+      if (probe.getUTCFullYear() !== y || probe.getUTCMonth() + 1 !== m || probe.getUTCDate() !== d) {
+        throw Object.assign(new Error('date 必须为有效日期（YYYY-MM-DD）'), { code: 'invalid_request' })
+      }
+      const slot = typeof params.slot === 'string' ? params.slot.trim() : ''
+      if (slot !== 'in' && slot !== 'out') {
+        throw Object.assign(new Error('slot 仅支持 in 或 out'), { code: 'invalid_request' })
+      }
+      payload = {
+        installation_id: session.installationId,
+        extension_id: session.extensionId,
+        team_id: teamId,
+        target_user_id: targetUserId,
+        date: dateStr,
+        slot,
+      }
+      if (params.kind !== undefined && params.kind !== null) {
+        if (typeof params.kind !== 'string') {
+          throw Object.assign(new Error('kind 必须为字符串'), { code: 'invalid_request' })
+        }
+        const kind = params.kind.trim()
+        if (kind !== '' && kind !== 'punch' && kind !== 'makeup') {
+          throw Object.assign(new Error('kind 仅支持空字符串、punch 或 makeup'), { code: 'invalid_request' })
+        }
+        if (kind !== '') payload.kind = kind
+      }
+    } else {
+      const reservedKeys = new Set([
+        'installation_id',
+        'extension_id',
+        'team_id',
+        'max_age_rating',
+        'client_bridge_version',
+        'client_version',
+        'client_web_sha256',
+        'owner_key',
+      ])
+      payload = {}
+      for (const [k, v] of Object.entries(params)) {
+        if (reservedKeys.has(k.trim().toLowerCase())) continue
+        payload[k] = v
+      }
+      payload.team_id = teamId
+      payload.installation_id = session.installationId
+      payload.extension_id = session.extensionId
+      if (spec.isWrite && typeof payload.client_schema_version !== 'number') {
+        payload.client_schema_version = session.storageSchemaVersion
+      }
     }
-    if (spec.isWrite && typeof payload.client_schema_version !== 'number') {
-      payload.client_schema_version = session.storageSchemaVersion
+    const cleanVersion = typeof session.version === 'string' ? session.version.trim() : ''
+    const cleanWebSha256 = typeof session.webSha256 === 'string' ? session.webSha256.trim().toLowerCase() : ''
+    const headers: Record<string, string> = {
+      'X-Arkme-MiniApp-Bridge': '1',
+      ...(cleanVersion !== '' ? { 'X-Arkme-MiniApp-Version': cleanVersion } : {}),
+      ...(cleanWebSha256 !== '' ? { 'X-Arkme-MiniApp-Web-SHA256': cleanWebSha256 } : {}),
     }
     return await host.options.extensionPost(
       spec.path,
       payload,
       signal,
-      { headers: { 'X-Arkme-MiniApp-Bridge': '1' } },
+      { headers },
     )
+  }
+
+  if (method === 'mp.teamCollection.listMounts') {
+    return {
+      team_id: teamId,
+      mounts: [],
+    }
+  }
+  if (method === 'mp.teamCollection.attendanceRemind') {
+    throw Object.assign(new Error('本地未上架预览暂不支持发送打卡提醒'), { code: 'upstream_unavailable' })
+  }
+  if (typeof params.mount === 'string' && params.mount.trim() !== '') {
+    if (spec.isWrite) {
+      throw Object.assign(new Error('共享数据空间挂载为只读模式'), { code: 'team_data_space_mount_read_only' })
+    }
+    throw Object.assign(new Error('本地未上架预览未绑定共享数据空间挂载'), { code: 'team_data_space_mount_not_bound' })
   }
 
   // Unpublished local directory preview -> ephemeral in-memory team collection store isolated by (extensionId, team_id)
