@@ -1,13 +1,16 @@
 // PARITY_SPEC: docs/feature-parity/statistics-miniapp-platform.md (跨端对齐必读：官方即我统计小程序按账号单例窗口键与跨窗 launch.params/openEvidence 广播)
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-window.md
 // PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md (跨端对齐必读：桌面端小程序窗口键隔离与深链团队上下文透传)
+// PARITY_SPEC: docs/feature-parity/im-unified-email.md (跨端对齐必读：即我邮箱系统小程序按账号单例独立新窗口与跨窗 launch.params/导航广播)
 import type { MiniAppLaunchTeamHint } from '../miniapp-deeplink.js'
-import type { ArkmeSourceItem } from '../types.js'
+import type { ArkmeBotSummary, ArkmeSourceItem } from '../types.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { arkmeChatDirectory } from './chat-directory-store.js'
 import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-draft-store.js'
 import { conversationWindowRequested } from './conversation-window.js'
+import { tr } from './locale.js'
 import { longArticleWindowRequested } from './long-article-window.js'
 import {
   normalizePersistedMiniAppWideBounds,
@@ -18,6 +21,8 @@ import {
   type MiniAppPersistedWindowBounds,
   type MiniAppPlayerShellGeometry,
 } from './miniapp-player-layout.js'
+import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
+import { arkmePrependSourceByIdentity } from './source-identity.js'
 import { isOfficialStatisticsMiniAppId } from './statistics-miniapp-config.js'
 import { openDocsTarget } from './docs-open.js'
 import { ARKME_MINIAPP_EXECUTION_MODEL_ONLINE_WEB } from '../miniapps/types.js'
@@ -31,6 +36,7 @@ export interface OfficialStatsPendingLaunchParams {
   windowKey: string
   accountKey: string
   extensionId: string
+  systemSlug?: string
   launchParams: Record<string, string>
 }
 
@@ -39,6 +45,7 @@ export type MiniAppHostBroadcastEvent =
       type: 'launch-params'
       accountKey: string
       extensionId: string
+      systemSlug?: string
       launchParams: Record<string, string>
       windowKey?: string
       seq?: number
@@ -61,6 +68,25 @@ export type MiniAppHostBroadcastEvent =
       accountKey: string
       source: ArkmeSourceItem
       dismiss?: boolean
+    }
+  | {
+      type: 'open-bot-conversation'
+      accountKey: string
+      bot: ArkmeBotSummary
+    }
+  | {
+      type: 'open-contact-world'
+      accountKey: string
+      contactRef: string
+      userId: number
+      displayName: string
+      avatarRef?: string
+    }
+  | {
+      type: 'open-team-world'
+      accountKey: string
+      jotmoId?: string
+      name?: string
     }
   | {
       type: 'cancel-window-session'
@@ -186,17 +212,20 @@ export function recordLatestOfficialStatsLaunchParams(input: {
   accountKey: string
   windowKey: string
   extensionId: string
+  systemSlug?: string
   launchParams: Record<string, string>
 }): OfficialStatsPendingLaunchParams {
   officialStatsLaunchSeqCounter += 1
   const updatedAt = Date.now()
   const seq = updatedAt * 1000 + (officialStatsLaunchSeqCounter % 1000)
+  const cleanSlug = input.systemSlug?.trim() || undefined
   const entry: OfficialStatsPendingLaunchParams = {
     seq,
     updatedAt,
     windowKey: input.windowKey,
     accountKey: input.accountKey,
     extensionId: input.extensionId.trim(),
+    ...(cleanSlug ? { systemSlug: cleanSlug } : {}),
     launchParams: { ...input.launchParams },
   }
   latestOfficialStatsLaunchByWindowKey.set(input.windowKey, entry)
@@ -232,6 +261,9 @@ export function readLatestOfficialStatsLaunchParams(
         !Array.isArray(parsed.launchParams)
       ) {
         const cleanLp = normalizeMiniAppLaunchParams(parsed.launchParams) ?? {}
+        const cleanSlug = typeof parsed.systemSlug === 'string' && parsed.systemSlug.trim() !== ''
+          ? parsed.systemSlug.trim()
+          : undefined
         if (!candidate || parsed.seq > candidate.seq) {
           candidate = {
             seq: parsed.seq,
@@ -239,6 +271,7 @@ export function readLatestOfficialStatsLaunchParams(
             windowKey,
             accountKey: parsed.accountKey,
             extensionId: parsed.extensionId,
+            ...(cleanSlug ? { systemSlug: cleanSlug } : {}),
             launchParams: cleanLp,
           }
           latestOfficialStatsLaunchByWindowKey.set(windowKey, candidate)
@@ -543,6 +576,9 @@ export function buildMiniAppWindowKey(
   if (slug === '' && isOfficialStatisticsMiniAppId(ext, acct) && !convKey) {
     return `cloud:${acct}:${ext}${verSuffix}${shareScope}`.slice(0, 512)
   }
+  if (slug === 'mail' && !convKey) {
+    return `cloud:${acct}:system:mail${shareScope}`.slice(0, 512)
+  }
   const paramsKey = input.singleInstance === true ? '' : canonicalMiniAppLaunchParamsKey(input.launchParams)
   const teamScope = canonicalTeamScopeKey(input.launchParams, input.launchTeamHint, input.launchTeamRef)
   const baseSuffix = teamScope === '' ? paramsKey : `${teamScope}|${paramsKey}`
@@ -770,7 +806,8 @@ export async function openMiniAppInWindowOrFallback(input: {
     }
 
     const isOfficialStats = input.extensionId !== undefined && isOfficialStatisticsMiniAppId(input.extensionId, acct)
-    if (!cleanShareRef && (isOfficialStats || !singleInstanceWithParams)) {
+    const isMailSystem = input.systemSlug?.trim() === 'mail' && !convKey
+    if (!cleanShareRef && (isOfficialStats || isMailSystem || !singleInstanceWithParams)) {
       const focused = await bridge.focusExisting(acct, initialWindowKey).catch(() => false)
       if (focused) {
         if (input.launchParams !== undefined && isOfficialStats && input.extensionId) {
@@ -788,6 +825,25 @@ export async function openMiniAppInWindowOrFallback(input: {
             updatedAt: recorded.updatedAt,
             accountKey: acct,
             extensionId: input.extensionId.trim(),
+            launchParams: cleanLp,
+          })
+        } else if (isMailSystem) {
+          const cleanLp = normalizeMiniAppLaunchParams(input.launchParams) ?? { route: 'home' }
+          const recorded = recordLatestOfficialStatsLaunchParams({
+            accountKey: acct,
+            windowKey: initialWindowKey,
+            extensionId: input.extensionId?.trim() ?? '',
+            systemSlug: 'mail',
+            launchParams: cleanLp,
+          })
+          publishMiniAppHostEvent({
+            type: 'launch-params',
+            windowKey: initialWindowKey,
+            seq: recorded.seq,
+            updatedAt: recorded.updatedAt,
+            accountKey: acct,
+            extensionId: input.extensionId?.trim() ?? '',
+            systemSlug: 'mail',
             launchParams: cleanLp,
           })
         }
@@ -853,7 +909,8 @@ export async function openMiniAppInWindowOrFallback(input: {
       ...(convKey ? { conversationKey: convKey } : {}),
     })
 
-    if (!cleanShareRef && finalWindowKey !== initialWindowKey && !singleInstanceWithParams) {
+    const isResolvedMailSystem = session.trustTier === 'system' && session.systemSlug === 'mail' && !convKey
+    if (!cleanShareRef && finalWindowKey !== initialWindowKey && (isResolvedMailSystem || !singleInstanceWithParams)) {
       const focusedByFinal = await bridge.focusExisting(acct, finalWindowKey).catch(() => false)
       if (focusedByFinal) {
         if ((session.launchParams ?? input.launchParams) !== undefined && isOfficialStatisticsMiniAppId(session.extensionId)) {
@@ -871,6 +928,25 @@ export async function openMiniAppInWindowOrFallback(input: {
             updatedAt: recorded.updatedAt,
             accountKey: acct,
             extensionId: session.extensionId,
+            launchParams: cleanLp,
+          })
+        } else if (isResolvedMailSystem) {
+          const cleanLp = normalizeMiniAppLaunchParams(session.launchParams ?? input.launchParams) ?? { route: 'home' }
+          const recorded = recordLatestOfficialStatsLaunchParams({
+            accountKey: acct,
+            windowKey: finalWindowKey,
+            extensionId: session.extensionId,
+            systemSlug: 'mail',
+            launchParams: cleanLp,
+          })
+          publishMiniAppHostEvent({
+            type: 'launch-params',
+            windowKey: finalWindowKey,
+            seq: recorded.seq,
+            updatedAt: recorded.updatedAt,
+            accountKey: acct,
+            extensionId: session.extensionId,
+            systemSlug: 'mail',
             launchParams: cleanLp,
           })
         }
@@ -1042,7 +1118,37 @@ export function bindMiniAppWindowMainHost(): () => void {
     if (!currentAccount || event.accountKey !== currentAccount) return
     if (event.type === 'open-conversation-source') {
       if (event.source && typeof event.source === 'object' && typeof event.source.sourceRef === 'string' && event.source.sourceRef.trim() !== '') {
+        arkmeContactsTab.clear()
+        arkmeChatDirectory.publish(arkmePrependSourceByIdentity(event.source, arkmeChatDirectory.getSnapshot().sources))
         arkmeUi.selectSource(event.source)
+      }
+      return
+    }
+    if (event.type === 'open-bot-conversation') {
+      if (event.bot && typeof event.bot === 'object' && typeof event.bot.botRef === 'string' && event.bot.botRef.trim() !== '') {
+        arkmeContactsTab.clear()
+        arkmeUi.openBotConversation(event.bot)
+      }
+      return
+    }
+    if (event.type === 'open-contact-world') {
+      if (typeof event.contactRef === 'string' && event.contactRef.trim() !== '' && typeof event.userId === 'number' && Number.isSafeInteger(event.userId) && event.userId > 0) {
+        arkmeUi.showContactWorld({
+          contactRef: event.contactRef.trim(),
+          userId: event.userId,
+          displayName: typeof event.displayName === 'string' ? event.displayName : '',
+          ...(typeof event.avatarRef === 'string' && event.avatarRef.trim() !== '' ? { avatarRef: event.avatarRef.trim() } : {}),
+        })
+      }
+      return
+    }
+    if (event.type === 'open-team-world') {
+      const jotmoId = typeof event.jotmoId === 'string' ? event.jotmoId.trim() : ''
+      if (!jotmoId) {
+        arkmeUi.showTeamHub({ tab: 'space' })
+      } else {
+        const name = typeof event.name === 'string' && event.name.trim() !== '' ? event.name.trim() : tr('团队')
+        arkmeUi.showTeamWorld({ jotmoId, name })
       }
       return
     }

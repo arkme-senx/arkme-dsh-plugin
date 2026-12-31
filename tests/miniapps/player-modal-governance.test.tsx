@@ -4,8 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ArkmeContactsMiniAppWorkspace } from '../../src/client/ArkmeContactsMiniAppWorkspace.js'
 import { ArkmeConversationMiniAppStrip } from '../../src/client/ArkmeConversationMiniAppStrip.js'
-import { ArkmeMailMiniAppWorkspace, SUPPORTED_MAIL_HOST_ACTIONS } from '../../src/client/ArkmeMailMiniAppWorkspace.js'
-import { ArkmeMiniAppPlayerModal } from '../../src/client/ArkmeMiniAppPlayerModal.js'
+import { ArkmeMiniAppPlayerModal, SUPPORTED_MAIL_HOST_ACTIONS } from '../../src/client/ArkmeMiniAppPlayerModal.js'
 import {
   COMMON_GROUPS_MINIAPP_CHANGED_EVENT,
   COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID,
@@ -540,14 +539,39 @@ describe('W3-S2b MiniApp player governance & scoped workspace regressions', () =
     expect(resolveCalls[9]?.botId).toBe('00042')
     expect(resolveCalls[10]?.botId).toBe('9007199254740993')
 
-    // 2. Mail workspace: supported actions, bad bot_id omitted, exact string bot_id preserved, destroy on unmount
+    // 2. Mail system MiniApp inside unified ArkmeMiniAppPlayerModal: supported actions, bad bot_id omitted, exact string bot_id preserved
     resolveCalls.length = 0
+    const mailSession = makeSession({
+      sessionId: 'sid-mail',
+      extensionId: 'sys-mail',
+      name: '即我邮箱',
+      trustTier: 'system',
+      systemSlug: 'mail',
+      grantsConfirmed: true,
+      permissions: [{ scope: 'system:mail', default_range: 'all', reason: '收发即我邮箱', required: true }],
+      grantedPermissions: [{ scope: 'system:mail', range: 'all' }],
+      display: { layout: 'responsive', theme: 'auto', navigation_title: '即我邮箱' },
+    })
+    mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
+      if (op === 'miniapps.desktop.bridge') {
+        const env = params.envelope as { id?: string; method?: string } | undefined
+        if (env?.method === 'mp.host.getSupportedActions') {
+          return Promise.resolve({ reply: { v: 1, type: 'response', id: env.id ?? 'actions-1', result: { ok: true, data: { actions: [] }, error: null, meta: {} } } })
+        }
+        return Promise.resolve({ reply: { v: 1, type: 'response', id: env?.id ?? 'ready-1', result: { ok: true, data: {}, error: null, meta: {} } } })
+      }
+      if (op === 'miniapps.desktop.resolve-contacts-target') {
+        resolveCalls.push(params)
+        return Promise.resolve({ kind: 'bot', bot: { botRef: 'bot:42', botId: 42, name: 'Bot' } })
+      }
+      return Promise.resolve({})
+    })
     await act(async () => {
       root.render(
-        <ArkmeMailMiniAppWorkspace
+        <ArkmeMiniAppPlayerModal
+          presentation="window"
+          session={mailSession}
           accountKey="prod:101"
-          launchParams={{ route: 'inbox' }}
-          openSeq={1}
           onClose={() => {}}
         />,
       )
@@ -592,7 +616,6 @@ describe('W3-S2b MiniApp player governance & scoped workspace regressions', () =
     expect(resolveCalls[5]?.botId).toBe('42')
 
     await act(async () => { root.render(<div />) })
-    expect(mocks.callArkme).toHaveBeenCalledWith('miniapps.desktop.destroy-session', { sessionId: 'sid-mail' })
   })
 
   it('broadcasts grant invalidation across windows with account filtering and keeps fallback player mounted during strip refresh', async () => {
