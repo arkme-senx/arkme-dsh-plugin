@@ -2564,4 +2564,248 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
     expect(refreshCalls).toBe(2)
     expect(renderedText(renderer!.toJSON())).toContain('Bob')
   })
+
+  it('breaks infinite rotating-cursor mode=newer storm, clears unread for inverted display_order_at, and unblocks when seq=51 arrives (R2-F4)', async () => {
+    const invertedGroup: ArkmeSourceItem = {
+      ...group,
+      sourceRef: 'src-group-102',
+      sourceKey: 'group_chat:chat_session_102',
+      displayName: '新用户群102',
+      latestSequence: 50,
+      readSequence: 49,
+      unreadCount: 1,
+    }
+    arkmeChatDirectory.publish([invertedGroup])
+    arkmeUi.selectSource(invertedGroup)
+
+    let initialCalls = 0
+    let newerCalls = 0
+    let refreshCalls = 0
+    let seq51Published = false
+    const markReadSequences: number[] = []
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: invertedGroup, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.mark-read') {
+        markReadSequences.push(params.readSequence)
+        return {
+          effectiveReadSequence: params.readSequence,
+          unreadCount: params.readSequence >= (seq51Published ? 51 : 50) ? 0 : 1,
+          latestSequence: seq51Published ? 51 : 50,
+        }
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'newer') {
+        newerCalls += 1
+        if (seq51Published) {
+          return makeAroundPage({ ...invertedGroup, latestSequence: 51 }, [makeMessage(51, 'fresh-normal-51')], {
+            newerHasMore: false,
+            newerCursor: 'after-51',
+            windowTokens: ['tok-newer-51'],
+            cache: { origin: 'network', persistence: 'committed', stale: false },
+          })
+        }
+        // Server rotates newerCursor with wall-clock `now` on every 0-item response.
+        return makeAroundPage(invertedGroup, [], {
+          newerHasMore: false,
+          newerCursor: `after-now-${newerCalls}`,
+          windowTokens: [`tok-newer-${newerCalls}`],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'refresh') {
+        refreshCalls += 1
+        if (seq51Published) {
+          return makeAroundPage({ ...invertedGroup, latestSequence: 51 }, [makeMessage(48), makeMessage(49), makeMessage(51, 'fresh-normal-51')], {
+            newerHasMore: false,
+            newerCursor: 'after-51',
+            windowTokens: ['tok-refresh-51'],
+            cache: { origin: 'network', persistence: 'committed', stale: false },
+          })
+        }
+        return makeAroundPage(invertedGroup, [makeMessage(48), makeMessage(49)], {
+          newerHasMore: false,
+          newerCursor: `after-refresh-${refreshCalls}`,
+          windowTokens: [`tok-refresh-${refreshCalls}`],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor === undefined) {
+        initialCalls += 1
+        if (seq51Published) {
+          return makeAroundPage({ ...invertedGroup, latestSequence: 51 }, [makeMessage(48), makeMessage(49), makeMessage(51, 'fresh-normal-51')], {
+            newerHasMore: false,
+            newerCursor: 'after-51',
+            windowTokens: ['tok-initial-51'],
+            cache: { origin: 'network', persistence: 'committed', stale: false },
+          })
+        }
+        return makeAroundPage(invertedGroup, [makeMessage(48), makeMessage(49)], {
+          newerHasMore: false,
+          newerCursor: `after-initial-${initialCalls}`,
+          windowTokens: [`tok-initial-102-${initialCalls}`],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      throw new Error(`unexpected operation: ${operation} (${JSON.stringify(params)})`)
+    })
+
+    const body = createBodyMock()
+    body.ownerDocument.hasFocus = () => true
+    body.scrollTop = 1000
+    body.scrollHeight = 1600
+    body.clientHeight = 600
+    body.querySelectorAll = () => [{
+      dataset: {
+        arkmeConversationRow: 'message:msg-49',
+        arkmeMessageItemUid: 'msg-49',
+        arkmeRecordOwnerUserId: '7',
+        arkmeReadSequence: '49',
+      },
+      classList: { add: () => {}, remove: () => {} },
+      style: { getPropertyValue: () => '', getPropertyPriority: () => '', setProperty: () => {}, removeProperty: () => {} },
+      getBoundingClientRect: () => ({ top: 200, bottom: 260, height: 60 }),
+      querySelector: () => null,
+    }]
+    await act(async () => {
+      renderer = mountSurface(body)
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+
+    // Trigger bottom intersection -> 1 bounded newer + 1 250ms catchup latest refresh -> latches tail exhausted.
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
+
+    const callsAfterLatch = { initialCalls, newerCalls, refreshCalls }
+    // Repeated intersections after exhaustion must NOT trigger ANY more newer/refresh/initial requests.
+    for (let i = 0; i < 3; i += 1) {
+      await act(async () => {
+        newerObservers.at(-1)?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+        await new Promise(resolve => setTimeout(resolve, 40))
+      })
+    }
+
+    expect(newerCalls).toBe(1)
+    expect(initialCalls + refreshCalls).toBe(2) // 1 initial mount + 1 250ms catchup refresh
+    expect({ initialCalls, newerCalls, refreshCalls }).toEqual(callsAfterLatch)
+    expect(markReadSequences).toContain(50)
+
+    // When a real new message seq=51 arrives, exhaustion automatically unblocks and fetches msg-51!
+    seq51Published = true
+    await act(async () => {
+      arkmeChatDirectory.publish([{ ...invertedGroup, latestSequence: 51, readSequence: 50, unreadCount: 1 }])
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+    await act(async () => {
+      newerObservers.at(-1)?.([{ isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver)
+      newerObservers.at(-1)?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 100))
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'msg-51' })).toHaveLength(1)
+    expect(renderedText(renderer!.toJSON())).toContain('fresh-normal-51')
+  })
+
+  it('preserves manual continue and refuses exhausted-tail absorption on around-origin lagging window with rotating cursor (R2-F5)', async () => {
+    const laggingAroundGroup: ArkmeSourceItem = {
+      ...group,
+      latestSequence: 105,
+      readSequence: 101,
+      unreadCount: 4,
+    }
+    arkmeChatDirectory.publish([laggingAroundGroup])
+    arkmeUi.showConversationTarget(laggingAroundGroup, 'msg-100', 1_700_000_100_000, 7)
+
+    let newerCalls = 0
+    let refreshCalls = 0
+    let serverCaughtUp = false
+    const markReadSequences: number[] = []
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: laggingAroundGroup, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.mark-read') {
+        markReadSequences.push(params.readSequence)
+        return { effectiveReadSequence: params.readSequence, unreadCount: 4, latestSequence: 105 }
+      }
+      if (operation === 'source.timeline-around') {
+        return makeAroundPage(laggingAroundGroup, [makeMessage(99), makeMessage(100), makeMessage(101)], {
+          newerHasMore: true,
+          newerCursor: 'after-101',
+          windowTokens: ['tok-rot-around'],
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'newer') {
+        newerCalls += 1
+        if (!serverCaughtUp) {
+          // Cursor rotates with wall-clock `now` even though server still hasn't returned seq 105.
+          return makeAroundPage(laggingAroundGroup, [], {
+            newerHasMore: false,
+            newerCursor: `after-rot-now-${newerCalls}`,
+            windowTokens: [`tok-rot-newer-${newerCalls}`],
+            cache: { origin: 'network', persistence: 'committed', stale: false },
+          })
+        }
+        return makeAroundPage(laggingAroundGroup, [makeMessage(105, 'around-caught-up-105')], {
+          newerHasMore: false,
+          newerCursor: 'after-105',
+          windowTokens: ['tok-rot-105'],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      if (operation === 'source.timeline' && (params?.cursor?.unified?.mode === 'refresh' || params?.cursor === undefined)) {
+        refreshCalls += 1
+        return makeAroundPage(laggingAroundGroup, [makeMessage(99), makeMessage(100), makeMessage(101)], {
+          newerHasMore: false,
+          newerCursor: `after-rot-refresh-${refreshCalls}`,
+          windowTokens: [`tok-rot-refresh-${refreshCalls}`],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    const body = createBodyMock()
+    body.ownerDocument.hasFocus = () => true
+    body.scrollTop = 1000
+    body.scrollHeight = 1600
+    body.clientHeight = 600
+
+    await act(async () => {
+      renderer = mountSurface(body)
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+
+    // First bottom intersection promotes around -> latest with rotating cursor; bounded catchup runs.
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
+
+    // Must NOT absorb seq 105 (around-origin protected!) and must NOT latch exhausted;
+    // subsequent bottom intersections hit no-growth pause and expose manual continue.
+    for (let i = 0; i < 3; i += 1) {
+      await act(async () => {
+        newerObservers.at(-1)?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+        await new Promise(resolve => setTimeout(resolve, 60))
+      })
+    }
+    expect(markReadSequences).not.toContain(105)
+    expect(refreshCalls).toBeGreaterThanOrEqual(1)
+    const pausedBanner = renderer!.root.findByProps({ 'data-arkme-newer-paused': true })
+    const continueButton = pausedBanner.findByType('button')
+
+    // Manual continue works and loads seq 105 once server catches up.
+    serverCaughtUp = true
+    await act(async () => {
+      continueButton.props.onClick()
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'msg-105' })).toHaveLength(1)
+  })
 })
