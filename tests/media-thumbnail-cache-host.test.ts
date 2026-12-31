@@ -947,6 +947,63 @@ describe('Host R1 security, concurrency, and delegation persistence regressions'
     expect(routeStatus).toBe(403)
     expect(routeBody).toContain('team-not_accessible')
 
+    // R3-F1: Out-of-order delayed v1 timeline MUST NOT roll back already-observed v2 or re-verify v1!
+    tlMsgs = [makeRawMsg('msg-a', 1, 2, 'asset-a')]
+    await svcCold.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' })
+    fetchHandler = undefined
+    await svcCold.fetchMedia(msgAv2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    expect((await svcCold.execute('team.app.media-thumb.batch', { mediaRefs: [msgAv2Ref] }) as Array<unknown>)[0]).not.toBeNull()
+    // Now a stale v1 timeline response arrives late out-of-order
+    tlMsgs = [makeRawMsg('msg-a', 1, 1, 'asset-a')]
+    await svcCold.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' })
+    // v2 MUST stay verified & cached; v1 MUST NOT become verified!
+    const postOutOfOrder = await svcCold.execute('team.app.media-thumb.batch', { mediaRefs: [msgAv2Ref, msgAv1Ref] }) as Array<unknown>
+    expect(postOutOfOrder[0]).not.toBeNull()
+    expect(postOutOfOrder[1]).toBeNull()
+
+    // R3-F2: Mid-stream revocation AFTER first chunk of oversized fallback stops subsequent chunks immediately!
+    await svcCold.changeHint({ kind: 'team.message.changed', conversationUid: 'conv-r2', messageUid: 'msg-a' }, 11)
+    tlMsgs = [makeRawMsg('msg-a', 1, 2, 'asset-a')]
+    await svcCold.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' })
+    let streamStep = 0
+    let upstreamCancelled = false
+    fetchHandler = async () => {
+      streamStep += 1
+      if (streamStep === 1) {
+        return new Response(Buffer.from(TINY_PNG), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'Content-Length': String(25 * 1024 * 1024) },
+        })
+      }
+      let sent = 0
+      const chunked = new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          if (sent === 0) {
+            sent += 1
+            ctrl.enqueue(new Uint8Array([1, 2, 3, 4]))
+            return
+          }
+          // Block waiting for second chunk until revocation cancels the upstream stream.
+          return new Promise<void>(() => {})
+        },
+        cancel() {
+          upstreamCancelled = true
+        },
+      })
+      return new Response(chunked, { status: 200, headers: { 'Content-Type': 'image/png' } })
+    }
+    const streamedFallback = await svcCold.fetchMedia(msgAv2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    expect(streamedFallback.resolvedVariant).toBe('original')
+    const reader = streamedFallback.response.body!.getReader()
+    const firstChunk = await reader.read()
+    expect(firstChunk.done).toBe(false)
+    expect([...firstChunk.value!]).toEqual([1, 2, 3, 4])
+    // Revoke mid-stream BEFORE second chunk arrives -> upstream stream cancelled and read rejects with 403!
+    const secondReadExpectation = expect(reader.read()).rejects.toMatchObject({ code: 'team-not_accessible', httpStatus: 403 })
+    await svcCold.changeHint({ kind: 'team.message.changed', conversationUid: 'conv-r2', messageUid: 'msg-a' }, 11)
+    await secondReadExpectation
+    expect(upstreamCancelled).toBe(true)
+
     db.close()
   })
 })

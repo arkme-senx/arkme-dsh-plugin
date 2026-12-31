@@ -222,15 +222,12 @@ describe('TeamWorldImages focus non-blanking and thumbnail mode', () => {
     expect(host.querySelector('img')).toBeNull()
   })
 
-  it.each([
-    ['team-world-not-accessible', false],
-    ['media-fetch-failed', false],
-  ] as const)('evicts cached thumbnail and clears card + lightbox immediately when full preview throws real ArkmeClientError (%s)', async (code, retryable) => {
+  it('evicts cached thumbnail and clears card + lightbox immediately when full preview throws real ArkmeClientError (team-world-not-accessible)', async () => {
     call.mockImplementation(async (_op: string, params: { thumbnail?: boolean }) => {
       if (params.thumbnail === true) return { mediaType: 'image/png', bytes: 67, dataBase64: TINY_PNG_B64 }
-      throw new ArkmeClientError({ code, message: '无权限访问', retryable })
+      throw new ArkmeClientError({ code: 'team-world-not-accessible', message: '无权限访问', retryable: false })
     })
-    const ref = `team-world-image.revoked-${code}`
+    const ref = 'team-world-image.revoked-access'
     await act(async () => root.render(<TeamWorldImages imageRefs={[ref]} />))
     await vi.waitFor(() => expect(host.querySelector('img')?.getAttribute('src')).toMatch(/^blob:/))
     expect(mediaPresentationStore.current('test:11', `team-world:${ref}`)).toBeDefined()
@@ -240,6 +237,22 @@ describe('TeamWorldImages focus non-blanking and thumbnail mode', () => {
     await vi.waitFor(() => expect(mediaPresentationStore.current('test:11', `team-world:${ref}`)).toBeUndefined())
     expect(host.querySelector('img')).toBeNull()
     expect(host.textContent).toContain('图片暂不可访问')
+  })
+
+  it('preserves cached thumbnail when full preview encounters non-permission media-fetch-failed (e.g. 429 rate limit)', async () => {
+    call.mockImplementation(async (_op: string, params: { thumbnail?: boolean }) => {
+      if (params.thumbnail === true) return { mediaType: 'image/png', bytes: 67, dataBase64: TINY_PNG_B64 }
+      throw new ArkmeClientError({ code: 'media-fetch-failed', message: '请求过于频繁', retryable: false })
+    })
+    const ref = 'team-world-image.rate-limited'
+    await act(async () => root.render(<TeamWorldImages imageRefs={[ref]} />))
+    await vi.waitFor(() => expect(host.querySelector('img')?.getAttribute('src')).toMatch(/^blob:/))
+
+    await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="预览图片 1"]')!.click() })
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(2))
+    // Non-permission failure MUST preserve the valid cached thumbnail in L1 and keep card rendered!
+    expect(mediaPresentationStore.current('test:11', `team-world:${ref}`)).toBeDefined()
+    expect(host.querySelector('img')?.getAttribute('src')).toMatch(/^blob:/)
   })
 })
 
