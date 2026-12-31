@@ -479,6 +479,7 @@ describe('unified forward target directory: personal Bots & id11 golden parity',
       return { itemUid: `ok-${cmd.targetSourceRef}`, localState: 'synced' }
     })
     const attempt = new SourceForwardAttempt('src', ['a1'], 11, sender)
+    const onComplete = vi.fn()
     await act(async () => {
       root.render(
         <UnifiedForwardDialog
@@ -488,7 +489,7 @@ describe('unified forward target directory: personal Bots & id11 golden parity',
           previewTitle="测试部分失败"
           previewSubtitle=""
           onClose={() => {}}
-          onComplete={() => {}}
+          onComplete={onComplete}
         />,
       )
     })
@@ -520,8 +521,15 @@ describe('unified forward target directory: personal Bots & id11 golden parity',
     })
     await act(async () => { await Promise.resolve() })
     expect(findRow('开工 · Antigravity')).toBeUndefined()
-    // When the sole remaining failed Bot is revoked, selection is cleared so the submit footer disappears completely.
-    expect(submitButton()).toBeNull()
+    // When the sole remaining failed Bot is revoked while another target already succeeded,
+    // clicking submit must reuse the confirmed receipt and complete without retrying the revoked Bot.
+    const sendsBeforeComplete = sender.mock.calls.length
+    await click(submitButton())
+    expect(sender.mock.calls.length).toBe(sendsBeforeComplete)
+    expect(onComplete).toHaveBeenCalledTimes(1)
+    const completed = onComplete.mock.calls[0]![0]
+    expect(completed).toHaveLength(1)
+    expect(forwardTargetKey(completed[0])).toBe('private_chat:11:human-colleague')
 
     // R2 F5: cold-started restored directory botRef (different opaque token format, same botId) resolves cleanly via openBotChat.
     const runtime = {
