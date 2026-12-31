@@ -784,6 +784,10 @@ describe('Team Data Space Wave 2B', () => {
     expect(validateMiniAppManifest(locManifest).errors).toEqual([])
     expect(validateMiniAppManifest({
       ...locManifest,
+      min_bridge_version: '2.11.0',
+    }).errors).toEqual([])
+    expect(validateMiniAppManifest({
+      ...locManifest,
       permissions: [{ scope: 'location:attest', required: true, default_range: 'all', reason: 'forced' }],
     }).errors.some(e => e.code === 'manifest_location_attest_must_be_optional')).toBe(true)
 

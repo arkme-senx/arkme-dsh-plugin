@@ -365,6 +365,59 @@ describe('Desktop MiniApp Open Policy v2 (1B redline-safe direct open & single-c
     })
     expect(failClosed.planMode).toBe('single_card')
     expect(failClosed.singleCardUsesAI).toBe(true)
+
+    // Ungranted required:false optional capabilities (e.g. location:attest, tag:manage, ai:complete)
+    // do not block public community direct_open, while auto-granted optional ai:complete still fails closed.
+    const withOptionalCaps = [
+      ...readOnlyPerms,
+      { scope: 'location:attest', default_range: 'all', reason: '可选定位证明', required: false },
+      { scope: 'tag:manage', default_range: 'all', reason: '可选标签整理', required: false },
+      { scope: 'ai:complete', default_range: 'all', reason: '可选 AI 摘要', required: false },
+    ]
+    const optionalDirectOpen = evaluateDesktopMiniAppOpenPolicy({
+      appName: '社区只读工具',
+      trustTier: 'community',
+      firstPartyOfficial: false,
+      isPublic: true,
+      openPolicy: {
+        policy_version: 'v2',
+        mode: 'direct_auto',
+        reason: 'community_l2_readonly_plus_optional',
+        redline_safe: true,
+        auto_grants: [
+          { scope: 'record:read', range: 'all' },
+          { scope: 'storage:private', range: 'created_by_app' },
+        ],
+      },
+      manifest: { name: '社区只读工具', permissions: withOptionalCaps },
+      normalizedPermissions: withOptionalCaps,
+      hasAcknowledgedPublicSocial: true,
+      extensionId: 'mp-cccccccccccccccccccccccccccccccc',
+    })
+    expect(optionalDirectOpen.planMode).toBe('direct_open')
+
+    const optionalAutoGrantedAI = evaluateDesktopMiniAppOpenPolicy({
+      appName: '社区只读工具',
+      trustTier: 'community',
+      firstPartyOfficial: false,
+      isPublic: true,
+      openPolicy: {
+        policy_version: 'v2',
+        mode: 'direct_auto',
+        reason: 'buggy_auto_grant_optional_ai',
+        redline_safe: true,
+        auto_grants: [
+          { scope: 'record:read', range: 'all' },
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'ai:complete', range: 'all' },
+        ],
+      },
+      manifest: { name: '社区只读工具', permissions: withOptionalCaps },
+      normalizedPermissions: withOptionalCaps,
+      hasAcknowledgedPublicSocial: true,
+      extensionId: 'mp-cccccccccccccccccccccccccccccccc',
+    })
+    expect(optionalAutoGrantedAI.planMode).toBe('single_card')
   })
 })
 

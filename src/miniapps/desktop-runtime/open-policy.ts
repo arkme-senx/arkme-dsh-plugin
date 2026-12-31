@@ -1049,11 +1049,11 @@ export function evaluateDesktopMiniAppOpenPolicy(input: {
         let allL1OrL2Read = !hasAnyAI
         for (const p of normalizedPermissions) {
           if (isStrictIsolated && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(p.scope)) continue
-          if (p.scope === 'notification:send') continue
           if (p.scope === 'pipeline:run') {
             valid = false
             break
           }
+          if (!p.required && !seen.has(p.scope)) continue
           if (DESKTOP_AI_SCOPES.has(p.scope)) {
             hasAnyAI = true
             allL1OrL2Read = false
