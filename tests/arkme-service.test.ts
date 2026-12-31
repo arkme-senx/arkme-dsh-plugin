@@ -3365,12 +3365,11 @@ describe('ArkmeService', () => {
           { user_id: 50005, display_name: '群成员', read_status: 'unread', read_at: 0 },
         ],
       } })
-      if (url.endsWith('/api/v1/chats/contacts/list')) return json({ code: 200, data: {
+      if (url.endsWith('/api/v1/chats/contacts/remarks/batch-get')) return json({ code: 200, data: {
         items: [
-          { user_id: 20002, remark: '备注小林' },
-          { user_id: 30003, remark: '' },
+          { user_id: 20002, remark: '备注小林', revision: 1 },
+          { user_id: 30003, remark: '', revision: 1 },
         ],
-        has_more: false,
       } })
       if (url.endsWith('/api/v1/bot/group/list')) return json({ code: 200, data: {
         subject_title: '项目群', can_current_user_add_bots: true, bots: [],
@@ -3535,8 +3534,8 @@ describe('ArkmeService', () => {
     expect(calls.find(call => call.url.endsWith('/api/v1/chats/read-receipts/detail'))?.body).toEqual({
       chat_session_uid: 'chat-group', record_uid: 'chat-record-2', seq: 8,
     })
-    expect(calls.filter(call => call.url.endsWith('/api/v1/chats/contacts/list'))).toMatchObject([
-      { body: { limit: 50, offset: 0 } },
+    expect(calls.filter(call => call.url.endsWith('/api/v1/chats/contacts/remarks/batch-get'))).toMatchObject([
+      { body: { user_ids: expect.arrayContaining([20002, 30003]) } },
     ])
     await expect(service.reportMessage(groupTimeline.items.find(item => item.itemUid === 'chat-record-1')!.messageRef!, 2, {
       reason: '明确举报', requestUid: '019d8590-ebb4-7232-90f2-000000000001',
