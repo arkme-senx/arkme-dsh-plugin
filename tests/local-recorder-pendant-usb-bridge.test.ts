@@ -191,6 +191,7 @@ describe('Bound pendant USB bridge end-to-end flow', () => {
     const rawBlock = buildValidV4RawBlock(recorderId, captureId, 1_767_139_200_000n)
     const trailer = buildAkrhTrailer(rawBlock)
 
+    let retCalls = 0
     let prepCalls = 0
     let listCalls = 0
     let handoffReads = 0
@@ -263,22 +264,76 @@ describe('Bound pendant USB bridge end-to-end flow', () => {
         }
         if (path === '/api/v1/device/recorder/usb-bridge/read-step') {
           const op = body.op as string
+          if (op === 'prepare_retention') {
+            retCalls++
+            return {
+              session_token: 'sess-1',
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              next_frames: [{ kind: 'prepare_retention', address: 0, akrq_seq: 1, frame_b64: Buffer.from('RETN').toString('base64') }],
+            } as T
+          }
+          if (op === 'prepare_retention_continue') {
+            const busy = retCalls === 1
+            retCalls++
+            return {
+              session_token: 'sess-1',
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              decoded_replies: [{ kind: 'prepare_retention', status: busy ? 5 : 0, seq: 1, address: 0, generation: 2, volume_id: 'vol-abc' }],
+              ...(busy ? { next_frames: [{ kind: 'prepare_retention', address: 0, akrq_seq: 2, frame_b64: Buffer.from('RETN').toString('base64') }] } : {}),
+            } as T
+          }
           if (op === 'prepare_export') {
             prepCalls++
             return {
               session_token: 'sess-1',
               expires_at_ms: Date.now() + 900_000,
               server_time_ms: Date.now(),
-              next_frames: [{ kind: 'prepare_export', address: 0, akrq_seq: 1, frame_b64: Buffer.from('PREP').toString('base64') }],
+              next_frames: [{ kind: 'prepare_export', address: 0, akrq_seq: 3, frame_b64: Buffer.from('PREP').toString('base64') }],
             } as T
           }
-          if (op === 'list_blocks') {
-            listCalls++
+          if (op === 'prepare_export_continue') {
+            const busy = prepCalls === 1
+            prepCalls++
             return {
               session_token: 'sess-1',
               expires_at_ms: Date.now() + 900_000,
               server_time_ms: Date.now(),
-              next_frames: [{ kind: 'list_blocks', address: Number(body.after_seq ?? 0), akrq_seq: 2, frame_b64: Buffer.from('LIST').toString('base64') }],
+              decoded_replies: [{ kind: 'prepare_export', status: busy ? 5 : 0, seq: 3, address: 0, completed: busy ? 256 : 512, total: 512 }],
+              ...(busy ? { next_frames: [{ kind: 'prepare_export', address: 0, akrq_seq: 4, frame_b64: Buffer.from('PREP').toString('base64') }] } : {}),
+            } as T
+          }
+          if (op === 'list_blocks') {
+            expect(body.after_sequence).toBe(0)
+            expect(body.after_physical).toBe(0)
+            listCalls = 0
+            return {
+              session_token: 'sess-1',
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              next_frames: [{ kind: 'list_blocks', address: 0, akrq_seq: 5, frame_b64: Buffer.from('LIST').toString('base64') }],
+            } as T
+          }
+          if (op === 'list_blocks_continue') {
+            listCalls++
+            const isFirstPage = listCalls === 1
+            return {
+              session_token: 'sess-1',
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              decoded_replies: [{
+                kind: 'list_blocks',
+                status: 0,
+                seq: 5,
+                address: 0,
+                generation: 2,
+                volume_id: 'vol-abc',
+                blocks: isFirstPage ? [{ sequence: 1, physical: 7 }] : [],
+              }],
+              ...(isFirstPage ? {
+                next_frames: [{ kind: 'list_blocks', address: Number((1n << 32n) | 7n), akrq_seq: 6, frame_b64: Buffer.from('LIST').toString('base64') }],
+              } : {}),
             } as T
           }
           if (op === 'read_handoff_batch') {
@@ -300,24 +355,7 @@ describe('Bound pendant USB bridge end-to-end flow', () => {
           }
           if (op === 'unseal_only') {
             const prev = (body.previous_replies as Array<{ kind: string }>) ?? []
-            const decoded = prev.map(p => {
-              if (p.kind === 'prepare_export') {
-                return { kind: 'prepare_export', status: prepCalls === 1 ? 5 : 0, seq: 1, address: 0 }
-              }
-              if (p.kind === 'list_blocks') {
-                const isFirstPage = listCalls % 2 === 1
-                return {
-                  kind: 'list_blocks',
-                  status: 0,
-                  seq: 2,
-                  address: 0,
-                  generation: 2,
-                  volume_id: 'vol-abc',
-                  blocks: isFirstPage ? [{ sequence: 1, physical: 7 }] : [],
-                }
-              }
-              return { kind: p.kind, status: 0, seq: 10, address: 7 }
-            })
+            const decoded = prev.map(p => ({ kind: p.kind, status: 0, seq: 10, address: 7 }))
             return {
               session_token: 'sess-1',
               expires_at_ms: Date.now() + 900_000,
@@ -412,7 +450,8 @@ describe('Bound pendant USB bridge end-to-end flow', () => {
       mirrorDir,
       signal: controller.signal,
     })
-    expect(prepCalls).toBe(2)
+    expect(retCalls).toBe(3)
+    expect(prepCalls).toBe(3)
     expect(handoffReads).toBe(1)
     expect(manifest1.blocks).toHaveLength(1)
 
@@ -722,5 +761,271 @@ describe('Bound pendant USB bridge end-to-end flow', () => {
     expect(snap2.pendantUsbBySerial?.[recorderId]?.firmwareVersion).toBe('2.5.6')
     expect(snap2.pendantUsbBySerial?.[recorderId]?.storage?.status).toBe('ready')
     expect(snap2.pendantUsbBySerial?.[recorderId]?.storage?.usedBytes).toBe(117_207 * PAGE_SIZE)
+  })
+
+  it('paginates multi-page LIST_BLOCKS across >16 blocks, handles AKRS & AKRH status 5/7/8, renews expiring sessions with 64-bit cursor, and retries HTTP 429', async () => {
+    const dir = await makeTmpDir()
+    const rawBlock = buildValidV4RawBlock(recorderId, captureId, 1_767_139_200_000n)
+    const trailerOk = buildAkrhTrailer(rawBlock, 0)
+    const trailerBusy = buildAkrhTrailer(rawBlock, 5)
+    const trailerBad = buildAkrhTrailer(rawBlock, 7)
+    // 20 blocks across 3 LIST_BLOCKS pages (8 + 8 + 4) and 2 read_handoff_batch rounds (16 + 4).
+    const allBlocks = Array.from({ length: 20 }, (_, idx) => ({ sequence: idx + 1, physical: idx + 4 }))
+    // Batch 1 (phys 4..19):
+    //  - phys 5: 28B error AKRS BUSY(5) once -> succeeds on single-block retry
+    //  - phys 6: 28B error AKRS BAD_BLOCK(7) -> skipped
+    //  - phys 7: 28B error AKRS UNAUTHORIZED(8) -> skipped
+    //  - phys 8: 36B AKRS + AKRH trailer BUSY(5) once -> retry hits 36B AKRS + AKRH BAD_BLOCK(7) -> skipped cleanly!
+    // Batch 2 (phys 20..23):
+    //  - phys 21: 36B AKRS + AKRH trailer BUSY(5) once -> succeeds on retry
+    let phys5BusyOnce = true
+    let phys8Stage = 0
+    let phys21BusyOnce = true
+    let listPage = 0
+    let listRenewTriggered = false
+    let restartedListCursor: { seq: number; phys: number } | null = null
+    let batchRateLimitOnce = true
+    let pendingBatchBlocks: number[] = []
+    let batchFrameStatuses: number[] = []
+    let prevRepliesOnBatch2 = 0
+    let handshakes = 0
+
+    const transport = createScriptedTransport((data, push) => {
+      const text = data.toString('ascii')
+      if (text.startsWith('LINK_HELLO ')) {
+        handshakes++
+        push(Buffer.from('LINK_CHALLENGE:{"answer":"deadbeef"}\r\n', 'ascii'))
+        return
+      }
+      if (text.startsWith('LINK_FINISH ')) {
+        push(Buffer.from('LINK_READY:{"ack":"aabbccdd"}\r\n', 'ascii'))
+        return
+      }
+      if (text.startsWith('HND:')) {
+        const phys = Number(text.slice(4))
+        if (phys === 5 && phys5BusyOnce) {
+          phys5BusyOnce = false
+          batchFrameStatuses.push(5)
+          push(buildMockJsc1Reply(28))
+          return
+        }
+        if (phys === 6) {
+          batchFrameStatuses.push(7)
+          push(buildMockJsc1Reply(28))
+          return
+        }
+        if (phys === 7) {
+          batchFrameStatuses.push(8)
+          push(buildMockJsc1Reply(28))
+          return
+        }
+        if (phys === 8) {
+          batchFrameStatuses.push(0)
+          push(buildMockJsc1Reply(36))
+          push(rawBlock)
+          push(phys8Stage++ === 0 ? trailerBusy : trailerBad)
+          return
+        }
+        if (phys === 21 && phys21BusyOnce) {
+          phys21BusyOnce = false
+          batchFrameStatuses.push(0)
+          push(buildMockJsc1Reply(36))
+          push(rawBlock)
+          push(trailerBusy)
+          return
+        }
+        batchFrameStatuses.push(0)
+        push(buildMockJsc1Reply(36))
+        push(rawBlock)
+        push(trailerOk)
+        return
+      }
+      push(buildMockJsc1Reply(28))
+    })
+
+    const rpc: PendantUsbDeviceRpcPort = {
+      environment: () => 'production',
+      async postDeviceBinary<T>(): Promise<T> { throw new Error('unused') },
+      async postDevice<T>(path: string, body: Record<string, unknown>): Promise<T> {
+        if (path === '/api/v1/device/recorder/usb-bridge/begin') {
+          return {
+            environment: 'production',
+            recorder_id: recorderId,
+            case_id: 'case_1234567890ab',
+            access_generation: '2',
+            applied_generation: '2',
+            hello_hex: '010203',
+            pending_token: 'pend-multi',
+          } as T
+        }
+        if (path === '/api/v1/device/recorder/usb-bridge/finish') {
+          return {
+            recorder_id: recorderId,
+            finish_hex: '040506',
+            expected_ack_hex: 'aabbccdd',
+            session_token: `sess-multi-${handshakes}`,
+            expires_at_ms: Date.now() + 900_000,
+          } as T
+        }
+        if (path === '/api/v1/device/recorder/usb-bridge/read-step') {
+          const op = body.op as string
+          if (op === 'prepare_retention') {
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              next_frames: [{ kind: 'prepare_retention', address: 0, akrq_seq: 1, frame_b64: Buffer.from('RETN').toString('base64') }],
+            } as T
+          }
+          if (op === 'prepare_retention_continue') {
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              decoded_replies: [{ kind: 'prepare_retention', status: 0, seq: 1, address: 0, generation: 3, volume_id: 'vol-multi' }],
+            } as T
+          }
+          if (op === 'prepare_export') {
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              next_frames: [{ kind: 'prepare_export', address: 0, akrq_seq: 2, frame_b64: Buffer.from('PREP').toString('base64') }],
+            } as T
+          }
+          if (op === 'prepare_export_continue') {
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              decoded_replies: [{ kind: 'prepare_export', status: 0, seq: 2, address: 0, completed: 640, total: 640 }],
+            } as T
+          }
+          if (op === 'list_blocks') {
+            const seq = Number(body.after_sequence ?? 0)
+            const phys = Number(body.after_physical ?? 0)
+            if (seq > 0 || phys > 0) {
+              restartedListCursor = { seq, phys }
+            }
+            return {
+              session_token: String(body.session_token),
+              // Force needsRenew right after page 1 returns to prove unseal_only + session renew + 64-bit cursor restart!
+              expires_at_ms: !listRenewTriggered ? Date.now() + 60_000 : Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              next_frames: [{ kind: 'list_blocks', address: 0, akrq_seq: 3, frame_b64: Buffer.from('LIST').toString('base64') }],
+            } as T
+          }
+          if (op === 'list_blocks_continue') {
+            const pageBlocks = allBlocks.slice(listPage * 8, (listPage + 1) * 8)
+            listPage++
+            const last = pageBlocks[pageBlocks.length - 1]
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              decoded_replies: [{
+                kind: 'list_blocks',
+                status: 0,
+                seq: 3,
+                address: 0,
+                generation: 3,
+                volume_id: 'vol-multi',
+                blocks: pageBlocks,
+              }],
+              ...(last ? {
+                next_frames: [{
+                  kind: 'list_blocks',
+                  address: Number((BigInt(last.sequence) << 32n) | BigInt(last.physical)),
+                  akrq_seq: 3 + listPage,
+                  frame_b64: Buffer.from('LIST').toString('base64'),
+                }],
+              } : {}),
+            } as T
+          }
+          if (op === 'read_handoff_batch') {
+            if (batchRateLimitOnce) {
+              batchRateLimitOnce = false
+              throw Object.assign(new Error('usb bridge rate limit exceeded'), { upstreamStatus: 429, retryAfterMillis: 200 })
+            }
+            const blocks = (body.blocks as number[]) ?? []
+            if (blocks[0] === 20 && Array.isArray(body.previous_replies)) {
+              prevRepliesOnBatch2 = (body.previous_replies as unknown[]).length
+            }
+            pendingBatchBlocks = [...blocks]
+            batchFrameStatuses = []
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              decoded_replies: Array.isArray(body.previous_replies)
+                ? (body.previous_replies as unknown[]).map((_, idx) => ({ kind: 'read_handoff_raw', status: 0, seq: 20 + idx, address: 0 }))
+                : [],
+              next_frames: blocks.map((phys, idx) => ({
+                kind: 'read_handoff_raw',
+                address: phys,
+                akrq_seq: 20 + idx,
+                frame_b64: Buffer.from(`HND:${phys}`).toString('base64'),
+              })),
+            } as T
+          }
+          if (op === 'unseal_only') {
+            const prev = (body.previous_replies as Array<{ kind: string }>) ?? []
+            if (prev[0]?.kind === 'list_blocks') {
+              listRenewTriggered = true
+              const pageBlocks = allBlocks.slice(listPage * 8, (listPage + 1) * 8)
+              listPage++
+              return {
+                session_token: String(body.session_token),
+                expires_at_ms: Date.now() + 60_000,
+                server_time_ms: Date.now(),
+                decoded_replies: [{
+                  kind: 'list_blocks',
+                  status: 0,
+                  seq: 3,
+                  address: 0,
+                  generation: 3,
+                  volume_id: 'vol-multi',
+                  blocks: pageBlocks,
+                }],
+              } as T
+            }
+            const replies = batchFrameStatuses.map((status, idx) => ({
+              kind: 'read_handoff_raw',
+              status,
+              seq: 20 + idx,
+              address: pendingBatchBlocks[idx] ?? 0,
+            }))
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              decoded_replies: replies,
+            } as T
+          }
+        }
+        throw new Error(`unexpected RPC path: ${path}`)
+      },
+    }
+
+    const manifest = await mirrorBoundPendantViaUsbBridge({
+      transport,
+      rpc,
+      recorderId,
+      mirrorDir: join(dir, 'mirror-multi'),
+      signal: new AbortController().signal,
+    })
+    // Session renewed after page 1 and restarted LIST_BLOCKS with exact (sequence=8, physical=11)!
+    expect(handshakes).toBe(2)
+    expect(restartedListCursor).toEqual({ seq: 8, phys: 11 })
+    // Batch 1 flushed immediately due to errors (so batch 2 starts cleanly with 0 stale previous_replies).
+    expect(prevRepliesOnBatch2).toBe(0)
+    // 20 listed blocks - 3 permanently skipped (6=BAD_BLOCK, 7=UNAUTHORIZED, 8=AKRH BAD_BLOCK after BUSY retry) = 17 mirrored blocks (5 and 21 recovered via retry!).
+    expect(manifest.totalBlocks).toBe(20)
+    expect(manifest.blocks).toHaveLength(17)
+    expect(manifest.blocks.map(b => b.physicalBlock)).not.toContain(6)
+    expect(manifest.blocks.map(b => b.physicalBlock)).not.toContain(7)
+    expect(manifest.blocks.map(b => b.physicalBlock)).not.toContain(8)
+    expect(manifest.blocks.map(b => b.physicalBlock)).toContain(5)
+    expect(manifest.blocks.map(b => b.physicalBlock)).toContain(21)
   })
 })
