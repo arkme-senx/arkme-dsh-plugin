@@ -355,6 +355,11 @@ export const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; o
     officialExclusive: true,
     disclosure: '仅对即我官方团队签名小程序开放：查看全平台登录设备与 30 天隐形授权调用记录，并经宿主弹窗二次确认后执行远程控电脑、下线设备或撤销外部授权。',
   },
+  'system:mail': {
+    title: '即我邮箱收发、草稿与团队邮箱权限',
+    officialExclusive: true,
+    disclosure: '仅对即我官方团队签名的即我邮箱系统小程序开放：收发和管理本人及获授权团队的 @arkme.cn 邮件、草稿、收信别名与团队邮箱权限。',
+  },
   'storage:private': { title: '小程序私有存储' },
   'storage:team': {
     title: '读写团队共享集合数据',

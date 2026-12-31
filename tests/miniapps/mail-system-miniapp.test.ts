@@ -310,6 +310,24 @@ describe('official system mail MiniApp (system_slug="mail")', () => {
       envelope: { v: 1, type: 'request', id: 'm3', method: 'mp.data.contacts.query', params: { action: 'directory/overview' } },
     })
     expect((deniedMail.reply as { result: { ok: boolean } }).result.ok).toBe(false)
+
+    // Unified Desktop MiniApp window path (`openCloud({ systemSlug: 'mail' })`) auto-grants system:mail and passes bridge gates
+    const cloudMailSession = await runtime.openCloud({
+      systemSlug: 'mail',
+      launchParams: { route: 'home' },
+    })
+    expect(cloudMailSession.trustTier).toBe('system')
+    expect(cloudMailSession.systemSlug).toBe('mail')
+    expect(cloudMailSession.grantsConfirmed).toBe(true)
+    expect(await runtime.verifyActiveSystemSession(cloudMailSession.sessionId, 'mail')).toBe(true)
+    const cloudQ = await runtime.handleBridgeCall({
+      sessionId: cloudMailSession.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'm-cloud-1', method: 'mp.data.mail.query',
+        params: { action: 'contacts/suggest', payload: { query: 'zhang', limit: 5 } },
+      },
+    })
+    expect((cloudQ.reply as { result: { ok: boolean } }).result.ok).toBe(true)
   })
 
   it('installs window.mp under opaque sandboxed http origin while blocking about:/data:/blob: subframes, and enforces schema_version=1', () => {

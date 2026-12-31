@@ -2748,6 +2748,13 @@ export class ArkmeDesktopMiniAppRuntime {
     if (normalizedPermissions.some((p) => p.scope.startsWith('system:')) && verifiedIdentity.trustTier !== 'system') {
       throw new Error('仅官方签名的系统小程序可申请 system:* 专属权限')
     }
+    if (
+      verifiedIdentity.trustTier === 'system' &&
+      verifiedIdentity.systemSlug === 'mail' &&
+      !normalizedPermissions.some((p) => p.scope === 'system:mail')
+    ) {
+      throw new Error('系统组件 manifest 未声明必需权限 system:mail')
+    }
     const eventSpecVersion = typeof manifest.activity_spec?.spec_version === 'number' && Number.isInteger(manifest.activity_spec.spec_version) && manifest.activity_spec.spec_version >= 0
       ? manifest.activity_spec.spec_version
       : undefined
