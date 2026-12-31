@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.182",
+  "version": "3.0.183",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.182 更新",
-      "summary": "release: 修复 Arko 对话偶发误报「Arkme 插件处理失败」与模型目录超 256 项不可用问题",
-      "publishedAt": "2026-12-31T12:20:02.209Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.182"
+      "title": "Arkme 插件 3.0.183 更新",
+      "summary": "release: fix Mail/Contacts system MiniApp cloud grant sync & 403 self-heal",
+      "publishedAt": "2026-12-31T13:00:36.420Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.183"
     },
     "localHistory": {
       "version": 1
