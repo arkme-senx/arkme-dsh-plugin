@@ -6,6 +6,7 @@ import { ArrowUpRightIcon } from '@phosphor-icons/react/dist/csr/ArrowUpRight'
 import { ChatCircleIcon } from '@phosphor-icons/react/dist/csr/ChatCircle'
 import { UsersIcon } from '@phosphor-icons/react/dist/csr/Users'
 import { DotsThreeIcon } from '@phosphor-icons/react/dist/csr/DotsThree'
+import { PencilSimple } from '@phosphor-icons/react/dist/csr/PencilSimple'
 import type { IdentityShareTarget } from '../identity-share-contract.js'
 import type { ArkmeGroupAvatarFallback } from '../types.js'
 import type { ArkmeAvatarImagePort } from './avatar-image-store.js'
@@ -20,6 +21,7 @@ import type { TeamContactContext } from './team-contact.js'
 export function ArkmePersonProfileDialog(props: {
   subscription?: ReactNode;
   displayName: string; topicNickname?: string; accountName?: string | undefined
+  remark?: string | undefined; onEditRemark?: (() => void) | undefined
   avatarRef?: string | undefined; avatarFallback?: ArkmeGroupAvatarFallback | undefined
   imagePort?: ArkmeAvatarImagePort | undefined; imageKey?: string | undefined
   isSelf?: boolean | undefined; hideSend?: boolean | undefined
@@ -55,6 +57,17 @@ export function ArkmePersonProfileDialog(props: {
           {props.loading && <p role="status">{tr('正在读取资料…')}</p>}
         </div>
       </header>
+      {props.onEditRemark && !props.isSelf && <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginTop: 12, padding: '8px 12px', borderRadius: 10, border: '1px solid var(--dsw-alias-border-l2, #e5e7eb)', fontSize: 13 }}>
+        <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--dsw-alias-label-secondary, #475467)' }}>
+          {tr('个人备注')}（{tr('仅自己可见')}）：<strong style={{ color: 'var(--dsw-alias-label-primary, #17191c)', fontWeight: 500 }}>{props.remark?.trim() || tr('未设置')}</strong>
+        </span>
+        <button type="button" className="arkme-person-text-button" data-arkme-edit-remark="true"
+          disabled={busy || Boolean(props.worldBusy) || props.pending}
+          onClick={props.onEditRemark}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+          <PencilSimple size={14} aria-hidden />{tr('编辑')}
+        </button>
+      </div>}
       <button type="button" className="arkme-person-world" disabled={busy || props.worldBusy || props.worldDisabled}
         aria-label={tr(props.isSelf ? '进入我的世界' : '进入 TA 的世界')} onClick={props.onWorld} aria-busy={props.worldBusy || undefined}>
         <span className="arkme-person-world-icon"><GlobeHemisphereWestIcon size={22} weight="regular" aria-hidden /></span>

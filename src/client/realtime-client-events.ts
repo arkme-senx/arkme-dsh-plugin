@@ -58,6 +58,8 @@ import { arkmeUi } from './ui-controller.js'
 import { connectArkmeRealtime } from './realtime-connection.js'
 import { publishLoginDeviceChange } from './login-device-events.js'
 import { publishProfileChange } from './profile-change-store.js'
+import { notifyContactRemarksInvalidated } from './contact-remark-events.js'
+import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 
 export function arkmeSelectedBotAffectedByChatDelta(
   selectedBot: ArkmeBotSummary | undefined,
@@ -540,6 +542,15 @@ export function useArkmeRealtimeClientEvents(
           return
         }
         if (update.type === 'projection-invalidated' && update.projection === 'docs_notifications') { docsNotifications.invalidate(authenticatedAccountScope); return }
+        if (update.type === 'projection-invalidated' && update.projection === 'contact_remark') {
+          if (update.accountScope !== undefined && update.accountScope !== authenticatedAccountScope) return
+          arkmeContactsTab.invalidateDirectoryCache()
+          if (arkmeContactsTab.getSnapshot().accountKey === authenticatedAccountScope) arkmeContactsTab.refresh()
+          arkmeChatDirectory.invalidateRoot()
+          void arkmeChatDirectory.refreshRoot({ force: true, silent: true }).catch(() => undefined)
+          notifyContactRemarksInvalidated({ accountScope: authenticatedAccountScope, origin: 'realtime' })
+          return
+        }
         if (update.type === 'projection-invalidated' && update.projection === 'chat_extensions') { invalidateMessageQuoteSources(); return }
         if (update.type === 'projection-invalidated' && update.projection === 'message_annotations') { invalidateMessageMarks(); return }
         if (update.type === 'projection-invalidated') {

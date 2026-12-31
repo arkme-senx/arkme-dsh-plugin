@@ -383,6 +383,9 @@ import { ArkmeWorldSurface } from './ArkmeWorldSurface.js'
 import { ArkmeComposerCard } from './ArkmeComposerCard.js'
 import { canPublishSelfNote } from '../world-publish-source.js'
 import { Globe } from '@phosphor-icons/react/dist/icons/Globe'
+import { PencilSimple } from '@phosphor-icons/react/dist/icons/PencilSimple'
+import { ContactRemarkTargetDialog } from './ContactRemarkTargetDialog.js'
+import { subscribeContactRemarksInvalidated } from './contact-remark-events.js'
 import { TeamWorldSurface } from './TeamWorldSurface.js'
 import {
   ArkmeMediaPreview, ArkmeMessageContent, arkmeContentMediaUrl, arkmeRelatedRecordingItemFromSharedRecording,
@@ -3166,8 +3169,22 @@ export function ArkmeSurface({
   const conversationRecognitionAction = useConversationRecognitionAction(authenticatedAccountKey ?? '', source?.conversationRef ?? source?.sourceRef ?? '', 'chat', activeConversation && source?.kind === 'private_chat' && relatedMenuOpen)
   const [sharePrivateChatOpen,setSharePrivateChatOpen]=useState(false)
   const [privateGroupCreateOpen, setPrivateGroupCreateOpen] = useState(false)
+  const [privateRemarkOpen, setPrivateRemarkOpen] = useState(false)
+  const [privateRemarkOverride, setPrivateRemarkOverride] = useState<{ key: string; remark: string }>()
   const identityShareRequest = useSyncExternalStore(identityShareUi.subscribe, identityShareUi.getSnapshot, () => undefined)
-  useEffect(() => { setPrivateGroupCreateOpen(false) }, [authenticatedAccountKey, conversationKey])
+  useEffect(() => { setPrivateGroupCreateOpen(false); setPrivateRemarkOpen(false); setPrivateRemarkOverride(undefined) }, [authenticatedAccountKey, conversationKey])
+  useEffect(() => {
+    if (!authenticatedAccountKey || source?.kind !== 'private_chat') return
+    return subscribeContactRemarksInvalidated(event => {
+      if (event.accountScope !== undefined && event.accountScope !== authenticatedAccountKey) return
+      if (event.origin === 'local' && event.remark !== undefined
+        && (event.sourceRef === source.sourceRef || (source.peerUserId !== undefined && event.targetUserId === source.peerUserId))) {
+        setPrivateRemarkOverride({ key: conversationKey, remark: event.remark.trim() })
+      } else if (event.origin === 'realtime') {
+        setPrivateRemarkOverride(undefined)
+      }
+    })
+  }, [authenticatedAccountKey, conversationKey, source?.kind, source?.sourceRef, source?.peerUserId])
   const [selfMenuOpen, setSelfMenuOpen] = useState(false)
   const [conversationLocationOpen, setConversationLocationOpen] = useState(false)
   useEffect(() => { setConversationLocationOpen(false) }, [authenticatedAccountKey, conversationKey])
@@ -10259,7 +10276,15 @@ export function ArkmeSurface({
     : ui.mode === 'notifications' ? '通知'
     : ui.mode === 'voiceprint' ? '声纹管理'
     : ui.mode === 'arko' || ui.mode === 'arko-home' ? 'Arko'
-    : conversationBackdropVisible ? arkmeSourceDestinationLabel(selectedSource)
+    : conversationBackdropVisible ? (
+      selectedSource?.kind === 'private_chat'
+        ? (privateRemarkOverride?.key === conversationKey
+          ? (privateRemarkOverride.remark || selectedSource.privateNickname || arkmeSourceDestinationLabel(selectedSource))
+          : (selectedSource.sourceKey !== undefined
+            ? (chatDirectory.sources.find(item => item.sourceKey === selectedSource.sourceKey)?.displayName || arkmeSourceDestinationLabel(selectedSource))
+            : arkmeSourceDestinationLabel(selectedSource)))
+        : arkmeSourceDestinationLabel(selectedSource)
+    )
     : 'Arkme'
   const arkoContentVisible = authView === 'content' && (ui.mode === 'arko' || ui.mode === 'arko-home')
   const utilityContentVisible = authView === 'content'
@@ -10354,6 +10379,7 @@ export function ArkmeSurface({
     || selectedMoment !== undefined
     || relatedMenuOpen
     || privateGroupCreateOpen
+    || privateRemarkOpen
     || identityShareRequest?.accountScope === authenticatedAccountKey && identityShareRequest !== undefined
     || selfMenuOpen
     || conversationLocationOpen
@@ -11335,7 +11361,7 @@ export function ArkmeSurface({
           }}>
             {sharePrivateChatOpen && source && <SharePrivateChat key={source.sourceRef} sourceRef={source.sourceRef} name={source.displayName} onClose={()=>setSharePrivateChatOpen(false)}/>}
             {source?.kind === 'private_chat' && source.peerUserId !== undefined && source.peerUserId > 0 && <ArkmeConversationHeaderIconButton label={tr('发起群聊')} hasPopup="dialog" expanded={privateGroupCreateOpen} onClick={() => { setRelatedMenuOpen(false); setPrivateGroupCreateOpen(true) }}><UserPlus size={22} aria-hidden /></ArkmeConversationHeaderIconButton>}
-            <ConversationActionsMenu items={[...(source?.kind === 'private_chat' && source.peerUserId !== undefined && source.peerUserId > 0 ? [{ id: 'open-peer-world', label: tr('进入 TA 的世界'), icon: <Globe size={20} aria-hidden />, invoke: () => { arkmeUi.showUserWorld({ userId: source.peerUserId!, displayName: source.displayName || tr('即我用户'), ...(source.avatarRef ? { avatarRef: source.avatarRef } : {}) }) } }] : []), conversationRecognitionAction, ...(canOpenRecallPolicy ? [recallPolicyMenuItem(() => setRecallPolicyOpen(true))] : []), ...(source?.kind === 'private_chat' && authenticatedAccountKey ? [{ id: 'copy-person-link', label: tr('复制对方链接'), icon: <span aria-hidden>↗</span>, invoke: () => { void copyIdentityShareLink(authenticatedAccountKey, { kind: 'source', sourceRef: source.sourceRef }).then(() => showMessageActionStatus(tr('链接已复制'))).catch(error => showMessageActionStatus(errorMessage(error))) } }] : []), { id: 'location', label: tr('位置'), icon: <MapPin size={20} aria-hidden />, invoke: () => { setConversationLocationOpen(true) } }, { id: 'offline-context', label: tr('线下交流'), icon: <Waveform size={20} aria-hidden />, invoke: () => { setOfflineContextOpen(true) } }, {id:'team-external-share',label:'共享为对外私聊',icon:<span>↗</span>,invoke:()=>setSharePrivateChatOpen(true)},...(privateMessageDnd ? [privateMessageDnd] : []), ...privateChatActionItems(privateActions, directAdmission, openRelatedPanel, {
+            <ConversationActionsMenu items={[...(source?.kind === 'private_chat' && source.peerUserId !== undefined && source.peerUserId > 0 ? [{ id: 'open-peer-world', label: tr('进入 TA 的世界'), icon: <Globe size={20} aria-hidden />, invoke: () => { arkmeUi.showUserWorld({ userId: source.peerUserId!, displayName: (privateRemarkOverride?.key === conversationKey ? (privateRemarkOverride.remark || source.privateNickname || source.displayName) : source.displayName) || tr('即我用户'), ...(source.avatarRef ? { avatarRef: source.avatarRef } : {}) }) } }, { id: 'edit-contact-remark', label: tr((privateRemarkOverride?.key === conversationKey ? privateRemarkOverride.remark : source.remark)?.trim() ? '修改备注' : '设置备注'), icon: <PencilSimple size={20} aria-hidden />, invoke: () => { setPrivateRemarkOpen(true) } }] : []), conversationRecognitionAction, ...(canOpenRecallPolicy ? [recallPolicyMenuItem(() => setRecallPolicyOpen(true))] : []), ...(source?.kind === 'private_chat' && authenticatedAccountKey ? [{ id: 'copy-person-link', label: tr('复制对方链接'), icon: <span aria-hidden>↗</span>, invoke: () => { void copyIdentityShareLink(authenticatedAccountKey, { kind: 'source', sourceRef: source.sourceRef }).then(() => showMessageActionStatus(tr('链接已复制'))).catch(error => showMessageActionStatus(errorMessage(error))) } }] : []), { id: 'location', label: tr('位置'), icon: <MapPin size={20} aria-hidden />, invoke: () => { setConversationLocationOpen(true) } }, { id: 'offline-context', label: tr('线下交流'), icon: <Waveform size={20} aria-hidden />, invoke: () => { setOfflineContextOpen(true) } }, {id:'team-external-share',label:'共享为对外私聊',icon:<span>↗</span>,invoke:()=>setSharePrivateChatOpen(true)},...(privateMessageDnd ? [privateMessageDnd] : []), ...privateChatActionItems(privateActions, directAdmission, openRelatedPanel, {
               busy: conversationExport?.status === 'downloading',
               processed: conversationExport?.processed ?? 0,
               invoke: () => { startConversationExport(source) },
@@ -11377,6 +11403,24 @@ export function ArkmeSurface({
           onClose={() => setOfflineContextOpen(false)}
           onChanged={() => { void loadTimeline(undefined, true, 40, 'refresh').catch(() => {}) }} />}
         {privateGroupCreateOpen && authenticatedAccountKey && source?.kind === 'private_chat' && <PrivateGroupCreateDialog accountScope={authenticatedAccountKey} source={source} onClose={() => setPrivateGroupCreateOpen(false)} onCreated={activateSource} />}
+        {privateRemarkOpen && authenticatedAccountKey && source?.kind === 'private_chat' && source.peerUserId !== undefined && source.peerUserId > 0 && <ContactRemarkTargetDialog
+          accountScope={authenticatedAccountKey}
+          target={{ kind: 'source', sourceRef: source.sourceRef }}
+          initialNickname={source.privateNickname || source.displayName || tr('联系人')}
+          initialRemark={privateRemarkOverride?.key === conversationKey ? privateRemarkOverride.remark : (source.remark ?? '')}
+          sourceRef={source.sourceRef}
+          onClose={() => setPrivateRemarkOpen(false)}
+          onSaved={({ remark }) => {
+            setPrivateRemarkOverride({ key: conversationKey, remark })
+            const nextDisplayName = remark || source.privateNickname || source.displayName || tr('联系人')
+            const updatedSource = { ...source, displayName: nextDisplayName }
+            if (remark === '') delete updatedSource.remark
+            else updatedSource.remark = remark
+            arkmeChatDirectory.upsert(updatedSource, source.sourceKey)
+            arkmeChatDirectory.invalidateRoot()
+            void arkmeChatDirectory.refreshRoot({ force: true, silent: true }).catch(() => undefined)
+          }}
+        />}
         {activeConversation && calendarNavigation.status !== undefined && <ArkmeCalendarNavigationStatus
           status={calendarNavigation.status} onCancel={calendarNavigation.cancel} onRetry={calendarNavigation.retry}
         />}
