@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.186",
+  "version": "3.0.187",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.186 更新",
-      "summary": "release: consolidate sidebar external mail drawer and add team mailbox entry",
-      "publishedAt": "2026-12-31T15:17:23.081Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.186"
+      "title": "Arkme 插件 3.0.187 更新",
+      "summary": "release: 修复电脑端默认模型缺Key报错并支持电脑端Arko添加文件",
+      "publishedAt": "2026-12-31T17:29:34.243Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.187"
     },
     "localHistory": {
       "version": 1
