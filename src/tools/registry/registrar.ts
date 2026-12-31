@@ -14,6 +14,7 @@ import {
 import { registerGroupGovernanceConfirmation, type GroupGovernancePresentation } from './group-governance-confirmation.js'
 import { arkmeToolCatalog } from './catalog.js'
 import { buildCompactArkmeToolPrompt, type ArkmeToolSurface } from '../surface/index.js'
+import { sanitizeTeamMemberNickname } from '../../team-app-contract.js'
 
 const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_recording_favorites_change',
@@ -182,7 +183,12 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
   }
   if (name === 'arkme_team_member_set_role') return args.role === 'admin' ? '是否确认将该团队成员设为团队管理员？管理员可协助管理团队日常事务及团队名下群聊的日常治理。' : '是否确认取消该成员的团队管理员身份并恢复为普通成员？'
   if (name === 'arkme_team_self_nickname_set') {
-    const nick = cleanArgument(args.nickname, 64)
+    const rawNick = typeof args.nickname === 'string' ? args.nickname : ''
+    const sanitized = sanitizeTeamMemberNickname(rawNick)
+    if (rawNick.trim() !== '' && sanitized === '') {
+      return '输入的团队名称仅包含无效控制字符，无法保存，是否取消？'
+    }
+    const nick = cleanArgument(sanitized, 64)
     return nick === ''
       ? '是否确认清空我在本团队的名称，恢复使用即我全局昵称？'
       : `是否确认将我在本团队的名称修改为“${nick}”？仅在当前团队内展示，不影响即我全局昵称。`
@@ -636,8 +642,12 @@ function coreConfirmationAllowedActions(name: string, args: Record<string, unkno
     }
     case 'arkme_team_member_set_role':
       return args.role === 'admin' ? ['设为管理员'] : ['取消管理员']
-    case 'arkme_team_self_nickname_set':
-      return cleanArgument(args.nickname, 64) === '' ? ['恢复', '清空', '重置'] : ['修改', '保存', '设置']
+    case 'arkme_team_self_nickname_set': {
+      const rawNick = typeof args.nickname === 'string' ? args.nickname : ''
+      const sanitized = sanitizeTeamMemberNickname(rawNick)
+      if (rawNick.trim() !== '' && sanitized === '') return []
+      return sanitized === '' ? ['恢复', '清空', '重置'] : ['修改', '保存', '设置']
+    }
     case 'arkme_group_owner_transfer':
       return ['转让']
     case 'arkme_recording_favorites_change':

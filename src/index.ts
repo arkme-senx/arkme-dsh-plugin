@@ -438,6 +438,7 @@ export function apply(ctx: Context, config: Config): void {
     service,
     service.ownerReads,
   )
+  service.attachTeamService(teamService)
   teamServiceReady = true
   if (process.env.ARKME_DSH_ENGINE_ONLY !== '1' && shouldRunLegacyTeamCodexCleanupOnStartup(process.env)) {
     try {

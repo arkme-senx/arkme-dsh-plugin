@@ -526,6 +526,7 @@ export const ARKME_SDK_UNPUBLISHED_METHODS: ReadonlySet<ArkmeSdkPublicMethod> = 
   'updateManagedBot',
   'deleteManagedBot',
   'resolveAssetLink',
+  'setMyTeamNickname',
 ])
 
 /**

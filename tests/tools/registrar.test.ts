@@ -1714,3 +1714,57 @@ it('enforces exact branch-specific allowedActions across opposing branches and a
   }
   await mounted.dispose()
 })
+
+it('sanitizes arkme_team_self_nickname_set confirmation prompts and blocks control-char-only clears', async () => {
+  const ctx = await setup()
+  const setMyTeamNickname = vi.fn(async () => ({
+    teamRef: 'team-1', teamNickname: '小明 研发', arkmeNickname: '张三', displayName: '小明 研发', updatedAtMillis: 1,
+  }))
+  const mounted = await mountArkmeTools(ctx, 'business', { ...ports, setMyTeamNickname } as unknown as ArkmeToolPorts)
+
+  const ctrlEvents = sessionEvents()
+  const ctrlAgent = { id: SessionId('nick-ctrl'), session: { events: ctrlEvents } } as unknown as Agent
+  const ctrlPrep = await ctx.tools.execute({
+    callId: CallId('nick-ctrl-1'),
+    name: 'arkme_team_self_nickname_set',
+    arguments: { team_ref: 'team-1', nickname: '\u0000\u007f' },
+    agent: ctrlAgent,
+    signal: new AbortController().signal,
+  })
+  const ctrlQuestion = JSON.stringify(ctrlPrep.value)
+  expect(ctrlQuestion).toContain('无效控制字符')
+  expect(ctrlQuestion).not.toContain('清空')
+  ctrlEvents.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认清空' }] } })
+  const ctrlBlocked = await ctx.tools.execute({
+    callId: CallId('nick-ctrl-2'),
+    name: 'arkme_team_self_nickname_set',
+    arguments: { team_ref: 'team-1', nickname: '\u0000\u007f' },
+    agent: ctrlAgent,
+    signal: new AbortController().signal,
+  })
+  expect(JSON.stringify(ctrlBlocked.value)).toContain('confirmation_required')
+  expect(setMyTeamNickname).not.toHaveBeenCalled()
+
+  const setEvents = sessionEvents()
+  const setAgent = { id: SessionId('nick-set'), session: { events: setEvents } } as unknown as Agent
+  const setPrep = await ctx.tools.execute({
+    callId: CallId('nick-set-1'),
+    name: 'arkme_team_self_nickname_set',
+    arguments: { team_ref: 'team-1', nickname: '  小明\t研发\u0000  ' },
+    agent: setAgent,
+    signal: new AbortController().signal,
+  })
+  expect(JSON.stringify(setPrep.value)).toContain('修改为“小明 研发”')
+  setEvents.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认修改' }] } })
+  const setOk = await ctx.tools.execute({
+    callId: CallId('nick-set-2'),
+    name: 'arkme_team_self_nickname_set',
+    arguments: { team_ref: 'team-1', nickname: '  小明\t研发\u0000  ' },
+    agent: setAgent,
+    signal: new AbortController().signal,
+  })
+  expect(setOk.isError).toBe(false)
+  expect(setMyTeamNickname).toHaveBeenCalledWith('team-1', '  小明\t研发\u0000  ', expect.any(AbortSignal))
+
+  await mounted.dispose()
+})

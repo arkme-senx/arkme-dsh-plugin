@@ -160,13 +160,45 @@ export interface TeamReceipts {
 }
 export const TEAM_MEMBER_NICKNAME_MAX_RUNES = 20
 
-export interface TeamMemberNicknameUpdateResult {
-  teamRef: string
-  userRef?: string
+/** Mirrors jotmo-team internal/teamagent.SanitizeRunes without truncating length. */
+export function sanitizeTeamMemberNickname(raw: string): string {
+  const trimmed = raw.trim()
+  let cleaned = ''
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = trimmed.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cleaned += trimmed[i]! + trimmed[i + 1]!
+        i += 1
+      }
+      continue
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      cleaned += ' '
+      continue
+    }
+    if (code < 0x20 || code === 0x7f) continue
+    cleaned += trimmed[i]!
+  }
+  return cleaned.trim()
+}
+
+export function countTeamNicknameRunes(raw: string): number {
+  return Array.from(sanitizeTeamMemberNickname(raw)).length
+}
+
+export interface TeamMemberNicknameUpdate {
   teamNickname: string
   arkmeNickname: string
   displayName: string
   updatedAtMillis: number
+}
+
+export interface TeamMemberNicknameUpdateResult extends TeamMemberNicknameUpdate {
+  teamRef: string
+  userRef?: string
 }
 
 export interface TeamMembers {
@@ -205,6 +237,8 @@ export interface TeamExtensionPage { message: TeamMessage; items: TeamMessage[];
 export interface TeamMessageChangeHint {
   canonicalChatSourceKey?:string
   kind: string
+  teamKey?: string
+  memberNickname?: TeamMemberNicknameUpdate
   messageRevision?: number
   conversationRevision?: number
   sequence?: number

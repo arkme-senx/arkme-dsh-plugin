@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { TEAM_MEMBER_NICKNAME_MAX_RUNES, type TeamMemberNicknameUpdateResult } from '../../../team-app-contract.js'
+import {
+  TEAM_MEMBER_NICKNAME_MAX_RUNES,
+  countTeamNicknameRunes,
+  sanitizeTeamMemberNickname,
+  type TeamMemberNicknameUpdate,
+  type TeamMemberNicknameUpdateResult,
+} from '../../../team-app-contract.js'
 import type { ArkmeTeamMember } from '../../../types.js'
 import { callArkme } from '../../api.js'
 import { ArkmeConfirmDialog } from '../../ArkmeConfirmDialog.js'
@@ -7,9 +13,7 @@ import { arkmeTheme } from '../../arkme-theme.js'
 import { useArkmeLocale } from '../../locale.js'
 import { teamText as tr } from '../../team-messaging-i18n.js'
 
-export function countTeamNicknameRunes(raw: string): number {
-  return Array.from(raw.trim()).length
-}
+export { countTeamNicknameRunes, sanitizeTeamMemberNickname }
 
 export interface TeamMemberDisplayResolution {
   title: string
@@ -46,18 +50,18 @@ export function formatTeamMemberSubtitle(
 export interface TeamSelfNicknameBarState {
   kind: 'loading' | 'set' | 'unset' | 'unknown'
   text: string
-  teamNickname: string
+  teamNickname: string | undefined
   arkmeNickname?: string
 }
 
 export function resolveTeamSelfNicknameBarState(input: {
   loading: boolean
   selfMember?: Pick<ArkmeTeamMember, 'teamNickname' | 'arkmeNickname' | 'displayName'>
-  savedSelf?: TeamMemberNicknameUpdateResult
+  savedSelf?: TeamMemberNicknameUpdate
 }): TeamSelfNicknameBarState {
   if (input.savedSelf !== undefined) {
-    const trimmed = input.savedSelf.teamNickname.trim()
-    const arkme = input.savedSelf.arkmeNickname.trim()
+    const trimmed = sanitizeTeamMemberNickname(input.savedSelf.teamNickname)
+    const arkme = input.savedSelf.arkmeNickname.trim() || input.selfMember?.arkmeNickname?.trim() || ''
     return {
       kind: trimmed !== '' ? 'set' : 'unset',
       text: trimmed !== '' ? trimmed : '未设置（默认显示即我昵称）',
@@ -66,18 +70,18 @@ export function resolveTeamSelfNicknameBarState(input: {
     }
   }
   if (input.loading) {
-    return { kind: 'loading', text: '加载中…', teamNickname: '' }
+    return { kind: 'loading', text: '加载中…', teamNickname: undefined }
   }
   if (input.selfMember === undefined || input.selfMember.teamNickname === undefined) {
     const arkme = input.selfMember?.arkmeNickname?.trim() || undefined
     return {
       kind: 'unknown',
       text: '点击设置我在本团队的名称',
-      teamNickname: '',
+      teamNickname: undefined,
       ...(arkme === undefined ? {} : { arkmeNickname: arkme }),
     }
   }
-  const trimmed = input.selfMember.teamNickname.trim()
+  const trimmed = sanitizeTeamMemberNickname(input.selfMember.teamNickname)
   if (trimmed === '') {
     const arkme = input.selfMember.arkmeNickname?.trim() || input.selfMember.displayName.trim() || undefined
     return {
@@ -96,30 +100,34 @@ export function resolveTeamSelfNicknameBarState(input: {
   }
 }
 
-export function canSaveTeamSelfNickname(draft: string, confirmedTeamNickname: string, busy: boolean): boolean {
+export function canSaveTeamSelfNickname(draft: string, confirmedTeamNickname: string | undefined, busy: boolean): boolean {
   if (busy) return false
-  const trimmed = draft.trim()
-  if (trimmed === '') return false
-  if (countTeamNicknameRunes(trimmed) > TEAM_MEMBER_NICKNAME_MAX_RUNES) return false
-  return trimmed !== confirmedTeamNickname.trim()
+  const sanitized = sanitizeTeamMemberNickname(draft)
+  if (sanitized === '') return false
+  if (Array.from(sanitized).length > TEAM_MEMBER_NICKNAME_MAX_RUNES) return false
+  if (confirmedTeamNickname === undefined) return true
+  return sanitized !== sanitizeTeamMemberNickname(confirmedTeamNickname)
 }
 
-export function canResetTeamSelfNickname(confirmedTeamNickname: string, busy: boolean): boolean {
-  return !busy && confirmedTeamNickname.trim() !== ''
+export function canResetTeamSelfNickname(confirmedTeamNickname: string | undefined, busy: boolean): boolean {
+  if (busy) return false
+  return confirmedTeamNickname === undefined || sanitizeTeamMemberNickname(confirmedTeamNickname) !== ''
 }
 
 export function ArkmeTeamSelfNicknameDialog(props: {
   accountKey: string
   teamRef: string
   teamName: string
-  currentTeamNickname: string
+  currentTeamNickname: string | undefined
   globalNickname?: string | undefined
   onClose: () => void
   onSaved: (result: TeamMemberNicknameUpdateResult) => void
 }) {
   useArkmeLocale()
-  const confirmedNickname = props.currentTeamNickname.trim()
-  const [draft, setDraft] = useState(confirmedNickname)
+  const confirmedNickname = props.currentTeamNickname === undefined
+    ? undefined
+    : sanitizeTeamMemberNickname(props.currentTeamNickname)
+  const [draft, setDraft] = useState(confirmedNickname ?? '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const pendingRef = useRef(false)
@@ -136,9 +144,11 @@ export function ArkmeTeamSelfNicknameDialog(props: {
     }
   }, [props.accountKey, props.teamRef])
 
-  const trimmed = draft.trim()
-  const runeCount = countTeamNicknameRunes(draft)
+  const sanitized = sanitizeTeamMemberNickname(draft)
+  const invalidControlOnly = draft.trim() !== '' && sanitized === ''
+  const runeCount = Array.from(sanitized).length
   const overLimit = runeCount > TEAM_MEMBER_NICKNAME_MAX_RUNES
+  const hasValidationError = overLimit || invalidControlOnly
   const saveEnabled = canSaveTeamSelfNickname(draft, confirmedNickname, busy)
   const resetEnabled = canResetTeamSelfNickname(confirmedNickname, busy)
 
@@ -174,7 +184,7 @@ export function ArkmeTeamSelfNicknameDialog(props: {
 
   const handleSave = () => {
     if (!saveEnabled) return
-    void submit(trimmed)
+    void submit(sanitized)
   }
 
   const handleReset = () => {
@@ -247,13 +257,13 @@ export function ArkmeTeamSelfNicknameDialog(props: {
           placeholder={tr('输入在本团队展示的名称')}
           aria-label={tr('我在本团队的名称')}
           aria-describedby="arkme-team-self-nickname-count arkme-team-self-nickname-hint"
-          aria-invalid={overLimit}
+          aria-invalid={hasValidationError}
           style={{
             width: '100%',
             boxSizing: 'border-box',
             padding: '9px 12px',
             borderRadius: 8,
-            border: `1px solid ${overLimit ? arkmeTheme.danger : arkmeTheme.border}`,
+            border: `1px solid ${hasValidationError ? arkmeTheme.danger : arkmeTheme.border}`,
             background: arkmeTheme.layer1,
             color: arkmeTheme.text,
             font: 'inherit',
@@ -272,11 +282,13 @@ export function ArkmeTeamSelfNicknameDialog(props: {
         />
         <p
           id="arkme-team-self-nickname-hint"
-          style={{ margin: 0, fontSize: 12, lineHeight: '17px', color: arkmeTheme.secondary }}
+          style={{ margin: 0, fontSize: 12, lineHeight: '17px', color: invalidControlOnly ? arkmeTheme.danger : arkmeTheme.secondary }}
         >
           {overLimit
             ? tr('名称不能超过 {v0} 个字符', { v0: TEAM_MEMBER_NICKNAME_MAX_RUNES })
-            : tr('仅在当前团队内展示，不影响即我账号全局昵称。')}
+            : invalidControlOnly
+              ? tr('名称仅包含不可见控制字符，请重新输入')
+              : tr('仅在当前团队内展示，不影响即我账号全局昵称。')}
         </p>
       </div>
     </ArkmeConfirmDialog>

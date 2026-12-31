@@ -4,7 +4,7 @@ import type { TeamEntryReference, TeamEntryPreferencePage, TeamEntryPreferenceCo
 import type { TeamMessageReadOptions, TeamConversation, TeamPage, TeamSide, TeamTimeline, TeamSendInput, TeamSendTask } from '../../team-message-contract.js'
 import type { TeamNotificationPage, TeamNotificationPolicy } from '../../team-notification-contract.js'
 import type { ArkmeTeamProfile, ArkmeTeamProfileUpdate, ArkmeTeamProfileResult } from '../../team-profile-contract.js'
-import { TEAM_MEMBER_NICKNAME_MAX_RUNES } from '../../team-app-contract.js'
+import { TEAM_MEMBER_NICKNAME_MAX_RUNES, sanitizeTeamMemberNickname } from '../../team-app-contract.js'
 import type { ArkmeContactAddResult, ArkmeContactSearchResult, ArkmeMessageCopyLinkResult, ArkmeOpenPrivateChatResult, ArkmeSourceSendResult, ArkmeTeamCreateItem, ArkmeTeamCreateResult, ArkmeTeamJoinItem, ArkmeTeamJoinResult, ArkmeTeamMemberPage, ArkmeTeamPage, ArkmeTeamResolution, ArkmeTeamResolveItem } from '../../types.js'
 
 async function requireTeamMentions(sdk: ArkmeSdkCore, signal?:AbortSignal):Promise<void>{if((await sdk.capabilities(signal)).features.teamPersonMentions!==1)throw new Error('当前 Provider 不支持 Team 人员提及，请升级')}
@@ -228,11 +228,14 @@ export class ArkmeSdkTeamsContacts extends ArkmeSdkRecords {
     const normalizedTeamRef = teamRef.trim()
     if (normalizedTeamRef === '') throw new TypeError('Arkme teamRef must not be empty')
     if (typeof nickname !== 'string') throw new TypeError('Arkme team nickname must be a string')
-    const trimmed = nickname.trim()
-    if (Array.from(trimmed).length > TEAM_MEMBER_NICKNAME_MAX_RUNES) throw new RangeError(`Arkme team nickname must be at most ${TEAM_MEMBER_NICKNAME_MAX_RUNES} Unicode characters`)
+    const sanitized = sanitizeTeamMemberNickname(nickname)
+    if (nickname.trim() !== '' && sanitized === '') {
+      throw new TypeError('Arkme team nickname must not contain only invisible control characters')
+    }
+    if (Array.from(sanitized).length > TEAM_MEMBER_NICKNAME_MAX_RUNES) throw new RangeError(`Arkme team nickname must be at most ${TEAM_MEMBER_NICKNAME_MAX_RUNES} Unicode characters`)
     return await this.call<import('../../team-app-contract.js').TeamMemberNicknameUpdateResult>(
       'team.app.member.self-nickname.set',
-      { teamRef: normalizedTeamRef, nickname: trimmed },
+      { teamRef: normalizedTeamRef, nickname: sanitized },
       signal,
     )
   }

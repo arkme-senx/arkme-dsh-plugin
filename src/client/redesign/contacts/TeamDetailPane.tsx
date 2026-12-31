@@ -21,10 +21,10 @@ import { TeamAddMembersDialog } from '../../TeamAddMembersDialog.js'
 import { PencilSimple } from '@phosphor-icons/react/dist/icons/PencilSimple'
 import { arkmeContactsTab } from './contacts-tab-store.js'
 import { discardTeamDirectory, readTeamDirectory } from '../../team-conversation-directory.js'
-import type { TeamMemberNicknameUpdateResult, TeamMembers } from '../../../team-app-contract.js'
+import type { TeamMemberNicknameUpdate, TeamMemberNicknameUpdateResult, TeamMembers } from '../../../team-app-contract.js'
 import { TeamMessageChannelDialog } from './TeamMessageChannelDialog.js'
 import { TeamMemoryDialog } from './TeamMemoryDialog.js'
-import { invalidateTeamMessages, subscribeTeamMessageChanges } from '../../team-messaging-events.js'
+import { invalidateTeamMessages, subscribeTeamMemberNicknameChanges, subscribeTeamMessageChanges } from '../../team-messaging-events.js'
 import { useArkmeLocale } from '../../locale.js'
 import { teamText as tr } from '../../team-messaging-i18n.js'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -79,7 +79,8 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   const [editing,setEditing]=useState<ArkmeTeamProfile>()
   const [profileBusy,setProfileBusy]=useState(false)
   const [selfNicknameOpen, setSelfNicknameOpen] = useState(false)
-  const [savedSelfNickname, setSavedSelfNickname] = useState<TeamMemberNicknameUpdateResult>()
+  const [savedSelfNickname, setSavedSelfNickname] = useState<TeamMemberNicknameUpdate>()
+  const latestNickUpdatedAtRef = useRef(0)
   const [messageChannelOpen, setMessageChannelOpen] = useState(false)
   const [teamMemoryOpen, setTeamMemoryOpen] = useState(false)
   const [internalGroupOpen, setInternalGroupOpen] = useState(false)
@@ -165,7 +166,8 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
       }, controller.signal)
       if (controller.signal.aborted || generationRef.current !== generation) return
       page.team.teamRef = appRef
-      if (pageCursor === undefined && page.items.some(member => member.isMe === true && member.teamNickname !== undefined)) {
+      if (page.items.some(member => member.isMe === true && member.teamNickname !== undefined)) {
+        latestNickUpdatedAtRef.current = 0
         setSavedSelfNickname(undefined)
       }
       setState(current => {
@@ -381,15 +383,19 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
     { priority: 3, debounceMs: 0 },
   )
 
-  const handleSelfNicknameSaved = useCallback((result: TeamMemberNicknameUpdateResult) => {
+  const applySelfNickname = useCallback((result: TeamMemberNicknameUpdate) => {
+    if (result.updatedAtMillis > 0 && latestNickUpdatedAtRef.current > result.updatedAtMillis) return
+    if (result.updatedAtMillis > 0) latestNickUpdatedAtRef.current = result.updatedAtMillis
     // Invalidate any older snapshot read so it cannot overwrite the server-confirmed nickname.
     generationRef.current += 1
     controllerRef.current?.abort()
     setSavedSelfNickname(result)
+    const nextArkme = result.arkmeNickname.trim()
     setState(current => {
       if (!current.page) return current
       return {
         ...current,
+        loadingMore: false,
         page: {
           ...current.page,
           items: current.page.items.map(member => {
@@ -397,16 +403,27 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
             return {
               ...member,
               teamNickname: result.teamNickname,
-              ...(result.arkmeNickname !== '' ? { arkmeNickname: result.arkmeNickname } : {}),
-              ...(result.displayName !== '' ? { displayName: result.displayName } : {}),
+              ...(nextArkme !== '' ? { arkmeNickname: nextArkme, displayName: nextArkme } : {}),
             }
           }),
         },
       }
     })
-    arkmeContactsTab.invalidateDirectoryCache()
-    invalidateTeamMessages(accountKey, false, { kind: 'team.member.nickname.changed' })
-  }, [accountKey])
+  }, [])
+
+  const handleSelfNicknameSaved = useCallback((result: TeamMemberNicknameUpdateResult) => {
+    applySelfNickname(result)
+  }, [applySelfNickname])
+
+  const currentTeamKey = state.page?.team.key
+  useEffect(() => {
+    if (!currentTeamKey) return
+    return subscribeTeamMemberNicknameChanges(event => {
+      if (event.accountKey === accountKey && event.teamKey === currentTeamKey) {
+        applySelfNickname(event.memberNickname)
+      }
+    })
+  }, [accountKey, currentTeamKey, applySelfNickname])
 
   if (state.status === 'loading') {
     return <div className="arkme-team-detail-status" role="status">{tr("正在加载团队成员…")}</div>
