@@ -1004,6 +1004,92 @@ describe('Host R1 security, concurrency, and delegation persistence regressions'
     await secondReadExpectation
     expect(upstreamCancelled).toBe(true)
 
+    // R4-F4: Consumer pauses AFTER reading chunk 1 while upstream eagerly yields chunk 2 -> revocation synchronously errors wrapped stream so next read rejects with 403 without delivering chunk 2!
+    tlMsgs = [makeRawMsg('msg-a', 1, 2, 'asset-a')]
+    await svcCold.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' })
+    let pausedStep = 0
+    fetchHandler = async () => {
+      pausedStep += 1
+      if (pausedStep === 1) {
+        return new Response(Buffer.from(TINY_PNG), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'Content-Length': String(25 * 1024 * 1024) },
+        })
+      }
+      const eager = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(new Uint8Array([10, 20]))
+          ctrl.enqueue(new Uint8Array([30, 40]))
+          ctrl.close()
+        },
+      })
+      return new Response(eager, { status: 200, headers: { 'Content-Type': 'image/png' } })
+    }
+    const pausedFallback = await svcCold.fetchMedia(msgAv2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    const pausedReader = pausedFallback.response.body!.getReader()
+    const chunk1 = await pausedReader.read()
+    expect([...chunk1.value!]).toEqual([10, 20])
+    // Consumer is paused here while chunk 2 ([30, 40]) sits ready in upstream queue. Revoke BEFORE calling read() again!
+    await svcCold.changeHint({ kind: 'team.message.changed', conversationUid: 'conv-r2', messageUid: 'msg-a' }, 11)
+    await expect(pausedReader.read()).rejects.toMatchObject({ code: 'team-not_accessible', httpStatus: 403 })
+
+    // R4-F2: Delayed timeline response whose message was revoked via changeHint while in flight MUST NOT re-verify that message!
+    fetchHandler = undefined
+    tlMsgs = [makeRawMsg('msg-a', 1, 2, 'asset-a')]
+    await svcCold.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' })
+    await svcCold.fetchMedia(msgAv2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    let resolveDelayedTimeline!: (v: Record<string, unknown>) => void
+    const origTeamPost = teamRuntime.authenticatedTeamPost
+    teamRuntime.authenticatedTeamPost = vi.fn(async (path: string, ...args: unknown[]) => {
+      if (path.includes('conversations/timeline/page')) {
+        return await new Promise<Record<string, unknown>>(resolve => { resolveDelayedTimeline = resolve })
+      }
+      return await (origTeamPost as (...a: unknown[]) => Promise<Record<string, unknown>>)(path, ...args)
+    })
+    const delayedTlPromise = svcCold.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' })
+    await vi.waitFor(() => expect(resolveDelayedTimeline).toBeDefined())
+    await svcCold.changeHint({ kind: 'team.message.changed', conversationUid: 'conv-r2', messageUid: 'msg-a' }, 11)
+    resolveDelayedTimeline({ conversation: rawConv, messages: [makeRawMsg('msg-a', 1, 2, 'asset-a')], has_more: false, before_seq: 0 })
+    await delayedTlPromise
+    teamRuntime.authenticatedTeamPost = origTeamPost
+    expect(await svcCold.execute('team.app.media-thumb.batch', { mediaRefs: [msgAv2Ref] })).toEqual([null])
+
+    // R4-F3: Stale v1 mediaRef thumb or 403 original failure MUST NOT revoke newer verified v2!
+    await svcCold.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' })
+    await svcCold.fetchMedia(msgAv2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    expect((await svcCold.execute('team.app.media-thumb.batch', { mediaRefs: [msgAv2Ref] }) as Array<unknown>)[0]).not.toBeNull()
+    await expect(svcCold.fetchMedia(msgAv1Ref, undefined, new AbortController().signal, { variant: 'thumb' })).rejects.toMatchObject({ code: 'team-not_accessible', httpStatus: 403 })
+    fetchHandler = async () => new Response(null, { status: 403 })
+    await expect(svcCold.fetchMedia(msgAv1Ref, undefined, new AbortController().signal)).rejects.toMatchObject({ code: 'team-not_accessible', httpStatus: 403 })
+    fetchHandler = undefined
+    expect((await svcCold.execute('team.app.media-thumb.batch', { mediaRefs: [msgAv2Ref] }) as Array<unknown>)[0]).not.toBeNull()
+
+    // R4-F1: Revoking external share while external.page is paused inside async ref sealing MUST NOT re-verify revoked share!
+    extDenied = false
+    const extPage2 = await svcCold.execute('team.app.external.page', { shareRef, beforeSeq: 0 }) as {
+      items: Array<{ contentBlocks: Array<{ mediaRef: string }> }>
+    }
+    const extMediaRef2 = extPage2.items[0]!.contentBlocks[0]!.mediaRef
+    await svcCold.fetchMedia(extMediaRef2, undefined, new AbortController().signal, { variant: 'thumb' })
+    let releaseSeal!: () => void
+    const codecObj = (svcCold as unknown as { codec: { seal: (k: string, v: Record<string, unknown>) => Promise<string> } }).codec
+    const origSeal = codecObj.seal.bind(codecObj)
+    let pausedOnce = false
+    vi.spyOn(codecObj, 'seal').mockImplementation(async (kind: string, val: Record<string, unknown>) => {
+      if (kind === 'team-app-media' && !pausedOnce) {
+        pausedOnce = true
+        await new Promise<void>(resolve => { releaseSeal = resolve })
+      }
+      return await origSeal(kind, val)
+    })
+    const extInFlight = svcCold.execute('team.app.external.page', { shareRef, beforeSeq: 0 })
+    await vi.waitFor(() => expect(releaseSeal).toBeDefined())
+    await svcCold.execute('team.app.external.unshare', { shareRef })
+    releaseSeal()
+    await extInFlight
+    vi.restoreAllMocks()
+    expect(await svcCold.execute('team.app.media-thumb.batch', { mediaRefs: [extMediaRef2] })).toEqual([null])
+
     db.close()
   })
 })

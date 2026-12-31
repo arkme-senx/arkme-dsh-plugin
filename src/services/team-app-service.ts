@@ -219,6 +219,11 @@ export class TeamAppService {
     version: number
     controller: AbortController
   }>()
+  /** Monotonic revocation clock so delayed page/locate/external.page responses can never re-verify scopes revoked while in flight. */
+  private revocationSeq = 0
+  private compactedRevocationSeq = 0
+  private readonly accountRevokedAtSeq = new Map<string, number>()
+  private readonly scopeRevokedAtSeq = new Map<string, number>()
   private teamDirectory?: Pick<TeamServicePort, 'listMembers'>
   private selfNicknameListener?: (event: { teamKey: string }) => void
   constructor(private readonly runtime: ServiceRuntime, private readonly avatars: TeamMemberAvatarPort,
@@ -239,8 +244,10 @@ export class TeamAppService {
   clearAccountMediaState(userIds: readonly number[]): void {
     const env = this.runtime.config.environment
     const revokeError = new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
+    const seq = ++this.revocationSeq
     for (const userId of userIds) {
       const prefix = `${env}:${String(userId)}:`
+      this.accountRevokedAtSeq.set(`${env}:${String(userId)}`, seq)
       for (const key of this.onlineVerifiedAssets.keys()) {
         if (key.startsWith(prefix)) this.onlineVerifiedAssets.delete(key)
       }
@@ -261,6 +268,17 @@ export class TeamAppService {
       }
       this.fallbackMediaThumbnails.invalidateAccount(env, userId)
     }
+  }
+  private wasRevokedSince(actor: number, scopes: readonly string[], startSeq: number): boolean {
+    if (startSeq < this.compactedRevocationSeq) return true
+    const env = this.runtime.config.environment
+    const acctKey = `${env}:${String(actor)}`
+    if ((this.accountRevokedAtSeq.get(acctKey) ?? 0) > startSeq) return true
+    const prefix = `${acctKey}:`
+    for (const scope of scopes) {
+      if ((this.scopeRevokedAtSeq.get(`${prefix}${scope}`) ?? 0) > startSeq) return true
+    }
+    return false
   }
   private mediaThumbStore(): MediaThumbnailStorePort {
     return this.runtime.stateStore.mediaThumbnails ?? this.fallbackMediaThumbnails
@@ -371,6 +389,12 @@ export class TeamAppService {
       }
     }
     if (maxVersion === undefined) {
+      const seq = ++this.revocationSeq
+      this.scopeRevokedAtSeq.set(`${prefix}${scopeKey}`, seq)
+      if (this.scopeRevokedAtSeq.size > 16_384) {
+        this.compactedRevocationSeq = seq
+        this.scopeRevokedAtSeq.clear()
+      }
       try { this.mediaThumbStore().invalidateScope(env, actor, scopeKey) } catch {}
     } else {
       for (const verScope of olderVersionScopes) {
@@ -1819,6 +1843,7 @@ export class TeamAppService {
       case 'team.app.external.page': {
         const grant = await this.open('external-share', p.shareRef, actor)
         const extShareUid = str(grant.share_uid)
+        const extStartSeq = this.revocationSeq
         const extThumbFence = extShareUid
           ? this.mediaThumbStore().captureFence(this.runtime.config.environment, actor, [`team_ext:${extShareUid}`])
           : undefined
@@ -1829,7 +1854,6 @@ export class TeamAppService {
           if (this.isExternalPageAccessDenied(caught)) this.revokeTeamThumbScope(actor, `team_ext:${extShareUid}`)
           throw caught
         }
-        const extFenceStillValid = extThumbFence === undefined || this.mediaThumbStore().isFenceValid(extThumbFence)
         const mediaUrls: Record<string,string> = {}
         const items = await Promise.all(list(data.items).map(async v => {
           const rel = obj(v.relation), record = obj(v.record), body = num(record.status) === 1 ? obj(record.payload) : {}
@@ -1837,11 +1861,15 @@ export class TeamAppService {
           const seqScope = `team_ext_seq:${shareUid}:${String(seqNum)}`
           const extVer = num(body.version)
           const extVerKey = `${this.runtime.config.environment}:${String(actor)}:ext:${shareUid}:${String(seqNum)}`
-          const observedExt = this.latestObservedVersions.get(extVerKey)
-          const staleOutOfOrder = !extFenceStillValid || (observedExt !== undefined && extVer > 0 && extVer < observedExt.version)
+          const itemStillValid = () => {
+            if (extThumbFence !== undefined && !this.mediaThumbStore().isFenceValid(extThumbFence)) return false
+            if (this.wasRevokedSince(actor, [`team_ext:${shareUid}`, seqScope], extStartSeq)) return false
+            const observed = this.latestObservedVersions.get(extVerKey)
+            return !(observed !== undefined && extVer > 0 && extVer < observed.version)
+          }
           if (num(record.status) !== 1) {
             this.revokeTeamThumbScope(actor, seqScope)
-          } else if (!staleOutOfOrder) {
+          } else if (itemStillValid()) {
             if (this.hasOlderVersionInFlightOrVerified(actor, seqScope, extVerKey, extVer)) {
               this.revokeTeamThumbScope(actor, seqScope, { onlyOlderThanVersion: extVer })
             }
@@ -1851,7 +1879,8 @@ export class TeamAppService {
           const blocks = await Promise.all(attachments.map(async ({file: f, path}, sortOrder) => {
             const payload = { share_uid: grant.share_uid, seq: seqNum, media_path: path, record_version: extVer, file_asset_uid: str(f.file_asset_uid), file_uid: str(f.file_uid), file_name: str(f.file_name) || str(f.name), mime_type: str(f.mime_type) }
             const ref = await this.ref('media', payload, actor)
-            if (num(record.status) === 1 && !staleOutOfOrder && str(f.mime_type).startsWith('image/')) {
+            // Re-verify share/seq revocation & monotonic version AFTER async ref sealing so revocations during seal never re-verify stale assets.
+            if (num(record.status) === 1 && str(f.mime_type).startsWith('image/') && itemStillValid()) {
               const desc = this.teamMediaCacheDescriptor(payload, actor)
               this.markOnlineAssetVerified(actor, desc.cacheKey, desc.scopes, extVer)
             }
@@ -2784,6 +2813,7 @@ export class TeamAppService {
         const side: TeamSide = context.side === 'external' ? 'external' : 'team'
         const cacheTicket = canPersistHead ? this.runtime.stateStore.teamTimeline?.reserve() : undefined
         const receiptTicket = uid ? this.runtime.stateStore.readReceipts?.reserveTeamReceiptTicket() : undefined
+        const pageStartSeq = this.revocationSeq
         const thumbPageFence = uid ? this.mediaThumbStore().captureFence(this.runtime.config.environment, actor, [`team_conv:${uid}:${side}`]) : undefined
         let data: Record<string, unknown>
         try {
@@ -2814,6 +2844,13 @@ export class TeamAppService {
               this.revokeTeamThumbScope(actor, `team_msg:${rowUid}`)
               continue
             }
+            const rowScopes = [
+              `team_conv:${uid}:${side}`,
+              `team_msg:${rowUid}`,
+              ...(tid ? [`team:${String(tid)}`] : []),
+            ]
+            // Reject delayed timeline/locate rows whose message, conversation, or team was revoked while this request was in flight.
+            if (this.wasRevokedSince(actor, rowScopes, pageStartSeq)) continue
             const msgVerKey = `${envPrefix}msg:${rowUid}`
             const observed = this.latestObservedVersions.get(msgVerKey)
             // Enforce monotonic version progression: never let a delayed older timeline/locate response roll back a newer version.
@@ -2821,11 +2858,7 @@ export class TeamAppService {
             if (this.hasOlderVersionInFlightOrVerified(actor, `team_msg:${rowUid}`, msgVerKey, recVersion)) {
               this.revokeTeamThumbScope(actor, `team_msg:${rowUid}`, { onlyOlderThanVersion: recVersion })
             }
-            this.recordObservedVersion(actor, msgVerKey, recVersion, [
-              `team_conv:${uid}:${side}`,
-              `team_msg:${rowUid}`,
-              ...(tid ? [`team:${String(tid)}`] : []),
-            ])
+            this.recordObservedVersion(actor, msgVerKey, recVersion, rowScopes)
             for (const f of list(rec.media)) {
               const assetUid = str(f.file_asset_uid)
               if (!assetUid || !str(f.mime_type).startsWith('image/')) continue
@@ -3395,6 +3428,11 @@ export class TeamAppService {
     const desc = this.teamMediaCacheDescriptor(ref, initial.userId)
     const store = this.mediaThumbStore()
 
+    // Reject known-stale version refs immediately before any upstream fetch so old refs can never disturb newer active versions.
+    if (wantThumb && !this.isMediaVersionCurrent(initial.userId, ref)) {
+      throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
+    }
+
     if (wantThumb && this.isOnlineAssetVerified(initial.userId, desc.cacheKey) && this.isMediaVersionCurrent(initial.userId, ref)) {
       const readFence = store.captureFence(env, initial.userId, desc.scopes)
       const cached = await store.read(env, initial.userId, desc.cacheKey).catch(() => undefined)
@@ -3432,10 +3470,19 @@ export class TeamAppService {
         }
         const item = list(data.items).find(v => num(obj(v.relation).seq) === num(ref.seq))
         const record = obj(obj(item).record)
-        const asset = num(record.status) === 1 && num(obj(record.payload).version) === num(ref.record_version)
+        const liveVersion = num(obj(record.payload).version)
+        const reqVersion = num(ref.record_version)
+        const asset = num(record.status) === 1 && liveVersion === reqVersion
           ? sharedAttachmentAt(obj(record.payload), ref.media_path) : undefined
         if (!asset || str(asset.file_asset_uid) !== str(ref.file_asset_uid) || str(asset.file_uid) !== str(ref.file_uid)) {
-          this.revokeTeamThumbScope(initial.userId, `team_ext_seq:${str(ref.share_uid)}:${String(num(ref.seq))}`)
+          const seqScope = `team_ext_seq:${str(ref.share_uid)}:${String(num(ref.seq))}`
+          if (num(record.status) === 1 && liveVersion > reqVersion) {
+            this.revokeTeamThumbScope(initial.userId, seqScope, { onlyOlderThanVersion: liveVersion })
+          } else if (!this.isMediaVersionCurrent(initial.userId, ref)) {
+            this.revokeTeamThumbScope(initial.userId, seqScope, { onlyOlderThanVersion: reqVersion + 1 })
+          } else {
+            this.revokeTeamThumbScope(initial.userId, seqScope)
+          }
           throw invalid()
         }
         const url = wantThumb ? (str(asset?.preview_url) || str(asset?.download_url)) : (str(asset?.download_url) || str(asset?.preview_url))
@@ -3458,17 +3505,27 @@ export class TeamAppService {
       if (upstreamSignal.aborted || !current || current.userId !== initial.userId || current.refreshToken !== initial.refreshToken) { await response.body?.cancel(); throw invalid() }
       if (response.headers.get('content-type')?.includes('application/json')) {
         const failure = obj(await response.json())
+        const msgScope = `team_msg:${str(ref.message_uid)}`
         if (obj(failure.data).reason === 'message_recalled') {
-          this.revokeTeamThumbScope(initial.userId, `team_msg:${str(ref.message_uid)}`)
+          this.revokeTeamThumbScope(initial.userId, msgScope)
           throw new ArkmePluginError('team-message_recalled', '消息已撤回', false, 409)
         }
-        this.revokeTeamThumbScope(initial.userId, `team_msg:${str(ref.message_uid)}`)
+        if (!this.isMediaVersionCurrent(initial.userId, ref)) {
+          this.revokeTeamThumbScope(initial.userId, msgScope, { onlyOlderThanVersion: num(ref.record_version) + 1 })
+        } else {
+          this.revokeTeamThumbScope(initial.userId, msgScope)
+        }
         throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
       }
       if (!response.ok) {
         await response.body?.cancel()
         if (response.status === 403 || response.status === 404 || response.status === 409) {
-          this.revokeTeamThumbScope(initial.userId, `team_msg:${str(ref.message_uid)}`)
+          const msgScope = `team_msg:${str(ref.message_uid)}`
+          if (!this.isMediaVersionCurrent(initial.userId, ref)) {
+            this.revokeTeamThumbScope(initial.userId, msgScope, { onlyOlderThanVersion: num(ref.record_version) + 1 })
+          } else {
+            this.revokeTeamThumbScope(initial.userId, msgScope)
+          }
         }
         throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
       }
@@ -3605,8 +3662,9 @@ export class TeamAppService {
           if (!response.body) {
             return { response, fileName, mimeType, size, resolvedVariant: 'original' }
           }
-          // Keep trackedScope registered across the full body streaming lifetime so mid-stream revocations immediately halt delivery.
+          // Keep trackedScope registered across the full body streaming lifetime and synchronously error the wrapped stream on revocation so even pre-buffered chunks are discarded immediately.
           const reader = response.body.getReader()
+          let outerStreamController: ReadableStreamDefaultController<Uint8Array> | undefined
           let cleaned = false
           const cleanupScope = () => {
             if (cleaned) return
@@ -3614,28 +3672,30 @@ export class TeamAppService {
             fallbackController.signal.removeEventListener('abort', onScopeRevoked)
             this.activeScopeControllers.delete(trackedScope)
           }
+          const isRevoked = () => fallbackController.signal.aborted
+            || !store.isFenceValid(callerFence)
+            || !this.isMediaVersionCurrent(initial.userId, ref)
           const onScopeRevoked = () => {
-            void reader.cancel(fallbackController.signal.reason).catch(() => undefined)
+            const err = new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
+            try { outerStreamController?.error(err) } catch {}
+            void reader.cancel(err).catch(() => undefined)
             cleanupScope()
           }
           fallbackController.signal.addEventListener('abort', onScopeRevoked, { once: true })
           const wrappedBody = new ReadableStream<Uint8Array>({
+            start: ctrl => {
+              outerStreamController = ctrl
+              if (isRevoked()) onScopeRevoked()
+            },
             pull: async streamController => {
-              const revoked = () => fallbackController.signal.aborted
-                || !store.isFenceValid(callerFence)
-                || !this.isMediaVersionCurrent(initial.userId, ref)
-              if (revoked()) {
-                cleanupScope()
-                await reader.cancel().catch(() => undefined)
-                streamController.error(new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403))
+              if (isRevoked()) {
+                onScopeRevoked()
                 return
               }
               try {
                 const part = await reader.read()
-                if (revoked()) {
-                  cleanupScope()
-                  await reader.cancel().catch(() => undefined)
-                  streamController.error(new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403))
+                if (isRevoked()) {
+                  onScopeRevoked()
                   return
                 }
                 if (part.done) {
@@ -3645,19 +3705,19 @@ export class TeamAppService {
                   streamController.enqueue(part.value)
                 }
               } catch (readError) {
+                if (isRevoked()) {
+                  onScopeRevoked()
+                  return
+                }
                 cleanupScope()
-                streamController.error(
-                  revoked()
-                    ? new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
-                    : readError,
-                )
+                try { streamController.error(readError) } catch {}
               }
             },
             cancel: async reason => {
               cleanupScope()
               await reader.cancel(reason).catch(() => undefined)
             },
-          })
+          }, { highWaterMark: 0 })
           handedOffToStream = true
           return {
             response: new Response(wrappedBody, { status: response.status, headers: response.headers }),
