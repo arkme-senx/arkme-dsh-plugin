@@ -1055,6 +1055,13 @@ export class ArkmeService {
       if(recipient.kind==='directory-contact')return await this.contactDirectory.resolveTeamRecipient(recipient.contactRef,signal)
       return await this.contact.resolveRegisteredContactUserId(recipient.contactRef,session,signal)
     } })
+    this.teamApp.attachSelfNicknameListener(({ teamKey }) => {
+      this.realtime.emitChatClientEvent({
+        type: 'team-invalidated',
+        revision: this.realtime.nextChatClientRevision(),
+        change: { kind: 'team.member.nickname.changed', teamKey },
+      })
+    })
     this.teamDelivery = new TeamSendQueue({
       metadataDigest: (conversation,uid,ref,user) => this.teamApp.sendMetadataDigest(conversation,uid,ref,user),
       currentUser: async () => (await this.runtime.accountScopedSession())?.userId,
@@ -1636,6 +1643,9 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   async fileList() { return await this.filesOwner().files() }
   async fileReadLocal(ref: string) { return ref.startsWith(`${RECORD_EXPORT_PREFIX}.`) ? await this.recordExport.read(ref) : ref.startsWith(`${GENERATED_ARTIFACT_PREFIX}.`) ? await this.arko.readGeneratedFile(ref) : await this.filesOwner().readLocal(ref) }
   attachLocalFileOpener(openPath: (path: string, signal: AbortSignal) => Promise<void>) { this.localFileOpener = openPath }
+  attachTeamService(teamService: Pick<import('./services/team-service.js').TeamServicePort, 'listMembers'>): void {
+    this.teamApp.attachTeamDirectory(teamService)
+  }
   async fileOpenLocal(ref: string, signal?: AbortSignal) { return await this.filesOwner().openLocal(ref, signal) }
   async fileOpenLocalFolder(ref: string, signal?: AbortSignal) { return await this.filesOwner().openLocalFolder(ref, signal) }
   async fileRemove(ref: string) { await this.filesOwner().remove(ref) }
@@ -3857,6 +3867,14 @@ recordingAnalysisV1: true,
   ): Promise<{ status: 'ok' }> {
     await this.teamApp.execute('team.app.member.set-role', { userRef, role }, signal)
     return { status: 'ok' }
+  }
+
+  async setMyTeamNickname(
+    teamRef: string,
+    nickname: string,
+    signal?: AbortSignal,
+  ): Promise<import('./team-app-contract.js').TeamMemberNicknameUpdateResult> {
+    return await this.executeTeamApp('team.app.member.self-nickname.set', { teamRef, nickname }, signal) as import('./team-app-contract.js').TeamMemberNicknameUpdateResult
   }
 
   async queryPublicGroups(input: PublicGroupQuery, signal?: AbortSignal) { return await this.publicSocial.queryGroups(input, signal) }

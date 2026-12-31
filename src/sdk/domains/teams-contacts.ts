@@ -4,6 +4,7 @@ import type { TeamEntryReference, TeamEntryPreferencePage, TeamEntryPreferenceCo
 import type { TeamMessageReadOptions, TeamConversation, TeamPage, TeamSide, TeamTimeline, TeamSendInput, TeamSendTask } from '../../team-message-contract.js'
 import type { TeamNotificationPage, TeamNotificationPolicy } from '../../team-notification-contract.js'
 import type { ArkmeTeamProfile, ArkmeTeamProfileUpdate, ArkmeTeamProfileResult } from '../../team-profile-contract.js'
+import { TEAM_MEMBER_NICKNAME_MAX_RUNES, isBlankTeamNicknameInput, sanitizeTeamMemberNickname } from '../../team-app-contract.js'
 import type { ArkmeContactAddResult, ArkmeContactSearchResult, ArkmeMessageCopyLinkResult, ArkmeOpenPrivateChatResult, ArkmeSourceSendResult, ArkmeTeamCreateItem, ArkmeTeamCreateResult, ArkmeTeamJoinItem, ArkmeTeamJoinResult, ArkmeTeamMemberPage, ArkmeTeamPage, ArkmeTeamResolution, ArkmeTeamResolveItem } from '../../types.js'
 
 async function requireTeamMentions(sdk: ArkmeSdkCore, signal?:AbortSignal):Promise<void>{if((await sdk.capabilities(signal)).features.teamPersonMentions!==1)throw new Error('当前 Provider 不支持 Team 人员提及，请升级')}
@@ -216,6 +217,27 @@ export class ArkmeSdkTeamsContacts extends ArkmeSdkRecords {
     if (role !== 'admin' && role !== 'member') throw new TypeError('Arkme team member role must be admin or member')
     await this.call('team.app.member.set-role', { userRef: normalizedUserRef, role }, signal)
     return { status: 'ok' }
+  }
+
+  /** Set or clear the signed-in user's team-scoped nickname (max 20 Unicode characters; "" restores global nickname). */
+  async setMyTeamNickname(
+    teamRef: string,
+    nickname: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../team-app-contract.js').TeamMemberNicknameUpdateResult> {
+    const normalizedTeamRef = teamRef.trim()
+    if (normalizedTeamRef === '') throw new TypeError('Arkme teamRef must not be empty')
+    if (typeof nickname !== 'string') throw new TypeError('Arkme team nickname must be a string')
+    const sanitized = sanitizeTeamMemberNickname(nickname)
+    if (!isBlankTeamNicknameInput(nickname) && sanitized === '') {
+      throw new TypeError('Arkme team nickname must not contain only invisible control characters')
+    }
+    if (Array.from(sanitized).length > TEAM_MEMBER_NICKNAME_MAX_RUNES) throw new RangeError(`Arkme team nickname must be at most ${TEAM_MEMBER_NICKNAME_MAX_RUNES} Unicode characters`)
+    return await this.call<import('../../team-app-contract.js').TeamMemberNicknameUpdateResult>(
+      'team.app.member.self-nickname.set',
+      { teamRef: normalizedTeamRef, nickname: sanitized },
+      signal,
+    )
   }
 
   async groupIdentityContext(sourceRef:string,signal?:AbortSignal):Promise<import('../../team-group-contract.js').TeamGroupContext>{

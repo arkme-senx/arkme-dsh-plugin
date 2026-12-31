@@ -1630,6 +1630,7 @@ function createArkmeCoreRuntime(params: {
     service,
     service.ownerReads,
   )
+  service.attachTeamService(teamService)
   const legacyCodexCleanupEnabled = shouldRunLegacyTeamCodexCleanupOnStartup(
     process.env,
     params.legacyTeamCodexCleanup?.enabled,

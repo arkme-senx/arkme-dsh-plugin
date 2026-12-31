@@ -61,7 +61,7 @@ const expectedPublicMethods = [
   'externalChats',
   'listTeamEntryPreferences', 'queryTeamEntryPreferences', 'changeTeamEntryPreferences',
   'listTeamNotificationConversations', 'getTeamNotificationPolicy', 'setTeamNotificationPolicy',
-  'teamMemberManagement', 'setTeamMemberRole', 'transferGroupOwner', 'listInternalGroupCandidates', 'bindInternalGroup', 'unbindInternalGroup',
+  'teamMemberManagement', 'setTeamMemberRole', 'setMyTeamNickname', 'transferGroupOwner', 'listInternalGroupCandidates', 'bindInternalGroup', 'unbindInternalGroup',
   'getTeamProfile','updateTeamProfile','uploadTeamAvatar','uploadTeamAvatarFile','abortTeamAvatar',
   'readWorldRecord', 'readWorldRecordPreviews',
   'listOfficialNotifications', 'offlineContext', 'officialNotificationSummary', 'officialNotificationDetail', 'readOfficialNotifications',
@@ -90,7 +90,7 @@ const expectedPublicMethods = [
   'withGroupMemberInvalidation', // composition-only MCP presentation seam; no SDK/Host route
   'directMessageAdmission', 'setDirectMessageRefusal', 'assignRecordTopic', 'listTopicCandidates', 'deleteSourceRecords', 'deleteTeamMessage', 'changeChatMessage', 'selfTarget',
   'recallPolicy', 'changeRecallPolicy', 'recallSnapshot',
-  'fileCapabilities', 'fileSearch', 'fileSessionUser', 'fileStage', 'fileStageSnapshotCreate', 'fileStageSnapshotCommit', 'fileStageSnapshotDiscard', 'fileList', 'fileReadLocal', 'attachLocalFileOpener', 'fileOpenLocal', 'fileOpenLocalFolder', 'fileRemove', 'fileSend',
+  'fileCapabilities', 'fileSearch', 'fileSessionUser', 'fileStage', 'fileStageSnapshotCreate', 'fileStageSnapshotCommit', 'fileStageSnapshotDiscard', 'fileList', 'fileReadLocal', 'attachLocalFileOpener', 'attachTeamService', 'fileOpenLocal', 'fileOpenLocalFolder', 'fileRemove', 'fileSend',
   'recordManifestImportCapabilities', 'prepareRecordManifestImportFromStream', 'prepareRecordManifestImportText', 'runPreparedRecordManifestImport', 'recordManifestImportStatus', 'cancelRecordManifestImport', 'discardRecordManifestImportPlan',
   'fileSendTasks', 'fileSendRetry', 'fileStageBytes', 'fileSendDiscard', 'fileSendReconcile', 'fileReceive',
   'startChatRealtime', 'chatRealtimeState', 'subscribeChatRealtime', 'chatRealtimeInitialEvent',

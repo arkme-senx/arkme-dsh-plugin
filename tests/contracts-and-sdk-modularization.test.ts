@@ -332,7 +332,7 @@ describe('contracts and SDK modularization', () => {
     }
 
     // Unpublished source SDK methods must never be advertised under ^3.0.156
-    expect(ARKME_SDK_UNPUBLISHED_METHODS.size).toBe(24)
+    expect(ARKME_SDK_UNPUBLISHED_METHODS.size).toBe(25)
     for (const method of ARKME_SDK_UNPUBLISHED_METHODS) {
       expect(ARKME_SDK_PUBLIC_METHODS).toContain(method)
       expect(defaultContract.availableMethods).not.toContain(method)

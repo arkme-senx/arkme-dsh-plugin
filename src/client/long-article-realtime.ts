@@ -21,7 +21,8 @@ export function connectLongArticleRealtime(isCurrentAccount: () => boolean, team
       let hint: { type?: string; projection?: string; sourceKey?: string; receiptOnly?: boolean; change?: TeamMessageChangeHint }
       try { hint = JSON.parse(event.data) } catch { return }
       if (!hint || typeof hint !== 'object') return
-      if (teamAccount && (hint.type === 'team-invalidated' || hint.type === 'reconcile')) {
+      if (teamAccount && (hint.type === 'team-invalidated' || hint.type === 'reconcile')
+        && !(hint.type === 'team-invalidated' && hint.change?.kind === 'team.member.nickname.changed')) {
         invalidateTeamMessages(teamAccount, hint.type === 'team-invalidated' && hint.receiptOnly === true, hint.change)
       }
       if (hint.type === 'timeline-changed' && typeof hint.sourceKey === 'string') invalidateMessageQuoteSources(hint.sourceKey)

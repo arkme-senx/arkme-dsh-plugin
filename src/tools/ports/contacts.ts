@@ -3,6 +3,7 @@ import type { ArkmeContactAddResult, ArkmeContactSearchResult, ArkmeOpenPrivateC
 export interface ArkmeContactToolPort {
   joinContactTeam(jotmoId: string, requestUid: string, signal?: AbortSignal): Promise<{ state: string }>
   setTeamMemberRole(userRef: string, role: 'admin' | 'member', signal?: AbortSignal): Promise<{ status: 'ok' }>
+  setMyTeamNickname(teamRef: string, nickname: string, signal?: AbortSignal): Promise<import('../../team-app-contract.js').TeamMemberNicknameUpdateResult>
 
   searchContact(identifier: string, options?: { signal?: AbortSignal }): Promise<ArkmeContactSearchResult>
   addContact(

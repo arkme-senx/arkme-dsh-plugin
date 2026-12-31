@@ -14,6 +14,7 @@ import {
 import { registerGroupGovernanceConfirmation, type GroupGovernancePresentation } from './group-governance-confirmation.js'
 import { arkmeToolCatalog } from './catalog.js'
 import { buildCompactArkmeToolPrompt, type ArkmeToolSurface } from '../surface/index.js'
+import { isBlankTeamNicknameInput, sanitizeTeamMemberNickname } from '../../team-app-contract.js'
 
 const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_recording_favorites_change',
@@ -36,6 +37,7 @@ const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_recording_speaker_evidence_build',
   'arkme_team_members_add',
   'arkme_team_member_set_role',
+  'arkme_team_self_nickname_set',
   'arkme_team_profile_update', 'arkme_team_external_chat_share', 'arkme_team_message_send', 'arkme_team_message_forward', 'arkme_team_message_copy_link', 'arkme_team_message_report', 'arkme_team_message_recall', 'arkme_team_message_delete', 'arkme_chat_message_action', 'arkme_team_message_edit', 'arkme_team_send_task', 'arkme_team_mark_change',
   'arkme_team_outbound_open',
   'arkme_team_groups_change',
@@ -180,6 +182,18 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
     return `是否对刚才选定的群聊执行“${labels[String(command?.action)]??'团队入群操作'}”？团队加入后，当前有效同事可查看并参与团队本次入群以来的群聊。`
   }
   if (name === 'arkme_team_member_set_role') return args.role === 'admin' ? '是否确认将该团队成员设为团队管理员？管理员可协助管理团队日常事务及团队名下群聊的日常治理。' : '是否确认取消该成员的团队管理员身份并恢复为普通成员？'
+  if (name === 'arkme_team_self_nickname_set') {
+    const rawNick = typeof args.nickname === 'string' ? args.nickname : ''
+    const sanitized = sanitizeTeamMemberNickname(rawNick)
+    if (!isBlankTeamNicknameInput(rawNick) && sanitized === '') {
+      return '输入的团队名称仅包含无效控制字符，无法保存，是否取消？'
+    }
+    if (sanitized === '') return '是否确认清空我在本团队的名称，恢复使用即我全局昵称？'
+    const readable = sanitized.replace(/\ufeff/g, '⟨BOM⟩')
+    const runes = Array.from(readable)
+    const nick = runes.length > 64 ? `${runes.slice(0, 64).join('')}…` : readable
+    return `是否确认将我在本团队的名称修改为“${nick}”？仅在当前团队内展示，不影响即我全局昵称。`
+  }
   if (name === 'arkme_group_owner_transfer') {
     if (args.target_owner_kind === 'team') {
       const shareAll = args.share_history_with_team !== false
@@ -629,6 +643,12 @@ function coreConfirmationAllowedActions(name: string, args: Record<string, unkno
     }
     case 'arkme_team_member_set_role':
       return args.role === 'admin' ? ['设为管理员'] : ['取消管理员']
+    case 'arkme_team_self_nickname_set': {
+      const rawNick = typeof args.nickname === 'string' ? args.nickname : ''
+      const sanitized = sanitizeTeamMemberNickname(rawNick)
+      if (!isBlankTeamNicknameInput(rawNick) && sanitized === '') return []
+      return sanitized === '' ? ['恢复', '清空', '重置'] : ['修改', '保存', '设置']
+    }
     case 'arkme_group_owner_transfer':
       return ['转让']
     case 'arkme_recording_favorites_change':

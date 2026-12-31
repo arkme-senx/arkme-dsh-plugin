@@ -242,6 +242,7 @@ export type ArkmePluginOperation =
   | 'team.app.workspace.request'
   | 'team.app.public-card'
   | 'team.app.member.set-role'
+  | 'team.app.member.self-nickname.set'
   | 'recordings.voice-triggers'
   | 'recordings.voice-triggers.rules.set'
   | 'recordings.voice-triggers.decide'
