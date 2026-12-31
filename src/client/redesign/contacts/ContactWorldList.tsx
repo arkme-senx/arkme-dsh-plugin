@@ -2,7 +2,7 @@ import { tr, useArkmeLocale } from '../../locale.js'
 import { useEffect, useState } from 'react'
 import { CaretRight } from '@phosphor-icons/react/CaretRight'
 import type { ArkmeWorldFeedItem, ArkmeWorldFeedPage } from '../../../types.js'
-import { loadWorldImageDataUrl, subscribeWorldImageInvalidation } from '../../world-image-cache.js'
+import { cachedWorldImageDataUrl, loadWorldImageDataUrl, subscribeWorldImageInvalidation } from '../../world-image-cache.js'
 import { ArkmeRichText } from '../../ArkmeRichText.js'
 import { formatContactDate } from './contact-date.js'
 
@@ -111,20 +111,26 @@ export function contactWorldReducer(
 
 function ContactWorldImage({ imageRef, alt }: { imageRef: string; alt: string }) {
   useArkmeLocale()
-  const [source, setSource] = useState<string>()
+  const [source, setSource] = useState<string | undefined>(() => cachedWorldImageDataUrl(imageRef, { thumbnail: true }))
   const [failed, setFailed] = useState(false)
   useEffect(() => {
+    const cached = cachedWorldImageDataUrl(imageRef, { thumbnail: true })
+    if (cached !== undefined) {
+      setSource(cached)
+      setFailed(false)
+      return subscribeWorldImageInvalidation(imageRef, () => { setSource(undefined); setFailed(true) })
+    }
     let active = true
     setSource(undefined)
     setFailed(false)
     const stop = subscribeWorldImageInvalidation(imageRef, () => { active = false; setSource(undefined); setFailed(true) })
-    void loadWorldImageDataUrl(imageRef)
+    void loadWorldImageDataUrl(imageRef, undefined, { thumbnail: true })
       .then(value => { if (active) setSource(value) })
       .catch(() => { if (active) setFailed(true) })
     return () => { active = false; stop() }
   }, [imageRef])
   if (failed) return <span className="arkme-contact-world-image-error" role="img" aria-label={tr("{v0}加载失败", { v0: alt })}>{tr("图片加载失败")}</span>
-  if (source === undefined) return <span className="arkme-contact-world-image-loading" aria-hidden />
+  if (source === undefined) return <span className="arkme-contact-world-image-loading arkme-media-shimmer" aria-hidden />
   return <img className="arkme-contact-world-image" src={source} alt={alt} loading="lazy" />
 }
 

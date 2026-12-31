@@ -228,7 +228,11 @@ function Reader({share, onBack}: {share: ExternalChatShare; onBack(): void}) {
     <div ref={scroll} className="arkme-external-messages" role="log" aria-label={tr('共享消息')} aria-live="off">
       {!page && busy && <Skeleton messages/>}
       {!page && !busy && error && <Empty title={tr('暂时无法查看这段私聊')}/>}
-      {page && <ArkmeMediaAccessContext.Provider value={{url: block => page.mediaUrls[block.mediaRef] ?? ''}}>
+      {page && <ArkmeMediaAccessContext.Provider value={{
+        url: block => page.mediaUrls[block.mediaRef] ?? '',
+        imageIdentity: block => block.fileAssetUid ? `team-ext:${share.key}:${block.fileAssetUid}` : undefined,
+        imageScopeKeys: () => [`team-ext:${share.key}`],
+      }}>
         {page.hasMore && <button type="button" className="arkme-external-more" disabled={busy} onClick={() => void load(true)}>{tr(busy ? '加载中…' : '查看更早消息')}</button>}
         {!page.items.length && <Empty title={tr('暂无消息')}/>}
         {ordered.map(item => {

@@ -11,6 +11,10 @@ export interface ArkmeImagePresentation {
 }
 export interface ArkmeMediaAccess {
   url(block: ArkmeContentBlock): string
+  /** Stable viewer-scoped attachment identity for L1 presentation & aspect-ratio caching (never a byte-read grant). */
+  imageIdentity?(block: ArkmeContentBlock): string | undefined
+  /** Revocation scope keys bound to this block in the L1 presentation store. */
+  imageScopeKeys?(block: ArkmeContentBlock): readonly string[]
   /** Stable account/source/version identity, independent of a selected attachment or rotating ref. */
   readScopeKey?: string
   /** This owner's no-store byte route independently reauthorizes each image read. */

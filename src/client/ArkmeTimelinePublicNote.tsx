@@ -290,7 +290,7 @@ function TimelineWorldImage({ imageRef, alt, style, avatar = false }: {
   }, [imageRef])
 
   useEffect(() => {
-    const cached = cachedWorldImageDataUrl(imageRef)
+    const cached = cachedWorldImageDataUrl(imageRef, { thumbnail: true })
     setSource(cached ?? '')
     setFailed(false)
     if (cached !== undefined) {
@@ -318,7 +318,7 @@ function TimelineWorldImage({ imageRef, alt, style, avatar = false }: {
     let active = true
     let retryTimer: ReturnType<typeof setTimeout> | undefined
     const attemptLoad = (remainingRetries: number) => {
-      void loadWorldImageDataUrl(imageRef)
+      void loadWorldImageDataUrl(imageRef, undefined, { thumbnail: true })
         .then(dataUrl => { if (active && !revokedRef.current) setSource(dataUrl) })
         .catch(() => {
           if (!active || revokedRef.current) return
@@ -337,7 +337,7 @@ function TimelineWorldImage({ imageRef, alt, style, avatar = false }: {
   }, [failed, imageRef, readyToLoad, source])
 
   if (failed || source === '') {
-    return <span ref={placeholderRef} data-world-image-loading={!failed ? 'true' : undefined} style={{ ...style, display: 'block', background: arkmeTheme.subtle }} aria-hidden />
+    return <span ref={placeholderRef} className={!failed ? 'arkme-media-shimmer' : undefined} data-world-image-loading={!failed ? 'true' : undefined} style={{ ...style, display: 'block', background: arkmeTheme.subtle }} aria-hidden />
   }
   return <img src={source} alt={avatar ? alt : ''} loading={avatar ? 'eager' : 'lazy'} draggable={false} style={style} />
 }

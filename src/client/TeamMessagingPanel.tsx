@@ -43,6 +43,8 @@ import { ConversationHistoryStatus } from './ConversationHistoryStatus.js'
 import type { ResolvedForwardTarget } from './unified-forward-targets.js'
 import { ForwardTargetAvatar, openResolvedForwardTarget } from './UnifiedForwardDialog.js'
 import {TeamForwardDialog} from './TeamForwardDialog.js'
+import { mediaPresentationStore } from './media-presentation-store.js'
+import { rememberGalleryImageDimensions } from './media-gallery-layout.js'
 import {TeamForwardAttempt} from './team-forward-attempt.js'
 import {TeamForwardDetail} from './TeamForwardDetail.js'
 import {prepareTeamAskDshNotes,canAskDshTeamMessage} from './team-ask-dsh.js'
@@ -605,6 +607,13 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
           if (networkSettled || ctrl.current.signal.aborted || token !== generation.current || latest.current) return
           if (cacheGen !== teamTimelineCacheGeneration(accountKey, conversation.key)) return
           const hydratedLocal = withFreshConversationState(localPage, conversation)
+          for (const msg of hydratedLocal.messages) {
+            for (const media of msg.media) {
+              if (media.mimeType.startsWith('image/') && media.width && media.height) {
+                rememberGalleryImageDimensions(`team:${media.key}`, media.width, media.height)
+              }
+            }
+          }
           if (localPage.localReceiptSummaries) {
             receiptStore.hydrateLocal(localPage.localReceiptSummaries, hydratedLocal.messages)
           }
@@ -709,6 +718,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       latest.current = data
       setTimeline(data)
       setLoadError('')
+      void mediaPresentationStore.hydrateTeamMessages(accountKey, conversation.key, data.messages, ctrl.current.signal)
       if (!beforeSeq && !windowBefore) {
         writeTeamTimelineCache(accountKey, conversation.key, data, {
           fromLocalCache: false,

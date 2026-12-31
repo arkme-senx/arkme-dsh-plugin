@@ -520,20 +520,29 @@ function WorldImage(props: { imageRef: string; alt: string; avatar?: boolean; pr
 }
 function ScopedWorldImage({ imageRef, alt, avatar = false, preview = false }: { imageRef: string; alt: string; avatar?: boolean; preview?: boolean }) {
   useArkmeLocale()
-  const [source, setSource] = useState(() => cachedWorldImageDataUrl(imageRef) ?? '')
+  const useThumb = !preview
+  const [source, setSource] = useState(() => (
+    preview
+      ? (cachedWorldImageDataUrl(imageRef) ?? cachedWorldImageDataUrl(imageRef, { thumbnail: true }) ?? '')
+      : (cachedWorldImageDataUrl(imageRef, { thumbnail: true }) ?? '')
+  ))
+  const [needsFullUpgrade, setNeedsFullUpgrade] = useState(() => preview && cachedWorldImageDataUrl(imageRef) === undefined)
   const [failed, setFailed] = useState(false)
-  const [readyToLoad, setReadyToLoad] = useState(() => avatar || preview || cachedWorldImageDataUrl(imageRef) !== undefined)
+  const [readyToLoad, setReadyToLoad] = useState(() => avatar || preview || cachedWorldImageDataUrl(imageRef, { thumbnail: true }) !== undefined)
   const placeholderRef = useRef<HTMLSpanElement>(null)
   const revoked = useRef(false)
   useEffect(() => {
     revoked.current = false
-    return subscribeWorldImageInvalidation(imageRef, () => { revoked.current = true; setSource(''); setFailed(true) })
+    return subscribeWorldImageInvalidation(imageRef, () => { revoked.current = true; setSource(''); setNeedsFullUpgrade(false); setFailed(true) })
   }, [imageRef])
   useEffect(() => {
-    const cached = cachedWorldImageDataUrl(imageRef)
-    setSource(cached ?? '')
+    const cachedFull = cachedWorldImageDataUrl(imageRef)
+    const cachedThumb = cachedWorldImageDataUrl(imageRef, { thumbnail: true })
+    const initial = preview ? (cachedFull ?? cachedThumb ?? '') : (cachedThumb ?? '')
+    setSource(initial)
+    setNeedsFullUpgrade(preview && cachedFull === undefined)
     setFailed(false)
-    if (cached !== undefined || avatar || preview) {
+    if (initial !== '' || avatar || preview) {
       setReadyToLoad(true)
       return
     }
@@ -552,16 +561,26 @@ function ScopedWorldImage({ imageRef, alt, avatar = false, preview = false }: { 
     return () => { observer.disconnect() }
   }, [avatar, imageRef, preview])
   useEffect(() => {
-    if (!readyToLoad || source !== '' || failed) return
+    if (!readyToLoad || failed) return
+    if (!preview && source !== '') return
+    if (preview && !needsFullUpgrade && source !== '') return
     let active = true
-    void loadWorldImageDataUrl(imageRef)
-      .then(dataUrl => { if (active && !revoked.current) setSource(dataUrl) })
-      .catch(() => { if (active) setFailed(true) })
+    void loadWorldImageDataUrl(imageRef, undefined, useThumb ? { thumbnail: true } : undefined)
+      .then(dataUrl => {
+        if (active && !revoked.current) {
+          setSource(dataUrl)
+          if (preview) setNeedsFullUpgrade(false)
+        }
+      })
+      .catch(() => {
+        if (active && source === '') setFailed(true)
+        else if (active && preview) setNeedsFullUpgrade(false)
+      })
     return () => { active = false }
-  }, [failed, imageRef, readyToLoad, source])
+  }, [failed, imageRef, needsFullUpgrade, preview, readyToLoad, source, useThumb])
   const imageStyle = avatar ? styles.avatarImage : preview ? styles.previewImage : styles.image
   if (failed) return <span style={imageStyle} aria-label={tr("{v0}加载失败", { v0: alt })} />
-  if (source === '') return <span ref={placeholderRef} style={imageStyle} aria-hidden data-world-image-loading="true" {...(preview ? { 'data-world-image-preview-loading': 'true' } : {})} />
+  if (source === '') return <span ref={placeholderRef} className="arkme-media-shimmer" style={imageStyle} aria-hidden data-world-image-loading="true" {...(preview ? { 'data-world-image-preview-loading': 'true' } : {})} />
   return <img src={source} alt={preview ? '' : alt} loading={avatar || preview ? 'eager' : 'lazy'} draggable={preview ? false : undefined} style={imageStyle} />
 }
 
