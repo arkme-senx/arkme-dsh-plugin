@@ -3780,6 +3780,8 @@ export class TeamAppService {
           const seqScope = `team_ext_seq:${str(ref.share_uid)}:${String(num(ref.seq))}`
           if (num(record.status) === 1 && liveVersion > reqVersion) {
             this.revokeTeamThumbScope(initial.userId, seqScope, { onlyOlderThanVersion: liveVersion })
+            const extVerKey = this.observedVersionKey(initial.userId, ref)
+            if (extVerKey) this.recordObservedVersion(initial.userId, extVerKey, liveVersion, [`team_ext:${str(ref.share_uid)}`, seqScope])
           } else if (!this.isMediaVersionCurrent(initial.userId, ref)) {
             this.revokeTeamThumbScope(initial.userId, seqScope, { onlyOlderThanVersion: reqVersion + 1 })
           } else {
@@ -3873,7 +3875,11 @@ export class TeamAppService {
           const currentAfterWrite = await this.runtime.accountScopedSession()
           if (!currentAfterWrite || currentAfterWrite.userId !== initial.userId || currentAfterWrite.refreshToken !== initial.refreshToken) throw invalid()
           if (!store.isFenceValid(fence) || !this.isMediaVersionCurrent(initial.userId, ref)) throw new ArkmePluginError('team-not_accessible', '附件已失效或无权访问，请刷新消息', false, 403)
-          if (committed) this.markOnlineAssetVerified(initial.userId, desc.cacheKey, desc.scopes, num(ref.record_version))
+          if (committed) {
+            const verKey = this.observedVersionKey(initial.userId, ref)
+            if (verKey) this.recordObservedVersion(initial.userId, verKey, num(ref.record_version), desc.scopes)
+            this.markOnlineAssetVerified(initial.userId, desc.cacheKey, desc.scopes, num(ref.record_version))
+          }
           return { data: derived.data, mimeType: derived.mediaType, width: derived.width, height: derived.height, variant: 'thumb' as const }
         }
         return { data: Uint8Array.from(raw), mimeType, width: 0, height: 0, variant: 'original' as const }

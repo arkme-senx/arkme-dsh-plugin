@@ -1090,6 +1090,16 @@ describe('Host R1 security, concurrency, and delegation persistence regressions'
     vi.restoreAllMocks()
     expect(await svcCold.execute('team.app.media-thumb.batch', { mediaRefs: [extMediaRef2] })).toEqual([null])
 
+    // Cold-start direct v2 derivation records observed version so a subsequent stale v1 403 original read never evicts v2!
+    const svcFresh = new TeamAppService(teamRuntime as never, { listMembers: vi.fn(async () => ({ items: [] })) } as never)
+    fetchHandler = undefined
+    await svcFresh.fetchMedia(msgAv2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    expect((await svcFresh.execute('team.app.media-thumb.batch', { mediaRefs: [msgAv2Ref] }) as Array<unknown>)[0]).not.toBeNull()
+    fetchHandler = async () => new Response(null, { status: 403 })
+    await expect(svcFresh.fetchMedia(msgAv1Ref, undefined, new AbortController().signal)).rejects.toMatchObject({ code: 'team-not_accessible', httpStatus: 403 })
+    fetchHandler = undefined
+    expect((await svcFresh.execute('team.app.media-thumb.batch', { mediaRefs: [msgAv2Ref] }) as Array<unknown>)[0]).not.toBeNull()
+
     db.close()
   })
 })
