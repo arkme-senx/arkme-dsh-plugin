@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { parse } from 'yaml'
 import { ArkmePluginError, ArkmeService, type ArkmeServiceConfig } from '../src/arkme-service.js'
+import { ServiceRuntime } from '../src/services/service.js'
 import { Config as ConfigSchema, resolveArkmeConfig } from '../src/index.js'
 import type { ArkmeSessionCredentials } from '../src/keychain-store.js'
 import type { ArkmeLongArticleDraft, ArkmePendingWrite } from '../src/types.js'
@@ -640,6 +641,223 @@ describe('ArkmeService', () => {
       retryable: false,
       httpStatus: 400,
     } satisfies Partial<ArkmePluginError>)
+  })
+
+  it('formats HTTP 426 client_bridge_version_too_old without confusing service error code suffix while logging diagnostics', async () => {
+    const sessions = new MemorySessionStore()
+    sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const service = new ArkmeService(
+        { ...config, extensionPublishBaseUrl: 'https://extension.test' },
+        sessions,
+        new MemoryStateStore(),
+        async () => json({
+          code: 40001,
+          message: '当前客户端版本过低，请升级以运行该小程序（需要桥接版本 >= 2.12.0）',
+          data: { reason_code: 'client_bridge_version_too_old' },
+        }, 426),
+      )
+
+      const caught = await service.extensionPost('/api/v1/extensions/resolve-install', {
+        extension_id: 'mp-1234567890abcdef1234567890abcdef',
+      }).catch(error => error)
+
+      expect(caught).toMatchObject({
+        code: 'client_bridge_version_too_old',
+        reason: 'client_bridge_version_too_old',
+        message: '当前客户端版本过低，请升级即我桌面端至最新版本后重试（需要桥接版本 >= 2.12.0）',
+        retryable: false,
+        httpStatus: 426,
+        upstreamStatus: 426,
+        responseData: { reason_code: 'client_bridge_version_too_old' },
+      })
+      expect((caught as Error).message).not.toContain('服务错误码')
+      expect(warnSpy).toHaveBeenCalledWith('dsh-arkme: client_bridge_version_too_old', expect.objectContaining({
+        path: '/api/v1/extensions/resolve-install',
+        status: 426,
+        serviceCode: 40001,
+        reasonCode: 'client_bridge_version_too_old',
+      }))
+
+      // Non-JSON / empty HTTP 426 body still yields clean actionable upgrade prompt without raw service code.
+      const fallbackService = new ArkmeService(
+        { ...config, extensionPublishBaseUrl: 'https://extension.test' },
+        sessions,
+        new MemoryStateStore(),
+        async () => new Response('', { status: 426 }),
+      )
+      await expect(fallbackService.extensionPost('/api/v1/extensions/resolve-install', {
+        extension_id: 'mp-1234567890abcdef1234567890abcdef',
+      })).rejects.toMatchObject({
+        code: 'client_bridge_version_too_old',
+        reason: 'client_bridge_version_too_old',
+        message: '当前即我桌面端版本过低，暂无法运行该小程序，请升级即我桌面端至最新版本后重试',
+        retryable: false,
+        httpStatus: 426,
+        upstreamStatus: 426,
+      })
+
+      // Messages containing only "桌面端" or only "重试" still get an explicit desktop upgrade action, while already formatted ones remain idempotent.
+      for (const [input, expected] of [
+        [
+          '当前桌面端版本过低（需要桥接版本 >= 2.12.0）',
+          '当前桌面端版本过低（需要桥接版本 >= 2.12.0），请升级即我桌面端至最新版本后重试',
+        ],
+        [
+          '客户端版本过低，请稍后重试',
+          '客户端版本过低，请稍后重试，请升级即我桌面端至最新版本后重试',
+        ],
+        [
+          '当前客户端版本过低，请升级即我桌面端至最新版本后重试（需要桥接版本 >= 2.12.0）',
+          '当前客户端版本过低，请升级即我桌面端至最新版本后重试（需要桥接版本 >= 2.12.0）',
+        ],
+      ] as const) {
+        const msgService = new ArkmeService(
+          { ...config, extensionPublishBaseUrl: 'https://extension.test' },
+          sessions,
+          new MemoryStateStore(),
+          async () => json({ code: 40001, message: input, data: { reason_code: 'client_bridge_version_too_old' } }, 426),
+        )
+        await expect(msgService.extensionPost('/api/v1/extensions/resolve-install', {
+          extension_id: 'mp-1234567890abcdef1234567890abcdef',
+        })).rejects.toMatchObject({
+          code: 'client_bridge_version_too_old',
+          message: expected,
+          httpStatus: 426,
+        })
+      }
+
+      // Non-426 errors (HTTP 400 / 503) carrying reason_code=client_bridge_version_too_old must NOT be rewritten.
+      warnSpy.mockClear()
+      for (const [status, expectedRetryable] of [[400, false], [503, true]] as const) {
+        const non426Service = new ArkmeService(
+          { ...config, extensionPublishBaseUrl: 'https://extension.test' },
+          sessions,
+          new MemoryStateStore(),
+          async () => json({
+            code: 40001,
+            message: '原始业务错误',
+            data: { reason_code: 'client_bridge_version_too_old' },
+          }, status),
+        )
+        await expect(non426Service.extensionPost('/api/v1/extensions/resolve-install', {
+          extension_id: 'mp-1234567890abcdef1234567890abcdef',
+        })).rejects.toMatchObject({
+          code: 'arkme-code-40001',
+          message: '原始业务错误（服务错误码 40001）',
+          retryable: expectedRetryable,
+          httpStatus: status,
+          upstreamStatus: status,
+        })
+      }
+
+      // HTTP 426 with a different explicit reason_code (in data or top-level) or explicit error_code must keep original upstream error semantics.
+      for (const payload of [
+        { code: 40001, message: '其他协议升级要求', data: { reason_code: 'protocol_upgrade_required' } },
+        { code: 40001, message: '其他协议升级要求', reason_code: 'protocol_upgrade_required' },
+        { code: 40001, message: '其他协议升级要求', reason_code: 'protocol_upgrade_required', data: {} },
+      ]) {
+        const otherReason426Service = new ArkmeService(
+          { ...config, extensionPublishBaseUrl: 'https://extension.test' },
+          sessions,
+          new MemoryStateStore(),
+          async () => json(payload, 426),
+        )
+        await expect(otherReason426Service.extensionPost('/api/v1/extensions/resolve-install', {
+          extension_id: 'mp-1234567890abcdef1234567890abcdef',
+        })).rejects.toMatchObject({
+          code: 'arkme-code-40001',
+          message: '其他协议升级要求（服务错误码 40001）',
+          retryable: false,
+          httpStatus: 426,
+          responseData: { reason_code: 'protocol_upgrade_required' },
+        })
+      }
+
+      for (const payload of [
+        { code: 40001, message: '自定义业务升级要求', error_code: 'custom_upgrade_required' },
+        { code: 40001, message: '自定义业务升级要求', data: { error_code: 'custom_upgrade_required' } },
+      ]) {
+        const explicitErrCode426Service = new ArkmeService(
+          { ...config, extensionPublishBaseUrl: 'https://extension.test' },
+          sessions,
+          new MemoryStateStore(),
+          async () => json(payload, 426),
+        )
+        await expect(explicitErrCode426Service.extensionPost('/api/v1/extensions/resolve-install', {
+          extension_id: 'mp-1234567890abcdef1234567890abcdef',
+        })).rejects.toMatchObject({
+          code: 'custom_upgrade_required',
+          reason: 'custom_upgrade_required',
+          message: '自定义业务升级要求',
+          retryable: false,
+          httpStatus: 426,
+        })
+      }
+
+      // Top-level non-bridge reason_code with non-object data (array / string) preserves original responseData verbatim.
+      for (const nonObjectData of [['detail-a', 'detail-b'], 'raw-detail'] as const) {
+        const nonObjService = new ArkmeService(
+          { ...config, extensionPublishBaseUrl: 'https://extension.test' },
+          sessions,
+          new MemoryStateStore(),
+          async () => json({
+            code: 40001,
+            message: '其他协议升级要求',
+            reason_code: 'protocol_upgrade_required',
+            data: nonObjectData,
+          }, 426),
+        )
+        await expect(nonObjService.extensionPost('/api/v1/extensions/resolve-install', {
+          extension_id: 'mp-1234567890abcdef1234567890abcdef',
+        })).rejects.toMatchObject({
+          code: 'arkme-code-40001',
+          reason: 'protocol_upgrade_required',
+          message: '其他协议升级要求（服务错误码 40001）',
+          httpStatus: 426,
+          responseData: nonObjectData,
+        })
+      }
+
+      // Non-bridge endpoints sharing extension/chat services returning empty-body HTTP 426 must NOT be misclassified.
+      const chat426Runtime = new ServiceRuntime(
+        { ...config, extensionPublishBaseUrl: 'https://extension.test' },
+        sessions,
+        new MemoryStateStore(),
+        async () => new Response('', { status: 426 }),
+      )
+      await expect(chat426Runtime.authenticatedChatPost(
+        '/api/v1/chats/dissolve',
+        { chat_session_uid: 'group-426-test' },
+        undefined,
+        undefined,
+        { preserveHttpError: true },
+      )).rejects.toMatchObject({
+        code: 'arkme-http-error',
+        message: 'Arkme 服务返回 HTTP 426',
+        httpStatus: 426,
+      })
+      await expect(chat426Runtime.stickerPackPost(
+        '/api/v1/sticker-packs/detail',
+        { extension_id: 'sp-1234567890abcdef1234567890abcdef' },
+      )).rejects.toMatchObject({
+        code: 'arkme-http-error',
+        message: 'Arkme 服务返回 HTTP 426',
+        httpStatus: 426,
+      })
+      await expect(chat426Runtime.extensionPost(
+        '/api/public/v1/extensions/reviews/list',
+        { extension_id: 'mp-1234567890abcdef1234567890abcdef' },
+      )).rejects.toMatchObject({
+        code: 'arkme-http-error',
+        message: 'Arkme 服务返回 HTTP 426',
+        httpStatus: 426,
+      })
+      expect(warnSpy).not.toHaveBeenCalled()
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 
   it('reads the recording calendar from the Audio origin with bearer authorization', async () => {
