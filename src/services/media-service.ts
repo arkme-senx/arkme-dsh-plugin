@@ -500,19 +500,55 @@ export class MediaService {
     if (descriptor.chatSource !== undefined) {
       if (descriptor.purpose === 'thumbnail' && method === 'GET' && range === undefined && descriptor.stableKey) {
         const key = `source-thumbnail:${descriptor.stableKey}`
+        const thumbStore = this.runtime.stateStore?.mediaThumbnails
+        const env = this.runtime.config.environment
+        const delegationScope = `delegation:${stringValue(descriptor.chatSource.chat_session_uid).trim()}`
+        const thumbKey = `chat_source_thumb:${descriptor.stableKey}`
+        const generation = this.imageGeneration
+        const fence = thumbStore?.captureFence(env, session.userId, [delegationScope])
         const cached = this.avatarMedia.cachedImage(key)
+        const persisted = cached === undefined && thumbStore
+          ? await thumbStore.read(env, session.userId, thumbKey).catch(() => undefined)
+          : undefined
+        const validator = cached?.etag ?? persisted?.etag
         try {
-          const value = await this.runtime.authenticatedRecordSourceThumbnail(descriptor.chatSource, session.userId, key, cached?.etag, signal)
+          const value = await this.runtime.authenticatedRecordSourceThumbnail(descriptor.chatSource, session.userId, key, validator, signal)
+          signal?.throwIfAborted()
+          const current = await this.runtime.requireSession()
+          const fenceStillValid = this.imageGeneration === generation
+            && current.userId === session.userId
+            && current.refreshToken === session.refreshToken
+            && (fence === undefined || thumbStore!.isFenceValid(fence))
+          if (!fenceStillValid) {
+            this.avatarMedia.evictImage(key)
+            throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 403)
+          }
           const bytes = value.data
-          if (bytes && imageMediaType(bytes) === 'image/webp') {
-            const image = { data: bytes, bytes: bytes.byteLength, mediaType: 'image/webp' as const, etag: value.etag }
+          const detectedType = bytes ? imageMediaType(bytes) : undefined
+          if (bytes && (detectedType === 'image/webp' || detectedType === 'image/jpeg' || detectedType === 'image/png')) {
+            const image = { data: bytes, bytes: bytes.byteLength, mediaType: detectedType, etag: value.etag }
             this.avatarMedia.cacheImage(key, image)
+            if (thumbStore && fence && bytes.byteLength <= 192 * 1024) {
+              void thumbStore.write(env, session.userId, thumbKey, [delegationScope], {
+                data: bytes, mediaType: detectedType, bytes: bytes.byteLength, width: 0, height: 0,
+                ...(value.etag ? { etag: value.etag } : {}),
+              }, fence).catch(() => false)
+            }
             return this.avatarMedia.sourceThumbnailResponse(descriptor, image)
           }
           if (!bytes && cached) return this.avatarMedia.sourceThumbnailResponse(descriptor, cached)
+          if (!bytes && persisted) {
+            const image = { data: persisted.data, bytes: persisted.bytes, mediaType: persisted.mediaType, ...(persisted.etag ? { etag: persisted.etag } : {}) }
+            this.avatarMedia.cacheImage(key, image)
+            return this.avatarMedia.sourceThumbnailResponse(descriptor, image)
+          }
         } catch (error) {
           signal?.throwIfAborted()
-          if (!(error instanceof ArkmePluginError && [404, 415, 502].includes(error.upstreamStatus ?? error.httpStatus))) throw error
+          if (!(error instanceof ArkmePluginError && [404, 415, 502].includes(error.upstreamStatus ?? error.httpStatus))) {
+            this.avatarMedia.evictImage(key)
+            if (thumbStore) try { thumbStore.invalidateScope(env, session.userId, delegationScope) } catch {}
+            throw error
+          }
         }
       }
       const response = await this.runtime.authenticatedRecordSourceStream(descriptor.chatSource, {

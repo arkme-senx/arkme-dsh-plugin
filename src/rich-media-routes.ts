@@ -307,8 +307,15 @@ export function createArkmeTeamMediaHandler(service: ArkmeService, options: Arkm
     try {
       assertLocalRequest(req, options)
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new ArkmePluginError('method-not-allowed', '只允许 GET 或 HEAD 请求', false, 405)
-      const ref = new URL(req.url ?? '/', `http://127.0.0.1:${options.expectedPort}`).searchParams.get('ref') || ''
-      const { response, fileName, mimeType } = await service.fetchTeamMedia(ref, headerText(req, 'range') || undefined, controller.signal)
+      const parsedUrl = new URL(req.url ?? '/', `http://127.0.0.1:${String(options.expectedPort)}`)
+      const ref = parsedUrl.searchParams.get('ref') || ''
+      const variant = parsedUrl.searchParams.get('variant') === 'thumb' ? 'thumb' : 'original'
+      const { response, fileName, mimeType, width, height, resolvedVariant } = await service.fetchTeamMedia(
+        ref,
+        headerText(req, 'range') || undefined,
+        controller.signal,
+        variant === 'thumb' ? { variant: 'thumb' } : undefined,
+      )
       teamResponse = response
       clearTimeout(timeout)
       if (controller.signal.aborted) {
@@ -319,11 +326,19 @@ export function createArkmeTeamMediaHandler(service: ArkmeService, options: Arkm
           ? controller.signal.reason
           : new ArkmePluginError('team-media-unavailable', '团队附件读取失败', true, 502)
       }
-      const inline = /^(image\/(png|jpeg|gif|webp)|video\/(mp4|webm|quicktime)|audio\/(mpeg|mp4|ogg|wav|x-wav|flac))$/.test(mimeType)
-      res.writeHead(response.status, { 'Content-Type': inline ? mimeType : 'application/octet-stream', 'Cache-Control': 'private, no-store',
+      const inline = /^(image\/(png|jpeg|gif|webp|avif)|video\/(mp4|webm|quicktime)|audio\/(mpeg|mp4|ogg|wav|x-wav|flac))$/.test(mimeType)
+      const contentLength = response.headers.get('content-length')
+      res.writeHead(response.status, {
+        'Content-Type': inline ? mimeType : 'application/octet-stream',
+        'Cache-Control': 'private, no-store',
         'Content-Security-Policy': "default-src 'none'; sandbox",
-        'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(fileName)}`, 'X-Content-Type-Options': 'nosniff',
-        ...(response.headers.get('content-range') ? { 'Content-Range': response.headers.get('content-range')! } : {}) })
+        'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+        'X-Content-Type-Options': 'nosniff',
+        ...(contentLength ? { 'Content-Length': contentLength } : {}),
+        ...(response.headers.get('content-range') ? { 'Content-Range': response.headers.get('content-range')! } : {}),
+        ...(width && height ? { 'X-Arkme-Image-Width': String(width), 'X-Arkme-Image-Height': String(height) } : {}),
+        ...(resolvedVariant ? { 'X-Arkme-Media-Variant': resolvedVariant } : {}),
+      })
       if (req.method === 'HEAD') { teamBodyConsumed = true; await response.body?.cancel().catch(() => undefined); res.end(); return }
       teamBodyConsumed = true
       if (response.body) await pipeline(Readable.fromWeb(response.body as never), res)

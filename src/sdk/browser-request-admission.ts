@@ -39,6 +39,7 @@ const imageOperations = new Set([
   'media.asset.read',
   'team.app.image',
   'team.app.image-cache.batch',
+  'team.app.media-thumb.batch',
   'world.image.read',
 ])
 function limit(concurrency: number) {

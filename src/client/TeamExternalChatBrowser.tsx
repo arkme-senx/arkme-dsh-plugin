@@ -12,12 +12,18 @@ import type { ExternalChatDirectory, ExternalChatShare, ExternalChatTimeline } f
 import { callArkme } from './api.js'
 import { TeamFeatureDialog } from './redesign/contacts/TeamFeatureDialog.js'
 import { ArkmeMessageContent } from './ArkmeRichContent.js'
+import { arkmeAuthStore } from './auth-store.js'
 import { ArkmeMediaAccessContext } from './media-access.js'
+import { mediaPresentationStore } from './media-presentation-store.js'
 import { arkmeIntlLocale, tr, useArkmeLocale } from './locale.js'
 import { ArkmeReadTimeoutError, withArkmeReadDeadline } from './read-deadline.js'
 import { externalChatWriteUncertain, saveExternalChatWithDeadline } from './team-external-chat-request.js'
 
 const failure = (error: unknown) => error instanceof Error ? error.message : tr('加载失败，请重试')
+const currentAuthScope = () => {
+  const auth = arkmeAuthStore.getSnapshot().auth
+  return auth?.status === 'authenticated' ? `${auth.environment}:${String(auth.userId)}` : undefined
+}
 const transportFailure = (error: unknown) => error instanceof ArkmeReadTimeoutError
   || ['local-network-unavailable', 'local-response-invalid'].includes((error as {body?: {code?: string}} | null)?.body?.code ?? '')
 
@@ -81,6 +87,8 @@ function Directory({teamRef, teamName, onClose}: {teamRef: string; teamName: str
     try {
       await saveExternalChatWithDeadline(signal => callArkme('team.app.external.unshare', {shareRef: target.ref}, signal), controller.signal)
       if (controller.signal.aborted) return
+      const scope = currentAuthScope()
+      if (scope) mediaPresentationStore.invalidateScope(scope, `team-ext:${target.key}`)
       setPage(old => old ? {...old, items: old.items.filter(share => share.key !== target.key)} : old)
       setSelected(old => old?.key === target.key ? undefined : old)
       setPending(undefined)
@@ -194,7 +202,11 @@ function Reader({share, onBack}: {share: ExternalChatShare; onBack(): void}) {
     } catch (error) {
       if (!controller.signal.aborted) {
         retryMore.current = more
-        if (!transportFailure(error)) {current.current = undefined; setPage(undefined)}
+        if (!transportFailure(error)) {
+          const scope = currentAuthScope()
+          if (scope) mediaPresentationStore.invalidateScope(scope, `team-ext:${share.key}`)
+          current.current = undefined; setPage(undefined)
+        }
         setError(failure(error))
       }
     } finally {
@@ -228,7 +240,7 @@ function Reader({share, onBack}: {share: ExternalChatShare; onBack(): void}) {
     <div ref={scroll} className="arkme-external-messages" role="log" aria-label={tr('共享消息')} aria-live="off">
       {!page && busy && <Skeleton messages/>}
       {!page && !busy && error && <Empty title={tr('暂时无法查看这段私聊')}/>}
-      {page && <ArkmeMediaAccessContext.Provider value={{url: block => page.mediaUrls[block.mediaRef] ?? ''}}>
+      {page && <>
         {page.hasMore && <button type="button" className="arkme-external-more" disabled={busy} onClick={() => void load(true)}>{tr(busy ? '加载中…' : '查看更早消息')}</button>}
         {!page.items.length && <Empty title={tr('暂无消息')}/>}
         {ordered.map(item => {
@@ -240,11 +252,15 @@ function Reader({share, onBack}: {share: ExternalChatShare; onBack(): void}) {
             {showDay && date && <div className="arkme-external-day">{date}</div>}
             <article className="arkme-external-message" data-side={right ? 'right' : 'left'} data-message-key={item.itemUid} aria-label={item.senderName}>
               <Avatar name={item.senderName} side={right ? 'sharer' : 'peer'}/>
-              <div className="arkme-external-message-content"><div className="arkme-external-message-meta"><span>{item.senderName}</span>{stamp && <time dateTime={stamp.toISOString()}>{formatArkmeTime(stamp, arkmeIntlLocale(), {hour: '2-digit', minute: '2-digit', hour12: false})}</time>}</div><div className="arkme-external-bubble"><SharedMessageBody item={item} sourceKey={share.key}/></div></div>
+              <div className="arkme-external-message-content"><div className="arkme-external-message-meta"><span>{item.senderName}</span>{stamp && <time dateTime={stamp.toISOString()}>{formatArkmeTime(stamp, arkmeIntlLocale(), {hour: '2-digit', minute: '2-digit', hour12: false})}</time>}</div><div className="arkme-external-bubble"><ArkmeMediaAccessContext.Provider value={{
+                url: block => page.mediaUrls[block.mediaRef] ?? '',
+                imageIdentity: block => `team-ext:${share.key}:${item.itemUid}:${String(item.version ?? 0)}:${String(block.sortOrder)}:${block.fileAssetUid ?? ''}`,
+                imageScopeKeys: () => [`team-ext:${share.key}`, `team-ext-item:${item.itemUid}`],
+              }}><SharedMessageBody item={item} sourceKey={share.key}/></ArkmeMediaAccessContext.Provider></div></div>
             </article>
           </div>
         })}
-      </ArkmeMediaAccessContext.Provider>}
+      </>}
     </div>
   </>
 }

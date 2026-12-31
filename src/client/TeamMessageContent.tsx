@@ -29,6 +29,7 @@ export function teamMessagePresentation(message: TeamMessage): ArkmeTimelineItem
       const block:ArkmeContentBlock={
       kind: media.mimeType.startsWith('image/') ? 'image' : media.mimeType.startsWith('video/') ? 'video' : media.mimeType.startsWith('audio/') ? 'audio' : 'file',
       ...(message.content?.display_kind === 1 ? { fileAssetUid: media.inlineRef } : {}), mediaRef: media.ref, fileName: media.name, mimeType: media.mimeType, size: media.size, sortOrder,
+      ...(media.mimeType.startsWith('image/') && media.width && media.height ? { imageDimensions: { width: media.width, height: media.height } } : {}),
       }
       attachmentKeys.set(block,media.key)
       return block
@@ -88,7 +89,12 @@ export function TeamMessageContent({ message, conversationRef, presentation, onO
 export function teamReplyPresentation(message: TeamMessage) {
   const reply=message.reply
   return reply ? {itemUid:reply.key,senderName:reply.sender.nickname,title:reply.title ?? '',textContent:reply.text,
-    contentBlocks: (reply.media ?? []).map((media,sortOrder) => ({kind:media.mimeType.startsWith('image/')?'image' as const:media.mimeType.startsWith('video/')?'video' as const:media.mimeType.startsWith('audio/')?'audio' as const:'file' as const,mediaRef:media.ref,fileName:media.name,mimeType:media.mimeType,size:media.size,sortOrder})),
+    contentBlocks: (reply.media ?? []).map((media,sortOrder) => {
+      const block: ArkmeContentBlock = {kind:media.mimeType.startsWith('image/')?'image' as const:media.mimeType.startsWith('video/')?'video' as const:media.mimeType.startsWith('audio/')?'audio' as const:'file' as const,mediaRef:media.ref,fileName:media.name,mimeType:media.mimeType,size:media.size,sortOrder,
+        ...(media.mimeType.startsWith('image/') && media.width && media.height ? { imageDimensions: { width: media.width, height: media.height } } : {})}
+      attachmentKeys.set(block,media.key)
+      return block
+    }),
     sequence:reply.seq,quoteState:reply.state,...(reply.quote ? {quote:reply.quote} : {})} : undefined
 }
 
@@ -100,7 +106,11 @@ export function TeamMessageMediaScope({message,children,conversationRef,conversa
 
 export function teamMessageMediaAccess(message:TeamMessage,conversationRef:string|undefined,conversationKey:string|undefined,accountKey:string|undefined,urls=new Map(message.media.map(media=>[media.ref,media.url]))):ArkmeMediaAccess {
  const target={accountKey,conversationRef,conversationKey,messageRef:message.ref,messageKey:message.key,version:message.version,revision:message.revision}
- return {url:block=>urls.get(block.mediaRef)??'',readScopeKey:JSON.stringify([accountKey,conversationKey??conversationRef,message.key,message.version,message.state,message.contentStatus]),
+ const scopeKeys=[...(conversationKey?[`team-conv:${conversationKey}`]:[]),`team-msg:${message.key}`]
+ return {url:block=>urls.get(block.mediaRef)??'',
+  imageIdentity:block=>`team:${teamAttachmentKey(block)}`,
+  imageScopeKeys:()=>scopeKeys,
+  readScopeKey:JSON.stringify([accountKey,conversationKey??conversationRef,message.key,message.version,message.state,message.contentStatus]),
   prepareImageWhileChecking:true,subscribeReadState:listener=>watchTeamSourceRead(target,listener)}
 }
 

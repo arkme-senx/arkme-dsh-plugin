@@ -90,3 +90,26 @@ body[data-ds-dark-theme] {
 body[data-ds-dark-theme] {
   --dsw-alias-bg-mask-1: rgba(0, 0, 0, .56);
 }
+
+@keyframes arkme-media-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.arkme-media-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--dsw-alias-fill-secondary, rgba(127, 127, 127, 0.10)) 25%,
+    var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.18)) 50%,
+    var(--dsw-alias-fill-secondary, rgba(127, 127, 127, 0.10)) 75%
+  );
+  background-size: 200% 100%;
+  animation: arkme-media-shimmer 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .arkme-media-shimmer {
+    animation: none;
+    background: var(--dsw-alias-fill-secondary, rgba(127, 127, 127, 0.10));
+  }
+}

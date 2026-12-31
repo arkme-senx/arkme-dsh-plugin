@@ -1,6 +1,7 @@
 import type { ArkmeImagePayload } from '../types.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { mediaPresentationStore } from './media-presentation-store.js'
 
 const WORLD_IMAGE_CACHE_TTL_MILLIS = 60 * 60 * 1000
 const MAX_WORLD_IMAGE_CACHE_ENTRIES = 96
@@ -32,10 +33,15 @@ function checkWorldImageScope(): string {
   return scope
 }
 export function invalidateWorldImages(imageRefs: readonly string[]): void {
+  const auth = arkmeAuthStore.getSnapshot().auth
+  const accountScope = auth?.status === 'authenticated' ? `${auth.environment}:${String(auth.userId)}` : undefined
   for (const ref of imageRefs) {
-    const entry = worldImageDataUrlCache.get(ref)
-    if (entry) entry.revoked = true
-    deleteWorldImageCacheEntry(ref)
+    for (const key of [ref, `thumb:${ref}`]) {
+      const entry = worldImageDataUrlCache.get(key)
+      if (entry) entry.revoked = true
+      deleteWorldImageCacheEntry(key)
+    }
+    if (accountScope) mediaPresentationStore.invalidateItem(accountScope, `team-world:${ref}`)
     for (const listener of worldImageListeners.get(ref) ?? []) listener()
   }
 }
@@ -77,35 +83,56 @@ function touchWorldImageCacheEntry(imageRef: string, entry: WorldImageCacheEntry
   worldImageDataUrlCache.set(imageRef, entry)
 }
 
-export function cachedWorldImageDataUrl(imageRef: string): string | undefined {
+export function cachedWorldImageDataUrl(imageRef: string, options?: { thumbnail?: boolean }): string | undefined {
   checkWorldImageScope()
   const normalized = imageRef.trim()
   if (normalized === '') return undefined
-  const entry = worldImageDataUrlCache.get(normalized)
-  if (entry === undefined) return undefined
-  if (entry.expiresAtMillis <= Date.now()) {
-    deleteWorldImageCacheEntry(normalized)
-    return undefined
+  const now = Date.now()
+  const lookup = (key: string): string | undefined => {
+    const entry = worldImageDataUrlCache.get(key)
+    if (entry === undefined) return undefined
+    if (entry.expiresAtMillis <= now) {
+      deleteWorldImageCacheEntry(key)
+      return undefined
+    }
+    touchWorldImageCacheEntry(key, entry)
+    return entry.dataUrl
   }
-  touchWorldImageCacheEntry(normalized, entry)
-  return entry.dataUrl
+  if (options?.thumbnail === true) {
+    return lookup(`thumb:${normalized}`) ?? lookup(normalized)
+  }
+  return lookup(normalized)
 }
 
-type WorldImageReader = (imageRef: string) => Promise<ArkmeImagePayload>
+type WorldImageReader = (imageRef: string, options?: { thumbnail?: boolean }) => Promise<ArkmeImagePayload>
 
-const readWorldImage: WorldImageReader = async imageRef => await callArkme<ArkmeImagePayload>('world.image.read', { imageRef })
+const readWorldImage: WorldImageReader = async (imageRef, options) =>
+  await callArkme<ArkmeImagePayload>('world.image.read', options?.thumbnail === true ? { imageRef, thumbnail: true } : { imageRef })
 
-export function loadWorldImageDataUrl(imageRef: string, reader: WorldImageReader = readWorldImage): Promise<string> {
+export function loadWorldImageDataUrl(
+  imageRef: string,
+  reader: WorldImageReader = readWorldImage,
+  options?: { thumbnail?: boolean },
+): Promise<string> {
   const scope = checkWorldImageScope()
   const normalized = imageRef.trim()
   if (normalized === '') return Promise.reject(new Error('世界图片引用为空'))
-  const cached = worldImageDataUrlCache.get(normalized)
+  const wantThumb = options?.thumbnail === true
+  const cacheKey = wantThumb ? `thumb:${normalized}` : normalized
+  if (wantThumb) {
+    const fullEntry = worldImageDataUrlCache.get(normalized)
+    if (fullEntry !== undefined && fullEntry.expiresAtMillis > Date.now() && fullEntry.dataUrl !== undefined) {
+      touchWorldImageCacheEntry(normalized, fullEntry)
+      return Promise.resolve(fullEntry.dataUrl)
+    }
+  }
+  const cached = worldImageDataUrlCache.get(cacheKey)
   if (cached !== undefined && cached.expiresAtMillis > Date.now()) {
-    touchWorldImageCacheEntry(normalized, cached)
+    touchWorldImageCacheEntry(cacheKey, cached)
     if (cached.dataUrl !== undefined) return Promise.resolve(cached.dataUrl)
     if (cached.pending !== undefined) return cached.pending
   } else if (cached !== undefined) {
-    deleteWorldImageCacheEntry(normalized)
+    deleteWorldImageCacheEntry(cacheKey)
   }
 
   const entry: WorldImageCacheEntry = {
@@ -115,25 +142,25 @@ export function loadWorldImageDataUrl(imageRef: string, reader: WorldImageReader
     estimatedBytes: 0,
     expiresAtMillis: Date.now() + WORLD_IMAGE_CACHE_TTL_MILLIS,
   }
-  const pending = reader(normalized).then(image => {
+  const pending = (wantThumb ? reader(normalized, { thumbnail: true }) : reader(normalized)).then(image => {
     if (scope !== checkWorldImageScope() || entry.revoked) throw new Error('世界图片授权已变化，请重新读取')
     const dataUrl = `data:${image.mediaType};base64,${image.dataBase64}`
-    if (worldImageDataUrlCache.get(normalized) === entry) {
+    if (worldImageDataUrlCache.get(cacheKey) === entry) {
       entry.dataUrl = dataUrl
       entry.pending = undefined
       entry.estimatedBytes = Math.ceil(image.dataBase64.length * 0.75)
       entry.expiresAtMillis = Date.now() + WORLD_IMAGE_CACHE_TTL_MILLIS
       worldImageCacheBytes += entry.estimatedBytes
-      touchWorldImageCacheEntry(normalized, entry)
+      touchWorldImageCacheEntry(cacheKey, entry)
       pruneWorldImageCache()
     }
     return dataUrl
   }).catch(error => {
-    if (worldImageDataUrlCache.get(normalized) === entry) deleteWorldImageCacheEntry(normalized)
+    if (worldImageDataUrlCache.get(cacheKey) === entry) deleteWorldImageCacheEntry(cacheKey)
     throw error
   })
   entry.pending = pending
-  worldImageDataUrlCache.set(normalized, entry)
+  worldImageDataUrlCache.set(cacheKey, entry)
   stopWorldImageScope ??= arkmeAuthStore.subscribe(() => { checkWorldImageScope() })
   pruneWorldImageCache()
   return pending

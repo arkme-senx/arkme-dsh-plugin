@@ -98,6 +98,9 @@ export type ArkmeMediaRefreshContext =
       recordUid: string
     }
   | {
+      kind: 'file_asset'
+    }
+  | {
       kind: 'asset_link'
       grantToken?: string
       forwardContext?: ArkmeForwardAssetContext

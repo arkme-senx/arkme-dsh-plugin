@@ -14,6 +14,7 @@ import { ArkmeMediaAccessContext, useArkmeMediaUrl, type ArkmeMediaAccess,type A
 import { isAdmittedBrowserMediaUrl, renderAdmittedMediaImage } from './admitted-media-image.js'
 import { runArkmeBrowserMediaSlot } from '../sdk/browser-request-admission.js'
 import {TeamGalleryImage} from './team-gallery-image.js'
+import { mediaPresentationStore, teamGalleryThumbnailUrl } from './media-presentation-store.js'
 import { openLongArticleWindow } from './long-article-window.js'
 import { AttachmentPreviewSurface, AttachmentPreviewImageContext, type AttachmentPreviewImages, attachmentPreviewBridge, attachmentPreviewFit, attachmentPreviewRevealOpener, nextAttachmentPreviewFitGeneration, showAttachmentPreview, closeAttachmentPreview, closeAttachmentPreviewSource, type AttachmentPreviewShowOptions } from './attachment-preview-window.js'
 import {ArkmeAttachmentNavigationContext,attachmentNavigationBlockKey,attachmentNavigationBlocksEqual,isAttachmentNavigationBlock,type ArkmeAttachmentNavigation,type ArkmeAttachmentNavigationEntry,type ArkmeAttachmentPreviewMeta} from './attachment-preview-navigation.js'
@@ -582,6 +583,102 @@ function VisualMediaFallback({ block, failure, onRetry, onOpenAsFile, style }: {
   </button>
 }
 
+function galleryAccountScope(): string | undefined {
+  const auth = arkmeAuthStore.getSnapshot().auth
+  return auth?.status === 'authenticated' ? `${auth.environment}:${String(auth.userId)}` : undefined
+}
+
+function CachedGalleryMediaImage({
+  cacheKey,
+  scopeKeys,
+  mimeType,
+  hasInlinePreview,
+  imageProps: {
+    src,
+    style,
+    onLoad,
+    onError,
+    ...restImgProps
+  },
+}: {
+  cacheKey?: string
+  scopeKeys?: readonly string[]
+  mimeType?: string
+  hasInlinePreview: boolean
+  imageProps: {
+    src: string
+    alt: string
+    loading: 'lazy' | 'eager'
+    decoding: 'async'
+    style: CSSProperties
+    onLoad: (event: { currentTarget: HTMLImageElement }) => void
+    onError: () => void
+  }
+}) {
+  const scope = useSyncExternalStore(arkmeAuthStore.subscribe, galleryAccountScope, () => undefined)
+  const cached = useSyncExternalStore(
+    useCallback(listener => mediaPresentationStore.subscribe(scope, cacheKey, listener), [scope, cacheKey]),
+    useCallback(() => mediaPresentationStore.current(scope, cacheKey), [scope, cacheKey]),
+    () => undefined,
+  )
+  const effectiveSrc = teamGalleryThumbnailUrl(src)
+  const [loadedSrc, setLoadedSrc] = useState<string>()
+  const coldReady = loadedSrc === effectiveSrc
+  const useL1 = !coldReady && cached !== undefined
+  const activeFence = useRef<ReturnType<typeof mediaPresentationStore.captureFence>>()
+
+  useEffect(() => {
+    if (!useL1) return
+    return mediaPresentationStore.retain(scope, cacheKey)
+  }, [useL1, scope, cacheKey, cached?.src])
+
+  useEffect(() => {
+    if (useL1 || !scope || !cacheKey) return
+    activeFence.current = mediaPresentationStore.captureFence(scope, scopeKeys ?? [], cacheKey)
+  }, [useL1, scope, cacheKey, effectiveSrc])
+
+  if (useL1 && cached) {
+    return <img
+      {...restImgProps}
+      src={cached.src}
+      loading="eager"
+      style={{ ...style, visibility: undefined }}
+      onLoad={event => { onLoad(event) }}
+      onError={() => {
+        if (scope && cacheKey) mediaPresentationStore.invalidateItem(scope, cacheKey)
+        onError()
+      }}
+    />
+  }
+
+  return <>
+    {!coldReady && !hasInlinePreview && isAdmittedBrowserMediaUrl(effectiveSrc) && (
+      <span
+        data-arkme-image-loading
+        aria-hidden
+        className="arkme-media-shimmer"
+        style={{ position: 'absolute', inset: 0, borderRadius: 'inherit', pointerEvents: 'none' }}
+      />
+    )}
+    {renderAdmittedMediaImage({
+      ...restImgProps,
+      src: effectiveSrc,
+      style,
+      onLoad: event => {
+        setLoadedSrc(effectiveSrc)
+        if (scope && cacheKey) {
+          mediaPresentationStore.captureImageElement(scope, cacheKey, scopeKeys ?? [], event.currentTarget, {
+            ...(mimeType ? { mimeType } : {}),
+            ...(activeFence.current ? { fence: activeFence.current } : {}),
+          })
+        }
+        onLoad(event)
+      },
+      onError,
+    })}
+  </>
+}
+
 function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRetry, onOpenAsFile }: {
   blocks: ArkmeContentBlock[]
   failures: ReadonlyMap<string, MediaFailure>
@@ -595,8 +692,20 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
   const mediaAccess=useContext(ArkmeMediaAccessContext)
   const [imageDimensions, setImageDimensions] = useState<ReadonlyMap<string, GalleryImageDimensions>>(() => new Map())
   const [failedThumbnails, setFailedThumbnails] = useState<ReadonlySet<string>>(() => new Set())
+  const blockStableKey = (block: ArkmeContentBlock): string | undefined => {
+    if (mediaAccess?.requireLiveCopyReauth === true) return undefined
+    const accessId = mediaAccess?.imageIdentity?.(block)
+    if (accessId) return accessId
+    if (mediaAccess !== undefined) return undefined
+    if (block.localFileRef) return undefined
+    if (block.fileAssetUid) return `media:${block.fileAssetUid}`
+    if (block.attachmentUid) return `media-att:${block.attachmentUid}`
+    return undefined
+  }
+  const blockDimensionsKey = (block: ArkmeContentBlock): string =>
+    blockStableKey(block) ?? mediaUrl(block) ?? arkmeContentMediaUrl(block)
   const imageSize = (block: ArkmeContentBlock) => {
-    const key = mediaUrl(block) ?? arkmeContentMediaUrl(block)
+    const key = blockDimensionsKey(block)
     return block.imageDimensions ?? imageDimensions.get(key) ?? galleryImageDimensions(key)
   }
   const singleImage = blocks.length === 1 && blocks[0]?.kind === 'image'
@@ -617,7 +726,8 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
       // A local file reference can arrive after the pending slot is already visible.
       const tileKey = photoHasLocalPresentation(block) ? `local-photo:${String(block.sortOrder)}`
         : `${block.localFileRef ?? block.attachmentUid ?? block.fileAssetUid ?? block.mediaRef}:${String(block.sortOrder)}`
-      const dimensionsKey = mediaUrl(block) ?? arkmeContentMediaUrl(block)
+      const stableKey = blockStableKey(block)
+      const dimensionsKey = blockDimensionsKey(block)
       const preview = mediaAccess === undefined && !block.localFileRef && !imageDimensions.has(dimensionsKey)
         ? block.inlinePhotoPreview : undefined
       const previewStyle = preview === undefined ? tileStyle : {
@@ -657,6 +767,7 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
           onFailure(block,arkmeCanInlineLocalFile(block.mimeType,block.fileName)?'retryable':'unsupported')
         }}
       const photoPlaceholder = uploadingPhoto && (pendingPhoto || failure !== undefined || src === '')
+      const scopeKeys = mediaAccess?.imageScopeKeys?.(block)
       return <button
         key={tileKey}
         type="button"
@@ -668,8 +779,21 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
       >
         {block.kind === 'image'
           ? photoPlaceholder ? null : mediaAccess?.prepareImageWhileChecking
-            ? <TeamGalleryImage {...imageProps} readScopeKey={mediaAccess.readScopeKey??''} onUnavailable={imageProps.onError}/>
-            : renderAdmittedMediaImage(imageProps)
+            ? <TeamGalleryImage
+                {...imageProps}
+                readScopeKey={mediaAccess.readScopeKey??''}
+                {...(stableKey ? { cacheKey: stableKey } : {})}
+                {...(scopeKeys ? { scopeKeys } : {})}
+                {...(block.mimeType ? { mimeType: block.mimeType } : {})}
+                onUnavailable={imageProps.onError}
+              />
+            : <CachedGalleryMediaImage
+                imageProps={imageProps}
+                hasInlinePreview={preview !== undefined}
+                {...(stableKey ? { cacheKey: stableKey } : {})}
+                {...(scopeKeys ? { scopeKeys } : {})}
+                {...(block.mimeType ? { mimeType: block.mimeType } : {})}
+              />
           : <GalleryVideoPreview key={src} src={src} block={block} onFailure={onFailure} />}
         {block.kind === 'image' && block.dynamicPhoto !== undefined && <span style={{ position: 'absolute', display: 'flex', left: 6, bottom: 6, pointerEvents: 'none' }} aria-label={tr("实况照片")}>
           <ArkmeLivePhotoBadge variant="thumbnail" />
@@ -2107,6 +2231,25 @@ export interface ArkmeMailCardContext {
   canReply?: boolean
 }
 
+function isAuthorizedPresentedImageElement(
+  image: HTMLImageElement,
+  block: ArkmeContentBlock,
+  mediaAccess: ArkmeMediaAccess,
+): boolean {
+  if (!image.isConnected || !image.complete || image.naturalWidth <= 0 || image.naturalHeight <= 0) return false
+  if (image.src !== image.currentSrc) return false
+  const rawUrl = mediaAccess.url(block)
+  if (!rawUrl) return false
+  const expected = new URL(rawUrl, image.ownerDocument.baseURI).href
+  if (image.src === expected) return true
+  const expectedThumb = new URL(teamGalleryThumbnailUrl(rawUrl), image.ownerDocument.baseURI).href
+  if (image.src === expectedThumb) return true
+  const scopeKey = galleryAccountScope()
+  const assetIdentity = mediaAccess.imageIdentity?.(block)
+  const cachedBlobUrl = scopeKey && assetIdentity ? mediaPresentationStore.current(scopeKey, assetIdentity)?.src : undefined
+  return cachedBlobUrl !== undefined && image.src === cachedBlobUrl
+}
+
 export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachmentNavigationKey, item, sourceRef, sourceIdentityKey, sourceDisplayName, onLongArticleUpdated, highlightMentions = false, collapseText = true, presentation = 'bubble', readOnly = false, shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, entitySpans, onEntityMentionClick, mediaSelectionIsExplicit = false, onCallDetailOpen, onArticleOpen, onForwardDetailOpen, onStickerClick, onStickerForward, onOpenStickerAuthorProfile, onLaunchStickerWorkshop, onMediaRetry, selectionTarget, mailContext }: {
   sessionAttachmentPreview?: boolean
   attachmentNavigationKey?:string|undefined
@@ -2171,8 +2314,7 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
       const selected=current.blocks.find(block=>block.kind==='image'&&attachmentNavigationBlocksEqual(entry,block,target))
       if(!selected)return undefined
       try{
-        const expected=new URL(access.url(selected),element.ownerDocument.baseURI).href
-        const image=Array.from(element.querySelectorAll('img')).find(value=>value.isConnected&&value.complete&&value.naturalWidth>0&&value.naturalHeight>0&&value.src===expected&&value.currentSrc===expected)
+        const image=Array.from(element.querySelectorAll('img')).find(value=>isAuthorizedPresentedImageElement(value,selected,access))
         if(image)return {blocks:current.blocks,selected,mediaAccess:access,image}
       }catch{/* An unavailable presentation keeps the ordinary authorized read. */}
       return undefined
@@ -2620,8 +2762,10 @@ export function openSessionAttachmentPreview(blocks: ArkmeContentBlock[], select
     images.select(imageReuseKey===undefined?undefined:`${imageReuseKey}:0`,neighborKeys)
     let presented:HTMLImageElement|undefined
     let presentedUrl:string|undefined
-    if(!forceDownload&&selected.kind==='image'&&image?.isConnected&&image.complete&&image.naturalWidth>0&&image.naturalHeight>0&&mediaAccess?.imagePresentation?.current()){
-      try {const expected=new URL(mediaAccess.url(selected),image.ownerDocument.baseURI).href;if(image.src===expected&&image.currentSrc===expected){presented=image;presentedUrl=expected}}catch{/* No presentation handoff for an invalid URL. */}
+    if(!forceDownload&&selected.kind==='image'&&image&&mediaAccess?.imagePresentation?.current()){
+      try {
+        if (isAuthorizedPresentedImageElement(image, selected, mediaAccess)) { presented = image; presentedUrl = image.src }
+      } catch {/* No presentation handoff for an invalid URL. */}
     }
     doc.title = selected.fileName || '文件预览'
     return <ArkmeMediaAccessContext.Provider value={mediaAccess}><SessionAttachmentPreview key={scope} blocks={blocks} initial={selected} source={source} closeScope={closeScope} forceDownload={forceDownload} presented={{image:presented,url:presentedUrl}} navigation={navigation} imageReuseKey={imageReuseKey} meta={activeMeta} fitGeneration={fitGeneration} /></ArkmeMediaAccessContext.Provider>
