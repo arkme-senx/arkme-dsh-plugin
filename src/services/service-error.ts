@@ -1,4 +1,5 @@
-import { ArkmeRequestQueueOverflowError } from '../request-coordinator.js'
+// PARITY_SPEC: docs/feature-parity/host-error-and-arko-model-catalog.md (跨端对齐必读：Host 边界异常归一化、脱敏日志、Arko 模型目录 1024 护栏与来源作用域错误横幅)
+import { ArkmeRequestQueueOverflowError, ArkmeStaleRequestError } from '../request-coordinator.js'
 import type { ArkmePluginErrorBody } from '../types.js'
 
 export class ArkmePluginError extends Error {
@@ -75,6 +76,74 @@ export function withNotWrittenOutcome(error: unknown, options: { clearUnknown?: 
     ...(error.imageFailures === undefined ? {} : { imageFailures: error.imageFailures }),
     ...(error.publishReceipt === undefined ? {} : { publishReceipt: error.publishReceipt }),
   })
+}
+
+const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/
+const SAFE_STACK_FRAME_RE = /^\s+at\s+(?:async\s+)?(?:[^\r\n()]+?\s+\()?(?:file:\/\/)?(?:[A-Za-z]:)?[^\r\n()]*?[\\/](?:src|lib)[\\/](?:[^\r\n()]*?[\\/])?([A-Za-z0-9._-]+\.(?:ts|tsx|js|mjs|cjs)):(\d+):\d+\)?\s*$/
+
+/** Normalize coordinator/cancellation errors at the HTTP boundary without mutating internal service throws. */
+export function normalizeHostCoordinatorError(error: unknown): ArkmePluginError | undefined {
+  if (error instanceof ArkmeRequestQueueOverflowError
+    || (error instanceof Error && error.name === 'ArkmeRequestQueueOverflowError')) {
+    return new ArkmePluginError('arkme-request-queue-full', '当前请求较多，请稍后重试', true, 503, { cause: error })
+  }
+  if (error instanceof ArkmeStaleRequestError
+    || (error instanceof Error && error.name === 'ArkmeStaleRequestError')) {
+    return new ArkmePluginError('arkme-stale-request', '登录账号已变化，请重新操作', false, 409, { cause: error })
+  }
+  const isAbort = (error instanceof Error && error.name === 'AbortError')
+    || (typeof DOMException !== 'undefined' && error instanceof DOMException && error.name === 'AbortError')
+  if (isAbort) {
+    return new ArkmePluginError('arkme-request-aborted', '请求已取消，请重试', true, 409, { cause: error })
+  }
+  return undefined
+}
+
+/** Extract non-PII, path-free metadata for unexpected Host 500 diagnostics. */
+export function extractSafeErrorDiagnostic(error: unknown): {
+  errorName: string
+  errorCode?: string
+  stackFrame?: string
+} {
+  const rawName = error instanceof Error ? error.name.trim() : typeof error
+  const errorName = SAFE_ERROR_CODE_RE.test(rawName) ? rawName : 'Error'
+  const rawCode = error !== null && typeof error === 'object'
+    ? (error as { code?: unknown }).code
+    : undefined
+  const errorCode = typeof rawCode === 'string' && SAFE_ERROR_CODE_RE.test(rawCode)
+    ? rawCode
+    : undefined
+  let stackFrame: string | undefined
+  if (error instanceof Error && typeof error.stack === 'string') {
+    let stackBody = error.stack
+    const headerPrefixes = [
+      `${error.name}: ${error.message}\r\n`,
+      `${error.name}: ${error.message}\n`,
+      `${error.name}\r\n`,
+      `${error.name}\n`,
+    ]
+    const matchedPrefix = headerPrefixes.find(prefix => stackBody.startsWith(prefix))
+    if (matchedPrefix !== undefined) {
+      stackBody = stackBody.slice(matchedPrefix.length)
+    } else {
+      const headerLineCount = Math.max(1, `${error.name}: ${error.message}`.split(/\r?\n/).length)
+      stackBody = stackBody.split(/\r?\n/).slice(headerLineCount).join('\n')
+    }
+    const lines = stackBody.split(/\r?\n/).slice(0, 12)
+    for (const line of lines) {
+      if (line.includes('node_modules') || line.includes('node:')) continue
+      const match = SAFE_STACK_FRAME_RE.exec(line)
+      if (match?.[1] && match[2]) {
+        stackFrame = `${match[1]}:${match[2]}`
+        break
+      }
+    }
+  }
+  return {
+    errorName,
+    ...(errorCode === undefined ? {} : { errorCode }),
+    ...(stackFrame === undefined ? {} : { stackFrame }),
+  }
 }
 
 /** Only a missing route establishes that an optional backend capability is absent. */

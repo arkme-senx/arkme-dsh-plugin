@@ -83,6 +83,44 @@ function newPendingTurn(
   }
 }
 
+function mapArkoRecoveryStateError(error: unknown): never {
+  if (error instanceof ArkmePluginError) throw error
+  const message = error instanceof Error ? error.message : ''
+  if (message === 'Arko 发送恢复数据损坏') {
+    throw new ArkmePluginError(
+      'arko-recovery-corrupted',
+      'Arko 发送恢复数据异常，原记录已保留，请先检查或放弃待发送消息后重试',
+      false,
+      409,
+      { cause: error },
+    )
+  }
+  if (message === 'Arko 待确认消息过多，请先处理原消息') {
+    throw new ArkmePluginError(
+      'arko-pending-limit',
+      'Arko 待确认消息过多，请先确认或放弃原消息后再发送',
+      false,
+      409,
+      { cause: error },
+    )
+  }
+  if (message === 'Arko 轮次标识已用于其他内容' || message === 'Arko 请求已冻结，不能修改') {
+    throw new ArkmePluginError('arko-turn-conflict', '本轮发送内容已冻结，请确认原请求结果', false, 409, { cause: error })
+  }
+  if (message === 'Arko 发送恢复参数无效' || message === 'Arko 请求恢复数据无效' || message === 'Arko 账号无效') {
+    throw new ArkmePluginError('arko-turn-invalid', 'Arko 待确认消息无效', false, 400, { cause: error })
+  }
+  throw error
+}
+
+async function runArkoRecoveryStateOp<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation()
+  } catch (error) {
+    mapArkoRecoveryStateError(error)
+  }
+}
+
 export async function arkoAsk(
   host: ArkoServiceHost,
   text: string,
@@ -93,7 +131,7 @@ export async function arkoAsk(
     throw new ArkmePluginError('arko-account-changed', '账号已切换，本次发送已取消', false)
   }
   const clientTurnUid = options.clientTurnUid?.trim() || randomUUID()
-  const previous = await host.runtime.stateStore.arkoTurn(session.userId, clientTurnUid)
+  const previous = await runArkoRecoveryStateOp(() => host.runtime.stateStore.arkoTurn(session.userId, clientTurnUid))
   if (previous !== undefined) {
     const turn = previous.turn
     if (turn.text !== text || (options.sessionId !== undefined && turn.sessionId !== options.sessionId)
@@ -158,7 +196,7 @@ export async function arkoAsk(
     if (host.images.withReferences === undefined) {
       throw new ArkmePluginError('arko-recovery-unavailable', '当前插件缺少可靠图片恢复能力，请更新插件', false)
     }
-    await host.images.withReferences(imageFileRefs, session.userId, () => host.runtime.stateStore.prepareArkoTurn(session.userId, turn))
+    await runArkoRecoveryStateOp(() => host.images!.withReferences!(imageFileRefs, session.userId, () => host.runtime.stateStore.prepareArkoTurn(session.userId, turn)))
     attachments = await host.images.upload(imageFileRefs, options.signal)
     if (attachments.length !== imageFileRefs.length) {
       throw new ArkmePluginError('arko-image-upload-incomplete', '图片上传未完成，请重试', true)
@@ -184,7 +222,7 @@ export async function arkoAsk(
     if (host.images.withReferences === undefined) {
       throw new ArkmePluginError('arko-recovery-unavailable', '当前插件缺少可靠文件恢复能力，请更新插件', false)
     }
-    await host.images.withReferences([inputFileRef], session.userId, () => host.runtime.stateStore.prepareArkoTurn(session.userId, turn))
+    await runArkoRecoveryStateOp(() => host.images!.withReferences!([inputFileRef], session.userId, () => host.runtime.stateStore.prepareArkoTurn(session.userId, turn)))
     const uploadedList = await host.images.upload([inputFileRef], options.signal)
     uploadedInputFile = uploadedList[0]
     if (!uploadedInputFile?.fileAssetUid) {
@@ -259,7 +297,7 @@ export async function arkoAsk(
   }
   if (modelRouteKey !== '') body.model_route_key = modelRouteKey
   const turn = previous?.turn ?? newPendingTurn(session.userId, sessionId, clientTurnUid, text, files, modelRouteKey, replyToRunUid, replyToAssistantMsgId, inputFile)
-  await host.runtime.stateStore.prepareArkoTurn(session.userId, turn, body)
+  await runArkoRecoveryStateOp(() => host.runtime.stateStore.prepareArkoTurn(session.userId, turn, body))
   return postArkoTurn(host, session, { turn, request: body }, options.waitMillis, options.signal)
 }
 
@@ -268,7 +306,7 @@ export async function arkoPendingTurns(host: ArkoServiceHost, expectedUserId?: n
   if (expectedUserId !== undefined && session.userId !== expectedUserId) {
     throw new ArkmePluginError('arko-account-changed', '账号已切换', false)
   }
-  return host.runtime.stateStore.arkoPendingTurns(session.userId)
+  return await runArkoRecoveryStateOp(() => host.runtime.stateStore.arkoPendingTurns(session.userId))
 }
 
 export async function arkoPrepareTurn(host: ArkoServiceHost, turn: ArkmeArkoPendingTurn): Promise<void> {
@@ -279,9 +317,9 @@ export async function arkoPrepareTurn(host: ArkoServiceHost, turn: ArkmeArkoPend
   const refs = [...(turn.images?.map(file => file.fileRef) ?? []), ...(turn.inputFile ? [turn.inputFile.fileRef] : [])]
   if (refs.length) {
     if (!host.images?.withReferences) throw new ArkmePluginError('arko-recovery-unavailable', '可靠附件恢复能力不可用', false)
-    await host.images.withReferences(refs, session.userId, () => host.runtime.stateStore.prepareArkoTurn(session.userId, turn))
+    await runArkoRecoveryStateOp(() => host.images!.withReferences!(refs, session.userId, () => host.runtime.stateStore.prepareArkoTurn(session.userId, turn)))
   } else {
-    await host.runtime.stateStore.prepareArkoTurn(session.userId, turn)
+    await runArkoRecoveryStateOp(() => host.runtime.stateStore.prepareArkoTurn(session.userId, turn))
   }
 }
 
@@ -290,7 +328,7 @@ export async function arkoAcknowledgeTurn(host: ArkoServiceHost, uid: string, ex
   if (expectedUserId !== undefined && session.userId !== expectedUserId) {
     throw new ArkmePluginError('arko-account-changed', '账号已切换', false)
   }
-  await host.runtime.stateStore.acknowledgeArkoTurn(session.userId, uid)
+  await runArkoRecoveryStateOp(() => host.runtime.stateStore.acknowledgeArkoTurn(session.userId, uid))
 }
 
 async function postArkoTurn(

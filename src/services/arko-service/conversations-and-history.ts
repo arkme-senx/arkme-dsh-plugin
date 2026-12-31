@@ -92,6 +92,8 @@ export async function agentSourceDisplayName(host: ArkoServiceHost, session: Ark
       '/api/v1/agent/profile/query',
       {},
       session,
+      undefined,
+      { lane: 'interactive-read', bypassCache: true },
     )
     const profile = arkoProfileFromData(data)
     seedArkoProfileAvatarHint(host.images, session.userId, data, profile)
@@ -108,6 +110,7 @@ export async function arkoProfile(host: ArkoServiceHost, signal?: AbortSignal): 
     {},
     session,
     signal,
+    { lane: 'interactive-read', bypassCache: true },
   )
   const profile = arkoProfileFromData(data)
   seedArkoProfileAvatarHint(host.images, session.userId, data, profile)
@@ -129,6 +132,7 @@ export async function arkoUpdateThinkingMode(
     {},
     session,
     signal,
+    { lane: 'interactive-read', bypassCache: true },
   )
   for (let attempt = 0; ; attempt += 1) {
     const validatedBase = arkoProfileFromData(baseRaw)
@@ -175,6 +179,7 @@ export async function arkoPersona(host: ArkoServiceHost, signal?: AbortSignal): 
     { prompt: 'desktop' },
     session,
     signal,
+    { lane: 'interactive-read', bypassCache: true },
   )
   const profile = arkoProfileFromData(data)
   seedArkoProfileAvatarHint(host.images, session.userId, data, profile)
@@ -189,6 +194,7 @@ export async function arkoEnsureSession(host: ArkoServiceHost, signal?: AbortSig
     { type: ARKO_AGENT_DIRECT_SESSION_TYPE },
     session,
     signal,
+    { lane: 'interactive-read', bypassCache: true },
   )
   const latestSessionId = numberValue(latest.id)
   if (Number.isSafeInteger(latestSessionId) && latestSessionId > 0) {
@@ -397,6 +403,7 @@ export async function arkoModelCatalog(host: ArkoServiceHost, signal?: AbortSign
     {},
     session,
     signal,
+    { lane: 'interactive-read', bypassCache: true },
   )
   return arkoModelCatalogFromData(data)
 }
