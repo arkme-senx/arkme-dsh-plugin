@@ -916,7 +916,9 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       query: (params: { team_id: number; mount?: string; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }) => client.request('mp.teamCollection.query', params),
       sync: (params: { team_id: number; mount?: string; acl_version?: string; collection?: string; since_seq: number; limit?: number }) => client.request('mp.teamCollection.sync', params),
       listMounts: (params: { team_id: number }) => client.request('mp.teamCollection.listMounts', params),
-      attendanceRemind: (params: { team_id: number; target_user_id: number; date: string; slot: 'in' | 'out'; kind?: 'punch' | 'makeup' | '' }) => client.request('mp.teamCollection.attendanceRemind', params),
+      attendanceWifiCheck: (params: { team_id: number; mount?: string }) => client.request('mp.teamCollection.attendanceWifiCheck', params),
+      attendancePunch: (params: { team_id: number; mount?: string; punch_type: 'wifi' | 'field'; direction?: 'in' | 'out' | 'auto'; note?: string; field_location_label?: string; idempotency_key?: string; client_schema_version?: number }) => client.request('mp.teamCollection.attendancePunch', params),
+      attendanceRemind: (params: { team_id: number; mount?: string; target_user_id: number; date: string; slot: 'in' | 'out'; kind?: 'punch' | 'makeup' | '' }) => client.request('mp.teamCollection.attendanceRemind', params),
       resync: async (params: { team_id: number; mount?: string; acl_version?: string; collection: string; limit?: number; anchor_seq?: number; stored_schema_version?: number }) => {
         const teamId = typeof params.team_id === 'number' && Number.isSafeInteger(params.team_id) && params.team_id > 0 ? params.team_id : 0
         const col = typeof params.collection === 'string' ? params.collection.trim() : ''

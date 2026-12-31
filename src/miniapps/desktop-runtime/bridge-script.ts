@@ -1091,6 +1091,8 @@ ${strictFlagSnippet}${bootstrapSnippet}${bootEpochSnippet}${bootCacheSnippet}
         query: function (p) { return call('mp.teamCollection.query', p || {}); },
         sync: function (p) { return call('mp.teamCollection.sync', p || {}); },
         listMounts: function (p) { return call('mp.teamCollection.listMounts', p || {}); },
+        attendanceWifiCheck: function (p) { return call('mp.teamCollection.attendanceWifiCheck', p || {}); },
+        attendancePunch: function (p) { return call('mp.teamCollection.attendancePunch', p || {}); },
         attendanceRemind: function (p) { return call('mp.teamCollection.attendanceRemind', p || {}); },
         resync: function (p) {
           var opts = p || {};

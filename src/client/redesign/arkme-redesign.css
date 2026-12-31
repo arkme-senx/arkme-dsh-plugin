@@ -288,7 +288,7 @@ span.arkme-forward-search {
 .arkme-message-send-spinner {
   flex: none;
   opacity: .55;
-  animation: arkme-harness-running 1.1s linear 150ms infinite;
+  animation: arkme-harness-running 1.1s linear infinite;
 }
 @media (prefers-reduced-motion: reduce) {
   .arkme-message-send-spinner { animation: none; }

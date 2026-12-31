@@ -140,6 +140,7 @@ import {
   type DesktopResolvedCloudMeta,
 } from './desktop-runtime/local-store.js'
 import { isOfflineTransportError } from '../services/http-transport.js'
+import { normalizeClientBridgeUpgradeError } from '../services/service-error.js'
 
 /**
  * Server `open_policy.mode` values eligible for Local-First instant reopen once the user has
@@ -2194,16 +2195,21 @@ export class ArkmeDesktopMiniAppRuntime {
         revoked?: boolean
       }
       const pullTeamId = typeof input.teamId === 'number' && Number.isSafeInteger(input.teamId) && input.teamId > 0 ? input.teamId : undefined
-      const resolved = await this.options.extensionPost<ResolveInstallPayload>(
-        '/api/v1/extensions/resolve-install',
-        {
-          extension_id: extensionId,
-          client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
-          ...(pullTeamId !== undefined ? { team_id: pullTeamId } : {}),
-          ...(input.version?.trim() ? { version: input.version.trim() } : {}),
-        },
-        input.signal,
-      )
+      let resolved: ResolveInstallPayload
+      try {
+        resolved = await this.options.extensionPost<ResolveInstallPayload>(
+          '/api/v1/extensions/resolve-install',
+          {
+            extension_id: extensionId,
+            client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
+            ...(pullTeamId !== undefined ? { team_id: pullTeamId } : {}),
+            ...(input.version?.trim() ? { version: input.version.trim() } : {}),
+          },
+          input.signal,
+        )
+      } catch (resolveErr) {
+        throw normalizeClientBridgeUpgradeError(resolveErr, { path: '/api/v1/extensions/resolve-install' })
+      }
       if (resolved.revoked === true) {
         throw new Error('该小程序已被撤销或下架，无法拉取源码')
       }
@@ -2596,7 +2602,7 @@ export class ArkmeDesktopMiniAppRuntime {
         })
         if (offlineFast) return offlineFast
       }
-      throw resolveErr
+      throw normalizeClientBridgeUpgradeError(resolveErr, { path: '/api/v1/extensions/resolve-install' })
     }
     if (resolved.revoked === true) {
       throw new Error('该小程序已被撤销或下架，无法体验')
@@ -3603,15 +3609,20 @@ export class ArkmeDesktopMiniAppRuntime {
       platform_capabilities?: MiniAppPlatformCapability[]
       pending_capability_upgrades?: string[]
     }
-    const resolved = await this.options.extensionPost<ResolveSystemInstallPayload>(
-      '/api/v1/extensions/resolve-install',
-      {
-        system_slug: slug,
-        client_bridge_version: '1.0.0',
-        ...(input.version?.trim() ? { version: input.version.trim() } : {}),
-      },
-      input.signal,
-    )
+    let resolved: ResolveSystemInstallPayload
+    try {
+      resolved = await this.options.extensionPost<ResolveSystemInstallPayload>(
+        '/api/v1/extensions/resolve-install',
+        {
+          system_slug: slug,
+          client_bridge_version: '1.0.0',
+          ...(input.version?.trim() ? { version: input.version.trim() } : {}),
+        },
+        input.signal,
+      )
+    } catch (resolveErr) {
+      throw normalizeClientBridgeUpgradeError(resolveErr, { path: '/api/v1/extensions/resolve-install' })
+    }
     if (resolved.revoked === true) {
       throw new Error('该官方系统组件暂不可用，请稍后重试')
     }

@@ -6,6 +6,8 @@ import vm from 'node:vm'
 import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ArkmeDesktopMiniAppRuntime } from '../../src/miniapps/desktop-runtime.js'
+import { ArkmeService } from '../../src/arkme-service.js'
+import { ArkmeUpstreamResponseError } from '../../src/services/service.js'
 import { packMiniAppDirectoryToZip } from '../../src/miniapps/publisher.js'
 import { applyDeterministicManifestFixes } from '../../src/miniapps/self-heal.js'
 import { generateMiniAppTemplateFiles, MINIAPP_PLACEHOLDER_ICON_PNG_BASE64 } from '../../src/miniapps/template.js'
@@ -1490,5 +1492,156 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
     ])
     expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1)
     expect(results.filter(r => r.status === 'rejected')).toHaveLength(1)
+  })
+
+  it('normalizes HTTP 426 client_bridge_version_too_old errors across openCloud, openCloudSystem, and pullCloudBundle without exposing raw 40001 suffix', async () => {
+    const extId = 'mp-abcdef0123456789abcdef0123456789'
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      // 1) Raw unnormalized 426 error (e.g. custom host adapter with raw service code suffix)
+      const runtimeRaw = new ArkmeDesktopMiniAppRuntime({
+        extensionPost: vi.fn(async () => {
+          throw new ArkmeUpstreamResponseError(
+            'arkme-code-40001',
+            '当前客户端版本过低，请升级以运行该小程序（需要桥接版本 >= 2.12.0）（服务错误码 40001）',
+            false,
+            426,
+            { reason_code: 'client_bridge_version_too_old' },
+            { upstreamStatus: 426 },
+          )
+        }),
+        runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+        currentUserId: async () => 1006,
+        webPort: 34576,
+      })
+      activeRuntimes.push(runtimeRaw)
+
+      for (const invoke of [
+        () => runtimeRaw.openCloud({ extensionId: extId }),
+        () => runtimeRaw.openCloudSystem({ systemSlug: 'contacts' }),
+        () => runtimeRaw.pullCloudBundle({ extensionId: extId, destDir: path.join(makeTempDir('arkme-mp-426-'), 'app') }),
+      ]) {
+        const caught = await invoke().catch(error => error)
+        expect(caught).toMatchObject({
+          code: 'client_bridge_version_too_old',
+          reason: 'client_bridge_version_too_old',
+          message: '当前客户端版本过低，请升级即我桌面端至最新版本后重试（需要桥接版本 >= 2.12.0）',
+          retryable: false,
+          httpStatus: 426,
+          upstreamStatus: 426,
+        })
+        expect((caught as Error).message).not.toContain('服务错误码')
+      }
+
+      // 2) Already-normalized error from ArkmeService.extensionPost passes through idempotently without extra warning
+      warnSpy.mockClear()
+      const preNormalized = new ArkmeUpstreamResponseError(
+        'client_bridge_version_too_old',
+        '当前客户端版本过低，请升级即我桌面端至最新版本后重试（需要桥接版本 >= 2.12.0）',
+        false,
+        426,
+        { reason_code: 'client_bridge_version_too_old' },
+        { reason: 'client_bridge_version_too_old', upstreamStatus: 426 },
+      )
+      const runtimeNormalized = new ArkmeDesktopMiniAppRuntime({
+        extensionPost: vi.fn(async () => { throw preNormalized }),
+        runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+        currentUserId: async () => 1006,
+        webPort: 34577,
+      })
+      activeRuntimes.push(runtimeNormalized)
+
+      const passthrough = await runtimeNormalized.openCloud({ extensionId: extId }).catch(error => error)
+      expect(passthrough).toBe(preNormalized)
+      expect(warnSpy).not.toHaveBeenCalled()
+
+      // 3) Non-426 errors (e.g. HTTP 400 or 503) or HTTP 426 with a different reason_code pass through untouched
+      const non426Err = new ArkmeUpstreamResponseError(
+        'arkme-code-40001',
+        '原始参数错（服务错误码 40001）',
+        true,
+        503,
+        { reason_code: 'client_bridge_version_too_old' },
+        { upstreamStatus: 503 },
+      )
+      const other426Err = new ArkmeUpstreamResponseError(
+        'arkme-code-40001',
+        '其他升级原因（服务错误码 40001）',
+        false,
+        426,
+        { reason_code: 'other_upgrade_reason' },
+        { upstreamStatus: 426 },
+      )
+      for (const expectedErr of [non426Err, other426Err]) {
+        const runtimePassthrough = new ArkmeDesktopMiniAppRuntime({
+          extensionPost: vi.fn(async () => { throw expectedErr }),
+          runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+          currentUserId: async () => 1006,
+          webPort: 34578,
+        })
+        activeRuntimes.push(runtimePassthrough)
+        const got = await runtimePassthrough.openCloud({ extensionId: extId }).catch(error => error)
+        expect(got).toBe(expectedErr)
+      }
+      expect(warnSpy).not.toHaveBeenCalled()
+
+      // 4) Real ArkmeService.extensionPost chained into ArkmeDesktopMiniAppRuntime preserves top-level non-bridge reason_code & explicit error_code
+      const sessionStore = {
+        session: { userId: 1006, accessToken: 'access', refreshToken: 'refresh' },
+        async read() { return this.session },
+        async write(next: { userId: number; accessToken: string; refreshToken: string }) { this.session = next },
+        async delete() { this.session = undefined as never },
+      }
+      const noopStateStore = {
+        async read() { return undefined },
+        async write() {},
+        async delete() {},
+      } as unknown as ConstructorParameters<typeof ArkmeService>[2]
+      for (const [payload, expected] of [
+        [
+          { code: 40001, message: '其他协议升级要求', reason_code: 'protocol_upgrade_required' },
+          { code: 'arkme-code-40001', reason: 'protocol_upgrade_required', message: '其他协议升级要求（服务错误码 40001）', httpStatus: 426 },
+        ],
+        [
+          { code: 40001, message: '其他协议升级要求', reason_code: 'protocol_upgrade_required', data: {} },
+          { code: 'arkme-code-40001', reason: 'protocol_upgrade_required', message: '其他协议升级要求（服务错误码 40001）', httpStatus: 426 },
+        ],
+        [
+          { code: 40001, message: '其他协议升级要求', reason_code: 'protocol_upgrade_required', data: ['detail-a'] },
+          { code: 'arkme-code-40001', reason: 'protocol_upgrade_required', message: '其他协议升级要求（服务错误码 40001）', httpStatus: 426, responseData: ['detail-a'] },
+        ],
+        [
+          { code: 40001, message: '自定义业务升级要求', error_code: 'custom_upgrade_required' },
+          { code: 'custom_upgrade_required', reason: 'custom_upgrade_required', message: '自定义业务升级要求', httpStatus: 426 },
+        ],
+      ] as const) {
+        const chainedService = new ArkmeService(
+          {
+            environment: 'test',
+            authBaseUrl: 'https://auth.test',
+            recordBaseUrl: 'https://record.test',
+            chatBaseUrl: 'https://chat.test',
+            intelligentBaseUrl: 'https://intelligent.test',
+            audioBaseUrl: 'https://audio.test',
+            worldBaseUrl: 'https://world.test',
+            extensionPublishBaseUrl: 'https://extension.test',
+          } as ConstructorParameters<typeof ArkmeService>[0],
+          sessionStore,
+          noopStateStore,
+          async () => new Response(JSON.stringify(payload), { status: 426, headers: { 'Content-Type': 'application/json' } }),
+        )
+        const chainedRuntime = new ArkmeDesktopMiniAppRuntime({
+          extensionPost: (p, body, signal) => chainedService.extensionPost(p, body, signal),
+          runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+          currentUserId: async () => 1006,
+          webPort: 34579,
+        })
+        activeRuntimes.push(chainedRuntime)
+        await expect(chainedRuntime.openCloud({ extensionId: extId })).rejects.toMatchObject(expected)
+      }
+      expect(warnSpy).not.toHaveBeenCalled()
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 })
