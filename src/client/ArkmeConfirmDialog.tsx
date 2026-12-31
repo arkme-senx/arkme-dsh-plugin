@@ -62,6 +62,7 @@ type ArkmeDialogProps = {
   busyLabel: string
   confirmTone?: 'primary' | 'danger'
   confirmDisabled?: boolean
+  footerLeading?: ReactNode
   onConfirm: () => void
 })
 
@@ -161,14 +162,17 @@ export function ArkmeConfirmDialog(props: ArkmeDialogProps) {
       <p style={styles.description}>{props.description}</p></>}
       {props.children}
       {props.error === undefined || props.error === '' ? null : <div role="alert" style={styles.error}>{props.error}</div>}
-      {props.layout !== 'picker' && <footer style={styles.footer}>
-        <button data-arkme-feedback="neutral" ref={cancelRef} type="button" style={{ ...styles.button, ...(closeDisabled ? styles.disabled : {}) }} disabled={closeDisabled} onClick={props.onClose}>{props.cancelLabel ?? tr("取消")}</button>
-        <button data-arkme-feedback="primary"
-          type="button"
-          style={{ ...styles.button, ...styles[props.confirmTone ?? 'primary'], ...(props.busy || props.confirmDisabled ? styles.disabled : {}) }}
-          disabled={props.busy || props.confirmDisabled}
-          onClick={props.onConfirm}
-        >{props.busy ? props.busyLabel : props.confirmLabel}</button>
+      {props.layout !== 'picker' && <footer style={props.footerLeading === undefined ? styles.footer : { ...styles.footer, justifyContent: 'space-between', alignItems: 'center' }}>
+        {props.footerLeading === undefined ? null : <div>{props.footerLeading}</div>}
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+          <button data-arkme-feedback="neutral" ref={cancelRef} type="button" style={{ ...styles.button, ...(closeDisabled ? styles.disabled : {}) }} disabled={closeDisabled} onClick={props.onClose}>{props.cancelLabel ?? tr("取消")}</button>
+          <button data-arkme-feedback="primary"
+            type="button"
+            style={{ ...styles.button, ...styles[props.confirmTone ?? 'primary'], ...(props.busy || props.confirmDisabled ? styles.disabled : {}) }}
+            disabled={props.busy || props.confirmDisabled}
+            onClick={props.onConfirm}
+          >{props.busy ? props.busyLabel : props.confirmLabel}</button>
+        </div>
       </footer>}
     </section>
   </div>

@@ -5,7 +5,7 @@ import type { ArkmeTeamAvatar } from './team-profile-contract.js'
 
 /** Built-in App transport. SDK and Tools expose the typed TeamMessagePort. */
 export type TeamAppOperation = `team.app.${
-  'external.list' | 'external.mine' | 'external.share' | 'external.unshare' | 'external.page' | 'directory' | 'teams' | 'members' | 'member.remove' | 'member.set-role' | 'leave' | 'create' | 'create.check' | 'join'
+  'external.list' | 'external.mine' | 'external.share' | 'external.unshare' | 'external.page' | 'directory' | 'teams' | 'members' | 'member.remove' | 'member.set-role' | 'member.self-nickname.set' | 'leave' | 'create' | 'create.check' | 'join'
   | 'source' | 'channel' | 'channel.configure' | 'official' | 'open' | 'conversations' | 'timeline'
   | 'snapshot.capabilities' | 'snapshot.seal' | 'snapshot.read' | 'snapshot.receipt'
   | 'history' | 'history.chunk' | 'extensions' | 'copy-link' | 'report' | 'preflight' | 'locate' | 'send.enqueue' | 'send.tasks' | 'send.retry-task' | 'send.cancel-task' | 'send' | 'send.status' | 'edit' | 'delete' | 'recall' | 'cancel' | 'home.visibility' | 'read' | 'receipts' | 'receipt-summaries' | 'receipt-summaries.local-cache' | 'read-states' | 'block'
@@ -158,6 +158,62 @@ export interface TeamReceipts {
   senderExcluded?: boolean
   members: TeamReceiptMember[]
 }
+export const TEAM_MEMBER_NICKNAME_MAX_RUNES = 20
+
+// Matches Go unicode.IsSpace (used by strings.TrimSpace in jotmo-team SanitizeRunes):
+// U+0085, U+2028, U+2029 are trimmed while U+FEFF is preserved, unlike JS String.prototype.trim().
+const GO_SPACE_PREFIX = /^\p{White_Space}+/u
+const GO_SPACE_SUFFIX = /\p{White_Space}+$/u
+
+function trimGoSpace(raw: string): string {
+  return raw.replace(GO_SPACE_PREFIX, '').replace(GO_SPACE_SUFFIX, '')
+}
+
+export function isBlankTeamNicknameInput(raw: string): boolean {
+  return trimGoSpace(raw) === ''
+}
+
+/** Mirrors jotmo-team internal/teamagent.SanitizeRunes without truncating length. */
+export function sanitizeTeamMemberNickname(raw: string): string {
+  const trimmed = trimGoSpace(raw)
+  let cleaned = ''
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = trimmed.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cleaned += trimmed[i]! + trimmed[i + 1]!
+        i += 1
+      }
+      continue
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      cleaned += ' '
+      continue
+    }
+    if (code < 0x20 || code === 0x7f) continue
+    cleaned += trimmed[i]!
+  }
+  return trimGoSpace(cleaned)
+}
+
+export function countTeamNicknameRunes(raw: string): number {
+  return Array.from(sanitizeTeamMemberNickname(raw)).length
+}
+
+export interface TeamMemberNicknameUpdate {
+  teamNickname: string
+  arkmeNickname: string
+  displayName: string
+  updatedAtMillis: number
+}
+
+export interface TeamMemberNicknameUpdateResult extends TeamMemberNicknameUpdate {
+  teamRef: string
+  userRef?: string
+}
+
 export interface TeamMembers {
   /** Present only for an authorized Team-side conversation-scoped read. */
   visitor?: TeamIdentity
@@ -194,6 +250,7 @@ export interface TeamExtensionPage { message: TeamMessage; items: TeamMessage[];
 export interface TeamMessageChangeHint {
   canonicalChatSourceKey?:string
   kind: string
+  teamKey?: string
   messageRevision?: number
   conversationRevision?: number
   sequence?: number

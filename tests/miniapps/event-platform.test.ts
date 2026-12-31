@@ -167,7 +167,10 @@ describe('MiniApp Event Platform (16 primitives & event:* scopes)', () => {
       result: { operation_id: req.operation_id, echoed: req.input },
     }))
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke,
       currentUserId: async () => 11,
     })

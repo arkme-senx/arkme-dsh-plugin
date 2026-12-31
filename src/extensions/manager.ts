@@ -857,6 +857,62 @@ export class ArkmeExtensionManager {
     return await this.client.touchRecentMiniApp(input, signal)
   }
 
+  async listTeamDataSpaces(input: {
+    team_id: number
+    limit?: number
+    cursor?: string
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpacesListWire> {
+    return await this.client.listTeamDataSpaces(input, signal, options)
+  }
+
+  async getTeamDataSpace(input: {
+    team_id: number
+    space_id?: string
+    slug?: string
+    source_extension_id?: string
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceGetWire> {
+    return await this.client.getTeamDataSpace(input, signal, options)
+  }
+
+  async adoptTeamDataSpace(input: {
+    team_id: number
+    source_extension_id: string
+    slug: string
+    display_name?: string
+    description?: string
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceAdoptWire> {
+    return await this.client.adoptTeamDataSpace(input, signal, options)
+  }
+
+  async listTeamDataSpaceBindings(input: {
+    team_id: number
+    space_id?: string
+    extension_id?: string
+    include_revoked?: boolean
+    limit?: number
+    cursor?: string
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceBindingsListWire> {
+    return await this.client.listTeamDataSpaceBindings(input, signal, options)
+  }
+
+  async grantTeamDataSpaceBinding(input: {
+    team_id: number
+    space_id: string
+    extension_id: string
+    mount_key: string
+    approved_version?: string
+    collection_grants: Record<string, import('./types.js').ArkmeTeamDataSpaceCollectionGrant>
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceBindingGrantWire> {
+    return await this.client.grantTeamDataSpaceBinding(input, signal, options)
+  }
+
+  async revokeTeamDataSpaceBinding(input: {
+    team_id: number
+    binding_id: string
+  }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceBindingRevokeWire> {
+    return await this.client.revokeTeamDataSpaceBinding(input, signal, options)
+  }
+
   async publishSessions(limit = 20, offset = 0, signal?: AbortSignal): Promise<ArkmeExtensionPublishPage> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0 || offset > 10000) throw new TypeError('发布记录分页参数无效')
     return await this.client.listPublishSessions(limit, offset, signal)

@@ -130,6 +130,7 @@ arkoImagesV1?:true
     arkoInteractionTimelineV1?: true
     officialNotificationsV1?: true
     miniAppNotificationsV1?: true
+    teamDataSpacesV1?: true
     entityArchive?: true
     /** Paged five-section directory, including coverage and Host-owned recovery. */
     teamMessageExtensions?: 1

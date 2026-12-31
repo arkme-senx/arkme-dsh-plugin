@@ -542,7 +542,10 @@ describe('desktop-runtime cacheDir quota LRU GC', () => {
 
     // runtime.close() aborts GC immediately instead of awaiting a stalled pruneCachePromise
     const rt = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({ allowed: true }) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { allowed: true } as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 1,
       webPort: 18999,
@@ -562,7 +565,10 @@ describe('desktop-runtime sessions LRU eviction closure', () => {
     const finalizedSummaries: Array<{ activityId?: string; metrics?: Record<string, unknown> }> = []
     let mediaAborted = false
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 7,
       webPort: 18999,
@@ -714,7 +720,10 @@ describe('desktop-runtime sessions LRU eviction closure', () => {
 
   it('refreshes LRU recency on openUsageSession so an active older session survives eviction of an idle newer session', async () => {
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 7,
       webPort: 18999,
@@ -736,7 +745,10 @@ describe('desktop-runtime sessions LRU eviction closure', () => {
   it('closes every active visitId when destroySession runs on a session with multiple open visits', async () => {
     const closedVisits: string[] = []
     const runtime = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({}) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return {} as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 7,
       webPort: 18999,
@@ -1166,7 +1178,10 @@ describe('chat-import-host-bridge messages keyword scan paging', () => {
     })
 
     const rt = new ArkmeDesktopMiniAppRuntime({
-      extensionPost: vi.fn(async () => ({ allowed: true }) as never),
+      extensionPost: vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        return { allowed: true } as never
+      }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
       currentUserId: async () => 11,
       webPort: 18999,

@@ -119,8 +119,8 @@ afterEach(async () => {
 })
 
 describe('Desktop Tag Space v1.1.0 & tag:manage bridge', () => {
-  it('advertises bridge 2.11.0 and validates tag:manage manifest constraints', () => {
-    expect(DESKTOP_MINIAPP_BRIDGE_VERSION).toBe('2.11.0')
+  it('advertises bridge 2.15.0 (superset of 2.11.0) and validates tag:manage manifest constraints', () => {
+    expect(DESKTOP_MINIAPP_BRIDGE_VERSION).toBe('2.15.0')
     expect(resolveTagSpaceMiniAppExtensionId('prod:11')).toBe(OFFICIAL_TAG_SPACE_PROD_ID)
     expect(resolveTagSpaceMiniAppExtensionId('test:11')).toBe(OFFICIAL_TAG_SPACE_TEST_ID)
     expect(isOfficialTagSpaceMiniAppId(OFFICIAL_TAG_SPACE_PROD_ID, 'prod')).toBe(true)
@@ -228,7 +228,8 @@ describe('Desktop Tag Space v1.1.0 & tag:manage bridge', () => {
     const extensionPost = vi.fn(async (apiPath: string) => {
       if (apiPath === '/api/v1/extensions/resolve-install') return bundle.resolution as never
       if (apiPath === '/api/v1/miniapps/grants/list') return { items: [] } as never
-      if (apiPath === '/api/v1/miniapps/grants/upsert') return { ok: true } as never
+      if (apiPath === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+      if (apiPath === '/api/v1/miniapps/grants/upsert-conditional') return { ok: true, grant_revision: 1 } as never
       return {} as never
     })
     const runtimeInvoke = vi.fn(async (body: { operation_id: string; input: Record<string, unknown> }) => {

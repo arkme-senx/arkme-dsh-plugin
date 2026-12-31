@@ -326,6 +326,9 @@ describe('ArkmeDesktopMiniAppRuntime teamCollection & selected_teams isolation',
       opts?: { headers?: Record<string, string> },
     ) => {
       extCalls.push({ path: endpoint, body, ...(opts?.headers ? { headers: opts.headers } : {}) })
+      if (endpoint === '/api/v1/miniapps/grants/get') {
+        throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+      }
       if (endpoint.startsWith('/api/v1/miniapps/team-collection/')) {
         return { ok: true, endpoint, team_id: body.team_id, items: [] } as never
       }
@@ -372,7 +375,7 @@ describe('ArkmeDesktopMiniAppRuntime teamCollection & selected_teams isolation',
       ],
     })
     expect(confirmed.grantsConfirmed).toBe(true)
-    const grantUpsertCall = extCalls.find((c) => c.path === '/api/v1/miniapps/grants/upsert')
+    const grantUpsertCall = extCalls.find((c) => c.path === '/api/v1/miniapps/grants/upsert-conditional')
     expect(grantUpsertCall?.body.grants).toEqual([
       { scope: 'storage:team', range: 'selected_teams', allowed_team_ids: [101, 202] },
       { scope: 'team_agent:read', range: 'selected_teams', allowed_team_ids: [101] },
@@ -403,7 +406,11 @@ describe('ArkmeDesktopMiniAppRuntime teamCollection & selected_teams isolation',
     })
     expect((okUpsert.reply?.result as { ok: boolean }).ok).toBe(true)
     const tcCall = extCalls.find((c) => c.path === '/api/v1/miniapps/team-collection/upsert')
-    expect(tcCall?.headers).toEqual({ 'X-Arkme-MiniApp-Bridge': '1' })
+    expect(tcCall?.headers?.['X-Arkme-MiniApp-Bridge']).toBe('1')
+    expect(tcCall?.headers?.['X-Arkme-MiniApp-Version']).toBe('1.0.0')
+    expect(tcCall?.headers?.['X-Arkme-MiniApp-Web-SHA256']).toMatch(/^[a-f0-9]{64}$/)
+    expect(tcCall?.body.client_version).toBeUndefined()
+    expect(tcCall?.body.client_web_sha256).toBeUndefined()
     expect(tcCall?.body.team_id).toBe(101)
     expect(tcCall?.body.extension_id).toBe(extId)
     expect(tcCall?.body.client_schema_version).toBe(1)
@@ -632,7 +639,11 @@ describe('Host API teamRef boundary (ZERO raw team_id exposure to renderer)', ()
     const upsertCalls: Array<Record<string, unknown>> = []
     const miniAppRuntime = new ArkmeDesktopMiniAppRuntime({
       extensionPost: vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
-        if (endpoint === '/api/v1/miniapps/grants/upsert') upsertCalls.push(body)
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        if (endpoint === '/api/v1/miniapps/grants/upsert-conditional') {
+          upsertCalls.push(body)
+          return { ok: true, grant_revision: upsertCalls.length } as never
+        }
         return {} as never
       }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
@@ -757,7 +768,11 @@ describe('Host API teamRef boundary (ZERO raw team_id exposure to renderer)', ()
     const upsertCalls: Array<Record<string, unknown>> = []
     const miniAppRuntime = new ArkmeDesktopMiniAppRuntime({
       extensionPost: vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
-        if (endpoint === '/api/v1/miniapps/grants/upsert') upsertCalls.push(body)
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        if (endpoint === '/api/v1/miniapps/grants/upsert-conditional') {
+          upsertCalls.push(body)
+          return { ok: true, grant_revision: upsertCalls.length } as never
+        }
         return {} as never
       }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
@@ -865,7 +880,11 @@ describe('Host API teamRef boundary (ZERO raw team_id exposure to renderer)', ()
     const upsertCalls: Array<Record<string, unknown>> = []
     const miniAppRuntime = new ArkmeDesktopMiniAppRuntime({
       extensionPost: vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
-        if (endpoint === '/api/v1/miniapps/grants/upsert') upsertCalls.push(body)
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        if (endpoint === '/api/v1/miniapps/grants/upsert-conditional') {
+          upsertCalls.push(body)
+          return { ok: true, grant_revision: upsertCalls.length } as never
+        }
         return {} as never
       }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
@@ -1187,7 +1206,11 @@ describe('Host API teamRef boundary (ZERO raw team_id exposure to renderer)', ()
     const upsertCalls: Array<Record<string, unknown>> = []
     const miniAppRuntime = new ArkmeDesktopMiniAppRuntime({
       extensionPost: vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
-        if (endpoint === '/api/v1/miniapps/grants/upsert') upsertCalls.push(body)
+        if (endpoint === '/api/v1/miniapps/grants/get') throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+        if (endpoint === '/api/v1/miniapps/grants/upsert-conditional') {
+          upsertCalls.push(body)
+          return { ok: true, grant_revision: upsertCalls.length } as never
+        }
         return {} as never
       }),
       runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
