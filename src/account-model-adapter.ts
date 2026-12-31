@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/dsh-default-model-and-arko-file-attachment.md (跨端对齐必读：电脑端未配Key默认托管模型自愈与云端Arko文件附件契约)
 import type { Context } from '@deepseek-ai/cordis'
 import { LlmAdapter, LlmError, resolveRetryPolicy, type GenerateOptions, type LlmModelInfo, type LlmResolvedModelInfo, type PreparedAdapterCall, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { PiAiAdapter, type ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
@@ -9,6 +10,7 @@ import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messag
 import { createHash, randomUUID } from 'node:crypto'
 import { accountModelSupportsDsh, accountModelDshIssues, type AccountModel, type AccountModelSettings } from './account-models.js'
 import { readSessionEvents } from './dsh-session-events.js'
+import { ARKME_MANAGED_MODEL, ARKME_MANAGED_PROVIDER } from './managed-ai/adapter.js'
 import { turnOperationId } from './managed-ai/operation.js'
 import { MODEL_HUB_PROVIDER, resolveModelHubMainChatRoute } from './model-hub-adapter.js'
 import type { ArkmeService } from './arkme-service.js'
@@ -103,15 +105,113 @@ export function registerAccountModelAdapter(ctx: Context, service: ArkmeService,
   return registration
 }
 
+const BUILTIN_UNCONFIGURED_PROVIDERS = new Set(['deepseek-official', 'deepseek-account'])
+
 export function registerAccountModelDefault(ctx: Context, service: ArkmeService, store: import('./keychain-store.js').ArkmeSecureValueStore, scope: () => Promise<string>) {
   ctx.inject(['agentDefaultModel'], defaults => {
     let active = true, serial: Promise<void> = Promise.resolve()
-    const sync = () => {
+    let adapterEpoch = 0
+    let restoreDeferred = false
+    const ownedKey = (accountScope: string) => `owned-default:${accountScope}`
+    const readSelection = async (storageKey: string): Promise<import('@deepseek-ai/dsh-agent').ModelSelection | undefined> => {
+      const raw = await store.read(storageKey)
+      if (!raw) return undefined
+      try { return JSON.parse(raw) as import('@deepseek-ai/dsh-agent').ModelSelection }
+      catch { return undefined }
+    }
+    const llmService = () => (ctx as unknown as {
+      llm?: { listModels?: (provider: string) => Promise<readonly LlmModelInfo[]> }
+      get?: (name: string) => unknown
+    }).llm ?? (ctx as unknown as { get?: (name: string) => unknown }).get?.('llm') as
+      | { listModels?: (provider: string) => Promise<readonly LlmModelInfo[]> }
+      | undefined
+    const isUnconfiguredBuiltinSelection = async (
+      selection: import('@deepseek-ai/dsh-agent').ModelSelection | undefined,
+    ): Promise<boolean> => {
+      const provider = selection?.provider?.trim() ?? ''
+      if (provider === '') return true
+      if (!BUILTIN_UNCONFIGURED_PROVIDERS.has(provider)) return false
+      const listModels = llmService()?.listModels
+      if (typeof listModels !== 'function') return false
+      try {
+        const models = await listModels.call(llmService(), provider)
+        return models.length === 0
+      } catch (error) {
+        const code = typeof error === 'object' && error !== null && 'code' in error ? String((error as { code?: unknown }).code) : ''
+        return code === 'NO_ADAPTER' || code === 'UNKNOWN_PROVIDER'
+      }
+    }
+    const sameSelection = (
+      left: import('@deepseek-ai/dsh-agent').ModelSelection | undefined,
+      right: import('@deepseek-ai/dsh-agent').ModelSelection | undefined,
+    ): boolean =>
+      (left?.provider ?? '') === (right?.provider ?? '')
+      && (left?.model ?? '') === (right?.model ?? '')
+      && (left?.reasoningEffort ?? '') === (right?.reasoningEffort ?? '')
+    const isSelectionStillOwned = (
+      current: import('@deepseek-ai/dsh-agent').ModelSelection | undefined,
+      owned: import('@deepseek-ai/dsh-agent').ModelSelection | undefined,
+    ): boolean =>
+      owned !== undefined
+        ? sameSelection(current, owned)
+        : (current?.provider === MODEL_HUB_PROVIDER || current?.provider === ACCOUNT_MODEL_PROVIDER)
+    const resolveManagedDefaultSelection = async (): Promise<import('@deepseek-ai/dsh-agent').ModelSelection | undefined> => {
+      const listModels = llmService()?.listModels
+      if (typeof listModels !== 'function') return undefined
+      try {
+        const models = await listModels.call(llmService(), ARKME_MANAGED_PROVIDER)
+        const chosen = models.find(item => item.id === ARKME_MANAGED_MODEL) ?? models[0]
+        return chosen ? { provider: ARKME_MANAGED_PROVIDER, model: chosen.id } : undefined
+      } catch {
+        return undefined
+      }
+    }
+    const healUnconfiguredDefault = async (
+      nativeDefault: import('@deepseek-ai/dsh-agent-default-model').AgentDefaultModelConfig,
+      expectedScope: string,
+    ): Promise<void> => {
+      const startEpoch = adapterEpoch
+      const snapshot = nativeDefault.currentSelection()
+      if (!await isUnconfiguredBuiltinSelection(snapshot)) return
+      const managed = await resolveManagedDefaultSelection()
+      if (!managed) return
+      const stillUnconfigured = await isUnconfiguredBuiltinSelection(snapshot)
+      const latestScope = await scope()
+      // Final synchronous gate right before saveSelection: no awaits after checking active, adapterEpoch, and currentSelection.
+      if (!stillUnconfigured || !active || latestScope !== expectedScope || adapterEpoch !== startEpoch) return
+      if (!sameSelection(nativeDefault.currentSelection(), snapshot)) return
+      await nativeDefault.saveSelection(managed)
+    }
+    const sync = (reason: 'full' | 'adapters' = 'full') => {
       const update = async () => {
         const currentScope = await scope()
+        if (!active) return
         const nativeDefault = defaults.get('agentDefaultModel') as import('@deepseek-ai/dsh-agent-default-model').AgentDefaultModelConfig
-        const previousScope=await store.read('active-account-default')
-        if(previousScope && previousScope!==currentScope){const prior=await store.read(`system-default:${previousScope}`);if(prior&&active&&await scope()===currentScope)await nativeDefault.saveSelection(JSON.parse(prior));await store.delete('active-account-default')}
+        if (reason === 'adapters' && !restoreDeferred) {
+          // Adapter catalog updates must never re-apply Model Hub/BYOK over a user's manual selection;
+          // they only heal an unconfigured built-in default (or finish a deferred restore).
+          await healUnconfiguredDefault(nativeDefault, currentScope)
+          return
+        }
+        const previousScope = await store.read('active-account-default')
+        if (!active || await scope() !== currentScope) return
+        if (previousScope && previousScope !== currentScope) {
+          const priorKey = `system-default:${previousScope}`
+          const prior = await readSelection(priorKey)
+          const priorOwned = await readSelection(ownedKey(previousScope))
+          const beforeCrossRestore = nativeDefault.currentSelection()
+          const latestScope = await scope()
+          // Never delete persisted backup if this task became stale or was disposed mid-read.
+          if (!active || latestScope !== currentScope) return
+          if (prior && isSelectionStillOwned(beforeCrossRestore, priorOwned)) {
+            if (sameSelection(nativeDefault.currentSelection(), beforeCrossRestore)) {
+              await nativeDefault.saveSelection(prior)
+            }
+          }
+          await store.delete(priorKey)
+          await store.delete(ownedKey(previousScope))
+          await store.delete('active-account-default')
+        }
         const key = `system-default:${currentScope}`
         let hubRoute: string | undefined
         let hubCatalogFailed = false
@@ -128,7 +228,9 @@ export function registerAccountModelDefault(ctx: Context, service: ArkmeService,
         if (hubRoute) {
           if (!previous) await store.write(key, JSON.stringify(nativeDefault.currentSelection()))
           if (await scope() !== currentScope || !active) return
-          await nativeDefault.saveSelection({ provider: MODEL_HUB_PROVIDER, model: hubRoute })
+          const target = { provider: MODEL_HUB_PROVIDER, model: hubRoute }
+          await nativeDefault.saveSelection(target)
+          await store.write(ownedKey(currentScope), JSON.stringify(target))
           await store.write('active-account-default', currentScope)
           return
         }
@@ -136,8 +238,17 @@ export function registerAccountModelDefault(ctx: Context, service: ArkmeService,
           // Do not roll back an active Model Hub default on a transient catalog fetch failure.
           return
         }
-        const settings = await service.accountModels(currentScope)
+        let settings: AccountModelSettings | undefined
+        try {
+          settings = await service.accountModels(currentScope)
+        } catch {
+          settings = undefined
+        }
         if (!active || await scope() !== currentScope) return
+        if (!settings) {
+          await healUnconfiguredDefault(nativeDefault, currentScope)
+          return
+        }
         const route = settings.enabled ? (settings.preferences.scenes.dsh || settings.preferences.default_route) : ''
         const model = settings.enabled ? settings.models.find(model => model.route === route && !model.disabled) : undefined
         if (model) {
@@ -145,20 +256,62 @@ export function registerAccountModelDefault(ctx: Context, service: ArkmeService,
           const selected = model.execution === 'cloud' ? { provider: ACCOUNT_MODEL_PROVIDER, model: model.route } : { provider: model.host_provider!, model: model.model_key }
           if (await scope() !== currentScope || !active) return
           await nativeDefault.saveSelection(selected)
-          await store.write('active-account-default',currentScope)
+          await store.write(ownedKey(currentScope), JSON.stringify(selected))
+          await store.write('active-account-default', currentScope)
         } else if (previous && (!route || route === 'system-default' || (!hubCatalogFailed && nativeDefault.currentSelection()?.provider === MODEL_HUB_PROVIDER))) {
           if (await scope() !== currentScope || !active) return
-          await nativeDefault.saveSelection(JSON.parse(previous) as import('@deepseek-ai/dsh-agent').ModelSelection)
+          const startEpoch = adapterEpoch
+          const beforeRestore = nativeDefault.currentSelection()
+          const persistedOwned = await readSelection(ownedKey(currentScope))
+          if (!isSelectionStillOwned(beforeRestore, persistedOwned)) {
+            // User manually picked a different provider: retire stale backup so queued syncs cannot overwrite it.
+            await store.delete(key)
+            await store.delete(ownedKey(currentScope))
+            await store.delete('active-account-default')
+            return
+          }
+          const restored = JSON.parse(previous) as import('@deepseek-ai/dsh-agent').ModelSelection
+          const fallback = await isUnconfiguredBuiltinSelection(restored)
+            ? await resolveManagedDefaultSelection()
+            : undefined
+          const stillUnconfigured = fallback ? await isUnconfiguredBuiltinSelection(restored) : false
+          const latestScope = await scope()
+          if (!active || latestScope !== currentScope) return
+          if (!sameSelection(nativeDefault.currentSelection(), beforeRestore)) {
+            // User switched selection while awaiting discovery: discard stale backup and preserve user's new choice.
+            await store.delete(key)
+            await store.delete(ownedKey(currentScope))
+            await store.delete('active-account-default')
+            return
+          }
+          // If adapters changed while probing, keep backup intact and let the already-queued sync re-evaluate cleanly.
+          if (fallback && adapterEpoch !== startEpoch) {
+            restoreDeferred = true
+            return
+          }
+          restoreDeferred = false
+          const finalSelection = fallback && stillUnconfigured ? fallback : restored
+          await nativeDefault.saveSelection(finalSelection)
           await store.delete(key)
+          await store.delete(ownedKey(currentScope))
           await store.delete('active-account-default')
+        } else if (!route || route === 'system-default') {
+          restoreDeferred = false
+          await healUnconfiguredDefault(nativeDefault, currentScope)
         }
       }
       serial = serial.then(update, update).catch(() => undefined)
     }
-    sync()
-    const stop = service.onAccountModelsChanged(sync)
-    const stopHub = typeof service.onModelHubChanged === 'function' ? service.onModelHubChanged(sync) : () => undefined
-    const stopScope = service.accountScope.subscribe(sync)
-    defaults.effect(() => () => { active = false; stop(); stopHub(); stopScope() }, 'dsh-arkme: account model default selection')
+    sync('full')
+    const stop = service.onAccountModelsChanged(() => sync('full'))
+    const stopHub = typeof service.onModelHubChanged === 'function' ? service.onModelHubChanged(() => sync('full')) : () => undefined
+    const stopScope = service.accountScope.subscribe(() => sync('full'))
+    const stopAdapters = typeof (ctx as unknown as { on?: (event: string, listener: () => void) => () => void }).on === 'function'
+      ? (ctx as unknown as { on: (event: string, listener: () => void) => () => void }).on('llm/adapters-updated', () => {
+        adapterEpoch += 1
+        sync(restoreDeferred ? 'full' : 'adapters')
+      })
+      : () => undefined
+    defaults.effect(() => () => { active = false; stop(); stopHub(); stopScope(); stopAdapters() }, 'dsh-arkme: account model default selection')
   })
 }

@@ -207,3 +207,75 @@ it('does not interpret emoji-like attachment names as message emoji', async () =
  expect(text).toContain('😊')
  expect(text).toContain(image.file_name)
 })
+
+it('projects raw input_attachment files using real MediaService: keeps fileAssetUid when download_url is absent and clears it when unavailable', async () => {
+ const directory = await mkdtemp(join(tmpdir(), 'arko input file history '))
+ const session: ArkmeSessionCredentials = { userId: 7, accessToken: 'synthetic', refreshToken: 'synthetic-refresh' }
+ const uidOnlyItem = {
+  ...wireItem,
+  id: 201,
+  role: 2,
+  content: '帮我总结这份文档',
+  // Real jotmo-intelligent pkg/agentinput.Attachment wire shape (no download_url).
+  input_attachment: {
+   type: 'file',
+   file_asset_uid: 'file-uid-ok',
+   file_name: 'notes.pdf',
+   mime_type: 'application/pdf',
+   size: 4096,
+   sha256: 'b'.repeat(64),
+  },
+ }
+ const unavailableItem = {
+  ...wireItem,
+  id: 202,
+  role: 2,
+  content: '',
+  input_attachment: {
+   type: 'file',
+   file_asset_uid: 'file-uid-gone',
+   file_name: 'deleted.txt',
+   mime_type: 'text/plain',
+   size: 512,
+   availability: 'unavailable',
+  },
+ }
+ const runtime = new ServiceRuntime(
+  { ...config, fileStateDirectory: directory },
+  { async read() { return session }, async write() {}, async delete() {} },
+  { async uniqueCode() { return 'synthetic-profile-key' } } as StateStore,
+  async url => String(url).endsWith('/lifecycle/query')
+   ? json({ revision: 0, items: [] })
+   : json({ items: [uidOnlyItem, unavailableItem], message_ls: [uidOnlyItem, unavailableItem], has_more: false, scanned: 2, consistency: 'live' }),
+ )
+ const { MediaService } = await import('../../src/services/media-service.js')
+ const media = new MediaService(runtime, {} as never, {} as never)
+ const images = {
+  read: vi.fn(),
+  upload: vi.fn(),
+  project: (raw: Record<string, unknown>, viewerUserId: number) => media.richContentBlocks(raw, viewerUserId),
+ }
+ const service = new ArkoService(runtime, new ProfileService(runtime), undefined, images)
+ cleanups.push(async () => { service.dispose(); runtime.dispose(); await rm(directory, { recursive: true, force: true }) })
+ const page = await service.arkoMessages()
+ // Real MediaService omits mediaRef when download_url is absent, while fileAssetUid stays populated for on-demand files.asset.resolve.
+ expect(page.items[0]?.contentBlocks).toEqual([{
+  kind: 'file',
+  mediaRef: '',
+  fileAssetUid: 'file-uid-ok',
+  fileName: 'notes.pdf',
+  mimeType: 'application/pdf',
+  size: 4096,
+  sortOrder: 0,
+ }])
+ // Unavailable input_attachment clears fileAssetUid so UI renders non-clickable unavailable card.
+ expect(page.items[1]?.contentBlocks).toEqual([{
+  kind: 'file',
+  mediaRef: '',
+  fileAssetUid: '',
+  fileName: 'deleted.txt',
+  mimeType: 'text/plain',
+  size: 512,
+  sortOrder: 0,
+ }])
+})

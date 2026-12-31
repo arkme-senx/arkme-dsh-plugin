@@ -156,7 +156,7 @@ import {
 import { ArkmeComposerToolButton } from './ArkmeComposerToolButton.js'
 import { ArkmeComposerPlusIcon } from './ArkmeComposerToolIcon.js'
 import { ArkmeActionMenu } from './ArkmeDshMenu.js'
-import { ArkoImageDraftStrip, ArkoMessageImages, useArkoImageDraft } from './ArkoImageAttachments.js'
+import { ARKO_INPUT_FILE_ACCEPT, ArkoImageDraftStrip, ArkoMessageImages, useArkoImageDraft } from './ArkoImageAttachments.js'
 import { arkoImageInputError, ARKO_IMAGE_MIME_TYPES } from '../arko-image-contract.js'
 import { formatFloatingArkoError } from './arko/floating-companion-helpers.js'
 import { localFileBlock } from './file-send-tasks.js'
@@ -757,6 +757,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   const addButtonRef = useRef<HTMLButtonElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const hasDraftContent = draft.trim() !== '' || draftSnapshot.attachments.length > 0
   useEffect(() => {
     setAddMenuOpen(false)
@@ -929,12 +930,16 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     if (restored === undefined) return
     setMessages(current => {
       if (current.some(item => item.id === restored.localAssistantMessageId)) return current
+      const restoredBlocks = [
+        ...(restored.images ?? []).map(localFileBlock),
+        ...(restored.inputFile ? [localFileBlock(restored.inputFile)] : []),
+      ]
       return [...current, {
         id: restored.localUserMessageId,
         sessionId: restored.sessionId,
         role: 'user',
         text: restored.text,
-        ...(restored.images === undefined ? {} : { contentBlocks: restored.images.map(localFileBlock) }),
+        ...(restoredBlocks.length > 0 ? { contentBlocks: restoredBlocks } : {}),
         status: 'done',
         createdAtMillis: restored.createdAtMillis,
       }, {
@@ -1537,7 +1542,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         ...(turn.executionModesSupported === undefined ? {} : { executionModesSupported: turn.executionModesSupported }),
       })
       if (!stillCurrent()) return
-      if (turn.images?.length) {
+      if (turn.images?.length || turn.inputFile !== undefined) {
         const key = arkmeArkoComposerDraftKey(turn.userId)
         const current = arkmeComposerDraftStore.get(key)
         if (isImageTurnDraft(current, turn)) {
@@ -1648,7 +1653,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           && (caught.body.code === 'arko-images-unavailable' || caught.body.code === 'arkme-code-1206')) {
           void refreshModelCatalog(true).catch(() => undefined)
         }
-        setMessages(current => turn.images?.length
+        setMessages(current => (turn.images?.length || turn.inputFile !== undefined)
           ? current.filter(item => item.id !== turn.localUserMessageId && item.id !== turn.localAssistantMessageId)
           : current.map(item => item.id === turn.localAssistantMessageId ? {
           ...item, role: 'assistant', text: formatted.message, status: 'error',
@@ -1680,7 +1685,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         : current)
       setError('')
       setNotice('')
-      if (!turn.images?.length && composerDraftKey !== undefined && turn.text.trim() !== '') {
+      if (!turn.images?.length && turn.inputFile === undefined && composerDraftKey !== undefined && turn.text.trim() !== '') {
         const currentDraft = arkmeComposerDraftStore.get(composerDraftKey)
         if (serializeArkmeComposerDraft(currentDraft).text.trim() === '' && currentDraft.attachments.length === 0) {
           arkmeComposerDraftStore.setRichText(composerDraftKey, turn.text, [])
@@ -1708,7 +1713,10 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     [catalog],
   )
   const draftImageFiles = useMemo(
-    () => draftSnapshot.attachments.flatMap(attachment => attachment.localFile ? [attachment.localFile] : []),
+    () => draftSnapshot.attachments.flatMap(attachment =>
+      attachment.localFile && attachment.localFile.fileKind === 1 && ARKO_IMAGE_MIME_TYPES.some(mime => mime === attachment.localFile!.mimeType)
+        ? [attachment.localFile]
+        : []),
     [draftSnapshot.attachments],
   )
   const continuation = useMemo(() => latestContinuation(messages, session?.sessionId), [messages, session?.sessionId])
@@ -1739,8 +1747,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const activeErrorCanRetry = error !== ''
     ? errorState.retryable === true && isPersistentArkoErrorSource(errorState.source)
     : activePersistentError !== undefined && activePersistentError.retryable === true
+  const desktopAttachmentBlocked = isDesktopDestination && draftSnapshot.attachments.length > 0
   const sendDisabled = isDesktopDestination
-    ? dictationBusy || localHandoffBusy || imageDraft.preparing !== '' || profileUserId === undefined || accountKey === undefined
+    ? dictationBusy || localHandoffBusy || imageDraft.preparing !== '' || desktopAttachmentBlocked || profileUserId === undefined || accountKey === undefined
     : dictationBusy || loading || interactionLocked || clearing || selectingModel || retryingSession || (continuation === undefined && catalog?.selectionSource === 'unavailable')
       || imageDraft.preparing !== ''
       || session === undefined || profileUserId === undefined
@@ -1803,12 +1812,16 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         if (restored !== undefined) {
           setMessages(current => {
             if (current.some(item => item.id === restored.localAssistantMessageId)) return current
+            const restoredBlocks = [
+              ...(restored.images ?? []).map(localFileBlock),
+              ...(restored.inputFile ? [localFileBlock(restored.inputFile)] : []),
+            ]
             return [...current, {
               id: restored.localUserMessageId,
               sessionId: restored.sessionId,
               role: 'user',
               text: restored.text,
-              ...(restored.images === undefined ? {} : { contentBlocks: restored.images.map(localFileBlock) }),
+              ...(restoredBlocks.length > 0 ? { contentBlocks: restoredBlocks } : {}),
               status: 'done',
               createdAtMillis: restored.createdAtMillis,
             }, {
@@ -1895,6 +1908,10 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     }
 
     if (isRemoteArkoDestination(effectiveDestination)) {
+      if (attachments.length > 0) {
+        setError(tr('电脑直连模式暂不支持发送图片或文件，请切换回云端模式或移除附件'))
+        return
+      }
       if (text === '' || sendInFlightRef.current || localHandoffBusy
         || profileUserId === undefined || accountKey === undefined || composerDraftKey === undefined) return
       sendInFlightRef.current = true
@@ -1952,6 +1969,10 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         }
       }
       if (catalog?.executionModesSupported !== true) {
+        if (attachments.length > 0) {
+          setError(tr('电脑直连模式暂不支持发送图片或文件，请切换回云端模式或移除附件'))
+          return
+        }
         if (text === '' || sendInFlightRef.current || localHandoffBusy
           || profileUserId === undefined || accountKey === undefined || composerDraftKey === undefined) return
         sendInFlightRef.current = true
@@ -1995,14 +2016,21 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       }
     }
 
-    const images = attachments.flatMap(attachment => attachment.localFile ? [attachment.localFile] : [])
+    const stagedFiles = attachments.flatMap(attachment => attachment.localFile ? [attachment.localFile] : [])
+    const images = stagedFiles.filter(file => file.fileKind === 1 && ARKO_IMAGE_MIME_TYPES.some(mime => mime === file.mimeType))
+    const nonImageFiles = stagedFiles.filter(file => !(file.fileKind === 1 && ARKO_IMAGE_MIME_TYPES.some(mime => mime === file.mimeType)))
+    const inputFile = nonImageFiles[0]
     if (arkmeAttachmentsPending(attachments) || (text === '' && attachments.length === 0) || sendInFlightRef.current || retryingSessionRef.current || sendDisabled
       || session === undefined || profileUserId === undefined || composerDraftKey === undefined) return
     if (text.length > arkoQuestionMaxLength) {
       setError('内容长度超过上限，请删减后再发送')
       return
     }
-    if (attachments.length !== images.length) { setError('图片草稿无效，请重新添加图片'); return }
+    if (attachments.length !== stagedFiles.length) { setError('附件草稿无效，请重新添加附件'); return }
+    if (nonImageFiles.length > 1 || (images.length > 0 && nonImageFiles.length > 0)) {
+      setError('单条消息仅支持最多 9 张图片或 1 个文件，请调整后重试')
+      return
+    }
     const sendAccountKey = accountKey
     const targetSessionId = session.sessionId
     const targetContinuation = latestContinuation(messages, targetSessionId)
@@ -2108,6 +2136,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         clientTurnUid,
         text,
         ...(images.length ? { images } : {}),
+        ...(inputFile !== undefined ? { inputFile } : {}),
         createdAtMillis,
         localUserMessageId,
         localAssistantMessageId,
@@ -2153,7 +2182,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       }
       pendingComposerFocusRef.current = true
       shortcutFocusOriginRef.current = focusOrigin
-      if (presetText === undefined && images.length === 0) {
+      if (presetText === undefined && images.length === 0 && inputFile === undefined) {
         draftSnapshotForRollback = arkmeComposerDraftStore.get(composerDraftKey)
         arkmeComposerDraftStore.clear(composerDraftKey)
         draftClearedForRollback = true
@@ -2162,12 +2191,16 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       returningToLatest.current = true
       pendingSnapToBottomRef.current = true
       followTailRef.current = true
+      const optimisticBlocks = [
+        ...images.map(localFileBlock),
+        ...(inputFile !== undefined ? [localFileBlock(inputFile)] : []),
+      ]
       setMessages(current => [...current, {
         id: localUserMessageId,
         sessionId: targetSessionId,
         role: 'user',
         text,
-        ...(images.length ? { contentBlocks: images.map(localFileBlock) } : {}),
+        ...(optimisticBlocks.length > 0 ? { contentBlocks: optimisticBlocks } : {}),
         status: 'done',
         createdAtMillis,
       }, {
@@ -3035,13 +3068,18 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         ...(isHomeInlineComposer ? { padding: 0, width: '100%', maxWidth: '100%' } : homeModalOpen ? { padding: '0 16px 14px' } : {}),
         ...(messageActions.selecting ? { visibility: 'hidden', pointerEvents: 'none' } : {}),
       }}
-      onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = inputDisabled ? 'none' : 'copy' } }}
-      onDrop={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); if (!inputDisabled && !messageActions.selecting) imageDraft.add(Array.from(event.dataTransfer.files)) } }}
+      onDragOver={event => { if (!isDesktopDestination && event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = inputDisabled ? 'none' : 'copy' } }}
+      onDrop={event => { if (!isDesktopDestination && event.dataTransfer.types.includes('Files')) { event.preventDefault(); if (!inputDisabled && !messageActions.selecting) imageDraft.add(Array.from(event.dataTransfer.files)) } }}
       onClick={event => { focusArkmeComposerFromClick(textareaRef.current, event) }}>
       {addMenuOpen && <ArkmeActionMenu label={tr('添加内容')} side="top" getAnchorRect={() => addButtonRef.current?.getBoundingClientRect() ?? null}
-        onClose={() => setAddMenuOpen(false)} actions={[{ id: 'images', label: tr('添加图片'), onSelect: () => { setAddMenuOpen(false); imageInputRef.current?.click() } }]} />}
+        onClose={() => setAddMenuOpen(false)} actions={[
+          { id: 'images', label: tr('添加图片'), onSelect: () => { setAddMenuOpen(false); imageInputRef.current?.click() } },
+          { id: 'files', label: tr('添加文件'), onSelect: () => { setAddMenuOpen(false); fileInputRef.current?.click() } },
+        ]} />}
       <input ref={imageInputRef} aria-label={tr('添加 Arko 图片')} type="file" multiple hidden accept={ARKO_IMAGE_MIME_TYPES.join(',')}
         onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ''; if (!inputDisabled) imageDraft.add(files) }} />
+      <input ref={fileInputRef} aria-label={tr('添加 Arko 文件')} type="file" hidden accept={ARKO_INPUT_FILE_ACCEPT}
+        onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ''; if (!inputDisabled) imageDraft.addFiles(files) }} />
       <div style={arkmeConversationComposerLayout.composerStack}>
       {!homeMode && <ArkmeComposerInfoRow destination={isRemoteDestination
         ? tr('{v0} · {v1}', { v0: displayName, v1: destination.desktopName })
@@ -3059,7 +3097,11 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           ...arkmeConversationComposerFocusStyle(composerInputFocused),
           ...arkmeConversationComposerBorder(composerInputFocused ? colors.border : isHomeInlineComposer ? arkmeTheme.borderSoft : 'transparent', false, false),
         }}>
-      {!imageDraftSending && draftSnapshot.attachments.length > 0 && <div style={{ padding: '4px 4px 0' }}><ArkoImageDraftStrip key={accountKey}
+      {!imageDraftSending && draftSnapshot.attachments.length > 0 && <div style={{ padding: '4px 4px 0' }}>
+        {desktopAttachmentBlocked && <div role="alert" data-arkme-desktop-attachment-notice="true" style={{ fontSize: 12, color: colors.danger, marginBottom: 4, padding: '4px 6px', borderRadius: 6, background: arkmeTheme.dangerSoft }}>
+          {tr('电脑直连模式暂不支持发送图片或文件，请切换回云端模式或移除附件')}
+        </div>}
+        <ArkoImageDraftStrip key={accountKey}
         attachments={draftSnapshot.attachments} draftKey={composerDraftKey} disabled={inputDisabled} /></div>}
       {imageDraftSending && <div aria-hidden style={{ ...styles.textarea, ...(isHomeInlineComposer ? { minHeight: 22, maxHeight: 132, lineHeight: '22px' } : {}), color: colors.secondary }}>{composerPlaceholder}</div>}
       <ArkmeDocumentComposerInput
@@ -3091,7 +3133,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         onRichTextChange={(text, emojis) => { arkmeComposerDraftStore.setRichText(composerDraftKey, text, emojis) }}
         onPaste={event => {
           const files = Array.from(event.clipboardData.files ?? [])
-          if (files.length) { event.preventDefault(); if (!inputDisabled) imageDraft.add(files) }
+          if (files.length && !isDesktopDestination) { event.preventDefault(); if (!inputDisabled) imageDraft.add(files) }
         }}
         onKeyDown={event => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {

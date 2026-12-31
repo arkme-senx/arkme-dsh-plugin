@@ -619,8 +619,16 @@ export function selectedModelName(catalog: ArkmeArkoModelCatalog | undefined): s
 
 export function isImageTurnDraft(draft: ArkmeComposerDraftSnapshot, turn: ArkmeArkoPendingTurn): boolean {
   const images = turn.images
-  return images !== undefined && images.length > 0
-    && serializeArkmeComposerDraft(draft).text.trim() === turn.text
-    && draft.attachments.length === images.length
-    && draft.attachments.every((attachment, index) => attachment.localFile?.fileRef === images[index]!.fileRef)
+  if (images !== undefined && images.length > 0) {
+    return serializeArkmeComposerDraft(draft).text.trim() === turn.text
+      && draft.attachments.length === images.length
+      && draft.attachments.every((attachment, index) => attachment.localFile?.fileRef === images[index]!.fileRef)
+  }
+  const inputFile = turn.inputFile
+  if (inputFile !== undefined) {
+    return serializeArkmeComposerDraft(draft).text.trim() === turn.text
+      && draft.attachments.length === 1
+      && draft.attachments[0]?.localFile?.fileRef === inputFile.fileRef
+  }
+  return false
 }
