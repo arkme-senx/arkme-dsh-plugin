@@ -560,12 +560,45 @@ export class JotmoMiniAppOpenAPIClient {
     return await this.callTool('get_miniapp_development_contract', {})
   }
 
-  async listMiniApps(options?: { scope?: 'mine' | 'public'; query?: string; limit?: number; offset?: number }): Promise<Record<string, unknown>> {
+  async listMiniApps(options?: {
+    scope?: 'mine' | 'public' | 'team'
+    teamRef?: string
+    includeUnpublished?: boolean
+    stateFilter?: 'all' | 'published' | 'offline' | 'review' | 'trashed'
+    query?: string
+    limit?: number
+    offset?: number
+  }): Promise<Record<string, unknown>> {
     return await this.callTool('query_miniapps', {
       scope: options?.scope ?? 'mine',
+      ...(options?.teamRef ? { team_ref: options.teamRef } : {}),
+      ...(options?.includeUnpublished ? { include_unpublished: true } : {}),
+      ...(options?.stateFilter ? { state_filter: options.stateFilter } : {}),
       ...(options?.query ? { query: options.query } : {}),
       ...(options?.limit ? { limit: options.limit } : {}),
       ...(options?.offset ? { offset: options.offset } : {}),
+    })
+  }
+
+  async manageLifecycle(options: {
+    extensionId: string
+    action: 'update_metadata' | 'publish_team' | 'publish_public' | 'unpublish' | 'trash' | 'restore' | 'purge'
+    teamRef?: string
+    version?: string
+    name?: string
+    description?: string
+    ageRating?: string
+    clientMutationId?: string
+  }): Promise<Record<string, unknown>> {
+    return await this.callTool('manage_miniapp_lifecycle', {
+      extension_id: options.extensionId,
+      action: options.action,
+      ...(options.teamRef ? { team_ref: options.teamRef } : {}),
+      ...(options.version ? { version: options.version } : {}),
+      ...(options.name ? { name: options.name } : {}),
+      ...(options.description !== undefined ? { description: options.description } : {}),
+      ...(options.ageRating ? { age_rating: options.ageRating } : {}),
+      ...(options.clientMutationId ? { client_mutation_id: options.clientMutationId } : {}),
     })
   }
 
@@ -574,6 +607,8 @@ export class JotmoMiniAppOpenAPIClient {
     extensionId?: string
     visibility?: 'private' | 'team'
     channel?: MiniAppPublishChannel
+    publisherType?: 'person' | 'team'
+    teamRef?: string
     derivedFrom?: MiniAppDerivedFromInput
     changelog?: string
     promptSummary?: string
@@ -598,10 +633,16 @@ export class JotmoMiniAppOpenAPIClient {
     if (channel === 'draft' && !options.extensionId) {
       throw new Error('发布预览草稿（channel="draft"）必须指定已存在的 --id mp-...')
     }
+    if (options.publisherType === 'team' && !options.teamRef?.trim()) {
+      throw new Error('直接创建团队归属小程序（--publisher-type team）必须同时指定 --team-ref <团队引用>')
+    }
     const derivedKey = options.derivedFrom
       ? `${options.derivedFrom.parent_extension_id}@${options.derivedFrom.parent_version}`
       : 'root'
-    const seed = `${options.extensionId ?? 'new'}|${channel}|${derivedKey}|${packed.sourceManifest.version}|${packed.artifactSha256}`
+    const pubKey = options.publisherType === 'team' ? `team:${options.teamRef?.trim()}` : 'person'
+    const seed = options.publisherType === 'team'
+      ? `${options.extensionId ?? 'new'}|${channel}|${pubKey}|${derivedKey}|${packed.sourceManifest.version}|${packed.artifactSha256}`
+      : `${options.extensionId ?? 'new'}|${channel}|${derivedKey}|${packed.sourceManifest.version}|${packed.artifactSha256}`
     const idempotencyKey = options.idempotencyKey ?? `miniapp-cli-${createHash('sha256').update(seed).digest('hex').slice(0, 32)}`
 
     const created = await this.callTool<{
@@ -625,6 +666,7 @@ export class JotmoMiniAppOpenAPIClient {
       description: packed.sourceManifest.description,
       version: packed.sourceManifest.version,
       channel,
+      ...(options.publisherType === 'team' && options.teamRef?.trim() ? { publisher_type: 'team', team_ref: options.teamRef.trim() } : {}),
       ...(options.changelog ? { changelog: options.changelog } : {}),
       ...(options.derivedFrom ? { derived_from: options.derivedFrom } : {}),
       ...(options.promptSummary ? { prompt_summary: options.promptSummary } : {}),

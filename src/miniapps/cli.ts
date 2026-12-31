@@ -15,7 +15,7 @@ import { verifyMiniAppDirectory } from './validator.js'
 import { auditMiniAppDirectory, type MiniAppAuditViewportSpec } from './audit.js'
 
 const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
-const BOOLEAN_FLAGS = new Set(['fix', 'json', 'no-open', 'force', 'help', 'h', 'static-only'])
+const BOOLEAN_FLAGS = new Set(['fix', 'json', 'no-open', 'force', 'help', 'h', 'static-only', 'include-unpublished'])
 
 interface ParsedArgs {
   command: string
@@ -297,8 +297,9 @@ const HELP_TEXT = `@senguoyun/jotmo-miniapp — 即我小程序外部 Agent 开�
   jotmo-miniapp logout [--base-url https://openapi.jotmo.cc] [--json]
   jotmo-miniapp whoami [--base-url https://openapi.jotmo.cc] [--json]
   jotmo-miniapp contract [--base-url https://openapi.jotmo.cc] [--json]
-  jotmo-miniapp list [--scope mine|public] [--query <关键词>] [--json]
-  jotmo-miniapp publish <distDir> [--id mp-...] [--visibility private|team] [--channel stable|draft] [--from mp-...@1.0.0] [--changelog <说明>] [--summary <摘要>] [--fix] [--json]
+  jotmo-miniapp list [--scope mine|public|team] [--team-ref <团队引用>] [--include-unpublished] [--state all|published|offline|review|trashed] [--query <关键词>] [--json]
+  jotmo-miniapp publish <distDir> [--id mp-...] [--visibility private|team] [--channel stable|draft] [--publisher-type person|team --team-ref <团队引用>] [--from mp-...@1.0.0] [--changelog <说明>] [--summary <摘要>] [--fix] [--json]
+  jotmo-miniapp manage <mp-...> --action <update_metadata|publish_team|publish_public|unpublish|trash|restore|purge> [--team-ref <团队引用>] [--version <语义版本>] [--name <名称>] [--desc <简介>] [--age-rating 4+|9+|12+] [--json]
   jotmo-miniapp skill print
   jotmo-miniapp skill install [--target all|claude|cursor|codex|agents|antigravity] [--dir <path>] [--json]
 
@@ -580,9 +581,22 @@ export async function runCli(argv: string[], io: CliIO = {
     }
 
     if (command === 'list') {
-      const scope = (stringFlag(flags, 'scope') || 'mine') as 'mine' | 'public'
+      const rawScope = (stringFlag(flags, 'scope') || 'mine').toLowerCase()
+      if (rawScope !== 'mine' && rawScope !== 'public' && rawScope !== 'team') {
+        throw new Error(`--scope 仅支持 mine / public / team，收到：${rawScope}`)
+      }
+      const scope = rawScope as 'mine' | 'public' | 'team'
+      const teamRef = stringFlag(flags, 'team-ref')
+      const includeUnpublished = boolFlag(flags, 'include-unpublished')
+      const rawState = stringFlag(flags, 'state')?.toLowerCase()
+      if (rawState && !['all', 'published', 'offline', 'review', 'trashed'].includes(rawState)) {
+        throw new Error(`--state 仅支持 all / published / offline / review / trashed，收到：${rawState}`)
+      }
       const data = await client.listMiniApps({
         scope,
+        ...(teamRef ? { teamRef } : {}),
+        ...(includeUnpublished ? { includeUnpublished: true } : {}),
+        ...(rawState ? { stateFilter: rawState as 'all' | 'published' | 'offline' | 'review' | 'trashed' } : {}),
         ...(stringFlag(flags, 'query') ? { query: stringFlag(flags, 'query')! } : {}),
       })
       const items = Array.isArray(data.items) ? (data.items as Array<Record<string, unknown>>) : []
@@ -590,8 +604,37 @@ export async function runCli(argv: string[], io: CliIO = {
         { ok: true, scope, ...data },
         items.length === 0
           ? `未找到任何小程序（scope=${scope}）。`
-          : items.map((it) => `${String(it.extension_id)}  ${String(it.name)}  v${String(it.latest_stable_version || '-')}  [${String(it.visibility)}]${it.latest_draft_version ? ` (draft v${String(it.latest_draft_version)})` : ''}`).join('\n'),
+          : items.map((it) => `${String(it.extension_id)}  ${String(it.name)}  v${String(it.latest_stable_version || it.latest_version || '-')}  [${String(it.release_state || it.visibility)}]${it.latest_draft_version ? ` (draft v${String(it.latest_draft_version)})` : ''}`).join('\n'),
       )
+      return 0
+    }
+
+    if (command === 'manage') {
+      const extId = positionals[0]?.trim() || stringFlag(flags, 'id')
+      if (!extId || !MINIAPP_ID_RE.test(extId)) {
+        io.stderr('错误：请指定有效的小程序 ID（mp-<32位小写十六进制>）')
+        return 2
+      }
+      const action = stringFlag(flags, 'action')
+      const allowedActions = ['update_metadata', 'publish_team', 'publish_public', 'unpublish', 'trash', 'restore', 'purge'] as const
+      if (!action || !allowedActions.includes(action as (typeof allowedActions)[number])) {
+        throw new Error(`--action 必须为 ${allowedActions.join(' | ')}`)
+      }
+      const teamRef = stringFlag(flags, 'team-ref')
+      const version = stringFlag(flags, 'version')
+      const name = stringFlag(flags, 'name')
+      const description = stringFlag(flags, 'desc') ?? stringFlag(flags, 'description')
+      const ageRating = stringFlag(flags, 'age-rating')
+      const res = await client.manageLifecycle({
+        extensionId: extId,
+        action: action as (typeof allowedActions)[number],
+        ...(teamRef ? { teamRef } : {}),
+        ...(version ? { version } : {}),
+        ...(name ? { name } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(ageRating ? { ageRating } : {}),
+      })
+      emit({ ok: true, ...res }, `✅ 已执行 ${action}：${extId}（当前状态：${String(res.release_state || res.visibility || res.status || 'ok')}）`)
       return 0
     }
 
@@ -633,11 +676,22 @@ export async function runCli(argv: string[], io: CliIO = {
           parent_version: fromFlag.slice(at + 1),
         }
       }
+      const rawPublisherType = stringFlag(flags, 'publisher-type')?.toLowerCase()
+      let publisherType: 'person' | 'team' | undefined
+      if (rawPublisherType) {
+        if (rawPublisherType !== 'person' && rawPublisherType !== 'team') {
+          throw new Error(`--publisher-type 仅支持 person 或 team，收到：${rawPublisherType}`)
+        }
+        publisherType = rawPublisherType
+      }
+      const teamRef = stringFlag(flags, 'team-ref')
       const res = await client.publishDirectory({
         distDir: path.resolve(io.cwd(), dirArg),
         ...(extId ? { extensionId: extId } : {}),
         ...(visibility ? { visibility } : {}),
         channel: rawChannel,
+        ...(publisherType ? { publisherType } : {}),
+        ...(teamRef ? { teamRef } : {}),
         ...(derivedFrom ? { derivedFrom } : {}),
         ...(stringFlag(flags, 'changelog') ? { changelog: stringFlag(flags, 'changelog')! } : {}),
         ...(stringFlag(flags, 'summary') ? { promptSummary: stringFlag(flags, 'summary')! } : {}),

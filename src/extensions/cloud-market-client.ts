@@ -283,6 +283,22 @@ export class ArkmeCloudMarketClient {
     return await this.client.listTeamMiniApps(input, signal)
   }
 
+  async getMiniAppDetail(input: {
+    extension_id: string
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppDetailWire> {
+    return await this.client.getMiniAppDetail(input, signal)
+  }
+
+  async listTeamManagedMiniApps(input: {
+    team_id: number
+    state_filter?: import('./types.js').ArkmeTeamMiniAppStateFilter
+    search?: string
+    limit?: number
+    offset?: number
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeTeamManagedMiniAppsListWire> {
+    return await this.client.listTeamManagedMiniApps(input, signal)
+  }
+
   async publishMiniAppTeam(input: {
     extension_id: string
     team_id: number
@@ -294,10 +310,69 @@ export class ArkmeCloudMarketClient {
     return await this.client.publishMiniAppTeam(input, signal)
   }
 
+  async publishMiniAppPublic(input: {
+    extension_id: string
+    version?: string
+    name?: string
+    description?: string
+    age_rating?: string
+    publisher_type?: 'person' | 'team'
+    team_id?: number
+    show_creation_context?: boolean
+    selected_context_message_ids?: string[]
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppPublishPublicResult> {
+    return await this.client.publishMiniAppPublic(input, signal)
+  }
+
   async unpublishMiniAppToPrivate(input: {
     extension_id: string
   }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppUnpublishResult> {
     return await this.client.unpublishMiniAppToPrivate(input, signal)
+  }
+
+  async trashMiniApp(input: {
+    extension_id: string
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppTrashResult> {
+    return await this.client.trashMiniApp(input, signal)
+  }
+
+  async listTrashedMiniApps(input: {
+    team_id?: number
+    limit?: number
+    offset?: number
+  } = {}, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppTrashListWire> {
+    return await this.client.listTrashedMiniApps(input, signal)
+  }
+
+  async restoreTrashedMiniApp(input: {
+    extension_id: string
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppRestoreResult> {
+    return await this.client.restoreTrashedMiniApp(input, signal)
+  }
+
+  async purgeTrashedMiniApps(input: {
+    team_id?: number
+    extension_id?: string
+    purge_all?: boolean
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppPurgeResult> {
+    return await this.client.purgeTrashedMiniApps(input, signal)
+  }
+
+  async updateMiniAppMetadata(input: {
+    extension_id: string
+    name: string
+    description: string
+    visibility: 'private' | 'team' | 'public'
+    client_mutation_id: string
+  }, signal?: AbortSignal): Promise<{ extension: Record<string, unknown> }> {
+    return await this.client.updateMiniAppMetadata(input, signal)
+  }
+
+  async regenerateMiniAppIcon(input: {
+    extension_id: string
+    prompt?: string
+  }, signal?: AbortSignal): Promise<import('./types.js').ArkmeMiniAppIconRegenerateResult> {
+    return await this.client.regenerateMiniAppIcon(input, signal)
   }
 
   async listRecentMiniApps(input: {

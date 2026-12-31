@@ -332,7 +332,7 @@ describe('contracts and SDK modularization', () => {
     }
 
     // Unpublished source SDK methods must never be advertised under ^3.0.156
-    expect(ARKME_SDK_UNPUBLISHED_METHODS.size).toBe(31)
+    expect(ARKME_SDK_UNPUBLISHED_METHODS.size).toBe(42)
     for (const method of ARKME_SDK_UNPUBLISHED_METHODS) {
       expect(ARKME_SDK_PUBLIC_METHODS).toContain(method)
       expect(defaultContract.availableMethods).not.toContain(method)
@@ -341,7 +341,7 @@ describe('contracts and SDK modularization', () => {
 
     const withTeamDataSpaces = JSON.parse(consumerPluginContract({
       ...baseCapabilities,
-      features: { ...baseCapabilities.features, teamDataSpacesV1: true },
+      features: { ...baseCapabilities.features, teamDataSpacesV1: true, teamMiniAppAdminV1: true },
     })) as { availableMethods: string[]; optionalMethodsByCapability: Record<string, string[]> }
     for (const method of [
       'listTeamDataSpaces',
@@ -350,10 +350,22 @@ describe('contracts and SDK modularization', () => {
       'listTeamDataSpaceBindings',
       'grantTeamDataSpaceBinding',
       'revokeTeamDataSpaceBinding',
+      'miniAppDetail',
+      'listTeamManagedMiniApps',
+      'publishMiniAppTeam',
+      'publishMiniAppPublic',
+      'unpublishMiniApp',
+      'updateMiniAppMetadata',
+      'trashMiniApp',
+      'listTrashedMiniApps',
+      'restoreTrashedMiniApp',
+      'purgeTrashedMiniApps',
+      'regenerateMiniAppIcon',
     ]) {
       expect(withTeamDataSpaces.availableMethods).not.toContain(method)
     }
     expect(withTeamDataSpaces.optionalMethodsByCapability.teamDataSpacesV1).toBeUndefined()
+    expect(withTeamDataSpaces.optionalMethodsByCapability.teamMiniAppAdminV1).toBeUndefined()
     const advertisedOptional = new Set(Object.values(withTeamDataSpaces.optionalMethodsByCapability).flat())
     for (const method of ARKME_SDK_UNPUBLISHED_METHODS) {
       expect(advertisedOptional.has(method)).toBe(false)
