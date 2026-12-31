@@ -251,6 +251,8 @@ describe('Team Data Space Wave 3B', () => {
     await handleTeamCollectionMethod(storageHost, cloudSession, 'mp.teamCollection.attendanceWifiCheck', 101, {
       team_id: 101,
       mount: 'attendance_src',
+      wifi_bssid: '00:11:22:33:44:55',
+      wifi_ssid: 'Office-WiFi',
       client_version: '9.9.9',
       extra_drop: true,
     })
@@ -260,8 +262,25 @@ describe('Team Data Space Wave 3B', () => {
       punch_type: 'wifi',
       direction: 'in',
       note: '上班打卡',
+      native_location: { latitude: 30.2, longitude: 120.1, mock_status: 'none' },
+      wifi_bssid: '00:11:22:33:44:55',
+      wifi_ssid: 'Office-WiFi',
       idempotency_key: 'idem-12345678',
       client_web_sha256: 'spoofed',
+    })
+    await handleTeamCollectionMethod(storageHost, cloudSession, 'mp.teamCollection.upsert', 101, {
+      team_id: 101,
+      mount: 'attendance_src',
+      items: [{ collection: 'checkin_rules', doc_id: 'd1', payload: { ok: true } }],
+    })
+    await handleTeamCollectionMethod(storageHost, cloudSession, 'mp.teamCollection.delete', 101, {
+      team_id: 101,
+      mount: 'attendance_src',
+      items: [{ collection: 'checkin_rules', doc_id: 'd1' }],
+    })
+    await handleTeamCollectionMethod(storageHost, cloudSession, 'mp.teamCollection.upsert', 101, {
+      team_id: 101,
+      items: [{ collection: 'checkin_rules', doc_id: 'd2', payload: { ok: true } }],
     })
     await handleTeamCollectionMethod(storageHost, cloudSession, 'mp.teamCollection.attendanceRemind', 101, {
       team_id: 101,
@@ -294,6 +313,38 @@ describe('Team Data Space Wave 3B', () => {
           direction: 'in',
           note: '上班打卡',
           idempotency_key: 'idem-12345678',
+        },
+      },
+      {
+        path: '/api/v1/miniapps/team-collection/upsert',
+        headers: expectedHeaders,
+        body: {
+          installation_id: 'inst_3',
+          extension_id: DST_EXT,
+          team_id: 101,
+          mount: 'attendance_src',
+          items: [{ collection: 'checkin_rules', doc_id: 'd1', payload: { ok: true } }],
+        },
+      },
+      {
+        path: '/api/v1/miniapps/team-collection/delete',
+        headers: expectedHeaders,
+        body: {
+          installation_id: 'inst_3',
+          extension_id: DST_EXT,
+          team_id: 101,
+          mount: 'attendance_src',
+          items: [{ collection: 'checkin_rules', doc_id: 'd1' }],
+        },
+      },
+      {
+        path: '/api/v1/miniapps/team-collection/upsert',
+        headers: expectedHeaders,
+        body: {
+          installation_id: 'inst_3',
+          extension_id: DST_EXT,
+          team_id: 101,
+          items: [{ collection: 'checkin_rules', doc_id: 'd2', payload: { ok: true } }],
           client_schema_version: 2,
         },
       },
@@ -457,6 +508,7 @@ describe('Team Data Space Wave 3B', () => {
     const listCalls: number[] = []
     const grantPayloads: Array<Record<string, unknown>> = []
     let failGrantWithConflict = true
+    let bindingListMode: 'rev3' | 'rev4' | 'revoked' = 'rev3'
     const prodModeSpace = {
       ...SAMPLE_SPACE_W3,
       grantable_collections: SAMPLE_SPACE_W3.grantable_collections!.map(g => ({
@@ -480,6 +532,9 @@ describe('Team Data Space Wave 3B', () => {
         } as never
       }
       if (op === 'miniapps.team.data-spaces.bindings.list') {
+        if (bindingListMode === 'revoked') {
+          return { team_ref: 'teamref_ok', can_manage_team: true, items: [], has_more: false } as never
+        }
         return {
           team_ref: 'teamref_ok',
           can_manage_team: true,
@@ -489,10 +544,12 @@ describe('Team Data Space Wave 3B', () => {
             space_id: SPACE_ID,
             extension_id: DST_EXT,
             mount_key: 'attendance_src',
-            collection_grants: { checkin_rules: { read: true, extra: { note: 'col-keep' } } },
-            binding_revision: 3,
+            collection_grants: bindingListMode === 'rev4'
+              ? { checkin_rules: { read: true, write: true, extra: { note: 'col-rev4' } } }
+              : { checkin_rules: { read: true, extra: { note: 'col-keep' } } },
+            binding_revision: bindingListMode === 'rev4' ? 4 : 3,
             status: 'active',
-            extra: { ticket: 'REQ-42' },
+            extra: bindingListMode === 'rev4' ? { ticket: 'REQ-99' } : { ticket: 'REQ-42' },
             created_at: 1,
             updated_at: 1,
           }],
@@ -503,6 +560,7 @@ describe('Team Data Space Wave 3B', () => {
         grantPayloads.push(params)
         if (failGrantWithConflict) {
           failGrantWithConflict = false
+          if (bindingListMode === 'rev3') bindingListMode = 'rev4'
           throw Object.assign(new Error('revision conflict'), {
             body: { code: 'team_data_space_binding_revision_conflict', message: '版本冲突' },
           })
@@ -589,9 +647,76 @@ describe('Team Data Space Wave 3B', () => {
             attendance_punches: { actions: ['attendance:punch'] },
           },
         })
-        // On 409 conflict: friendly message & auto-refresh triggered
-        expect(container.textContent).toContain('已自动刷新')
+        // On 409 conflict: friendly message, auto-refresh, and form synced to latest rev 4 / extra / grants
+        expect(container.textContent).toContain('rev 4')
         expect(listCalls.length).toBeGreaterThan(listCountBefore)
+
+        // Verify duplicate existing collection name in enableNewCol is blocked without clobbering existing extra
+        await act(async () => {
+          container.querySelector<HTMLInputElement>('[data-team-data-space-enable-new-col="true"]')?.click()
+        })
+        await act(async () => {
+          const input = container.querySelector<HTMLInputElement>('[data-team-data-space-new-col-name="true"]')!
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
+          setter.call(input, 'checkin_rules')
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        await act(async () => {
+          container.querySelector<HTMLButtonElement>('[data-team-data-space-grant-submit="true"]')?.click()
+        })
+        expect(grantPayloads).toHaveLength(1)
+        expect(container.textContent).toContain('已存在于该空间')
+
+        // Uncheck enableNewCol, confirm secondary prompt invalidates on newColGrant toggle, then retry saves rev 4
+        await act(async () => {
+          const input = container.querySelector<HTMLInputElement>('[data-team-data-space-new-col-name="true"]')!
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
+          setter.call(input, 'custom_ext_col')
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        await act(async () => {
+          container.querySelector<HTMLButtonElement>('[data-team-data-space-grant-submit="true"]')?.click()
+        })
+        expect(container.querySelector('[data-team-data-space-grant-confirm-box="true"]')).not.toBeNull()
+        await act(async () => {
+          container.querySelector<HTMLInputElement>('[data-team-data-space-new-col-perm="write"]')?.click()
+        })
+        expect(container.querySelector('[data-team-data-space-grant-confirm-box="true"]')).toBeNull()
+
+        await act(async () => {
+          container.querySelector<HTMLInputElement>('[data-team-data-space-enable-new-col="true"]')?.click()
+        })
+        await act(async () => {
+          container.querySelector<HTMLButtonElement>('[data-team-data-space-grant-submit="true"]')?.click()
+        })
+        await act(async () => {
+          container.querySelector<HTMLButtonElement>('[data-team-data-space-grant-confirm-submit="true"]')?.click()
+        })
+        await flush()
+        expect(grantPayloads).toHaveLength(2)
+        expect(grantPayloads[1]).toMatchObject({
+          expectedBindingRevision: 4,
+          extra: { ticket: 'REQ-99' },
+          collectionGrants: {
+            checkin_rules: { read: true, write: true, extra: { note: 'col-rev4' } },
+          },
+        })
+
+        // Verify concurrent revoke on 409 exits edit mode cleanly
+        failGrantWithConflict = true
+        bindingListMode = 'revoked'
+        await act(async () => {
+          container.querySelector<HTMLButtonElement>(`[data-team-data-space-edit="${BINDING_ID}"]`)?.click()
+        })
+        await act(async () => {
+          container.querySelector<HTMLButtonElement>('[data-team-data-space-grant-submit="true"]')?.click()
+        })
+        await act(async () => {
+          container.querySelector<HTMLButtonElement>('[data-team-data-space-grant-confirm-submit="true"]')?.click()
+        })
+        await flush()
+        expect(container.querySelector('[data-team-data-space-grant-form="true"]')).toBeNull()
+        expect(container.textContent).toContain('已被并发撤销或移除')
       } finally {
         await act(async () => { root2.unmount() })
       }

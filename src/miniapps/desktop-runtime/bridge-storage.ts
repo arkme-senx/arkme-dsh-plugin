@@ -534,8 +534,6 @@ export async function handleTeamCollectionMethod(
         extension_id: session.extensionId,
         team_id: teamId,
         ...(mount ? { mount } : {}),
-        ...(typeof params.wifi_bssid === 'string' && params.wifi_bssid.trim() !== '' ? { wifi_bssid: params.wifi_bssid.trim() } : {}),
-        ...(typeof params.wifi_ssid === 'string' && params.wifi_ssid.trim() !== '' ? { wifi_ssid: params.wifi_ssid.trim() } : {}),
       }
     } else if (method === 'mp.teamCollection.attendancePunch') {
       const mount = extractOptionalMount()
@@ -543,14 +541,17 @@ export async function handleTeamCollectionMethod(
       if (punchType !== 'wifi' && punchType !== 'field') {
         throw Object.assign(new Error('punch_type 仅支持 wifi 或 field'), { code: 'invalid_request' })
       }
+      // Mounted writes are decoupled from consumer local storage.schema_version; omit when unset so
+      // Wave 3A resolves space.SchemaVersion instead of rejecting cross-version spaces with 400.
+      const resolvedClientSchemaVersion = typeof params.client_schema_version === 'number' && Number.isFinite(params.client_schema_version)
+        ? params.client_schema_version
+        : (!mount ? session.storageSchemaVersion : undefined)
       payload = {
         installation_id: session.installationId,
         extension_id: session.extensionId,
         team_id: teamId,
         punch_type: punchType,
-        client_schema_version: typeof params.client_schema_version === 'number'
-          ? params.client_schema_version
-          : session.storageSchemaVersion,
+        ...(resolvedClientSchemaVersion !== undefined ? { client_schema_version: resolvedClientSchemaVersion } : {}),
         ...(mount ? { mount } : {}),
       }
       if (typeof params.direction === 'string' && params.direction.trim() !== '') {
@@ -562,9 +563,6 @@ export async function handleTeamCollectionMethod(
       }
       if (typeof params.note === 'string') payload.note = params.note
       if (typeof params.field_location_label === 'string') payload.field_location_label = params.field_location_label
-      if (isPlainObject(params.native_location)) payload.native_location = params.native_location
-      if (typeof params.wifi_bssid === 'string' && params.wifi_bssid.trim() !== '') payload.wifi_bssid = params.wifi_bssid.trim()
-      if (typeof params.wifi_ssid === 'string' && params.wifi_ssid.trim() !== '') payload.wifi_ssid = params.wifi_ssid.trim()
       if (typeof params.idempotency_key === 'string' && params.idempotency_key.trim() !== '') payload.idempotency_key = params.idempotency_key.trim()
     } else if (method === 'mp.teamCollection.attendanceRemind') {
       const mount = extractOptionalMount()
@@ -626,10 +624,13 @@ export async function handleTeamCollectionMethod(
         if (reservedKeys.has(k.trim().toLowerCase())) continue
         payload[k] = v
       }
+      const mount = extractOptionalMount()
+      if (mount) payload.mount = mount
+      else delete payload.mount
       payload.team_id = teamId
       payload.installation_id = session.installationId
       payload.extension_id = session.extensionId
-      if (spec.isWrite && typeof payload.client_schema_version !== 'number') {
+      if (spec.isWrite && !mount && typeof payload.client_schema_version !== 'number') {
         payload.client_schema_version = session.storageSchemaVersion
       }
     }

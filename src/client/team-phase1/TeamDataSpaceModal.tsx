@@ -177,6 +177,8 @@ export function TeamDataSpaceModal({
   // Grant / edit form state (write/delete/actions/new collection default UNCHECKED)
   const [showGrantForm, setShowGrantForm] = useState(false)
   const [editingBindingId, setEditingBindingId] = useState('')
+  const editingBindingIdRef = useRef(editingBindingId)
+  editingBindingIdRef.current = editingBindingId
   const [grantExpectedRevision, setGrantExpectedRevision] = useState(0)
   const [grantBindingExtra, setGrantBindingExtra] = useState<Record<string, unknown> | undefined>(undefined)
   const [grantConsumerExtId, setGrantConsumerExtId] = useState('')
@@ -233,12 +235,12 @@ export function TeamDataSpaceModal({
     }
   }, [accountKey, scopeKey, teamRef])
 
-  const loadBindings = useCallback(async (spaceId: string, options?: { cursor?: string; signal?: AbortSignal }) => {
+  const loadBindings = useCallback(async (spaceId: string, options?: { cursor?: string; signal?: AbortSignal }): Promise<{ items: ArkmeTeamDataSpaceBindingView[]; hasMore: boolean } | null> => {
     if (!spaceId || !canManageTeam) {
       setBindings([])
       setBindingsHasMore(false)
       setBindingsNextCursor('')
-      return
+      return null
     }
     const cursor = options?.cursor?.trim() ?? ''
     const isLoadMore = cursor !== ''
@@ -265,11 +267,13 @@ export function TeamDataSpaceModal({
         || scopeKeyRef.current !== capturedScope
         || reqSeq !== bindingsReqSeqRef.current
         || selectedSpaceIdRef.current !== spaceId
-      ) return
+      ) return null
       const nextItems = (Array.isArray(res?.items) ? res.items : []).filter(b => b.space_id === spaceId)
+      const nextHasMore = res?.has_more === true && typeof res.next_cursor === 'string' && res.next_cursor.trim() !== ''
       setBindings(prev => (isLoadMore ? appendUniqueById(prev.filter(b => b.space_id === spaceId), nextItems, b => b.binding_id) : nextItems))
-      setBindingsHasMore(res?.has_more === true && typeof res.next_cursor === 'string' && res.next_cursor.trim() !== '')
+      setBindingsHasMore(nextHasMore)
       setBindingsNextCursor(typeof res?.next_cursor === 'string' ? res.next_cursor.trim() : '')
+      return { items: nextItems, hasMore: nextHasMore }
     } catch (err) {
       if (
         options?.signal?.aborted
@@ -277,8 +281,9 @@ export function TeamDataSpaceModal({
         || scopeKeyRef.current !== capturedScope
         || reqSeq !== bindingsReqSeqRef.current
         || selectedSpaceIdRef.current !== spaceId
-      ) return
+      ) return null
       setBindingsError(err instanceof Error ? err.message : tr('加载挂载绑定失败'))
+      return null
     } finally {
       if (
         !options?.signal?.aborted
@@ -432,9 +437,29 @@ export function TeamDataSpaceModal({
       if (!mountedRef.current || scopeKeyRef.current !== capturedScope) return
       setGrantPendingConfirm(null)
       if (isGrantRevisionConflictError(err)) {
+        const capturedEditingId = editingBindingIdRef.current
         setGrantError(tr('该挂载授权或空间策略版本已变更，已自动刷新最新状态，请核对后重新提交。'))
         if (selectedSpaceIdRef.current === payload.spaceId) {
-          await Promise.all([loadSpaces(), loadBindings(payload.spaceId)])
+          const [, freshBindings] = await Promise.all([loadSpaces(), loadBindings(payload.spaceId)])
+          if (
+            !mountedRef.current
+            || scopeKeyRef.current !== capturedScope
+            || selectedSpaceIdRef.current !== payload.spaceId
+            || editingBindingIdRef.current !== capturedEditingId
+          ) return
+          if (capturedEditingId && freshBindings !== null) {
+            const fresh = freshBindings.items.find(b => b.binding_id === capturedEditingId)
+            if (fresh) {
+              setGrantExpectedRevision(fresh.binding_revision)
+              setGrantBindingExtra(fresh.extra ? structuredClone(fresh.extra) : undefined)
+              setGrantDrafts(cloneGrantDraftMap(fresh.collection_grants))
+              setGrantError(tr('该挂载授权或空间策略版本已变更，已同步最新权限与版本号（rev {v0}），请核对后重新提交。', { v0: String(fresh.binding_revision) }))
+            } else if (!freshBindings.hasMore) {
+              setShowGrantForm(false)
+              resetGrantForm()
+              setBindingsError(tr('该挂载授权已被并发撤销或移除，已退出编辑态并刷新列表。'))
+            }
+          }
         }
       } else {
         setGrantError(err instanceof Error ? err.message : tr('授权挂载失败'))
@@ -477,6 +502,10 @@ export function TeamDataSpaceModal({
       const colName = newColName.trim()
       if (!colName || !/^[a-zA-Z0-9_-]{1,48}$/.test(colName) || colName === 'attendance_devices') {
         setGrantError(tr('请填写合法的新扩展集合名（1..48 位字母/数字/下划线/短横线）'))
+        return
+      }
+      if (existingColSet.has(colName)) {
+        setGrantError(tr('集合「{v0}」已存在于该空间，请直接在上方动态能力矩阵中勾选权限。', { v0: colName }))
         return
       }
       if (!hasAnyGrantPermission(newColGrant)) {
@@ -910,7 +939,7 @@ export function TeamDataSpaceModal({
                           data-team-data-space-grant-consumer-select="true"
                           disabled={Boolean(editingBindingId)}
                           value={teamMiniApps.some(a => a.extension_id === grantConsumerExtId) ? grantConsumerExtId : ''}
-                          onChange={e => { if (e.target.value) setGrantConsumerExtId(e.target.value) }}
+                          onChange={e => { if (e.target.value) { setGrantConsumerExtId(e.target.value); setGrantPendingConfirm(null) } }}
                           style={inputStyle}
                         >
                           <option value="">{tr('从当前列表选择，或在下方手动输入')}</option>
@@ -923,7 +952,7 @@ export function TeamDataSpaceModal({
                           disabled={Boolean(editingBindingId)}
                           placeholder="mp-..."
                           value={grantConsumerExtId}
-                          onChange={e => setGrantConsumerExtId(e.target.value)}
+                          onChange={e => { setGrantConsumerExtId(e.target.value); setGrantPendingConfirm(null) }}
                           style={inputStyle}
                         />
                       </label>
@@ -950,7 +979,7 @@ export function TeamDataSpaceModal({
                           disabled={Boolean(editingBindingId)}
                           placeholder="attendance_src"
                           value={grantMountKey}
-                          onChange={e => setGrantMountKey(e.target.value)}
+                          onChange={e => { setGrantMountKey(e.target.value); setGrantPendingConfirm(null) }}
                           style={inputStyle}
                         />
                       </label>
@@ -1075,25 +1104,28 @@ export function TeamDataSpaceModal({
                                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                                   <input
                                     type="checkbox"
+                                    data-team-data-space-new-col-perm="read"
                                     checked={newColGrant.read === true}
-                                    onChange={() => setNewColGrant(prev => ({ ...prev, read: !prev.read }))}
+                                    onChange={() => { setGrantPendingConfirm(null); setNewColGrant(prev => ({ ...prev, read: !prev.read })) }}
                                   />
                                   <span>{tr('读取 (read)')}</span>
                                 </label>
                                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                                   <input
                                     type="checkbox"
+                                    data-team-data-space-new-col-perm="write"
                                     checked={newColGrant.write === true}
-                                    onChange={() => setNewColGrant(prev => ({ ...prev, write: !prev.write, ...(!prev.write ? {} : { delete: false }) }))}
+                                    onChange={() => { setGrantPendingConfirm(null); setNewColGrant(prev => ({ ...prev, write: !prev.write, ...(!prev.write ? {} : { delete: false }) })) }}
                                   />
                                   <span>{tr('写入 (write)')}</span>
                                 </label>
                                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, opacity: newColGrant.write === true ? 1 : 0.55 }}>
                                   <input
                                     type="checkbox"
+                                    data-team-data-space-new-col-perm="delete"
                                     checked={newColGrant.delete === true}
                                     disabled={newColGrant.write !== true}
-                                    onChange={() => setNewColGrant(prev => ({ ...prev, delete: !prev.delete }))}
+                                    onChange={() => { setGrantPendingConfirm(null); setNewColGrant(prev => ({ ...prev, delete: !prev.delete })) }}
                                   />
                                   <span>{tr('删除 (delete)')}</span>
                                 </label>

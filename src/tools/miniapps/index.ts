@@ -945,9 +945,10 @@ export function registerArkmeMiniAppTools(
             throw new Error('collection_grants_json 必须是 JSON 对象')
           }
           for (const [k, v] of Object.entries(parsedGrants as Record<string, unknown>)) {
-            if (v && typeof v === 'object' && !Array.isArray(v)) {
-              collectionGrants[k] = v as ArkmeTeamDataSpaceCollectionGrant
+            if (!v || typeof v !== 'object' || Array.isArray(v)) {
+              throw new Error(`collection_grants_json.${k} 必须是 JSON 对象`)
             }
+            collectionGrants[k] = v as ArkmeTeamDataSpaceCollectionGrant
           }
         } else {
           const collections = [...new Set((args.collections ?? []).map(c => c.trim()).filter(Boolean))]
