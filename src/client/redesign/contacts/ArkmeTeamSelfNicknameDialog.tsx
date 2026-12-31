@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   TEAM_MEMBER_NICKNAME_MAX_RUNES,
   countTeamNicknameRunes,
+  isBlankTeamNicknameInput,
   sanitizeTeamMemberNickname,
   type TeamMemberNicknameUpdate,
   type TeamMemberNicknameUpdateResult,
@@ -145,7 +146,7 @@ export function ArkmeTeamSelfNicknameDialog(props: {
   }, [props.accountKey, props.teamRef])
 
   const sanitized = sanitizeTeamMemberNickname(draft)
-  const invalidControlOnly = draft.trim() !== '' && sanitized === ''
+  const invalidControlOnly = !isBlankTeamNicknameInput(draft) && sanitized === ''
   const runeCount = Array.from(sanitized).length
   const overLimit = runeCount > TEAM_MEMBER_NICKNAME_MAX_RUNES
   const hasValidationError = overLimit || invalidControlOnly

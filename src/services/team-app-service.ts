@@ -29,7 +29,7 @@ import type { TeamMemberAvatarPort, TeamServicePort } from './team-service.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type { ArkmeTeam, ArkmeTeamRole, ArkmeDirectoryPage } from '../types.js'
 import type { TeamAvatarDescriptor, TeamChannel, TeamConversation, TeamConversationPreview, TeamIdentity, TeamMessage, TeamPeerTeam, TeamSide, TeamTimeline, TeamWorldPost, TeamAppOperation, TeamMembers } from '../team-app-contract.js'
-import { TEAM_AVATAR_CACHE_BATCH_SIZE, TEAM_AVATAR_MANIFEST_LIMIT, TEAM_MEMBER_NICKNAME_MAX_RUNES, sanitizeTeamMemberNickname, type TeamAvatarCacheHit, type TeamMemberNicknameUpdate, type TeamMemberNicknameUpdateResult } from '../team-app-contract.js'
+import { TEAM_AVATAR_CACHE_BATCH_SIZE, TEAM_AVATAR_MANIFEST_LIMIT, TEAM_MEMBER_NICKNAME_MAX_RUNES, isBlankTeamNicknameInput, sanitizeTeamMemberNickname, type TeamAvatarCacheHit, type TeamMemberNicknameUpdateResult } from '../team-app-contract.js'
 import { validTeamOutboundRecipient } from '../team-outbound-contract.js'
 import type { TeamGroupContext, TeamGroupPending, TeamGroupJoinContext, TeamGroupCommandResult, TeamPublicCard } from '../team-group-contract.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, fetchWithRuntimePool, objectValue, stringValue, type ServiceRuntime } from './service.js'
@@ -200,7 +200,7 @@ export class TeamAppService {
   private readonly teamAvatarRevalidations = new Map<string, Promise<void>>()
   private readonly groupAvatarBackgroundFetches = new Map<string, Promise<void>>()
   private teamDirectory?: Pick<TeamServicePort, 'listMembers'>
-  private selfNicknameListener?: (event: { accountKey: string; teamKey: string; memberNickname: TeamMemberNicknameUpdate }) => void
+  private selfNicknameListener?: (event: { teamKey: string }) => void
   constructor(private readonly runtime: ServiceRuntime, private readonly avatars: TeamMemberAvatarPort,
     private readonly privateChat?: Pick<ChatService, 'openPrivateChatFromUser'> & Partial<Pick<ChatService, 'chatSharedRecordingPreview'|'readSourceAround'>>,
     private readonly contacts?: Pick<SourceService, 'privateRemarksByUserIds'> & Partial<Pick<SourceService, 'openSourceRef'|'sealSourceRef'|'sourceItem'|'groupDirectoryAvatars'|'cachedGroupDirectoryAvatars'|'chatDirectorySourceKey'>>,
@@ -213,7 +213,7 @@ export class TeamAppService {
   attachTeamDirectory(port: Pick<TeamServicePort, 'listMembers'>): void {
     this.teamDirectory = port
   }
-  attachSelfNicknameListener(listener: (event: { accountKey: string; teamKey: string; memberNickname: TeamMemberNicknameUpdate }) => void): void {
+  attachSelfNicknameListener(listener: (event: { teamKey: string }) => void): void {
     this.selfNicknameListener = listener
   }
   private async ref(kind: string, value: Record<string, unknown>, actor: number): Promise<string> {
@@ -1857,7 +1857,7 @@ export class TeamAppService {
             const rawDisplayName = str(v.display_name).trim()
             const fallbackGlobalNickname = identityState !== 'unavailable'
               && rawDisplayName !== ''
-              && !(identityState === 'incomplete' && rawDisplayName === '用户')
+              && !(identityState === 'incomplete' && (rawDisplayName === '用户' || rawDisplayName === '团队成员'))
               ? rawDisplayName
               : ''
             const arkmeNickname = explicitArkmeNickname || fallbackGlobalNickname || undefined
@@ -2050,7 +2050,7 @@ export class TeamAppService {
         if (rawTeamRef === '') throw invalid()
         if (typeof p.nickname !== 'string') throw invalid()
         const sanitized = sanitizeTeamMemberNickname(p.nickname)
-        if (p.nickname.trim() !== '' && sanitized === '') {
+        if (!isBlankTeamNicknameInput(p.nickname) && sanitized === '') {
           throw new ArkmePluginError('team-nickname-invalid', '我在本团队的名称包含无效控制字符，请重新输入', false, 400)
         }
         if (Array.from(sanitized).length > TEAM_MEMBER_NICKNAME_MAX_RUNES) {
@@ -2114,11 +2114,7 @@ export class TeamAppService {
           updatedAtMillis,
         }
         const teamKey = await this.key(`team:${String(id)}`, actor)
-        this.selfNicknameListener?.({
-          accountKey: `${this.runtime.config.environment}:${actor}`,
-          teamKey,
-          memberNickname: { teamNickname, arkmeNickname, displayName, updatedAtMillis },
-        })
+        this.selfNicknameListener?.({ teamKey })
         return result
       }
       case 'team.app.leave': return await post('members/leave', { team_id: await teamID() })

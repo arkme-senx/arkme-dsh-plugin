@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createRoot } from 'react-dom/client'
 import {
   TEAM_MEMBER_NICKNAME_MAX_RUNES,
+  isBlankTeamNicknameInput,
   sanitizeTeamMemberNickname,
   type TeamMemberNicknameUpdateResult,
   type TeamMembers,
@@ -92,6 +93,13 @@ describe('team self nickname helpers', () => {
     expect(sanitizeTeamMemberNickname('a\tb\nc\rd')).toBe('a b c d')
     expect(sanitizeTeamMemberNickname('😀\u0000\u007f\ud800研发')).toBe('😀研发')
     expect(sanitizeTeamMemberNickname('\u0000\u007f')).toBe('')
+    // Go unicode.IsSpace parity: U+0085 is trimmed, U+FEFF is preserved.
+    expect(isBlankTeamNicknameInput('\u0085')).toBe(true)
+    expect(sanitizeTeamMemberNickname('\u0085研发\u0085')).toBe('研发')
+    expect(isBlankTeamNicknameInput('\ufeff')).toBe(false)
+    expect(sanitizeTeamMemberNickname('\ufeff研发')).toBe('\ufeff研发')
+    expect(countTeamNicknameRunes('\u0085' + '😀'.repeat(20) + '\u0085')).toBe(20)
+    expect(countTeamNicknameRunes('\ufeff' + '😀'.repeat(20))).toBe(21)
     expect(countTeamNicknameRunes('  你好世界  ')).toBe(4)
     expect(countTeamNicknameRunes('😀'.repeat(20) + '\u0000\u007f')).toBe(20)
     expect(countTeamNicknameRunes('😀'.repeat(21))).toBe(21)
@@ -223,6 +231,7 @@ describe('TeamAppService team_nickname passthrough & self-nickname update', () =
             { user_id: 13, display_name: '旧数据成员', identity_state: 'ready', role: 3, joined_at: 3 },
             { user_id: 14, display_name: '用户', team_nickname: '降级别名', identity_state: 'unavailable', role: 3, joined_at: 4 },
             { user_id: 15, display_name: '用户', team_nickname: '不完整别名', identity_state: 'incomplete', role: 3, joined_at: 5 },
+            { user_id: 16, display_name: '团队成员', team_nickname: '占位别名', identity_state: 'incomplete', role: 3, joined_at: 6 },
           ],
         }
       }
@@ -238,6 +247,7 @@ describe('TeamAppService team_nickname passthrough & self-nickname update', () =
     expect(page.items[2]!.arkmeNickname).toBe('旧数据成员')
     expect(page.items[3]!.arkmeNickname).toBeUndefined()
     expect(page.items[4]!.arkmeNickname).toBeUndefined()
+    expect(page.items[5]!.arkmeNickname).toBeUndefined()
 
     // Mention candidates in visitor-facing conversations MUST use global display_name, never team_nickname.
     const convs = await f.service.execute('team.app.conversations', { side: 'team' }) as { items: Array<{ ref: string }> }
@@ -252,7 +262,7 @@ describe('TeamAppService team_nickname passthrough & self-nickname update', () =
 
   it('calls /api/v1/team-agent/members/nickname with strict body, X-Skip-Roster-Hydration, sanitization, team_v1_* support, and scoped listener', async () => {
     const channel = { team_id: 42, name: '森果云', jotmo_id: 'senguo', role: 3 }
-    const emitted: Array<{ accountKey: string; teamKey: string; memberNickname: { teamNickname: string } }> = []
+    const emitted: Array<{ teamKey: string }> = []
     const f = createTeamAppFixture((path, body) => {
       if (path.endsWith('/list-mine')) return { teams: [channel] }
       if (path === '/api/v1/team-agent/members/nickname') {
@@ -299,11 +309,8 @@ describe('TeamAppService team_nickname passthrough & self-nickname update', () =
       displayName: '何宏顺 研发',
       updatedAtMillis: 1700000000000,
     })
-    expect(emitted.at(-1)).toMatchObject({
-      accountKey: 'test:11',
-      teamKey: teams[0]!.key,
-      memberNickname: { teamNickname: '何宏顺 研发' },
-    })
+    expect(emitted.at(-1)).toEqual({ teamKey: teams[0]!.key })
+    expect(Object.keys(emitted.at(-1)!)).toEqual(['teamKey'])
 
     // Same team written via OpenAPI team_v1_* ref resolves to team_id 42.
     const viaOpenApi = await f.service.execute('team.app.member.self-nickname.set', {
@@ -325,10 +332,10 @@ describe('TeamAppService team_nickname passthrough & self-nickname update', () =
       .rejects.toMatchObject({ code: 'team-openapi-invalid-input' })
     expect(f.requests.slice(beforeDenied).filter(r => r.path === '/api/v1/team-agent/members/nickname')).toHaveLength(0)
 
-    // Clearing with whitespace omits X-Skip-Roster-Hydration so server can resolve global nickname.
+    // Clearing with whitespace (including Go space U+0085) omits X-Skip-Roster-Hydration so server can resolve global nickname.
     const cleared = await f.service.execute('team.app.member.self-nickname.set', {
       teamRef,
-      nickname: '   ',
+      nickname: '\u0085   \u0085',
     }) as TeamMemberNicknameUpdateResult
     expect(f.requests.at(-1)).toEqual({
       path: '/api/v1/team-agent/members/nickname',
@@ -522,28 +529,29 @@ describe('ArkmeTeamSelfNicknameDialog and TeamDetailPane integration', () => {
     await act(async () => { root.unmount(); await tick() })
   })
 
-  it('renders primary entry, self-row quick button, colleague subtitle, keeps pagination, avoids message invalidation, and handles scoped updates', async () => {
+  it('renders primary entry, keeps management signals active after nickname save, avoids message invalidation, and refreshes on scoped hint', async () => {
     const staleRefresh = deferred<TeamMembers>()
     const broadcastSpy = vi.fn()
     const unsubscribeBroadcast = subscribeTeamMessageChanges(broadcastSpy)
     let loadCount = 0
     let savedNick = '何宏顺·研发'
-    mocks.callArkme.mockImplementation(async (operation, params) => {
+    let lastRoleSignal: AbortSignal | undefined
+    mocks.callArkme.mockImplementation(async (operation, params, signal?: AbortSignal) => {
       if (operation === 'team.app.members') {
         loadCount += 1
         if (loadCount === 2) return await staleRefresh.promise
         return {
-          team: { key: 'team-key-a', teamRef: params.teamRef, name: '森果云', jotmoId: 'senguo', currentUserRole: 'member', createdAtMillis: 1, updatedAtMillis: 2 },
+          team: { key: 'team-key-a', teamRef: params.teamRef, name: '森果云', jotmoId: 'senguo', currentUserRole: 'owner', createdAtMillis: 1, updatedAtMillis: 2 },
           items: [
             {
               key: 'me', userRef: 'u-me', isMe: true, displayName: '何宏顺',
               teamNickname: savedNick, arkmeNickname: '何宏顺', jotmoId: 'hehs',
-              identityState: 'ready', role: 'member', joinedAtMillis: 1, canRemove: false,
+              identityState: 'ready', role: 'owner', joinedAtMillis: 1, canRemove: false,
             },
             {
               key: 'colleague', userRef: 'u-t', isMe: false, displayName: '黄铁森',
               teamNickname: 'Tison', arkmeNickname: '黄铁森', jotmoId: 'tison',
-              identityState: 'ready', role: 'admin', joinedAtMillis: 2, canRemove: false,
+              identityState: 'ready', role: 'member', joinedAtMillis: 2, canRemove: true, canSetRole: true,
             },
           ],
           membershipRevision: 1, canAddMembers: false, totalCount: 2, hasMore: false,
@@ -558,6 +566,10 @@ describe('ArkmeTeamSelfNicknameDialog and TeamDetailPane integration', () => {
           displayName: savedNick,
           updatedAtMillis: 99,
         }
+      }
+      if (operation === 'team.app.member.set-role') {
+        lastRoleSignal = signal
+        return {}
       }
       return {}
     })
@@ -608,43 +620,43 @@ describe('ArkmeTeamSelfNicknameDialog and TeamDetailPane integration', () => {
     // Resolve the stale pre-save snapshot and verify confirmed name stays intact.
     await act(async () => {
       staleRefresh.resolve({
-        team: { key: 'team-key-a', teamRef: 'team-app-a', name: '森果云', jotmoId: 'senguo', currentUserRole: 'member', createdAtMillis: 1, updatedAtMillis: 2 },
+        team: { key: 'team-key-a', teamRef: 'team-app-a', name: '森果云', jotmoId: 'senguo', currentUserRole: 'owner', createdAtMillis: 1, updatedAtMillis: 2 },
         items: [{
           key: 'me', userRef: 'u-me', isMe: true, displayName: '何宏顺',
           teamNickname: '旧名字', arkmeNickname: '何宏顺', jotmoId: 'hehs',
-          identityState: 'ready', role: 'member', joinedAtMillis: 1, canRemove: false,
+          identityState: 'ready', role: 'owner', joinedAtMillis: 1, canRemove: false,
+        }, {
+          key: 'colleague', userRef: 'u-t', isMe: false, displayName: '黄铁森',
+          teamNickname: 'Tison', arkmeNickname: '黄铁森', jotmoId: 'tison',
+          identityState: 'ready', role: 'member', joinedAtMillis: 2, canRemove: true, canSetRole: true,
         }],
-        membershipRevision: 1, canAddMembers: false, totalCount: 1, hasMore: false,
-      })
-      await tick()
-    })
-    expect(loadCount).toBe(2)
-    expect(primaryEntry().textContent).toContain('架构师老何')
-
-    // Scoped event for another team / account / older timestamp is ignored; matching event updates in place.
-    await act(async () => {
-      notifyTeamMemberNicknameChanged({
-        accountKey: 'prod:11',
-        teamKey: 'team-key-b',
-        memberNickname: { teamNickname: '错团队', arkmeNickname: '', displayName: '错团队', updatedAtMillis: 200 },
-      })
-      notifyTeamMemberNicknameChanged({
-        accountKey: 'prod:11',
-        teamKey: 'team-key-a',
-        memberNickname: { teamNickname: '旧事件', arkmeNickname: '', displayName: '旧事件', updatedAtMillis: 50 },
+        membershipRevision: 1, canAddMembers: false, totalCount: 2, hasMore: false,
       })
       await tick()
     })
     expect(primaryEntry().textContent).toContain('架构师老何')
 
+    // Management action right after nickname save must receive an active (non-aborted) signal and re-enable buttons.
+    const promoteBtn = () => Array.from(container.querySelectorAll('button')).find(b => b.textContent === '设为管理员') as HTMLButtonElement
+    await act(async () => { promoteBtn().click(); await tick() })
+    expect(lastRoleSignal?.aborted).toBe(false)
+    expect(promoteBtn().disabled).toBe(false)
+
+    // Scoped plaintext-free hint for another team/account is ignored; matching team triggers 1 targeted refresh.
+    const loadsBeforeOther = loadCount
     await act(async () => {
-      notifyTeamMemberNicknameChanged({
-        accountKey: 'prod:11',
-        teamKey: 'team-key-a',
-        memberNickname: { teamNickname: 'SDK新名', arkmeNickname: '', displayName: 'SDK新名', updatedAtMillis: 150 },
-      })
+      notifyTeamMemberNicknameChanged({ accountKey: 'prod:11', teamKey: 'team-key-b' })
+      notifyTeamMemberNicknameChanged({ accountKey: 'prod:22', teamKey: 'team-key-a' })
       await tick()
     })
+    expect(loadCount).toBe(loadsBeforeOther)
+
+    savedNick = 'SDK新名'
+    await act(async () => {
+      notifyTeamMemberNicknameChanged({ accountKey: 'prod:11', teamKey: 'team-key-a' })
+      await tick()
+    })
+    expect(loadCount).toBe(loadsBeforeOther + 1)
     expect(primaryEntry().textContent).toContain('SDK新名')
 
     unsubscribeBroadcast()

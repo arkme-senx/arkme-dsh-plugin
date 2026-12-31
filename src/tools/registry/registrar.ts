@@ -14,7 +14,7 @@ import {
 import { registerGroupGovernanceConfirmation, type GroupGovernancePresentation } from './group-governance-confirmation.js'
 import { arkmeToolCatalog } from './catalog.js'
 import { buildCompactArkmeToolPrompt, type ArkmeToolSurface } from '../surface/index.js'
-import { sanitizeTeamMemberNickname } from '../../team-app-contract.js'
+import { isBlankTeamNicknameInput, sanitizeTeamMemberNickname } from '../../team-app-contract.js'
 
 const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_recording_favorites_change',
@@ -185,7 +185,7 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
   if (name === 'arkme_team_self_nickname_set') {
     const rawNick = typeof args.nickname === 'string' ? args.nickname : ''
     const sanitized = sanitizeTeamMemberNickname(rawNick)
-    if (rawNick.trim() !== '' && sanitized === '') {
+    if (!isBlankTeamNicknameInput(rawNick) && sanitized === '') {
       return '输入的团队名称仅包含无效控制字符，无法保存，是否取消？'
     }
     const nick = cleanArgument(sanitized, 64)
@@ -645,7 +645,7 @@ function coreConfirmationAllowedActions(name: string, args: Record<string, unkno
     case 'arkme_team_self_nickname_set': {
       const rawNick = typeof args.nickname === 'string' ? args.nickname : ''
       const sanitized = sanitizeTeamMemberNickname(rawNick)
-      if (rawNick.trim() !== '' && sanitized === '') return []
+      if (!isBlankTeamNicknameInput(rawNick) && sanitized === '') return []
       return sanitized === '' ? ['恢复', '清空', '重置'] : ['修改', '保存', '设置']
     }
     case 'arkme_group_owner_transfer':

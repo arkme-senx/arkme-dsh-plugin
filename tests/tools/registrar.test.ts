@@ -1766,5 +1766,16 @@ it('sanitizes arkme_team_self_nickname_set confirmation prompts and blocks contr
   expect(setOk.isError).toBe(false)
   expect(setMyTeamNickname).toHaveBeenCalledWith('team-1', '  小明\t研发\u0000  ', expect.any(AbortSignal))
 
+  const nelEvents = sessionEvents()
+  const nelAgent = { id: SessionId('nick-nel'), session: { events: nelEvents } } as unknown as Agent
+  const nelPrep = await ctx.tools.execute({
+    callId: CallId('nick-nel-1'),
+    name: 'arkme_team_self_nickname_set',
+    arguments: { team_ref: 'team-1', nickname: '\u0085' },
+    agent: nelAgent,
+    signal: new AbortController().signal,
+  })
+  expect(JSON.stringify(nelPrep.value)).toContain('清空')
+
   await mounted.dispose()
 })

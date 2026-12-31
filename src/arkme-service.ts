@@ -1055,11 +1055,11 @@ export class ArkmeService {
       if(recipient.kind==='directory-contact')return await this.contactDirectory.resolveTeamRecipient(recipient.contactRef,signal)
       return await this.contact.resolveRegisteredContactUserId(recipient.contactRef,session,signal)
     } })
-    this.teamApp.attachSelfNicknameListener(({ teamKey, memberNickname }) => {
+    this.teamApp.attachSelfNicknameListener(({ teamKey }) => {
       this.realtime.emitChatClientEvent({
         type: 'team-invalidated',
         revision: this.realtime.nextChatClientRevision(),
-        change: { kind: 'team.member.nickname.changed', teamKey, memberNickname },
+        change: { kind: 'team.member.nickname.changed', teamKey },
       })
     })
     this.teamDelivery = new TeamSendQueue({

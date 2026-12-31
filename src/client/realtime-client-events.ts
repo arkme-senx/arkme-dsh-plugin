@@ -376,11 +376,10 @@ export function useArkmeRealtimeClientEvents(
           return
         }
         if (update.type === 'team-invalidated' && update.change?.kind === 'team.member.nickname.changed') {
-          if (update.change.teamKey && update.change.memberNickname) {
+          if (update.change.teamKey) {
             notifyTeamMemberNicknameChanged({
               accountKey: authenticatedAccountScope,
               teamKey: update.change.teamKey,
-              memberNickname: update.change.memberNickname,
             })
           }
           return

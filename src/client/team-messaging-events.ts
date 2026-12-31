@@ -1,11 +1,10 @@
 import { arkmeUi } from './ui-controller.js'
-import type { TeamChannel, TeamConversation, TeamMemberNicknameUpdate, TeamMessageChangeHint } from '../team-app-contract.js'
+import type { TeamChannel, TeamConversation, TeamMessageChangeHint } from '../team-app-contract.js'
 import type { TeamWorkspaceChangeKind } from './team-group-read-sync.js'
 export type TeamMessageIntent = { kind: 'conversation'; conversation: TeamConversation } | { kind: 'inbox'; side?: 'team' | 'external' } | { kind: 'official' } | { kind: 'team'; teamRef: string; channel?: TeamChannel } | { kind: 'link'; publicRef: string }
 export interface TeamMemberNicknameChangeEvent {
   accountKey: string
   teamKey: string
-  memberNickname: TeamMemberNicknameUpdate
 }
 const openListeners = new Set<(intent: TeamMessageIntent) => void>()
 const changeListeners = new Set<(account: string, receiptOnly?: boolean, change?:TeamMessageChangeHint) => void>()

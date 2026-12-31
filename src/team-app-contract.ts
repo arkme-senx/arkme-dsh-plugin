@@ -160,9 +160,22 @@ export interface TeamReceipts {
 }
 export const TEAM_MEMBER_NICKNAME_MAX_RUNES = 20
 
+// Matches Go unicode.IsSpace (used by strings.TrimSpace in jotmo-team SanitizeRunes):
+// U+0085 is trimmed while U+FEFF is preserved, unlike JS String.prototype.trim().
+const GO_SPACE_PREFIX = /^[\t\n\v\f\r \u0085\u00a0\p{Zs}]+/u
+const GO_SPACE_SUFFIX = /[\t\n\v\f\r \u0085\u00a0\p{Zs}]+$/u
+
+function trimGoSpace(raw: string): string {
+  return raw.replace(GO_SPACE_PREFIX, '').replace(GO_SPACE_SUFFIX, '')
+}
+
+export function isBlankTeamNicknameInput(raw: string): boolean {
+  return trimGoSpace(raw) === ''
+}
+
 /** Mirrors jotmo-team internal/teamagent.SanitizeRunes without truncating length. */
 export function sanitizeTeamMemberNickname(raw: string): string {
-  const trimmed = raw.trim()
+  const trimmed = trimGoSpace(raw)
   let cleaned = ''
   for (let i = 0; i < trimmed.length; i += 1) {
     const code = trimmed.charCodeAt(i)
@@ -182,7 +195,7 @@ export function sanitizeTeamMemberNickname(raw: string): string {
     if (code < 0x20 || code === 0x7f) continue
     cleaned += trimmed[i]!
   }
-  return cleaned.trim()
+  return trimGoSpace(cleaned)
 }
 
 export function countTeamNicknameRunes(raw: string): number {
@@ -238,7 +251,6 @@ export interface TeamMessageChangeHint {
   canonicalChatSourceKey?:string
   kind: string
   teamKey?: string
-  memberNickname?: TeamMemberNicknameUpdate
   messageRevision?: number
   conversationRevision?: number
   sequence?: number
