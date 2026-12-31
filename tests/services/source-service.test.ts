@@ -754,7 +754,7 @@ describe('SourceService', () => {
     })
   })
 
-  it('resolves only current-viewer remarks across contact and direct-chat owners', async () => {
+  it('resolves only current-viewer remarks via unified batch-get without resurrecting cleared tombstones', async () => {
     const sessions: ArkmeSessionStore = {
       async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
       async write() {}, async delete() {},
@@ -764,30 +764,13 @@ describe('SourceService', () => {
       const path = new URL(String(input)).pathname
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
       requests.push({ path, body })
-      if (path === '/api/v1/chats/contacts/list') {
+      if (path === '/api/v1/chats/contacts/remarks/batch-get') {
         return new Response(JSON.stringify({ code: 200, data: {
           items: [
-            { user_id: '7', remark: 'apple备注' },
-            { user_id: '8', remark: '' },
+            { user_id: 7, remark: 'apple备注', revision: 2 },
+            { user_id: 8, remark: '', revision: 3 },
+            { user_id: 9, remark: '小九备注', revision: 1 },
           ],
-          has_more: false,
-        } }), { status: 200 })
-      }
-      if (path === '/api/v1/chats/list') {
-        return new Response(JSON.stringify({ code: 200, data: {
-          items: [
-            {
-              session: { session_kind: 1 },
-              private_counterpart: { user_id: '8' },
-              private_supplement: { remark: '' },
-            },
-            {
-              session: { session_kind: 1 },
-              private_counterpart: { user_id: '9' },
-              private_supplement: { remark: '小九备注' },
-            },
-          ],
-          has_more: false,
         } }), { status: 200 })
       }
       throw new Error(`unexpected path: ${path}`)
@@ -804,8 +787,7 @@ describe('SourceService', () => {
       [9, '小九备注'],
     ]))
     expect(requests).toEqual([
-      { path: '/api/v1/chats/contacts/list', body: { limit: 50, offset: 0 } },
-      { path: '/api/v1/chats/list', body: { limit: 50, privacy_state: 1 } },
+      { path: '/api/v1/chats/contacts/remarks/batch-get', body: { user_ids: [7, 8, 9] } },
     ])
   })
 

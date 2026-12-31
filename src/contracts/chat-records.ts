@@ -187,6 +187,8 @@ export interface ArkmeSourceItem {
   viewerIsGroupOwner?: boolean
   /** Viewer-visible private counterpart nickname, independent of the preferred remark. */
   privateNickname?: string
+  /** Viewer-owned personal remark for private_chat peers when present. */
+  remark?: string
   /** Record-owned topic container kind; never a chat kind or creation source. */
   topicKind?: number
   sourceRef: string

@@ -55,6 +55,8 @@ export function ArkmeMemberProfileCard(props: {
   loading?: boolean
   pending?: boolean
   accountName?: string
+  remark?: string | undefined
+  onEditRemark?: (() => void) | undefined
   browserUrl?: string
   onRefresh?: () => void
   onClose: () => void
@@ -139,6 +141,7 @@ export function ArkmeMemberProfileCard(props: {
       ...(props.member.avatarRef ? { avatarRef: props.member.avatarRef } : {}) } } : undefined)
   if (scope !== issuedScope.current) return null
   return <ArkmePersonProfileDialog displayName={names.displayName} topicNickname={names.topicNickname}
+    remark={props.remark} onEditRemark={props.onEditRemark}
     accountName={person?.accountName ?? props.accountName} isSelf={person?.isSelf ?? props.member.isSelf} avatarRef={props.member.avatarRef ?? person?.avatarRef} avatarFallback={props.member.avatarFallback ?? person?.avatarFallback}
     imagePort={props.member.avatarRef ? props.imagePort : undefined} imageKey={props.member.avatarRef ? props.imageKey : undefined} accountScope={scope} copyLinkTarget={target} copyUrl={props.copyUrl}
     refreshing={props.refreshing ?? profileRefreshing} refreshError={props.refreshError ?? profileRefreshError}

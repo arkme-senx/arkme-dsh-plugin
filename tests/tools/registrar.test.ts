@@ -436,6 +436,7 @@ describe('registerArkmeTools', () => {
       'arkme_contact_search',
       'arkme_contact_add',
       'arkme_contact_private_chat_open',
+      'arkme_contact_remark_update',
       'arkme_team_join',
       'arkme_group_create',
       'arkme_group_rename',

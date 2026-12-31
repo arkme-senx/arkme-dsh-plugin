@@ -1286,6 +1286,10 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       (userId, keys) => this.unifiedTimeline.directoryAccess(userId, keys))
     this.realtime.offlineContextInvalidation = async () => await this.unifiedTimeline.refreshKnownWindows()
     this.realtime.selfRoleInvalidation = async () => await this.selfRoles.refresh()
+    this.realtime.contactRemarkInvalidation = userId => {
+      this.source.invalidateContactRemarkCache(userId)
+      this.contactDirectory.invalidateRemarksForViewer(userId)
+    }
     this.realtime.directoryInvalidation = async hint => await this.directory.invalidate(hint)
     this.realtime.directoryAttention = async retry => await this.directory.attentionSummary(retry)
     this.realtime.directoryBaseline = async () => await this.directory.complete()
@@ -2480,7 +2484,205 @@ recordingAnalysisV1: true,
     return section === 'unmarked-speakers' ? await this.unmarkedSpeaker.list(options) : await this.contactDirectory.list(section, options)
   }
   async directoryContactProfile(contactRef: string, signal?: AbortSignal): Promise<ArkmeDirectoryContactProfile> { return await this.contactDirectory.contactProfile(contactRef, signal) }
-  async updateDirectoryContactRemark(contactRef: string, remark: string, signal?: AbortSignal): Promise<ArkmeDirectoryContactProfile> { return await this.contactDirectory.updateContactRemark(contactRef, remark, signal) }
+  async updateDirectoryContactRemark(contactRef: string, remark: string, signal?: AbortSignal): Promise<ArkmeDirectoryContactProfile> {
+    const initialSession = await this.runtime.accountScopedSession().catch(() => undefined)
+    const profile = await this.contactDirectory.updateContactRemark(contactRef, remark, signal)
+    const afterSession = await this.runtime.accountScopedSession().catch(() => undefined)
+    if (initialSession !== undefined && afterSession?.userId === initialSession.userId) {
+      this.realtime.emitChatClientEvent({
+        type: 'projection-invalidated',
+        projection: 'contact_remark',
+        revision: this.realtime.nextChatClientRevision(),
+        accountScope: `${this.runtime.config.environment}:${initialSession.userId}`,
+      })
+    }
+    return profile
+  }
+  async batchGetContactRemarks(userIds: readonly number[], signal?: AbortSignal): Promise<{ items: import('./contracts/teams.js').ArkmeContactRemarkBatchItem[] }> {
+    const remarkMap = await this.source.batchGetContactRemarks(userIds, {
+      ...(signal === undefined ? {} : { signal }),
+    })
+    const items: import('./contracts/teams.js').ArkmeContactRemarkBatchItem[] = []
+    for (const [userId, entry] of remarkMap) {
+      if (typeof userId !== 'number') continue
+      items.push({ userId, remark: entry.remark, revision: entry.revision })
+    }
+    return { items }
+  }
+  private async resolveContactRemarkTarget(
+    target: import('./contracts/teams.js').ArkmeContactRemarkTarget,
+    signal?: AbortSignal,
+  ): Promise<{
+    targetUserId: import('./record-owner-id.js').RecordOwnerId
+    sourceKind?: import('./contact-remark.js').ContactRemarkSourceKind
+    sourceRef?: string
+    nickname?: string
+    currentRemark?: string
+    contactRef?: string
+  }> {
+    const session = await this.runtime.requireSession()
+    if (target.kind === 'contact') {
+      const resolved = await this.contactDirectory.resolveContactRefTarget(target.contactRef)
+      return {
+        targetUserId: resolved.targetUserId,
+        sourceKind: 'contact',
+        ...(resolved.chatSessionUid === undefined ? {} : { sourceRef: resolved.chatSessionUid }),
+        nickname: resolved.nickname,
+        currentRemark: resolved.remark,
+        contactRef: target.contactRef,
+      }
+    }
+    if (target.kind === 'source') {
+      const opened = await this.source.openSourceRef(target.sourceRef, session.userId)
+      if (opened.kind !== 'private_chat') {
+        throw new ArkmePluginError('contact-remark-source-invalid', '仅支持对私聊对象设置个人备注', false, 400)
+      }
+      const item = await this.source.sourceItem(opened)
+      if (typeof item.peerUserId !== 'number' || !Number.isSafeInteger(item.peerUserId) || item.peerUserId <= 0 || item.peerUserId === session.userId) {
+        throw new ArkmePluginError('contact-remark-target-invalid', '暂时无法确认该私聊对象账号，不支持设置统一备注', false, 400)
+      }
+      return {
+        targetUserId: item.peerUserId,
+        sourceKind: 'direct_chat',
+        sourceRef: opened.ownerRef,
+        nickname: item.privateNickname || item.displayName || '联系人',
+        ...(item.remark === undefined ? {} : { currentRemark: item.remark }),
+      }
+    }
+    if (target.kind === 'member') {
+      const resolved = await this.chat.memberWorldTarget(target.sourceRef, target.memberRef, signal)
+      const uid = resolved.userId
+      if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid <= 0 || uid === session.userId) {
+        throw new ArkmePluginError('contact-remark-target-invalid', '该群成员不支持设置个人备注', false, 400)
+      }
+      return {
+        targetUserId: uid,
+        sourceKind: 'group_member',
+      }
+    }
+    if (target.kind === 'team-person') {
+      const resolved = await this.teamApp.resolveRemarkTarget(target.conversationRef, target.personRef, signal)
+      return {
+        targetUserId: resolved.targetUserId,
+        sourceKind: resolved.sourceKind,
+        sourceRef: resolved.sourceRef,
+        ...(resolved.nickname ? { nickname: resolved.nickname } : {}),
+        ...(resolved.currentRemark ? { currentRemark: resolved.currentRemark } : {}),
+      }
+    }
+    if (typeof target.userId !== 'number' || !Number.isSafeInteger(target.userId) || target.userId <= 0 || target.userId === session.userId) {
+      throw new ArkmePluginError('contact-remark-target-invalid', '备注目标用户无效', false, 400)
+    }
+    return {
+      targetUserId: target.userId,
+      ...(target.sourceKind === undefined ? {} : { sourceKind: target.sourceKind }),
+      ...(target.sourceRef === undefined ? {} : { sourceRef: target.sourceRef }),
+    }
+  }
+  async previewContactRemarkTarget(
+    target: import('./contracts/teams.js').ArkmeContactRemarkTarget,
+    signal?: AbortSignal,
+  ): Promise<import('./contracts/teams.js').ArkmeContactRemarkPreview> {
+    const resolved = await this.resolveContactRemarkTarget(target, signal)
+    if (typeof resolved.targetUserId !== 'number') {
+      return {
+        targetUserId: 0,
+        nickname: resolved.nickname || '联系人',
+        remark: resolved.currentRemark ?? '',
+        revision: 0,
+        ...(resolved.sourceKind === undefined ? {} : { sourceKind: resolved.sourceKind }),
+        ...(resolved.sourceRef === undefined ? {} : { sourceRef: resolved.sourceRef }),
+      }
+    }
+    const fetched = await this.contactDirectory.getContactRemarkByUserId(resolved.targetUserId, {
+      ...(signal === undefined ? {} : { signal }),
+      bypassCache: true,
+    })
+    return {
+      targetUserId: resolved.targetUserId,
+      nickname: fetched.nickname !== '联系人' ? fetched.nickname : (resolved.nickname || fetched.nickname),
+      remark: fetched.remark,
+      revision: fetched.revision,
+      ...(resolved.sourceKind === undefined ? {} : { sourceKind: resolved.sourceKind }),
+      ...(resolved.sourceRef === undefined ? {} : { sourceRef: resolved.sourceRef }),
+    }
+  }
+  async setContactRemark(
+    target: import('./contracts/teams.js').ArkmeContactRemarkTarget,
+    input: {
+      action: import('./contact-remark.js').ContactRemarkAction
+      remark: string
+      expectedRevision?: number | null
+      requestId?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<import('./contracts/teams.js').ArkmeContactRemarkSetResult> {
+    const session = await this.runtime.requireSession()
+    const resolved = await this.resolveContactRemarkTarget(target, signal)
+    if (resolved.contactRef !== undefined && typeof resolved.targetUserId !== 'number') {
+      const profile = await this.contactDirectory.updateContactRemark(resolved.contactRef, input.action === 'clear' ? '' : input.remark, signal)
+      return {
+        outcome: 'updated',
+        item: {
+          targetUserId: 0,
+          remark: profile.remark,
+          cleared: profile.remark === '',
+          revision: profile.revision ?? 0,
+          updatedAtMillis: Date.now(),
+        },
+      }
+    }
+    if (typeof resolved.targetUserId !== 'number') {
+      throw new ArkmePluginError('contact-remark-target-invalid', '该对象不支持统一备注', false, 400)
+    }
+    const result = await this.contactDirectory.setContactRemarkByUserId(
+      resolved.targetUserId,
+      {
+        action: input.action,
+        remark: input.remark,
+        ...(resolved.sourceKind === undefined ? {} : { sourceKind: resolved.sourceKind }),
+        ...(resolved.sourceRef === undefined ? {} : { sourceRef: resolved.sourceRef }),
+        ...(input.expectedRevision === undefined ? {} : { expectedRevision: input.expectedRevision }),
+        ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
+      },
+      signal,
+    )
+    if (result.outcome !== 'revision_conflict') {
+      this.realtime.emitChatClientEvent({
+        type: 'projection-invalidated',
+        projection: 'contact_remark',
+        revision: this.realtime.nextChatClientRevision(),
+        accountScope: `${this.runtime.config.environment}:${session.userId}`,
+      })
+    }
+    return result
+  }
+  async updateContactRemark(
+    input: {
+      targetUserId: number
+      action: import('./contact-remark.js').ContactRemarkAction
+      remark: string
+      sourceKind?: import('./contact-remark.js').ContactRemarkSourceKind
+      sourceRef?: string
+      requestId?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<import('./contracts/teams.js').ArkmeContactRemarkSetResult> {
+    return await this.setContactRemark(
+      {
+        kind: 'user',
+        userId: input.targetUserId,
+        ...(input.sourceKind === undefined ? {} : { sourceKind: input.sourceKind }),
+        ...(input.sourceRef === undefined ? {} : { sourceRef: input.sourceRef }),
+      },
+      {
+        action: input.action,
+        remark: input.remark,
+        ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
+      },
+      signal,
+    )
+  }
   async directoryContactWorld(contactRef: string, options: { limit?: number; offset?: number; signal?: AbortSignal } = {}): Promise<ArkmeWorldFeedPage> { return await this.contactDirectory.contactWorld(contactRef, options) }
   async openDirectoryContactChat(contactRef: string, signal?: AbortSignal): Promise<ArkmeOpenPrivateChatResult> { const result = await this.contactDirectory.openContactChat(contactRef, signal); void this.conversationDirectoryVisibility.restoreSource(result.source).catch(() => undefined); return result }
   async openDirectoryGroupChat(sourceRef: string, signal?: AbortSignal): Promise<ArkmeSourceItem> { this.commonGroups.cancelAvatarHydrations(); const source = await this.contactDirectory.openGroupChat(sourceRef, signal); void this.conversationDirectoryVisibility.restoreSource(source).catch(() => undefined); return source }

@@ -86,6 +86,7 @@ const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_social_write',
   'arkme_message_withdraw', 'arkme_message_report',
   'arkme_contact_add',
+  'arkme_contact_remark_update',
   'arkme_team_join',
   'arkme_contact_private_chat_open',
   'arkme_group_create',
@@ -391,6 +392,13 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
   }
   if (name === 'arkme_contact_private_chat_open') {
     return '是否确认打开刚才搜索到的这个已注册 Arkme 用户的私聊？'
+  }
+  if (name === 'arkme_contact_remark_update') {
+    if (args.action === 'clear') return '是否确认清除这位联系人的个人备注？（仅自己可见）'
+    const remark = cleanArgument(args.remark, 80)
+    return remark === ''
+      ? '是否确认修改这位联系人的个人备注？（仅自己可见）'
+      : `是否确认将这位联系人的个人备注修改为“${remark}”？（仅自己可见）`
   }
   if (name === 'arkme_group_create') {
     const title = cleanArgument(args.title, 80)
@@ -747,6 +755,8 @@ function coreConfirmationAllowedActions(name: string, args: Record<string, unkno
     case 'arkme_team_members_add':
     case 'arkme_contact_add':
       return ['添加']
+    case 'arkme_contact_remark_update':
+      return args.action === 'clear' ? ['清除', '清空', '删除'] : ['修改', '设置', '保存', '更新']
     case 'arkme_group_bot_remove':
     case 'arkme_group_member_remove':
       return ['移除']

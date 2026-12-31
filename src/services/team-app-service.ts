@@ -912,6 +912,73 @@ export class TeamAppService {
       ...(url ? { imageRef: await this.ref('image', { url }, actor), imageKey: await this.key(`image:${imagePresentationIdentity(url)}`, actor) } : {}),
       ...(!url && avatarFallback ? { avatarFallback } : {}) }
   }
+  async resolveRemarkTarget(
+    conversationRef: string,
+    personRef: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<{
+    targetUserId: number
+    sourceKind: 'team_visitor' | 'team_colleague'
+    sourceRef: string
+    nickname: string
+    currentRemark: string
+  }> {
+    const session = await this.runtime.requireSession()
+    const actor = session.userId
+    const opened = await this.open('conversation', conversationRef, actor)
+    const uid = str(opened.conversation_uid)
+    const side: TeamSide = opened.side === 'external' ? 'external' : 'team'
+    // Privacy red line: side === 'external' may never read/resolve/edit personal remarks.
+    if (side !== 'team' || !uid) {
+      throw new ArkmePluginError('team-remark-forbidden', '外部团队视角不支持个人备注', false, 403)
+    }
+    const post = async (path: string, body: Record<string, unknown>) =>
+      obj(await this.runtime.authenticatedTeamPost(`/api/v1/team/${path}`, body, session, signal, true))
+    const context = { conversation_uid: uid, side: 'team' as const }
+    if (personRef !== undefined && personRef.trim() !== '') {
+      const person = await this.open('person', personRef.trim(), actor)
+      const targetId = recordOwnerId(person.user_id)
+      if (person.conversation_uid !== uid || person.side !== 'team' || typeof targetId !== 'number' || !Number.isSafeInteger(targetId) || targetId <= 0 || targetId === actor) {
+        throw new ArkmePluginError('team-remark-target-invalid', '该成员不支持设置个人备注', false, 400)
+      }
+      const data = await post('conversations/timeline/page', { ...context, before_seq: 0, limit: 1 })
+      const current = obj(data.conversation)
+      if (str(current.conversation_uid) !== uid || current.side !== 'team') throw invalid()
+      const currentVisitorId = recordOwnerId(current.external_user_id)
+      const isVisitor = currentVisitorId === targetId
+      const visitorObj = obj(current.visitor)
+      if (isVisitor && (str(current.channel_kind ?? current.channelKind) === 'team_subscription' || visitorObj.kind !== 'person' || visitorObj.account_state !== 'active')) {
+        throw new ArkmePluginError('team-remark-target-invalid', '当前对象不支持设置个人备注', false, 400)
+      }
+      const sourceKind: 'team_visitor' | 'team_colleague' = isVisitor ? 'team_visitor' : 'team_colleague'
+      const nickname = isVisitor ? str(visitorObj.nickname).trim() : ''
+      const currentRemark = isVisitor ? str(visitorObj.remark).trim() : ''
+      return { targetUserId: targetId, sourceKind, sourceRef: uid, nickname, currentRemark }
+    }
+    const data = await post('conversations/timeline/page', { ...context, before_seq: 0, limit: 1 })
+    const current = obj(data.conversation)
+    const peer = recordOwnerId(current.external_user_id)
+    const visitorObj = obj(current.visitor)
+    const channelKind = str(current.channel_kind ?? current.channelKind)
+    const externalEmail = str(current.external_email ?? current.externalEmail).trim()
+    if (str(current.conversation_uid) !== uid || current.side !== 'team') throw invalid()
+    if (channelKind === 'team_subscription'
+      || (externalEmail !== '' && !peer)
+      || typeof peer !== 'number' || !Number.isSafeInteger(peer) || peer <= 0
+      || peer === actor
+      || visitorObj.kind !== 'person'
+      || visitorObj.account_state !== 'active') {
+      throw new ArkmePluginError('team-remark-target-invalid', '当前访客无站内账号，不支持设置个人备注', false, 400)
+    }
+    return {
+      targetUserId: peer,
+      sourceKind: 'team_visitor',
+      sourceRef: uid,
+      nickname: str(visitorObj.nickname).trim(),
+      currentRemark: str(visitorObj.remark).trim(),
+    }
+  }
+
   async searchContactTeam(jotmoId: string, session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<import('../types.js').ArkmeContactTeamSearchResult | undefined> {
     const data = obj(await this.runtime.authenticatedTeamPost('/api/v1/team/discovery/search', { jotmo_id: jotmoId }, session, signal, true))
     if (data.team === null) return undefined
@@ -1009,6 +1076,24 @@ export class TeamAppService {
     const rawCanSendTeamMail = v.can_send_team_mail ?? v.canSendTeamMail
     const canSendTeamMail = typeof rawCanSendTeamMail === 'boolean' ? rawCanSendTeamMail : undefined
     const visitorFallbackNickname = str(visitor.nickname).trim() || externalName || externalEmail
+    // Privacy red line: only hydrate/emit visitor.remark on side === 'team' for active human accounts.
+    const visitorRemark = side === 'team' && availablePerson && channelKind !== 'team_subscription' && !isExternalEmail
+      ? str(visitor.remark).trim()
+      : ''
+    const visitorIdentity = v.visitor || isExternalEmail
+      ? await this.identity(
+        {
+          ...visitor,
+          ...(visitorFallbackNickname ? { nickname: visitorFallbackNickname } : {}),
+          member_type: availablePerson ? visitor.member_type : 'unknown',
+        },
+        actor,
+        availablePerson ? { id: v.external_user_id, context: { conversation_uid: uid, side } } : undefined,
+      )
+      : undefined
+    const visitorWithRemark = visitorIdentity && visitorRemark !== ''
+      ? { ...visitorIdentity, remark: visitorRemark }
+      : visitorIdentity
     return { ...(v.source_only===true?{sourceOnly:true}:{}),entryKey: teamEntryCloudKey(actor,'conversation',uid,side), ref: await this.ref('conversation', { conversation_uid: uid, side, ...(channelTeamId ? { team_id: channelTeamId } : {}) }, actor), key: legacyKey,
       ...(channelKind ? { channelKind } : {}),
       ...(peerTeam ? { peerTeam } : {}),
@@ -1016,7 +1101,7 @@ export class TeamAppService {
       ...(externalName ? { externalName } : {}),
       ...(isExternalEmail ? { isExternalEmail: true } : {}),
       ...(canSendTeamMail !== undefined ? { canSendTeamMail } : {}),
-      channel: await this.channel(v.channel, actor), ...(v.visitor || isExternalEmail ? { visitor: await this.identity({ ...visitor, ...(visitorFallbackNickname ? { nickname: visitorFallbackNickname } : {}), member_type: availablePerson ? visitor.member_type : 'unknown' }, actor, availablePerson ? { id: v.external_user_id, context: { conversation_uid: uid, side } } : undefined) } : {}), side,
+      channel: await this.channel(v.channel, actor), ...(visitorWithRemark ? { visitor: visitorWithRemark } : {}), side,
       lastSeq: num(v.last_seq), latestTeamReplySeq: num(v.latest_team_reply_seq), myReadSeq: num(v.my_read_seq), unread: num(v.unread),
       ...(side === 'team' && v.member_initiated === true ? { memberInitiated: true } : {}),
       notificationPolicy: this.policy(v.notification_policy,actor,uid), attentionUnread: this.policy(v.notification_policy,actor,uid).muted ? 0 : num(v.unread),

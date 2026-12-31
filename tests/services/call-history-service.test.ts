@@ -58,7 +58,7 @@ describe('CallHistoryService', () => {
       const url=String(input)
       if(url.endsWith('/api/v1/trtc/call-detail')) return envelope({room_id:'long-room',start_time:1791800000000,room_transcript_segments:Array.from({length:350},(_,i)=>({text:`原文${i}`,start_ms:i*1000,end_ms:(i+1)*1000}))})
       if(url.endsWith('/api/v1/auth/get-public-users-by-ids')) return envelope({items:[]})
-      if(url.endsWith('/api/v1/chats/contacts/list') || url.endsWith('/api/v1/chats/list')) return envelope({items:[],has_more:false})
+      if(url.endsWith('/api/v1/chats/contacts/remarks/batch-get') || url.endsWith('/api/v1/chats/contacts/list') || url.endsWith('/api/v1/chats/list')) return envelope({items:[],has_more:false})
       throw new Error(`unexpected ${url}`)
     })
     const detail=await service(fetchImpl).arrangementCallDetail('long-room',undefined,{startMillis:1791800300000,quote:'原文300'})
@@ -71,7 +71,7 @@ describe('CallHistoryService', () => {
       const url=String(input)
       if(url.endsWith('/api/v1/trtc/call-detail')) return envelope({room_id:'long-room',room_transcript_segments:Array.from({length:350},(_,i)=>({text:i===0 || i===300 ? '重复引用' : `其他${i}`,start_ms:i*1000,end_ms:(i+1)*1000}))})
       if(url.endsWith('/api/v1/auth/get-public-users-by-ids')) return envelope({items:[]})
-      if(url.endsWith('/api/v1/chats/contacts/list') || url.endsWith('/api/v1/chats/list')) return envelope({items:[],has_more:false})
+      if(url.endsWith('/api/v1/chats/contacts/remarks/batch-get') || url.endsWith('/api/v1/chats/contacts/list') || url.endsWith('/api/v1/chats/list')) return envelope({items:[],has_more:false})
       throw new Error(`unexpected ${url}`)
     })
     const detail=await service(fetchImpl).arrangementCallDetail('long-room',undefined,{quote:'重复引用'})
@@ -88,9 +88,9 @@ describe('CallHistoryService', () => {
       if (url.endsWith('/api/v1/auth/get-public-users-by-ids')) return envelope({ items: [
         { user_id: 77, nick_name: '同名昵称' }, { user_id: 88, nick_name: '同名昵称' },
       ] })
-      if (url.endsWith('/api/v1/chats/contacts/list')) return envelope({ items: [
-        { user_id: 77, remark: '  万宇  ' }, { user_id: 88, remark: '   ' },
-      ], has_more: false })
+      if (url.endsWith('/api/v1/chats/contacts/remarks/batch-get')) return envelope({ items: [
+        { user_id: 77, remark: '  万宇  ', revision: 1 }, { user_id: 88, remark: '   ', revision: 1 },
+      ] })
       if (url.endsWith('/api/v1/chats/list')) return envelope({ items: [], has_more: false })
       throw new Error(`unexpected ${url}`)
     })
@@ -112,9 +112,9 @@ describe('CallHistoryService', () => {
         if (failedLookup === 'profiles') throw new Error('profile unavailable')
         return envelope({ items: [{ user_id: 77, nick_name: '公开昵称' }] })
       }
-      if (url.endsWith('/api/v1/chats/contacts/list')) {
+      if (url.endsWith('/api/v1/chats/contacts/remarks/batch-get')) {
         if (failedLookup === 'remarks') throw new Error('remarks unavailable')
-        return envelope({ items: [{ user_id: 77, remark: '万宇' }], has_more: false })
+        return envelope({ items: [{ user_id: 77, remark: '万宇', revision: 1 }] })
       }
       if (url.endsWith('/api/v1/chats/list')) return envelope({ items: [], has_more: false })
       throw new Error(`unexpected ${url}`)
@@ -143,7 +143,7 @@ describe('CallHistoryService', () => {
         ],
       })
       if (url.endsWith('/api/v1/auth/get-public-users-by-ids')) return envelope({ items: [{ user_id: 42, nick_name: '自己' }, { user_id: 77, nick_name: '旧昵称' }] })
-      if (url.endsWith('/api/v1/chats/contacts/list')) return envelope({ items: [{ user_id: 77, remark: '万宇' }], has_more: false })
+      if (url.endsWith('/api/v1/chats/contacts/remarks/batch-get')) return envelope({ items: [{ user_id: 77, remark: '万宇', revision: 1 }] })
       if (url.endsWith('/api/v1/chats/list')) return envelope({ items: [], has_more: false })
       throw new Error(`unexpected ${url}`)
     })
@@ -178,9 +178,9 @@ describe('CallHistoryService', () => {
       if (url.endsWith('/api/v1/auth/get-public-users-by-ids')) return envelope({ items: [
         { user_id: 42, nick_name: '自己' }, { user_id: 77, nick_name: 'Jotmoer' }, { user_id: 88, nick_name: 'Jotmoer' },
       ] })
-      if (url.endsWith('/api/v1/chats/contacts/list')) {
+      if (url.endsWith('/api/v1/chats/contacts/remarks/batch-get')) {
         if (remarkFailure) throw new Error('contact lookup failed')
-        return envelope({ items: [{ user_id: 77, remark: '  英梦华 ' }, { user_id: 88, remark: '安宝' }], has_more: false })
+        return envelope({ items: [{ user_id: 77, remark: '  英梦华 ', revision: 1 }, { user_id: 88, remark: '安宝', revision: 1 }] })
       }
       if (url.endsWith('/api/v1/chats/list')) return envelope({ items: [], has_more: false })
       throw new Error(`unexpected ${url}`)
@@ -204,7 +204,7 @@ describe('CallHistoryService', () => {
       if (url.endsWith('/api/v1/trtc/call-detail')) return envelope({ caller_user_id: 42, callee_user_ids: [77],
         call_summary: 'Jotmoer方说话人A和说话人B聊天。' })
       if (url.endsWith('/api/v1/auth/get-public-users-by-ids')) return envelope({ items: [{ user_id: 77, nick_name: 'Jotmoer' }] })
-      if (url.endsWith('/api/v1/chats/contacts/list')) return envelope({ items: [{ user_id: 77, remark: '英梦华' }], has_more: false })
+      if (url.endsWith('/api/v1/chats/contacts/remarks/batch-get')) return envelope({ items: [{ user_id: 77, remark: '英梦华', revision: 1 }] })
       throw new Error(`unexpected ${url}`)
     })
     const owner = service(fetchImpl)
@@ -225,7 +225,7 @@ describe('CallHistoryService', () => {
           call_summary_speaker_labels: { guest: '访客' } } },
       ], has_more: false })
       if (url.endsWith('/api/v1/auth/get-public-users-by-ids')) return envelope({ items: [{ user_id: 77, nick_name: '昵称' }] })
-      if (url.endsWith('/api/v1/chats/contacts/list')) return envelope({ items: [{ user_id: 77, remark: '张总' }], has_more: false })
+      if (url.endsWith('/api/v1/chats/contacts/remarks/batch-get')) return envelope({ items: [{ user_id: 77, remark: '张总', revision: 1 }] })
       if (url.endsWith('/api/v1/chats/list')) return envelope({ items: [], has_more: false })
       throw new Error(`unexpected ${url}`)
     })
@@ -242,9 +242,9 @@ describe('CallHistoryService', () => {
           room_id: `room-${id}`, caller_user_id: 42, callee_user_ids: [id], peer_display_name: '同名用户',
         } })), has_more: false,
       })
-      if (url.endsWith('/api/v1/chats/contacts/list')) return envelope({ items: [
-        { user_id: 77, remark: '  张总（客户）  ' }, { user_id: 88, remark: '   ' },
-      ], has_more: false })
+      if (url.endsWith('/api/v1/chats/contacts/remarks/batch-get')) return envelope({ items: [
+        { user_id: 77, remark: '  张总（客户）  ', revision: 1 }, { user_id: 88, remark: '   ', revision: 1 },
+      ] })
       if (url.endsWith('/api/v1/chats/list')) return envelope({ items: [], has_more: false })
       if (url.endsWith('/api/v1/auth/get-public-users-by-ids')) return envelope({ items: [
         { user_id: 77, nick_name: '同名用户' }, { user_id: 88, nick_name: '同名用户' },
