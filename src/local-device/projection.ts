@@ -2,7 +2,7 @@
 import type { CaseUsbEnvironment, LocalCaseDevice } from '../local-case/contract.js'
 import { computeLocalPendantRef, sanitizePublicVersion, shortDeviceSuffix } from '../local-case/state.js'
 import type { ParsedCaseStatus, ParsedCaseSyncTask, ParsedCaseUploadTask } from '../local-case/uart-client.js'
-import type { LocalRecorderSnapshot } from '../local-recorder/contract.js'
+import type { LocalRecorderSnapshot, PendantUsbDeviceState } from '../local-recorder/contract.js'
 import type {
   CloudBoundCaseEntry,
   CloudCaseTelemetryRecord,
@@ -22,6 +22,7 @@ import type {
   ProjectedCaseView,
   ProjectedCaseWifiRow,
   ProjectedExtraDockedPendant,
+  ProjectedPendantDirectUsb,
   ProjectedPendantInlineSync,
   ProjectedPendantView,
   RemoveNowExpectedStates,
@@ -915,18 +916,33 @@ function projectBoundPendant(params: {
   host: AdjudicatedPendantHost | undefined
   hostEffective: EffectiveTelemetrySource | undefined
   hostLocalCase: LocalCaseDevice | null
+  directUsbState: PendantUsbDeviceState | null
   assignedCaseActiveTransfer: boolean
   hostCaseActiveTransfer: boolean
   cloudAtomic: boolean
   pendingRemoval: boolean
   anyUpgradeBlockingRemoval: boolean
 }): ProjectedPendantView {
-  const { hw, assignedCaseEffective, host, hostEffective, hostLocalCase } = params
+  const { hw, assignedCaseEffective, host, hostEffective, hostLocalCase, directUsbState } = params
   const shortId = shortDeviceSuffix(hw.deviceId)
   const disabled = hw.status === 2
   const borrowedInOtherCase = Boolean(host && host.caseId !== hw.caseId)
   const hostCaseShortId = host ? shortDeviceSuffix(host.caseId) : null
   const recoveryMode = Boolean(host?.recoveryMode)
+  const directUsbPresent = Boolean(directUsbState?.portPresent)
+  const directUsbSync = directUsbState?.sync ?? null
+  const directUsbActive = Boolean(
+    directUsbSync && (directUsbSync.state === 'mirroring' || directUsbSync.state === 'uploading' || directUsbSync.state === 'reclaiming'),
+  )
+  const directUsb: ProjectedPendantDirectUsb | null = directUsbState
+    ? {
+        portPresent: directUsbState.portPresent,
+        firmwareVersion: directUsbState.firmwareVersion,
+        storage: directUsbState.storage,
+        sync: directUsbState.sync,
+        updatedAtMs: directUsbState.updatedAtMs,
+      }
+    : null
 
   const ownership: DeviceOwnershipFact = {
     status: disabled ? 'disabled' : 'active',
@@ -949,22 +965,60 @@ function projectBoundPendant(params: {
         freshForDisplay: host.freshForDisplay,
         clockJumpPendingRevalidation: hostEffective?.clockJumpPendingRevalidation ?? false,
       }
-    : {
-        channel: 'none',
-        lastObservedAtMs: null,
-        displayAgeS: null,
-        causalAgeS: null,
-        freshForControl: false,
-        freshForDisplay: false,
-        clockJumpPendingRevalidation: false,
-      }
+    : directUsbPresent
+      ? {
+          channel: 'usb_live',
+          lastObservedAtMs: directUsbState!.updatedAtMs || null,
+          displayAgeS: 0,
+          causalAgeS: 0,
+          freshForControl: true,
+          freshForDisplay: true,
+          clockJumpPendingRevalidation: false,
+        }
+      : {
+          channel: 'none',
+          lastObservedAtMs: null,
+          displayAgeS: null,
+          causalAgeS: null,
+          freshForControl: false,
+          freshForDisplay: false,
+          clockJumpPendingRevalidation: false,
+        }
 
-  const inlineSync = projectPendantInlineSync(
+  let inlineSync = projectPendantInlineSync(
     hostEffective?.parsed?.syncTask ?? null,
     hw.deviceId.toUpperCase(),
     Boolean(host?.freshForDisplay),
     host,
   )
+  if (!inlineSync && !host && directUsbSync && directUsbActive) {
+    const pct =
+      directUsbSync.state === 'mirroring' && directUsbSync.totalBlocks > 0
+        ? Math.min(99, Math.max(1, Math.round((directUsbSync.mirroredBlocks / directUsbSync.totalBlocks) * 100)))
+        : directUsbSync.state === 'uploading' && directUsbSync.capturesTotal > 0
+          ? Math.min(99, Math.max(1, Math.round(((directUsbSync.capturesUploaded + directUsbSync.capturesSkipped) / directUsbSync.capturesTotal) * 100)))
+          : null
+    const label =
+      directUsbSync.state === 'reclaiming'
+        ? '正在释放空间…'
+        : directUsbSync.state === 'uploading'
+          ? (pct !== null ? `云端上传 ${pct}%` : '云端上传中…')
+          : pct !== null
+            ? `USB 同步 ${pct}%`
+            : 'USB 同步中…'
+    const speed = formatSpeedHuman(directUsbSync.bytesPerSec)
+    const detail =
+      directUsbSync.state === 'mirroring' && directUsbSync.totalBytes > 0
+        ? `${formatBytesHuman(directUsbSync.mirroredBytes)} / ${formatBytesHuman(directUsbSync.totalBytes)}${speed ? ` · ${speed}` : ''}`
+        : directUsbSync.detail
+    inlineSync = {
+      active: true,
+      label,
+      detail,
+      percent: pct,
+      tone: 'blue',
+    }
+  }
 
   // Match health warning strictly via canonical full-serial pendantRef (never ambiguous 4-char shortId).
   const expectedPendantRef = host ? computeLocalPendantRef(host.caseId, hw.deviceId) : null
@@ -988,6 +1042,8 @@ function projectBoundPendant(params: {
     removeBlockedReason = '移除结果待核对，请刷新列表确认'
   } else if (params.anyUpgradeBlockingRemoval) {
     removeBlockedReason = '固件升级进行中，请等待升级完成后再移除'
+  } else if (directUsbActive) {
+    removeBlockedReason = '正在执行电脑 USB 直连同步，请先停止或等待完成后再移除'
   } else if (!removeExpectedStates) {
     removeBlockedReason = '设备状态待刷新，请刷新后再试'
   }
@@ -996,11 +1052,12 @@ function projectBoundPendant(params: {
     canReadTelemetry: !disabled,
     // Control & upgrade authorization strictly require 15s freshForControl (never 150s display continuity).
     canControlUsb: Boolean(
-      host &&
+      (host &&
         host.source === 'usb_live' &&
         host.freshForControl &&
         hostLocalCase?.connected &&
-        !hostLocalCase.mpIdentityOnly,
+        !hostLocalCase.mpIdentityOnly) ||
+        (!disabled && directUsbPresent),
     ),
     canUpgradeUsb: Boolean(
       host &&
@@ -1019,8 +1076,8 @@ function projectBoundPendant(params: {
   const operation: DeviceOperationFact = {
     upgrading: Boolean(hostLocalCase?.upgradeJob?.state === 'running'),
     doNotUnplug: Boolean(hostLocalCase?.upgradeJob?.doNotUnplug),
-    syncing: Boolean(inlineSync?.active),
-    uploading: params.hostCaseActiveTransfer || params.assignedCaseActiveTransfer,
+    syncing: Boolean(inlineSync?.active || directUsbSync?.state === 'mirroring' || directUsbSync?.state === 'reclaiming'),
+    uploading: params.hostCaseActiveTransfer || params.assignedCaseActiveTransfer || directUsbSync?.state === 'uploading',
     uploadPaused: false,
     ownershipWiping: Boolean(hostEffective?.parsed?.ownershipWiping),
     pendingCaseVerification: Boolean(hostLocalCase?.pendingCaseVerification),
@@ -1059,6 +1116,33 @@ function projectBoundPendant(params: {
       statusTone = 'ok'
       detailSubtitle = null
     }
+  } else if (directUsbPresent) {
+    if (directUsbSync?.state === 'mirroring') {
+      statusLabel = 'USB 同步中'
+      statusTone = 'blue'
+      detailSubtitle = directUsbSync.detail
+    } else if (directUsbSync?.state === 'uploading') {
+      statusLabel = 'USB 上传中'
+      statusTone = 'blue'
+      detailSubtitle = directUsbSync.detail
+    } else if (directUsbSync?.state === 'reclaiming') {
+      statusLabel = '释放空间中'
+      statusTone = 'blue'
+      detailSubtitle = directUsbSync.detail
+    } else {
+      statusLabel = 'USB 直连'
+      statusTone = 'ok'
+      detailSubtitle =
+        directUsbSync?.reclaimableBlocks && directUsbSync.reclaimableBlocks > 0
+          ? `USB 充电中 · 云端已确认，可释放 ${formatBytesHuman(directUsbSync.reclaimableBytes)}`
+          : directUsbState?.storage?.status === 'ready'
+            ? `USB 充电中 · 已用 ${formatBytesHuman(directUsbState.storage.usedBytes)} / ${formatBytesHuman(directUsbState.storage.physicalBytes ?? directUsbState.storage.totalBytes)}`
+            : '通过电脑 USB 直接连接并充电，点击查看详情并高速同步录音'
+    }
+  } else if (directUsbSync?.state === 'uploading') {
+    statusLabel = '云端上传中'
+    statusTone = 'blue'
+    detailSubtitle = directUsbSync.detail
   } else if (hw.appliedGeneration === '0' && hw.accessGeneration && hw.accessGeneration !== '0') {
     statusLabel = '待放回启用'
     statusTone = 'blue'
@@ -1087,7 +1171,7 @@ function projectBoundPendant(params: {
   const firmwareVersionLabel =
     recoveryMode
       ? '恢复模式'
-      : formatVersionTag(host?.firmwareVersion ?? localDocked?.displayVersion ?? hw.firmwareVersion) ?? '暂未读取'
+      : formatVersionTag(host?.firmwareVersion ?? directUsbState?.firmwareVersion ?? localDocked?.displayVersion ?? hw.firmwareVersion) ?? '暂未读取'
 
   return {
     id: hw.deviceId,
@@ -1099,6 +1183,7 @@ function projectBoundPendant(params: {
     hostCaseShortId,
     borrowedInOtherCase,
     bay: host?.bay ?? null,
+    directUsb,
     ownership,
     observation,
     authorization,
@@ -1114,7 +1199,7 @@ function projectBoundPendant(params: {
     canRemove: removeBlockedReason === null,
     removeBlockedReason,
     removeExpectedStates,
-    removeHasActiveTransfer: params.assignedCaseActiveTransfer || params.hostCaseActiveTransfer,
+    removeHasActiveTransfer: params.assignedCaseActiveTransfer || params.hostCaseActiveTransfer || directUsbActive,
   }
 }
 
@@ -1250,13 +1335,37 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
   const boundRecorders = cloud
     ? cloud.hardware.filter(hw => hw.deviceType === 'recorder')
     : []
+  const boundRecorderSerials = new Set(boundRecorders.map(hw => hw.deviceId.trim().toUpperCase()))
+  const presentSerialSet = new Set(
+    (input.localSnapshot?.presentRecorderSerials ?? []).map(s => s.trim().toUpperCase()).filter(Boolean),
+  )
+  const pendantUsbMap = input.localSnapshot?.pendantUsbBySerial ?? {}
+
+  const resolveDirectUsbForBound = (serialUpper: string): PendantUsbDeviceState | null => {
+    const entry = pendantUsbMap[serialUpper]
+    if (entry) return entry
+    if (presentSerialSet.has(serialUpper)) {
+      return {
+        recorderId: serialUpper,
+        portPresent: true,
+        firmwareVersion: null,
+        storage: null,
+        audioGain: null,
+        sync: null,
+        updatedAtMs: input.nowWallMs,
+      }
+    }
+    return null
+  }
+
   const boundCaseIdSet = new Set(orderedBoundCaseIds)
   const boundPendantsByCaseId = new Map<string, ProjectedPendantView[]>()
   const unassignedPendants: ProjectedPendantView[] = []
 
   for (const rec of boundRecorders) {
+    const serialUpper = rec.deviceId.trim().toUpperCase()
     const assignedCaseId = rec.caseId && boundCaseIdSet.has(rec.caseId) ? rec.caseId : null
-    const host = hostBySerial.get(rec.deviceId.toUpperCase())
+    const host = hostBySerial.get(serialUpper)
     const projected = projectBoundPendant({
       hw: rec,
       assignedCaseShortId: rec.caseId ? shortDeviceSuffix(rec.caseId) : null,
@@ -1264,6 +1373,7 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
       host,
       hostEffective: host ? effectiveByCaseId.get(host.caseId) : undefined,
       hostLocalCase: host ? (nonRedactedLocalById.get(host.caseId) ?? null) : null,
+      directUsbState: resolveDirectUsbForBound(serialUpper),
       assignedCaseActiveTransfer: rec.caseId ? caseActiveTransfer(rec.caseId) : false,
       hostCaseActiveTransfer: host ? caseActiveTransfer(host.caseId) : false,
       cloudAtomic: Boolean(cloud?.atomic),
@@ -1282,6 +1392,14 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
     list.sort((a, b) => a.shortId.localeCompare(b.shortId))
   }
   unassignedPendants.sort((a, b) => a.shortId.localeCompare(b.shortId))
+
+  // Deduplicate: bound cloud pendants fused onto their charging-case/unassigned cards NEVER duplicate in directRecorders!
+  // Unbound, foreign, or legacy V2 recorders remain strictly isolated in directRecorders.
+  const filteredDirectRecorders = directRecorders.filter(rec => {
+    const serialUpper = rec.serialNumber?.trim().toUpperCase() ?? ''
+    if (serialUpper && boundRecorderSerials.has(serialUpper)) return false
+    return true
+  })
 
   const projectedCases: ProjectedCaseView[] = []
   const nowMs = input.nowWallMs
@@ -1776,13 +1894,27 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
       }
     }
     const usbCases = projectedCases.filter(c => c.localCase?.connected && !c.localCase.telemetryRedacted)
-    const connectedRecCount = directRecorders.filter(r => r.connected).length
-    const totalUsbCount = usbCases.length + connectedRecCount
+    const allProjectedPendants = [...projectedCases.flatMap(c => c.boundPendants), ...unassignedPendants]
+    const activeUsbSyncPendant = allProjectedPendants.find(
+      p => p.directUsb?.sync && ['mirroring', 'uploading', 'reclaiming'].includes(p.directUsb.sync.state),
+    )
+    if (activeUsbSyncPendant) {
+      return {
+        tone: 'blue' as const,
+        label: `${activeUsbSyncPendant.name} · ${activeUsbSyncPendant.statusLabel}`,
+      }
+    }
+    const directUsbPendants = allProjectedPendants.filter(p => !p.hostCaseId && p.directUsb?.portPresent)
+    const connectedRecCount = filteredDirectRecorders.filter(r => r.connected).length
+    const totalUsbCount = usbCases.length + directUsbPendants.length + connectedRecCount
     if (totalUsbCount > 1) {
       return { tone: 'ok' as const, label: `USB 已连接 · ${totalUsbCount} 台设备` }
     }
     if (usbCases.length === 1) {
       return { tone: 'ok' as const, label: `USB 已连接 · ${usbCases[0]!.name}` }
+    }
+    if (directUsbPendants.length === 1) {
+      return { tone: 'ok' as const, label: `USB 直连 · ${directUsbPendants[0]!.name}` }
     }
     const uploadingCase = projectedCases.find(c => c.operation.uploading)
     if (uploadingCase) {
@@ -1795,7 +1927,7 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
         label: cloudOnline.length > 1 ? `云端在线 · ${cloudOnline.length} 台充电盒` : `云端在线 · ${cloudOnline[0]!.name}`,
       }
     }
-    const connectedRec = directRecorders.find(r => r.connected)
+    const connectedRec = filteredDirectRecorders.find(r => r.connected)
     if (connectedRec) {
       return { tone: 'ok' as const, label: `USB 已连接 · ${connectedRec.name}` }
     }
@@ -1817,7 +1949,7 @@ export function projectDeviceCenterOverview(input: ProjectDeviceCenterInput): De
     summaryBadge,
     cases: projectedCases,
     unassignedPendants,
-    directRecorders,
+    directRecorders: filteredDirectRecorders,
     casePortsPresent: Boolean(input.localSnapshot?.casePortsPresent),
     recorderPortsPresent: Boolean(input.localSnapshot?.recorderPortsPresent),
     recoveryPortsPresent: Boolean(input.localSnapshot?.recoveryPortsPresent),

@@ -159,16 +159,29 @@ export interface MiniAppDetailResult {
   description?: string
   visibility: MiniAppVisibility
   status?: string
+  ownership_type?: 'personal' | 'team'
+  release_state?: 'private' | 'team' | 'public' | 'offline' | 'pending_review' | 'audit_rejected' | 'suspended' | 'trashed' | 'revoked' | 'deleted' | string
   latest_version?: string
   latest_draft_version?: string
   created_at?: number
   updated_at?: number
   is_owner?: boolean
   publisher_type?: string
+  publisher_team_id?: number
+  can_manage_team?: boolean
   can_update_team?: boolean
-  can_customize?: boolean
+  can_read_source?: boolean
+  can_edit_metadata?: boolean
+  can_manage_media?: boolean
+  can_push_draft?: boolean
+  can_publish_team?: boolean
   can_publish_public?: boolean
   can_unpublish?: boolean
+  can_rotate_share?: boolean
+  can_trash?: boolean
+  can_restore?: boolean
+  can_purge?: boolean
+  can_customize?: boolean
   author?: Record<string, unknown>
   author_status?: string
   derived_from?: Record<string, unknown>
@@ -482,6 +495,8 @@ export class MiniAppPublishClient {
     extensionId?: string
     visibility?: MiniAppVisibility
     channel?: MiniAppPublishChannel
+    publisherType?: 'person' | 'team'
+    teamId?: number
     derivedFrom?: MiniAppDerivedFromInput
     originContext?: MiniAppOriginContextInput
     creationContext?: CreationContext
@@ -507,12 +522,19 @@ export class MiniAppPublishClient {
     if (channel === 'draft' && !options.extensionId) {
       throw new Error('发布预览草稿（channel="draft"）必须指定已存在的 extension_id')
     }
+    if (options.publisherType === 'team' && (!Number.isSafeInteger(options.teamId) || (options.teamId ?? 0) <= 0)) {
+      throw new Error('直接创建团队归属小程序（publisher_type="team"）必须指定有效的 team_id')
+    }
     const derivedKey = derivedFrom ? `${derivedFrom.parent_extension_id}@${derivedFrom.parent_version.trim()}` : 'root'
-    // Preserve legacy idempotency key for default stable non-Remix publishes so retries across plugin upgrades
-    // resume the exact same publish session; include channel/derived dimensions only for Stage 3 draft/Remix paths.
-    const idempotencySeed = channel === 'stable' && !derivedFrom
+    // Preserve exact legacy idempotency seed for ALL personal publish paths (stable, draft, and Remix)
+    // so retries across plugin upgrades resume the exact same publish session; only append team dimension
+    // when explicitly publishing under `publisherType === 'team'`.
+    const baseSeed = channel === 'stable' && !derivedFrom
       ? `${options.extensionId ?? 'new'}|${packed.sourceManifest.version}|${packed.artifactSha256}`
       : `${options.extensionId ?? 'new'}|${channel}|${derivedKey}|${packed.sourceManifest.version}|${packed.artifactSha256}`
+    const idempotencySeed = options.publisherType === 'team'
+      ? `${baseSeed}|team:${options.teamId}`
+      : baseSeed
     const defaultIdempotencyKey = `miniapp-${sha256Hex(idempotencySeed).slice(0, 32)}`
     const idempotencyKey = options.idempotencyKey ?? defaultIdempotencyKey
 
@@ -528,6 +550,7 @@ export class MiniAppPublishClient {
         version: packed.sourceManifest.version,
         visibility,
         ...(channel !== 'stable' ? { channel } : {}),
+        ...(options.publisherType === 'team' && options.teamId ? { publisher_type: 'team', team_id: options.teamId } : {}),
         ...(derivedFrom ? {
           derived_from: {
             parent_extension_id: derivedFrom.parent_extension_id,
@@ -648,6 +671,9 @@ export class MiniAppPublishClient {
     version?: string
     name?: string
     description?: string
+    ageRating?: string
+    publisherType?: 'person' | 'team'
+    teamId?: number
     showCreationContext?: boolean
     selectedContextMessageIds?: readonly string[]
     signal?: AbortSignal
@@ -662,6 +688,9 @@ export class MiniAppPublishClient {
         ...(options.version?.trim() ? { version: options.version.trim() } : {}),
         ...(options.name?.trim() ? { name: options.name.trim() } : {}),
         ...(options.description?.trim() ? { description: options.description.trim() } : {}),
+        ...(options.ageRating?.trim() ? { age_rating: options.ageRating.trim() } : {}),
+        ...(options.publisherType ? { publisher_type: options.publisherType } : {}),
+        ...(options.teamId && options.teamId > 0 ? { team_id: options.teamId } : {}),
         ...(options.showCreationContext !== undefined ? { show_creation_context: options.showCreationContext } : {}),
         ...(options.selectedContextMessageIds !== undefined
           ? { selected_context_message_ids: [...options.selectedContextMessageIds] }

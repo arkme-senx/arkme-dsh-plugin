@@ -29,6 +29,7 @@ export function ArkmeExtensionPublishDialog({
   onRetryTeams,
   initialAudience,
   initialTeamRef,
+  initialAgeRating,
   onCancel,
   onSubmit,
 }: {
@@ -40,29 +41,30 @@ export function ArkmeExtensionPublishDialog({
   onRetryTeams?: () => void
   initialAudience?: ArkmeMiniAppPublishAudience
   initialTeamRef?: string
+  initialAgeRating?: '4+' | '9+' | '12+'
   onCancel(): void
   onSubmit(value: ArkmeExtensionPublishFormValue): void
 }) {
   useArkmeLocale()
   const isMiniApp = item.published?.artifactKind === 'arkme-miniapp'
-  const isTeamLocked = isMiniApp && item.published?.visibility === 'team'
+  const isCurrentlyTeam = isMiniApp && item.published?.visibility === 'team'
   const availableTeams = isMiniApp && Array.isArray(teams) ? teams : []
   const hasTeamsLoadError = isMiniApp && typeof teamsLoadError === 'string' && teamsLoadError.trim() !== ''
   const isCloudOnlyMiniApp = isMiniApp && !item.publish.allowed && Boolean(item.published?.extensionId)
-  // F1: `isTeamLocked` must stay locked regardless of `item.publish.allowed` so a team-internal
-  // miniapp can never be silently downgraded to private via `extensions.mine.publish`.
-  const canPickTeamInternal = isTeamLocked
-    || (isCloudOnlyMiniApp && item.published?.visibility !== 'public' && (availableTeams.length > 0 || hasTeamsLoadError))
+  // Team-owned MiniApps support direct 6-way transitions (offline <-> team <-> public), so allow
+  // switching directly between `team_internal` and `public_market` without forcing unpublish first.
+  const canPickTeamInternal = isCurrentlyTeam
+    || (isCloudOnlyMiniApp && (availableTeams.length > 0 || hasTeamsLoadError))
 
   const [name, setName] = useState(item.name)
   const [description, setDescription] = useState(item.description)
   const [version, setVersion] = useState(nextVersion(item.published?.version))
-  // F2: Keep `visibility` aligned with default `public_market` audience for cloud-only private miniapps.
+  // Keep `visibility` aligned with default `public_market` audience for cloud-only private miniapps.
   const [visibility, setVisibility] = useState<ArkmeExtensionEditableVisibility>(
-    item.published?.visibility === 'public' || (isCloudOnlyMiniApp && !isTeamLocked) ? 'public' : 'private',
+    item.published?.visibility === 'public' || (isCloudOnlyMiniApp && !isCurrentlyTeam) ? 'public' : 'private',
   )
   const [audience, setAudience] = useState<ArkmeMiniAppPublishAudience>(
-    isTeamLocked ? 'team_internal' : (initialAudience ?? 'public_market'),
+    initialAudience ?? (isCurrentlyTeam ? 'team_internal' : 'public_market'),
   )
   const [teamRef, setTeamRef] = useState<string>(initialTeamRef ?? '')
   const effectiveTeamRef = teamRef !== '' && availableTeams.some(t => t.teamRef === teamRef)
@@ -70,13 +72,18 @@ export function ArkmeExtensionPublishDialog({
     : (initialTeamRef && availableTeams.some(t => t.teamRef === initialTeamRef)
       ? initialTeamRef
       : (availableTeams[0]?.teamRef ?? ''))
-  const [ageRating, setAgeRating] = useState<'4+' | '9+' | '12+'>('4+')
+  const normalizedInitialAgeRating: '4+' | '9+' | '12+' | undefined =
+    initialAgeRating === '4+' || initialAgeRating === '9+' || initialAgeRating === '12+'
+      ? initialAgeRating
+      : undefined
+  const [ageRating, setAgeRating] = useState<'4+' | '9+' | '12+'>(normalizedInitialAgeRating ?? '4+')
+  const [ageRatingTouched, setAgeRatingTouched] = useState(false)
   const [changelog, setChangelog] = useState('')
 	const [githubRepositoryUrl, setGitHubRepositoryUrl] = useState('')
   const [iconFile, setIconFile] = useState<File>()
 
   const selectedTeam = availableTeams.find(t => t.teamRef === effectiveTeamRef)
-  const isTeamInternalSubmit = isTeamLocked || (canPickTeamInternal && audience === 'team_internal')
+  const isTeamInternalSubmit = canPickTeamInternal && audience === 'team_internal'
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
@@ -84,13 +91,19 @@ export function ArkmeExtensionPublishDialog({
     const effectiveVisibility: ArkmeExtensionEditableVisibility = isTeamInternalSubmit
       ? 'private'
       : ((canPickTeamInternal && audience === 'public_market') || isCloudOnlyMiniApp ? 'public' : visibility)
+    const authoritativeTeamRef = isTeamInternalSubmit
+      ? effectiveTeamRef
+      : (initialTeamRef && availableTeams.some(t => t.teamRef === initialTeamRef) ? initialTeamRef : '')
+    const shouldIncludeAgeRating = canPickTeamInternal
+      && (isTeamInternalSubmit || ageRatingTouched || normalizedInitialAgeRating !== undefined)
     onSubmit({
       name: name.trim(),
       description: description.trim(),
       version: version.trim(),
       visibility: effectiveVisibility,
-      ...(canPickTeamInternal ? { publishAudience: isTeamLocked ? 'team_internal' : audience } : {}),
-      ...(isTeamInternalSubmit && effectiveTeamRef !== '' ? { teamRef: effectiveTeamRef, ageRating } : {}),
+      ...(canPickTeamInternal ? { publishAudience: audience } : {}),
+      ...(shouldIncludeAgeRating ? { ageRating } : {}),
+      ...(authoritativeTeamRef !== '' ? { teamRef: authoritativeTeamRef } : {}),
       ...(changelog.trim() === '' ? {} : { changelog: changelog.trim() }),
 		...(githubRepositoryUrl.trim() === '' ? {} : { githubRepositoryUrl: githubRepositoryUrl.trim() }),
       ...(iconFile === undefined ? {} : { iconFile }),
@@ -107,45 +120,39 @@ export function ArkmeExtensionPublishDialog({
         {canPickTeamInternal && (
           <div style={styles.audienceBox} data-publish-audience-selector="true">
             <div style={styles.audienceLabel}>{tr('发布范围')}</div>
-            {!isTeamLocked ? (
-              <div style={{ display: 'grid', gap: 6 }}>
-                <label style={{ ...styles.radioRow, ...(audience === 'team_internal' ? styles.radioRowActive : {}) }}>
-                  <input
-                    type="radio"
-                    name="arkme-miniapp-publish-audience"
-                    value="team_internal"
-                    checked={audience === 'team_internal'}
-                    disabled={busy}
-                    onChange={() => setAudience('team_internal')}
-                  />
-                  <span>
-                    <strong style={{ display: 'block', fontSize: 12.5 }}>{tr('仅本团队内部可见')}</strong>
-                    <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-secondary, #717780)' }}>{tr('仅所选团队活跃成员在团队小程序中可见与使用，不上架公开市集')}</span>
-                  </span>
-                </label>
-                <label style={{ ...styles.radioRow, ...(audience === 'public_market' ? styles.radioRowActive : {}) }}>
-                  <input
-                    type="radio"
-                    name="arkme-miniapp-publish-audience"
-                    value="public_market"
-                    checked={audience === 'public_market'}
-                    disabled={busy}
-                    onChange={() => {
-                      setAudience('public_market')
-                      setVisibility('public')
-                    }}
-                  />
-                  <span>
-                    <strong style={{ display: 'block', fontSize: 12.5 }}>{tr('公开上架到市集')}</strong>
-                    <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-secondary, #717780)' }}>{tr('审核通过后展示在小程序市集，所有即我用户均可发现与使用')}</span>
-                  </span>
-                </label>
-              </div>
-            ) : (
-              <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, #717780)' }}>
-                {tr('当前已发布为团队内部小程序；如需改为公开上架，请先下架转回私有。')}
-              </div>
-            )}
+            <div style={{ display: 'grid', gap: 6 }}>
+              <label style={{ ...styles.radioRow, ...(audience === 'team_internal' ? styles.radioRowActive : {}) }}>
+                <input
+                  type="radio"
+                  name="arkme-miniapp-publish-audience"
+                  value="team_internal"
+                  checked={audience === 'team_internal'}
+                  disabled={busy}
+                  onChange={() => setAudience('team_internal')}
+                />
+                <span>
+                  <strong style={{ display: 'block', fontSize: 12.5 }}>{tr('仅本团队内部可见')}</strong>
+                  <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-secondary, #717780)' }}>{tr('仅所选团队活跃成员在团队小程序中可见与使用，不上架公开市集')}</span>
+                </span>
+              </label>
+              <label style={{ ...styles.radioRow, ...(audience === 'public_market' ? styles.radioRowActive : {}) }}>
+                <input
+                  type="radio"
+                  name="arkme-miniapp-publish-audience"
+                  value="public_market"
+                  checked={audience === 'public_market'}
+                  disabled={busy}
+                  onChange={() => {
+                    setAudience('public_market')
+                    setVisibility('public')
+                  }}
+                />
+                <span>
+                  <strong style={{ display: 'block', fontSize: 12.5 }}>{tr('公开上架到市集')}</strong>
+                  <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-secondary, #717780)' }}>{tr('审核通过后展示在小程序市集，所有即我用户均可发现与使用')}</span>
+                </span>
+              </label>
+            </div>
             {isTeamInternalSubmit && availableTeams.length > 0 && (
               <label style={{ ...styles.label, marginTop: 8 }}>
                 {tr('目标团队')}
@@ -174,14 +181,18 @@ export function ArkmeExtensionPublishDialog({
                 )}
               </div>
             )}
-            {isTeamInternalSubmit && (
+            {(isTeamInternalSubmit || normalizedInitialAgeRating !== undefined || canPickTeamInternal) && (
               <label style={{ ...styles.label, marginTop: 8 }}>
                 {tr('年龄分级')}
                 <select
+                  data-publish-age-rating-select="true"
                   style={styles.input}
                   value={ageRating}
                   disabled={busy}
-                  onChange={event => setAgeRating(event.target.value as '4+' | '9+' | '12+')}
+                  onChange={event => {
+                    setAgeRatingTouched(true)
+                    setAgeRating(event.target.value as '4+' | '9+' | '12+')
+                  }}
                 >
                   <option value="4+">4+</option>
                   <option value="9+">9+</option>

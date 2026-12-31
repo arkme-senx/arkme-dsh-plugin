@@ -14,6 +14,12 @@ import type {
   ArkmeExtensionMetadataUpdateInput, ArkmeExtensionPreviewGallery, ArkmeExtensionPreviewMediaType,
   ArkmeExtensionReviewCreateInput, ArkmeExtensionReviewCreateResult, ArkmeExtensionReviewPage,
   ArkmeExtensionShare, ArkmeSharedExtensionDetail,
+  ArkmeMiniAppDetailView, ArkmeMiniAppIconRegenerateResult,
+  ArkmeMiniAppPublishPublicResult, ArkmeMiniAppPublishTeamResult,
+  ArkmeMiniAppPurgeResult, ArkmeMiniAppRestoreResult,
+  ArkmeMiniAppTrashListResult, ArkmeMiniAppTrashResult,
+  ArkmeMiniAppUnpublishResult, ArkmeTeamManagedMiniAppsListResult,
+  ArkmeTeamMiniAppStateFilter,
   ArkmeTeamDataSpaceAdoptResult, ArkmeTeamDataSpaceBindingGrantResult,
   ArkmeTeamDataSpaceBindingRevokeResult, ArkmeTeamDataSpaceBindingsListResult,
   ArkmeTeamDataSpaceCollectionGrant, ArkmeTeamDataSpaceGetResult,
@@ -30,6 +36,12 @@ async function requireExtensionPublishRecovery(sdk: ArkmeSdkCore, signal?: Abort
 async function requireTeamDataSpaces(sdk: ArkmeSdkCore, signal?: AbortSignal): Promise<void> {
   if ((await sdk.capabilities(signal)).features.teamDataSpacesV1 !== true) {
     throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持团队共享数据空间，请升级', retryable: false })
+  }
+}
+
+async function requireTeamMiniAppAdmin(sdk: ArkmeSdkCore, signal?: AbortSignal): Promise<void> {
+  if ((await sdk.capabilities(signal)).features.teamMiniAppAdminV1 !== true) {
+    throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持团队小程序全生命周期管理，请升级', retryable: false })
   }
 }
 
@@ -462,6 +474,196 @@ export class ArkmeSdkExtensionsRemote extends ArkmeSdkMediaFiles {
     return await this.call<ArkmeTeamDataSpaceBindingRevokeResult>('miniapps.team.data-spaces.bindings.revoke', {
       teamRef: input.teamRef.trim(),
       bindingId: input.bindingId.trim(),
+    }, signal)
+  }
+
+  /** Fetch Stage 3 MiniApp detail including server-computed capability flags (strips raw team_id). */
+  async miniAppDetail(
+    extensionId: string,
+    options: { teamRef?: string; signal?: AbortSignal } = {},
+  ): Promise<ArkmeMiniAppDetailView> {
+    if (extensionId.trim() === '') throw new TypeError('Arkme MiniApp extensionId must not be empty')
+    if (options.teamRef !== undefined && options.teamRef.trim() === '') {
+      throw new TypeError('Arkme teamRef must not be blank when provided')
+    }
+    await requireTeamMiniAppAdmin(this, options.signal)
+    return await this.call<ArkmeMiniAppDetailView>('miniapps.detail', {
+      extensionId: extensionId.trim(),
+      ...(options.teamRef !== undefined ? { teamRef: options.teamRef.trim() } : {}),
+    }, options.signal)
+  }
+
+  /** List all team-owned MiniApps (published, offline/draft, review, trashed) for active Team Owners/Admins using opaque teamRef. */
+  async listTeamManagedMiniApps(
+    input: { teamRef: string; stateFilter?: ArkmeTeamMiniAppStateFilter; search?: string; limit?: number; offset?: number },
+    signal?: AbortSignal,
+  ): Promise<ArkmeTeamManagedMiniAppsListResult> {
+    if (input.teamRef.trim() === '') throw new TypeError('Arkme teamRef must not be empty')
+    await requireTeamMiniAppAdmin(this, signal)
+    return await this.call<ArkmeTeamManagedMiniAppsListResult>('miniapps.team.manage-list', {
+      teamRef: input.teamRef.trim(),
+      ...(input.stateFilter ? { stateFilter: input.stateFilter } : {}),
+      ...(input.search?.trim() ? { search: input.search.trim() } : {}),
+      ...(input.limit === undefined ? {} : { limit: input.limit }),
+      ...(input.offset === undefined ? {} : { offset: input.offset }),
+    }, signal)
+  }
+
+  /** Publish or transition a MiniApp to team-internal visibility (supports offline -> team and public -> team downgrade). */
+  async publishMiniAppTeam(
+    input: { extensionId: string; teamRef: string; version?: string; name?: string; description?: string; ageRating?: string },
+    signal?: AbortSignal,
+  ): Promise<Omit<ArkmeMiniAppPublishTeamResult, 'team_id'>> {
+    if (input.extensionId.trim() === '' || input.teamRef.trim() === '') {
+      throw new TypeError('Arkme extensionId and teamRef must not be empty')
+    }
+    await requireTeamMiniAppAdmin(this, signal)
+    return await this.call<Omit<ArkmeMiniAppPublishTeamResult, 'team_id'>>('miniapps.team.publish', {
+      extensionId: input.extensionId.trim(),
+      teamRef: input.teamRef.trim(),
+      ...(input.version?.trim() ? { version: input.version.trim() } : {}),
+      ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+      ...(input.description?.trim() ? { description: input.description.trim() } : {}),
+      ...(input.ageRating?.trim() ? { ageRating: input.ageRating.trim() } : {}),
+    }, signal)
+  }
+
+  /** Promote a personal or team-owned MiniApp (including team-internal or team-offline) to public market visibility. */
+  async publishMiniAppPublic(
+    input: {
+      extensionId: string
+      version?: string
+      name?: string
+      description?: string
+      ageRating?: string
+      publisherType?: 'person' | 'team'
+      teamRef?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<Omit<ArkmeMiniAppPublishPublicResult, 'team_id'>> {
+    if (input.extensionId.trim() === '') throw new TypeError('Arkme extensionId must not be empty')
+    if (input.teamRef !== undefined && input.teamRef.trim() === '') {
+      throw new TypeError('Arkme teamRef must not be blank when provided')
+    }
+    await requireTeamMiniAppAdmin(this, signal)
+    return await this.call<Omit<ArkmeMiniAppPublishPublicResult, 'team_id'>>('miniapps.visibility.publish', {
+      extensionId: input.extensionId.trim(),
+      ...(input.version?.trim() ? { version: input.version.trim() } : {}),
+      ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+      ...(input.description?.trim() ? { description: input.description.trim() } : {}),
+      ...(input.ageRating?.trim() ? { ageRating: input.ageRating.trim() } : {}),
+      ...(input.publisherType ? { publisherType: input.publisherType } : {}),
+      ...(input.teamRef !== undefined ? { teamRef: input.teamRef.trim() } : {}),
+    }, signal)
+  }
+
+  /** Unpublish a MiniApp (team-owned apps stay team-offline under team custody; personal apps become personal private). */
+  async unpublishMiniApp(
+    extensionId: string,
+    options: { teamRef?: string; signal?: AbortSignal } = {},
+  ): Promise<Omit<ArkmeMiniAppUnpublishResult, 'team_id'>> {
+    if (extensionId.trim() === '') throw new TypeError('Arkme extensionId must not be empty')
+    if (options.teamRef !== undefined && options.teamRef.trim() === '') {
+      throw new TypeError('Arkme teamRef must not be blank when provided')
+    }
+    await requireTeamMiniAppAdmin(this, options.signal)
+    return await this.call<Omit<ArkmeMiniAppUnpublishResult, 'team_id'>>('miniapps.visibility.unpublish', {
+      extensionId: extensionId.trim(),
+      ...(options.teamRef !== undefined ? { teamRef: options.teamRef.trim() } : {}),
+    }, options.signal)
+  }
+
+  /** Move a personal or team-owned MiniApp to trash (30-day retention). */
+  async trashMiniApp(extensionId: string, signal?: AbortSignal): Promise<ArkmeMiniAppTrashResult> {
+    if (extensionId.trim() === '') throw new TypeError('Arkme extensionId must not be empty')
+    await requireTeamMiniAppAdmin(this, signal)
+    return await this.call<ArkmeMiniAppTrashResult>('miniapps.trash', {
+      extensionId: extensionId.trim(),
+    }, signal)
+  }
+
+  /** List trashed MiniApps for current user or a managed team (when teamRef is provided). */
+  async listTrashedMiniApps(
+    input: { teamRef?: string; limit?: number; offset?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<ArkmeMiniAppTrashListResult> {
+    if (input.teamRef !== undefined && input.teamRef.trim() === '') {
+      throw new TypeError('Arkme teamRef must not be blank when provided')
+    }
+    await requireTeamMiniAppAdmin(this, signal)
+    return await this.call<ArkmeMiniAppTrashListResult>('miniapps.trash.list', {
+      ...(input.teamRef !== undefined ? { teamRef: input.teamRef.trim() } : {}),
+      ...(input.limit === undefined ? {} : { limit: input.limit }),
+      ...(input.offset === undefined ? {} : { offset: input.offset }),
+    }, signal)
+  }
+
+  /** Restore a trashed MiniApp (team-owned apps return to team-offline under team custody). */
+  async restoreTrashedMiniApp(
+    extensionId: string,
+    options: { teamRef?: string; signal?: AbortSignal } = {},
+  ): Promise<Omit<ArkmeMiniAppRestoreResult, 'team_id'>> {
+    if (extensionId.trim() === '') throw new TypeError('Arkme extensionId must not be empty')
+    if (options.teamRef !== undefined && options.teamRef.trim() === '') {
+      throw new TypeError('Arkme teamRef must not be blank when provided')
+    }
+    await requireTeamMiniAppAdmin(this, options.signal)
+    return await this.call<Omit<ArkmeMiniAppRestoreResult, 'team_id'>>('miniapps.trash.restore', {
+      extensionId: extensionId.trim(),
+      ...(options.teamRef !== undefined ? { teamRef: options.teamRef.trim() } : {}),
+    }, options.signal)
+  }
+
+  /** Permanently purge one trashed MiniApp or all trashed MiniApps in a personal/team scope. */
+  async purgeTrashedMiniApps(
+    input: { teamRef?: string; extensionId?: string; purgeAll?: boolean },
+    signal?: AbortSignal,
+  ): Promise<ArkmeMiniAppPurgeResult> {
+    if (input.teamRef !== undefined && input.teamRef.trim() === '') {
+      throw new TypeError('Arkme teamRef must not be blank when provided')
+    }
+    if (input.purgeAll === true && input.extensionId !== undefined) {
+      throw new TypeError('Arkme purgeTrashedMiniApps cannot combine extensionId and purgeAll=true')
+    }
+    if (input.purgeAll !== true && (!input.extensionId || input.extensionId.trim() === '')) {
+      throw new TypeError('Arkme purgeTrashedMiniApps requires extensionId or purgeAll=true')
+    }
+    await requireTeamMiniAppAdmin(this, signal)
+    return await this.call<ArkmeMiniAppPurgeResult>('miniapps.trash.purge', {
+      ...(input.teamRef !== undefined ? { teamRef: input.teamRef.trim() } : {}),
+      ...(input.extensionId !== undefined ? { extensionId: input.extensionId.trim() } : {}),
+      ...(input.purgeAll === true ? { purgeAll: true } : {}),
+    }, signal)
+  }
+
+  /** Update MiniApp name/description while preserving current visibility (supports private/team/public for owners and active Team Owners/Admins). */
+  async updateMiniAppMetadata(
+    input: { extensionId: string; name: string; description?: string; visibility?: 'private' | 'team' | 'public'; clientMutationId?: string },
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    if (input.extensionId.trim() === '' || input.name.trim() === '') {
+      throw new TypeError('Arkme extensionId and name must not be empty')
+    }
+    await requireTeamMiniAppAdmin(this, signal)
+    return await this.call<Record<string, unknown>>('miniapps.metadata.update', {
+      extensionId: input.extensionId.trim(),
+      name: input.name.trim(),
+      ...(input.description === undefined ? {} : { description: input.description }),
+      ...(input.visibility ? { visibility: input.visibility } : {}),
+      ...(input.clientMutationId?.trim() ? { clientMutationId: input.clientMutationId.trim() } : {}),
+    }, signal)
+  }
+
+  /** Trigger AI icon regeneration for a MiniApp (allowed for owners and active Team Owners/Admins). */
+  async regenerateMiniAppIcon(
+    input: { extensionId: string; prompt?: string },
+    signal?: AbortSignal,
+  ): Promise<ArkmeMiniAppIconRegenerateResult> {
+    if (input.extensionId.trim() === '') throw new TypeError('Arkme extensionId must not be empty')
+    await requireTeamMiniAppAdmin(this, signal)
+    return await this.call<ArkmeMiniAppIconRegenerateResult>('miniapps.icon.regenerate', {
+      extensionId: input.extensionId.trim(),
+      ...(input.prompt?.trim() ? { prompt: input.prompt.trim() } : {}),
     }, signal)
   }
 

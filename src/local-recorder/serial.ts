@@ -93,7 +93,7 @@ export const recorderSerialProvider: RecorderSerialProvider = {
     const notify = () => { const callback = wake; wake = undefined; callback?.() }
     port.on('data', (data: Buffer) => {
       buffered += data.length
-      if (buffered > 2 * 262144) { failure = new Error('串口接收缓冲区超限'); void close() }
+      if (buffered > 4 * 262144) { failure = new Error('串口接收缓冲区超限'); void close() }
       else buffers.push(data)
       notify()
     })

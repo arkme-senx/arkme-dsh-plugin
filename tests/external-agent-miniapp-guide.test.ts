@@ -127,8 +127,9 @@ describe('external-agent-miniapp-guide', () => {
 
 describe('miniapps.team.publish & miniapps.visibility.unpublish host routes', () => {
   it('resolves teamRef via Host and forwards publish-team payload with fail-closed validation', async () => {
+    const extensionId = 'mp-0123456789abcdef0123456789abcdef'
     const publishMiniAppTeam = vi.fn(async (input: unknown) => ({
-      extension_id: 'mp-demo',
+      extension_id: extensionId,
       version: '1.0.0',
       visibility: 'team',
       publisher_type: 'team',
@@ -139,7 +140,7 @@ describe('miniapps.team.publish & miniapps.visibility.unpublish host routes', ()
       echo: input,
     }))
     const unpublishMiniAppToPrivate = vi.fn(async (input: unknown) => ({
-      extension_id: 'mp-demo',
+      extension_id: extensionId,
       visibility: 'private',
       updated_at: 1700000001,
       echo: input,
@@ -158,7 +159,7 @@ describe('miniapps.team.publish & miniapps.visibility.unpublish host routes', ()
       service as never,
       'miniapps.team.publish',
       {
-        extensionId: 'mp-demo',
+        extensionId,
         teamRef: 'team-ref-42',
         name: '团队看板',
         description: '内部工具',
@@ -167,11 +168,11 @@ describe('miniapps.team.publish & miniapps.visibility.unpublish host routes', ()
       undefined,
       extensions as never,
     )
-    expect(published).toMatchObject({ extension_id: 'mp-demo', visibility: 'team', team_ref: 'team-ref-42', published: true })
+    expect(published).toMatchObject({ extension_id: extensionId, visibility: 'team', team_ref: 'team-ref-42', published: true })
     // R2-F4: Raw numeric team_id must be stripped before reaching Renderer.
     expect('team_id' in (published as Record<string, unknown>)).toBe(false)
     expect(publishMiniAppTeam).toHaveBeenCalledWith({
-      extension_id: 'mp-demo',
+      extension_id: extensionId,
       team_id: 42,
       name: '团队看板',
       description: '内部工具',
@@ -181,10 +182,10 @@ describe('miniapps.team.publish & miniapps.visibility.unpublish host routes', ()
     await expect(dispatchArkmeHostOperation(
       service as never,
       'miniapps.team.publish',
-      { extensionId: 'mp-demo', teamRef: 'invalid-ref' },
+      { extensionId, teamRef: 'invalid-ref' },
       undefined,
       extensions as never,
-    )).rejects.toMatchObject({ code: 'miniapp-team-publish-team-invalid' })
+    )).rejects.toMatchObject({ code: 'miniapp-team-ref-invalid' })
 
     await expect(dispatchArkmeHostOperation(
       service as never,
@@ -192,17 +193,17 @@ describe('miniapps.team.publish & miniapps.visibility.unpublish host routes', ()
       { extensionId: '', teamRef: 'team-ref-42' },
       undefined,
       extensions as never,
-    )).rejects.toMatchObject({ code: 'miniapp-team-publish-invalid' })
+    )).rejects.toMatchObject({ code: 'miniapp-id-invalid' })
 
     const unpublished = await dispatchArkmeHostOperation(
       service as never,
       'miniapps.visibility.unpublish',
-      { extensionId: 'mp-demo' },
+      { extensionId },
       undefined,
       extensions as never,
     )
-    expect(unpublished).toMatchObject({ extension_id: 'mp-demo', visibility: 'private' })
-    expect(unpublishMiniAppToPrivate).toHaveBeenCalledWith({ extension_id: 'mp-demo' }, undefined)
+    expect(unpublished).toMatchObject({ extension_id: extensionId, visibility: 'private' })
+    expect(unpublishMiniAppToPrivate).toHaveBeenCalledWith({ extension_id: extensionId }, undefined)
   })
 
   it('forwards cursor & clamped limit on extensions.my-list while preserving zero-arg path (R2-F5)', async () => {

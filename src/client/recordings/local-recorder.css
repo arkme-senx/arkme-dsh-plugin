@@ -387,3 +387,14 @@
 .arkme-v2-workspace-list{display:flex;flex-direction:column;min-height:0;border:1px solid var(--rec-border);border-radius:12px;background:var(--rec-surface);overflow:hidden}
 .arkme-v2-workspace-detail{min-width:0;min-height:0;overflow:auto}
 @media (max-width:960px){.arkme-v2-workspace{grid-template-columns:1fr}}
+
+/* Bound Pendant Direct USB Sync Card */
+.arkme-pendant-usb-card{padding:16px 18px;display:flex;flex-direction:column;gap:14px}
+.arkme-pendant-usb-storage-label{display:inline-flex;align-items:center;gap:6px;font-size:13.5px}
+.arkme-pendant-usb-steps{display:flex;flex-direction:column;gap:10px}
+.arkme-pendant-usb-step{padding:10px 12px;border-radius:10px;border:1px solid color-mix(in srgb,var(--rec-border) 75%,transparent);background:color-mix(in srgb,var(--rec-text) 1.5%,var(--rec-base));display:flex;flex-direction:column;gap:6px}
+.arkme-pendant-usb-step.is-active{border-color:color-mix(in srgb,var(--rec-blue) 40%,var(--rec-border));background:color-mix(in srgb,var(--rec-blue) 5%,var(--rec-base))}
+.arkme-pendant-usb-step.is-done{border-color:color-mix(in srgb,var(--case-ok) 35%,var(--rec-border))}
+.arkme-pendant-usb-step-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:13px}
+.arkme-pendant-usb-step-title{display:inline-flex;align-items:center;gap:6px}
+.arkme-pendant-usb-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:2px}

@@ -323,7 +323,7 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       const searchResult = await compact.ctx.tools.execute({
         callId: CallId('s-1'),
         name: ARKME_TOOL_SEARCH_NAME,
-        arguments: { domain: 'miniapps', include_schema: true },
+        arguments: { domain: 'miniapps', query: 'scaffold', include_schema: true },
         signal: new AbortController().signal,
       })
       expect(searchResult.isError).toBe(false)
