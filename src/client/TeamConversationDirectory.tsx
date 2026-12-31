@@ -2,6 +2,8 @@ import { TeamEntryRemovalList } from './TeamEntryRemovalFeedback.js'
 import {TeamWorkspaceDirectory} from './TeamWorkspaceDirectory.js'
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowLeft } from '@phosphor-icons/react/dist/icons/ArrowLeft'
+import { EnvelopeSimple } from '@phosphor-icons/react/dist/icons/EnvelopeSimple'
+import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
 import type { TeamChannel } from '../team-app-contract.js'
 import { ArkmeOverlayScrollArea } from './ArkmeOverlayScrollArea.js'
 import { ArkmeTeamChannelAvatar } from './ArkmeTeamAvatar.js'
@@ -137,8 +139,11 @@ function TeamConversationRootDirectory({accountKey,folder,selectedKey,onBack}:{a
       <button type="button" data-arkme-feedback="neutral" aria-label={tr('返回 Arkme 会话列表')} onClick={onBack}
         style={{width:30,height:30,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}}><ArrowLeft size={20} /></button>
       <h2 style={{fontSize:15,lineHeight:'24px',fontWeight:500,margin:0,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{channel?.name ?? tr('团队对话')}</h2>
-      <button type="button" data-arkme-feedback="neutral" aria-label={tr('联系用户')} title={tr('联系用户')} disabled={resolving}
+      <button type="button" data-arkme-feedback="neutral" data-team-directory-open-mail={channel?.jotmoId} aria-label={tr('团队邮箱')} title={tr('团队邮箱')} disabled={resolving || !channel}
         style={{marginLeft:'auto',flexShrink:0,width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}}
+        onClick={() => { if (channel) arkmeMailMiniApp.open({ route: 'team-settings', team_ref: channel.teamRef }) }}><EnvelopeSimple size={20} /></button>
+      <button type="button" data-arkme-feedback="neutral" aria-label={tr('联系用户')} title={tr('联系用户')} disabled={resolving}
+        style={{flexShrink:0,width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}}
         onClick={() => openTeamOutbound({ accountKey, teamJotmoId: channel?.jotmoId })}><UserPlus size={20} /></button>
     </header>
     <ArkmeOverlayScrollArea ref={scroll} aria-label={tr('团队会话列表')} style={{padding:'0 6px 8px'}}

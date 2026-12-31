@@ -2,8 +2,10 @@
 // PARITY_SPEC: docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：桌面端团队通道 Top-6 受控空闲预热契约)
 import {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react'
 import {ArrowLeft} from '@phosphor-icons/react/dist/icons/ArrowLeft'
+import {EnvelopeSimple} from '@phosphor-icons/react/dist/icons/EnvelopeSimple'
 import {GlobeHemisphereEast} from '@phosphor-icons/react/dist/icons/GlobeHemisphereEast'
 import {UserPlus} from '@phosphor-icons/react/dist/icons/UserPlus'
+import {arkmeMailMiniApp} from './mail-miniapp-controller.js'
 import {WorldSubscriptionManager} from './WorldSubscriptions.js'
 import {TeamEntryRemovalList} from './TeamEntryRemovalFeedback.js'
 import {useTeamConversationEntryActions} from './TeamConversationEntryActions.js'
@@ -477,7 +479,8 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
     <header data-arkme-window-drag-region="conversation" style={{minHeight:64,flex:'none',display:'flex',alignItems:'center',gap:8,padding:'0 16px',boxSizing:'border-box'}}>
       <button type="button" data-arkme-feedback="neutral" aria-label={tr('返回 Arkme 会话列表')} onClick={onBack} style={{width:30,height:30,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}}><ArrowLeft size={20}/></button>
       <h2 style={{fontSize:15,lineHeight:'24px',fontWeight:500,margin:0,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{channel?.name??tr('团队对话')}</h2>
-      <button type="button" data-arkme-feedback="neutral" aria-label={tr('团队订阅')} title={tr('团队订阅')} disabled={!channel} style={{marginLeft:'auto',width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}} onClick={()=>setSubscriptionsOpen(true)}><GlobeHemisphereEast size={20}/></button>
+      <button type="button" data-arkme-feedback="neutral" data-team-workspace-open-mail={channel?.jotmoId} aria-label={tr('团队邮箱')} title={tr('团队邮箱')} disabled={!channel} style={{marginLeft:'auto',width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}} onClick={()=>{if(channel)arkmeMailMiniApp.open({route:'team-settings',team_ref:channel.teamRef})}}><EnvelopeSimple size={20}/></button>
+      <button type="button" data-arkme-feedback="neutral" aria-label={tr('团队订阅')} title={tr('团队订阅')} disabled={!channel} style={{width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}} onClick={()=>setSubscriptionsOpen(true)}><GlobeHemisphereEast size={20}/></button>
       <button type="button" data-arkme-feedback="neutral" aria-label={tr('联系用户')} disabled={!channel} style={{width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}} onClick={()=>openTeamOutbound({accountKey,teamJotmoId:channel?.jotmoId})}><UserPlus size={20}/></button>
     </header>
     {channel&&<div style={{padding:'0 12px 8px',flex:'none'}}>
