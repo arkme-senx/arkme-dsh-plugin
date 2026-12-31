@@ -121,6 +121,7 @@ export const ARKME_TOOL_DOMAINS: readonly ArkmeDomainMetadata[] = [
     keywords: ['contact', 'friend', 'directory', 'relation', 'ban', 'refusal', 'private_chat', '联系人', '好友', '通讯录', '关系', '封禁', '拒收'],
     guidance:
       'Use arkme_contact_search only with an exact phone number or Arkme ID supplied by the human; show resolved identity before arkme_contact_add or arkme_contact_private_chat_open. Never add self or guess targets. '
+      + 'Use arkme_contact_remark_update only after explicit human request to set or clear a viewer-only personal remark (<= 40 extended grapheme clusters, no control chars; pass action="clear" with empty remark to clear). '
       + 'For relations and grouped original mentions use arkme_relation_pages. '
       + 'Employee user-ban tools (arkme_user_ban_status/arkme_user_ban/arkme_user_unban) require an unchanged private_chat source_ref and explicit confirmation.',
   },

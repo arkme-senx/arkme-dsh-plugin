@@ -1,4 +1,13 @@
 // PARITY_SPEC: docs/feature-parity/online-presence.md
+// PARITY_SPEC: docs/feature-parity/contact-remark-unified.md (跨端对齐必读：统一联系人备注、40字素簇、墓碑防复活)
+import {
+  CONTACT_REMARK_LEGACY_MAX_CHARS,
+  normalizeContactRemarkInput,
+  validateContactRemarkWrite,
+  type ContactRemarkAction,
+  type ContactRemarkOutcome,
+  type ContactRemarkSourceKind,
+} from '../contact-remark.js'
 import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 
@@ -6,6 +15,9 @@ import { contactDirectoryLetter } from '../contact-directory-presentation.js'
 import { cloneArkmeCounterpartPresence, isArkmePresenceEntryFresh, parseArkmeCounterpartPresence } from '../presence.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
+  ArkmeContactRemarkItem,
+  ArkmeContactRemarkPreview,
+  ArkmeContactRemarkSetResult,
   ArkmeCounterpartPresence,
   ArkmeDirectoryContactProfile,
   ArkmeGroupAvatarFallback,
@@ -98,6 +110,141 @@ export class ContactDirectoryService {
 
   dispose(): void { this.snapshots.clear(); this.botSnapshots.clear(); this.contactRefs.clear(); this.recentRemarks.clear() }
 
+  invalidateRemarksForViewer(viewerUserId: number): void {
+    this.remarkRevision += 1
+    const prefix = `${viewerUserId}:`
+    for (const key of this.recentRemarks.keys()) {
+      if (key.startsWith(prefix)) this.recentRemarks.delete(key)
+    }
+    this.snapshots.clear()
+    this.runtime.invalidateKey(this.runtime.requestScope(viewerUserId), 'directory:contacts:')
+  }
+
+  async resolveContactRefTarget(contactRef: string): Promise<{
+    targetUserId: RecordOwnerId
+    chatSessionUid?: string
+    nickname: string
+    remark: string
+  }> {
+    const { entry } = await this.resolveContactRef(contactRef)
+    return {
+      targetUserId: entry.targetUserId,
+      ...(entry.chatSessionUid === undefined ? {} : { chatSessionUid: entry.chatSessionUid }),
+      nickname: entry.nickname || entry.displayNameSnapshot || entry.accountName || entry.displayName || '联系人',
+      remark: entry.remark,
+    }
+  }
+
+  async getContactRemarkByUserId(
+    targetUserId: number,
+    options: { signal?: AbortSignal; bypassCache?: boolean } = {},
+  ): Promise<ArkmeContactRemarkPreview> {
+    const session = await this.runtime.requireSession()
+    const cleanUid = Math.trunc(targetUserId)
+    if (!Number.isSafeInteger(cleanUid) || cleanUid <= 0 || cleanUid === session.userId) {
+      throw new ArkmePluginError('contact-remark-target-invalid', '备注目标用户无效', false, 400)
+    }
+    const [profiles, remarkMap] = await Promise.all([
+      this.profile.publicProfileSummariesByUserIds([cleanUid], session, options.signal).catch(() => new Map<number, ArkmePublicProfile>()),
+      typeof this.source.batchGetContactRemarks === 'function'
+        ? this.source.batchGetContactRemarks([cleanUid], options)
+        : Promise.resolve(new Map<RecordOwnerId, { remark: string; revision: number }>()),
+    ])
+    const pub = profiles.get(cleanUid)
+    const entry = remarkMap.get(cleanUid)
+    return {
+      targetUserId: cleanUid,
+      nickname: pub?.nickname?.trim() || pub?.displayName?.trim() || pub?.accountName?.trim() || '联系人',
+      remark: entry?.remark ?? '',
+      revision: entry?.revision ?? 0,
+    }
+  }
+
+  async setContactRemarkByUserId(
+    targetUserId: number,
+    input: {
+      action: ContactRemarkAction
+      remark: string
+      sourceKind?: ContactRemarkSourceKind
+      sourceRef?: string
+      expectedRevision?: number | null
+      requestId?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<ArkmeContactRemarkSetResult> {
+    if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError')
+    const session = await this.runtime.requireSession()
+    const cleanUid = Math.trunc(targetUserId)
+    if (!Number.isSafeInteger(cleanUid) || cleanUid <= 0 || cleanUid === session.userId) {
+      throw new ArkmePluginError('contact-remark-target-invalid', '备注目标用户无效', false, 400)
+    }
+    const validated = validateContactRemarkWrite({ action: input.action, remark: input.remark })
+    if (!validated.ok) {
+      throw new ArkmePluginError(`directory-contact-${validated.code}`, validated.message, false, 400)
+    }
+    const hasExpectedRevision = input.expectedRevision !== undefined && input.expectedRevision !== null
+    if (hasExpectedRevision && (!Number.isSafeInteger(input.expectedRevision) || (input.expectedRevision as number) < 0)) {
+      throw new ArkmePluginError('directory-contact-remark-revision-invalid', '备注版本号无效', false, 400)
+    }
+    const requestId = input.requestId?.trim() || (hasExpectedRevision ? randomUUID() : '')
+    const body: Record<string, unknown> = {
+      target_user_id: cleanUid,
+      action: validated.action,
+      remark: validated.remark,
+      ...(input.sourceKind === undefined ? {} : { source_kind: input.sourceKind }),
+      ...(input.sourceRef === undefined || input.sourceRef.trim() === '' ? {} : { source_ref: input.sourceRef.trim() }),
+      ...(hasExpectedRevision ? { expected_revision: input.expectedRevision } : {}),
+      ...(requestId === '' ? {} : { request_id: requestId }),
+    }
+    if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError')
+    let data: Record<string, unknown>
+    try {
+      data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+        '/api/v1/chats/contacts/remarks/set',
+        body,
+        session,
+        signal,
+      )
+    } finally {
+      // Invalidate even on error: the write may already have committed.
+      this.runtime.invalidateKey(this.runtime.requestScope(session.userId), 'directory:contacts:')
+      this.snapshots.clear()
+      this.source.invalidateContactRemarkCache?.(session.userId)
+    }
+    const rawOutcome = stringValue(data.outcome).trim()
+    const outcome: ContactRemarkOutcome = rawOutcome === 'idempotent' || rawOutcome === 'revision_conflict'
+      ? rawOutcome
+      : 'updated'
+    const rawItem = objectValue(data.item)
+    const returnedUserId = recordOwnerId(rawItem.target_user_id)
+    if (returnedUserId !== cleanUid || (rawItem.remark !== undefined && typeof rawItem.remark !== 'string')) {
+      throw new ArkmePluginError('directory-contact-remark-response-invalid', '备注保存响应不完整，请重试', true, 502)
+    }
+    const savedRemark = rawItem.cleared === true ? '' : stringValue(rawItem.remark).trim()
+    const revisionRaw = numberValue(rawItem.revision)
+    const item: ArkmeContactRemarkItem = {
+      targetUserId: cleanUid,
+      remark: savedRemark,
+      cleared: rawItem.cleared === true || savedRemark === '',
+      revision: Math.max(0, revisionRaw),
+      updatedAtMillis: Math.max(0, numberValue(rawItem.updated_at)),
+    }
+    if (outcome !== 'revision_conflict') {
+      this.remarkRevision += 1
+      this.recentRemarks.set(`${session.userId}:${cleanUid}`, { revision: this.remarkRevision, remark: savedRemark })
+      for (const [ref, current] of this.contactRefs) {
+        if (current.viewerUserId !== session.userId || current.targetUserId !== cleanUid) continue
+        this.contactRefs.set(ref, {
+          ...current,
+          remark: savedRemark,
+          displayName: savedRemark || current.nickname || current.accountName || current.displayNameSnapshot || '联系人',
+        })
+      }
+      this.source.applyContactRemarkUpdate?.(session.userId, cleanUid, savedRemark)
+    }
+    return { outcome, item }
+  }
+
   async enrichPeoplePage(rows: Array<{ userId: number; label: string; remark?: string }>, session: ArkmeSessionCredentials, signal?: AbortSignal) {
     if (rows.length > 100) throw new ArkmePluginError('people-budget', '人物分页超过范围', false, 400)
     const profiles = await this.profile.publicProfileSummariesByUserIds(rows.map(r => r.userId), session, signal)
@@ -185,26 +332,43 @@ export class ContactDirectoryService {
 
   async contactProfile(contactRef: string, signal?: AbortSignal): Promise<ArkmeDirectoryContactProfile> {
     const { session, entry } = await this.resolveContactRef(contactRef)
-    const publicProfile = (await this.profile.publicProfileSummariesByUserIds(
-      typeof entry.targetUserId === 'number' ? [entry.targetUserId] : [], session, signal,
-    )).get(typeof entry.targetUserId === 'number' ? entry.targetUserId : 0)
+    const revisionAtStart = this.remarkRevision
+    const [profiles, remarks] = await Promise.all([
+      this.profile.publicProfileSummariesByUserIds(
+        typeof entry.targetUserId === 'number' ? [entry.targetUserId] : [], session, signal,
+      ),
+      typeof entry.targetUserId === 'number' && typeof this.source.batchGetContactRemarks === 'function'
+        ? this.source.batchGetContactRemarks([entry.targetUserId], signal ? { signal } : {}).catch(() => undefined)
+        : Promise.resolve(undefined),
+    ])
+    const publicProfile = profiles.get(typeof entry.targetUserId === 'number' ? entry.targetUserId : 0)
     const identity = await this.contactIdentity(
       entry.targetUserId, entry.remark, publicProfile, session, entry.displayNameSnapshot,
     )
+    const recent = this.recentRemarks.get(`${session.userId}:${entry.targetUserId}`)
     // A profile request started before a save must not put the old remark back.
-    const remark = this.contactRefs.get(contactRef.trim())?.remark ?? entry.remark
+    const latestEntryRemark = this.contactRefs.get(contactRef.trim())?.remark ?? entry.remark
+    const remark = recent !== undefined && recent.revision > revisionAtStart
+      ? recent.remark
+      : remarks !== undefined && typeof entry.targetUserId === 'number'
+        ? (remarks.get(entry.targetUserId)?.remark ?? '')
+        : latestEntryRemark
     // A successful profile read may replace a photo with a generated avatar or
     // remove it entirely. Do not retain the previous presentation by spreading it.
     const { avatarRef: _oldAvatar, avatarFallback: _oldFallback, ...entryIdentity } = entry
     const updated = { ...entryIdentity, ...identity, remark,
       displayName: remark || identity.nickname || identity.accountName || entry.displayNameSnapshot || '联系人' }
     this.contactRefs.set(contactRef.trim(), updated)
+    const revision = remarks !== undefined && typeof entry.targetUserId === 'number'
+      ? (remarks.get(entry.targetUserId)?.revision ?? 0)
+      : undefined
     return {
       contactRef: contactRef.trim(),
       ...(typeof entry.targetUserId === 'number' ? {worldUserId: entry.targetUserId} : {}),
       displayName: updated.displayName,
       nickname: updated.nickname,
       remark: updated.remark,
+      ...(revision === undefined ? {} : { revision }),
       ...(updated.accountName === undefined ? {} : { accountName: updated.accountName }),
       ...(updated.avatarRef === undefined ? {} : { avatarRef: updated.avatarRef }),
       ...(updated.avatarFallback === undefined ? {} : { avatarFallback: updated.avatarFallback }),
@@ -239,10 +403,42 @@ export class ContactDirectoryService {
   async updateContactRemark(contactRef: string, remarkValue: string, signal?: AbortSignal): Promise<ArkmeDirectoryContactProfile> {
     if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError')
     const { session, entry } = await this.resolveContactRef(contactRef)
-    const remark = remarkValue.trim()
-    if (Array.from(remark).length > 100) {
-      throw new ArkmePluginError('directory-contact-remark-too-long', '备注名最多 100 个字符', false, 400)
+    if (typeof entry.targetUserId === 'number' && Number.isSafeInteger(entry.targetUserId) && entry.targetUserId > 0) {
+      const normalized = normalizeContactRemarkInput(remarkValue, { allowClear: true })
+      if (!normalized.ok) {
+        throw new ArkmePluginError(`directory-contact-${normalized.code}`, normalized.message, false, 400)
+      }
+      const result = await this.setContactRemarkByUserId(entry.targetUserId, {
+        action: normalized.action,
+        remark: normalized.remark,
+        sourceKind: 'contact',
+        ...(entry.chatSessionUid === undefined ? {} : { sourceRef: entry.chatSessionUid }),
+      }, signal)
+      if (result.outcome === 'revision_conflict') {
+        throw new ArkmePluginError('directory-contact-remark-conflict', '备注已被其他设备更新，请刷新后重试', true, 409)
+      }
+      const current = this.contactRefs.get(contactRef.trim()) ?? entry
+      return {
+        contactRef: contactRef.trim(),
+        remark: result.item.remark,
+        revision: result.item.revision,
+        worldUserId: entry.targetUserId,
+        displayName: result.item.remark || current.nickname || current.accountName || current.displayNameSnapshot || '联系人',
+        nickname: current.nickname,
+        ...(current.accountName === undefined ? {} : { accountName: current.accountName }),
+        ...(current.avatarRef === undefined ? {} : { avatarRef: current.avatarRef }),
+        ...(current.avatarFallback === undefined ? {} : { avatarFallback: current.avatarFallback }),
+      }
     }
+    // Legacy pending-phone contact path without a registered target_user_id.
+    const legacy = normalizeContactRemarkInput(remarkValue, {
+      allowClear: true,
+      maxGraphemes: CONTACT_REMARK_LEGACY_MAX_CHARS,
+    })
+    if (!legacy.ok) {
+      throw new ArkmePluginError(`directory-contact-${legacy.code}`, legacy.message, false, 400)
+    }
+    const remark = legacy.remark
     if (entry.chatSessionUid === undefined) {
       throw new ArkmePluginError('directory-contact-session-unavailable', '暂时无法修改此联系人的备注，请刷新联系人后重试', true, 409)
     }
@@ -254,6 +450,7 @@ export class ContactDirectoryService {
     // Invalidate even if the reply is malformed: the write may have succeeded.
     this.runtime.invalidateKey(this.runtime.requestScope(session.userId), 'directory:contacts:')
     this.snapshots.clear()
+    this.source.invalidateContactRemarkCache?.(session.userId)
     const contact = objectValue(data.contact)
     if (stringValue(contact.chat_session_uid) !== entry.chatSessionUid
       || recordOwnerId(contact.user_id) !== entry.targetUserId
@@ -639,9 +836,27 @@ export class ContactDirectoryService {
     }
     } catch (error) {
       if (!(error instanceof ArkmePluginError) || !error.retryable || error.recovery?.owner !== 'host' || options.signal?.aborted) throw error
-      return { descriptors: [...descriptorsByUserId.values()], coverage: 'partial' }
+      return { descriptors: await this.overlayBatchRemarks([...descriptorsByUserId.values()], options), coverage: 'partial' }
     }
-    return { descriptors: [...descriptorsByUserId.values()], coverage: 'complete' }
+    return { descriptors: await this.overlayBatchRemarks([...descriptorsByUserId.values()], options), coverage: 'complete' }
+  }
+
+  private async overlayBatchRemarks(
+    descriptors: ContactDirectoryDescriptor[],
+    options: { refresh?: boolean; signal?: AbortSignal },
+  ): Promise<ContactDirectoryDescriptor[]> {
+    if (typeof this.source.batchGetContactRemarks !== 'function') return descriptors
+    const userIds = descriptors.flatMap(d => typeof d.targetUserId === 'number' && d.targetUserId > 0 ? [d.targetUserId] : [])
+    if (userIds.length === 0) return descriptors
+    const remarkMap = await this.source.batchGetContactRemarks(userIds, {
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.refresh === true ? { bypassCache: true } : {}),
+    }).catch(() => undefined)
+    if (remarkMap === undefined) return descriptors
+    return descriptors.map(d => {
+      if (typeof d.targetUserId !== 'number') return d
+      return { ...d, remark: remarkMap.get(d.targetUserId)?.remark ?? '' }
+    })
   }
 
   private async sealSnapshotCursor(section: 'contacts' | 'bots', offset: number, userID: number, snapshotID: string): Promise<string> {

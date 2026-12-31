@@ -2,6 +2,9 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
 import { taggedJSON, TEXT_OUTPUT } from '../../shared/output.js'
 import { stableUidForToolCall } from '../../shared/stable-id.js'
+import { contactRemarkUpdateToolModule } from './remark.js'
+
+export { contactRemarkUpdateToolModule }
 
 export const contactSearchToolModule = defineArkmeCoreToolModule({
   meta: {
@@ -84,4 +87,4 @@ export const contactTeamJoinToolModule = defineArkmeCoreToolModule({
   }),
 })
 
-export const contactToolModules = [contactSearchToolModule, contactAddToolModule, contactPrivateChatOpenToolModule, contactTeamJoinToolModule] as const
+export const contactToolModules = [contactSearchToolModule, contactAddToolModule, contactPrivateChatOpenToolModule, contactRemarkUpdateToolModule, contactTeamJoinToolModule] as const

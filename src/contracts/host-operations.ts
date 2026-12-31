@@ -148,7 +148,7 @@ export type ArkmeChatClientEvent = {
 } | {
   type: 'projection-invalidated'
   revision: number
-  projection: 'chat_extensions' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'miniapp_team_data' | 'docs_notifications' | 'recording_favorites' | 'recording_day_changed' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
+  projection: 'chat_extensions' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'miniapp_team_data' | 'docs_notifications' | 'recording_favorites' | 'recording_day_changed' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission' | 'contact_remark'
   /** Confirmed content-only writes may retain visible topic counts while revalidating. */
   retainTopicCounts?: boolean
   /** The connection reconcile event already owns the group interaction refresh. */
@@ -249,6 +249,9 @@ export type ArkmePluginOperation =
   | 'team.app.hardware.door-open'
   | 'team.app.hardware.door-job'
   | 'team.app.hardware.door-policy'
+  | 'contacts.remark.get'
+  | 'contacts.remark.set'
+  | 'contacts.remarks.batch-get'
   | 'recordings.voice-triggers'
   | 'recordings.voice-triggers.rules.set'
   | 'recordings.voice-triggers.decide'

@@ -1,7 +1,59 @@
 import { type HostRouteContext, type HostRouteTable, booleanParam, botAvatarParam, botManageUpdateInputParam, botProviderParam, browserUserBanRecord, browserUserBanSnapshot, directoryLimitParam, directorySectionParam, numberParam, optionalPositiveIntegerParam, requiredBooleanParam, stringListParam, stringParam } from './types.js'
+import type { ContactRemarkSourceKind } from '../contact-remark.js'
+import type { ArkmeContactRemarkTarget } from '../contracts/teams.js'
 import type { ExploreQuery, ExploreMutation } from '../explore-contract.js'
 import { readDirectoryPage } from '../directory-reader.js'
 import { ArkmePluginError } from '../arkme-service.js'
+
+const REMARK_SOURCE_KINDS = new Set<ContactRemarkSourceKind>([
+  'direct_chat', 'contact', 'group_member', 'team_visitor', 'team_colleague',
+])
+
+function parseContactRemarkTarget(raw: Record<string, unknown>): ArkmeContactRemarkTarget {
+  const kind = raw.kind
+  if (kind === 'contact') {
+    const contactRef = typeof raw.contactRef === 'string' ? raw.contactRef.trim() : ''
+    if (contactRef === '') throw new ArkmePluginError('contact-remark-target-invalid', '缺少 contactRef', false, 400)
+    return { kind: 'contact', contactRef }
+  }
+  if (kind === 'source') {
+    const sourceRef = typeof raw.sourceRef === 'string' ? raw.sourceRef.trim() : ''
+    if (sourceRef === '') throw new ArkmePluginError('contact-remark-target-invalid', '缺少 sourceRef', false, 400)
+    return { kind: 'source', sourceRef }
+  }
+  if (kind === 'member') {
+    const sourceRef = typeof raw.sourceRef === 'string' ? raw.sourceRef.trim() : ''
+    const memberRef = typeof raw.memberRef === 'string' ? raw.memberRef.trim() : ''
+    if (sourceRef === '' || memberRef === '') throw new ArkmePluginError('contact-remark-target-invalid', '缺少群成员引用', false, 400)
+    return { kind: 'member', sourceRef, memberRef }
+  }
+  if (kind === 'team-person') {
+    const conversationRef = typeof raw.conversationRef === 'string' ? raw.conversationRef.trim() : ''
+    const personRef = typeof raw.personRef === 'string' && raw.personRef.trim() !== '' ? raw.personRef.trim() : undefined
+    if (conversationRef === '') throw new ArkmePluginError('contact-remark-target-invalid', '缺少团队对话引用', false, 400)
+    return { kind: 'team-person', conversationRef, ...(personRef === undefined ? {} : { personRef }) }
+  }
+  if (kind === 'user') {
+    const userId = raw.userId
+    if (typeof userId !== 'number' || !Number.isSafeInteger(userId) || userId <= 0) {
+      throw new ArkmePluginError('contact-remark-target-invalid', 'userId 必须为正整数', false, 400)
+    }
+    const rawSourceKind = typeof raw.sourceKind === 'string' && raw.sourceKind.trim() !== ''
+      ? raw.sourceKind.trim() as ContactRemarkSourceKind
+      : undefined
+    if (rawSourceKind !== undefined && !REMARK_SOURCE_KINDS.has(rawSourceKind)) {
+      throw new ArkmePluginError('contact-remark-target-invalid', '不支持的 sourceKind', false, 400)
+    }
+    const sourceRef = typeof raw.sourceRef === 'string' && raw.sourceRef.trim() !== '' ? raw.sourceRef.trim() : undefined
+    return {
+      kind: 'user',
+      userId,
+      ...(rawSourceKind === undefined ? {} : { sourceKind: rawSourceKind }),
+      ...(sourceRef === undefined ? {} : { sourceRef }),
+    }
+  }
+  throw new ArkmePluginError('contact-remark-target-invalid', '不支持的备注目标类型', false, 400)
+}
 
 async function handleIdentityPersonReadGroup(ctx: HostRouteContext): Promise<unknown> {
 const { service, operation, params, requestSignal } = ctx
@@ -178,6 +230,60 @@ return await service.directoryContactProfile(
 const { service, params, requestSignal } = ctx
 if (typeof params.remark !== 'string') throw new ArkmePluginError('directory-contact-remark-invalid', '备注必须为文本', false, 400)
       return await service.updateDirectoryContactRemark(stringParam(params, 'contactRef').trim(), params.remark, requestSignal)
+  },
+  'contacts.remark.get': async (ctx) => {
+    const { service, params, requestSignal } = ctx
+    const rawTarget = params.target
+    if (!rawTarget || typeof rawTarget !== 'object' || Array.isArray(rawTarget)) {
+      throw new ArkmePluginError('contact-remark-target-invalid', '缺少备注目标', false, 400)
+    }
+    const target = parseContactRemarkTarget(rawTarget as Record<string, unknown>)
+    return await service.previewContactRemarkTarget(target, requestSignal)
+  },
+  'contacts.remark.set': async (ctx) => {
+    const { service, params, requestSignal } = ctx
+    const rawTarget = params.target
+    if (!rawTarget || typeof rawTarget !== 'object' || Array.isArray(rawTarget)) {
+      throw new ArkmePluginError('contact-remark-target-invalid', '缺少备注目标', false, 400)
+    }
+    const action = params.action
+    if (action !== 'set' && action !== 'clear') {
+      throw new ArkmePluginError('directory-contact-remark-invalid-action', '备注操作必须为 set 或 clear', false, 400)
+    }
+    if (typeof params.remark !== 'string') {
+      throw new ArkmePluginError('directory-contact-remark-invalid', '备注必须为文本', false, 400)
+    }
+    const target = parseContactRemarkTarget(rawTarget as Record<string, unknown>)
+    let expectedRevision: number | undefined
+    if (params.expectedRevision !== undefined && params.expectedRevision !== null) {
+      if (typeof params.expectedRevision !== 'number' || !Number.isSafeInteger(params.expectedRevision) || params.expectedRevision < 0) {
+        throw new ArkmePluginError('directory-contact-remark-revision-invalid', '备注版本号无效', false, 400)
+      }
+      expectedRevision = params.expectedRevision
+    }
+    const requestId = typeof params.requestId === 'string' && params.requestId.trim() !== ''
+      ? params.requestId.trim()
+      : undefined
+    return await service.setContactRemark(target, {
+      action,
+      remark: params.remark,
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+      ...(requestId === undefined ? {} : { requestId }),
+    }, requestSignal)
+  },
+  'contacts.remarks.batch-get': async (ctx) => {
+    const { service, params, requestSignal } = ctx
+    const rawIds = params.userIds
+    if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 200) {
+      throw new ArkmePluginError('contact-remarks-batch-invalid', 'userIds 必须为 1 至 200 个正整数', false, 400)
+    }
+    const userIds = rawIds.map(value => {
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+        throw new ArkmePluginError('contact-remarks-batch-invalid', 'userIds 每一项必须为正整数', false, 400)
+      }
+      return value
+    })
+    return await service.batchGetContactRemarks(userIds, requestSignal)
   },
   'directory.contact.world': async (ctx) => {
 const { service, params, requestSignal } = ctx

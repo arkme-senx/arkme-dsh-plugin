@@ -47,6 +47,8 @@ export interface TeamIdentity {
   /** Viewer-scoped identity; never a display-name match or a public account id. */
   personKey?: string; personRef?: string; isMe?: boolean; presenceEligible?: boolean
   publicNickname?: string
+  /** Viewer-owned personal remark; only ever populated for side === 'team' active human persons. */
+  remark?: string
   /** Current entitlement from the identity's member_type, never inferred from missing data. */
   memberType?: 'free' | 'vip' | 'svip' | 'unknown'
 }

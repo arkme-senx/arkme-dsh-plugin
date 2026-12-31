@@ -103,7 +103,45 @@ export interface ArkmeDirectoryContactProfile {
   displayName: string
   nickname: string
   remark: string
+  revision?: number
   accountName?: string
   avatarRef?: string
   avatarFallback?: ArkmeGroupAvatarFallback
+}
+
+export type ArkmeContactRemarkTarget =
+  | { kind: 'contact'; contactRef: string }
+  | { kind: 'source'; sourceRef: string }
+  | { kind: 'member'; sourceRef: string; memberRef: string }
+  | { kind: 'team-person'; conversationRef: string; personRef?: string }
+  | { kind: 'user'; userId: number; sourceKind?: import('../contact-remark.js').ContactRemarkSourceKind; sourceRef?: string }
+
+export interface ArkmeContactRemarkItem {
+  targetUserId: number
+  remark: string
+  cleared: boolean
+  revision: number
+  updatedAtMillis: number
+  nickname?: string
+  previousRemark?: string
+}
+
+export interface ArkmeContactRemarkSetResult {
+  outcome: import('../contact-remark.js').ContactRemarkOutcome
+  item: ArkmeContactRemarkItem
+}
+
+export interface ArkmeContactRemarkBatchItem {
+  userId: number
+  remark: string
+  revision: number
+}
+
+export interface ArkmeContactRemarkPreview {
+  targetUserId: number
+  nickname: string
+  remark: string
+  revision: number
+  sourceKind?: import('../contact-remark.js').ContactRemarkSourceKind
+  sourceRef?: string
 }

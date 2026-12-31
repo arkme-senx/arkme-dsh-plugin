@@ -311,6 +311,7 @@ export class ChatRealtimeService {
 
   offlineContextInvalidation?: () => Promise<void>
   selfRoleInvalidation?: () => Promise<void>
+  contactRemarkInvalidation?: (userId: number) => void
 
   startChatRealtime(): () => void {
     this.attentionStopped = false
@@ -563,6 +564,19 @@ export class ChatRealtimeService {
         if (!session || notice.connectionSignal?.aborted || (notice.connectionUserId !== undefined && notice.connectionUserId !== session.userId)) return
         this.runtime.invalidateKey(this.runtime.requestScope(session.userId), 'owner-read:docs-notifications:')
         this.emitChatClientEvent({ type: 'projection-invalidated', projection: 'docs_notifications', revision: this.nextChatClientRevision() })
+      }).catch(() => undefined)
+      return
+    }
+    if (notice.cause === 'projection-invalidation' && notice.projectionInvalidation?.projection === 'contact_remark') {
+      void this.runtime.accountScopedSession().then(session => {
+        if (this.disposed || notice.connectionSignal?.aborted || !session || session.userId !== notice.connectionUserId) return
+        this.contactRemarkInvalidation?.(session.userId)
+        this.emitChatClientEvent({
+          type: 'projection-invalidated',
+          projection: 'contact_remark',
+          revision: this.nextChatClientRevision(),
+          accountScope: `${this.runtime.config.environment}:${session.userId}`,
+        })
       }).catch(() => undefined)
       return
     }
