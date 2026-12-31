@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ArkmeImagePayload } from '../types.js'
 import { callArkme } from './api.js'
+import { arkmeAuthStore } from './auth-store.js'
 import { WorldImagePreviewDialog } from './ArkmeWorldSurface.js'
-import { subscribeWorldImageInvalidation } from './world-image-cache.js'
+import { mediaPresentationStore } from './media-presentation-store.js'
+import { invalidateWorldImages, subscribeWorldImageInvalidation } from './world-image-cache.js'
 import { withArkmeReadDeadline } from './read-deadline.js'
 import { arkmeTheme as c } from './arkme-theme.js'
 import { tr } from './locale.js'
@@ -10,7 +12,11 @@ import { tr } from './locale.js'
 // Private originals use their own authorized reader, never the public World image cache.
 let active = 0
 const waiting: { start(): void; cancel(): void }[] = []
-export function readTeamWorldImage(imageRef: string, signal: AbortSignal): Promise<ArkmeImagePayload> {
+export function readTeamWorldImage(
+  imageRef: string,
+  signal: AbortSignal,
+  options?: { thumbnail?: boolean },
+): Promise<ArkmeImagePayload> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(signal.reason); return }
     if (waiting.length >= 80) { reject(Error(tr('图片读取繁忙，请重试'))); return }
@@ -20,36 +26,98 @@ export function readTeamWorldImage(imageRef: string, signal: AbortSignal): Promi
         signal.removeEventListener('abort', task.cancel)
         if (signal.aborted) { reject(signal.reason); return }
         active++
-        void withArkmeReadDeadline(s => callArkme<ArkmeImagePayload>('image.read', { imageRef }, s), signal).then(resolve, reject).finally(() => { active--; drain() })
+        const params = options?.thumbnail === true ? { imageRef, thumbnail: true } : { imageRef }
+        void withArkmeReadDeadline(s => callArkme<ArkmeImagePayload>('image.read', params, s), signal).then(resolve, reject).finally(() => { active--; drain() })
       },
     }
     signal.addEventListener('abort', task.cancel, { once: true }); waiting.push(task); drain()
   })
 }
 function drain() { while (active < 2 && waiting.length) waiting.shift()!.start() }
+function teamWorldAccountScope(): string | undefined {
+  const auth = arkmeAuthStore.getSnapshot().auth
+  return auth?.status === 'authenticated' ? `${auth.environment}:${String(auth.userId)}` : undefined
+}
+function isTeamWorldAccessDenied(error: unknown): boolean {
+  const body = (error as { body?: { code?: string } })?.body
+  const status = (error as { status?: unknown; httpStatus?: unknown })?.status ?? (error as { httpStatus?: unknown })?.httpStatus
+  const code = String(body?.code ?? (error as { code?: string })?.code ?? '')
+  return status === 401 || status === 403 || status === 404 || status === 409
+    || /^(team-world-not-accessible|team-world-invalid|team-world-content-conflict|team-not_accessible|auth-http-401|auth-http-403|login-)/.test(code)
+}
 function Image({ imageRef, large = false, zoomed = false, thumbnailSize = 120 }: { imageRef: string; large?: boolean; zoomed?: boolean; thumbnailSize?: number }) {
   const node = useRef<HTMLSpanElement>(null)
-  const [visible, setVisible] = useState(large), [url, setUrl] = useState(''), [error, setError] = useState(false), [attempt, retry] = useState(0)
+  const scope = useSyncExternalStore(arkmeAuthStore.subscribe, teamWorldAccountScope, () => undefined)
+  const cacheKey = `team-world:${imageRef}`
+  const cachedThumb = useSyncExternalStore(
+    useCallback(listener => mediaPresentationStore.subscribe(scope, cacheKey, listener), [scope, cacheKey]),
+    useCallback(() => mediaPresentationStore.current(scope, cacheKey), [scope, cacheKey]),
+    () => undefined,
+  )
+  const [visible, setVisible] = useState(() => large || cachedThumb !== undefined)
+  const [fullUrl, setFullUrl] = useState('')
+  const [error, setError] = useState(false)
+  const [revoked, setRevoked] = useState(false)
+  useEffect(() => mediaPresentationStore.retain(scope, cacheKey), [scope, cacheKey, cachedThumb?.src])
   useEffect(() => {
-    if (large || typeof IntersectionObserver === 'undefined') { setVisible(true); return }
-    const observer = new IntersectionObserver(entries => setVisible(entries.some(entry => entry.isIntersecting)), { rootMargin: '80px' })
+    setRevoked(false)
+    return subscribeWorldImageInvalidation(imageRef, () => {
+      setRevoked(true)
+      setFullUrl('')
+      setError(true)
+      if (scope) mediaPresentationStore.invalidateItem(scope, cacheKey)
+    })
+  }, [imageRef, scope, cacheKey])
+  useEffect(() => {
+    if (large || cachedThumb !== undefined || typeof IntersectionObserver === 'undefined') { setVisible(true); return }
+    const observer = new IntersectionObserver(entries => setVisible(entries.some(entry => entry.isIntersecting)), { rootMargin: '160px' })
     if (node.current) observer.observe(node.current)
     return () => observer.disconnect()
-  }, [large])
+  }, [large, cachedThumb])
   useEffect(() => {
-    setUrl(''); setError(false)
+    setFullUrl('')
+    if (revoked) { setError(true); return }
+    setError(false)
     if (!visible) return
-    const controller = new AbortController(); let objectURL = ''
-    const stop = subscribeWorldImageInvalidation(imageRef, () => { controller.abort(); setUrl(''); setError(true); if (objectURL) URL.revokeObjectURL(objectURL) })
-    void readTeamWorldImage(imageRef, controller.signal).then(image => {
+    if (!large && cachedThumb !== undefined) return
+    const controller = new AbortController()
+    let objectURL = ''
+    const fence = scope ? mediaPresentationStore.captureFence(scope, [`team-world:${imageRef}`], cacheKey) : undefined
+    const stop = subscribeWorldImageInvalidation(imageRef, () => {
+      controller.abort()
+      setRevoked(true)
+      setFullUrl('')
+      setError(true)
+      if (scope) mediaPresentationStore.invalidateItem(scope, cacheKey)
+      if (objectURL) { URL.revokeObjectURL(objectURL); objectURL = '' }
+    })
+    void readTeamWorldImage(imageRef, controller.signal, large ? undefined : { thumbnail: true }).then(image => {
       if (controller.signal.aborted) return
-      objectURL = URL.createObjectURL(new Blob([Uint8Array.from(atob(image.dataBase64), ch => ch.charCodeAt(0))], { type: image.mediaType })); setUrl(objectURL)
-    }).catch(() => { if (!controller.signal.aborted) setError(true) })
+      if (!large && scope) {
+        const stored = mediaPresentationStore.putBase64(scope, cacheKey, [`team-world:${imageRef}`], image.dataBase64, {
+          mediaType: image.mediaType,
+          variant: 'thumb',
+        }, fence)
+        if (stored) return
+      }
+      objectURL = URL.createObjectURL(new Blob([Uint8Array.from(atob(image.dataBase64), ch => ch.charCodeAt(0))], { type: image.mediaType }))
+      setFullUrl(objectURL)
+    }).catch(caught => {
+      if (controller.signal.aborted) return
+      if (isTeamWorldAccessDenied(caught)) {
+        setRevoked(true)
+        setFullUrl('')
+        setError(true)
+        invalidateWorldImages([imageRef])
+        return
+      }
+      setError(true)
+    })
     return () => { controller.abort(); stop(); if (objectURL) URL.revokeObjectURL(objectURL) }
-  }, [imageRef, visible, attempt])
-  useEffect(() => { const refresh = () => retry(value => value + 1); window.addEventListener('focus', refresh); return () => window.removeEventListener('focus', refresh) }, [])
+  }, [imageRef, visible, large, scope, cacheKey, cachedThumb !== undefined, revoked])
+  const displayUrl = revoked ? '' : (large ? (fullUrl || cachedThumb?.src || '') : (cachedThumb?.src || fullUrl))
   return <span ref={node} style={{ display: 'inline-flex', width: large ? zoomed ? '200%' : '100%' : thumbnailSize, height: large ? zoomed ? '200%' : '100%' : thumbnailSize, background: c.subtle, borderRadius: 8, overflow: 'hidden' }}>
-    {url ? <img src={url} alt={tr('团队内容图片')} style={{ width: '100%', height: '100%', objectFit: large ? 'contain' : 'cover' }} /> : error ? <span>{tr('图片暂不可访问')}</span> : <span role="status" aria-label={tr('正在读取图片…')} />}
+    {displayUrl ? <img src={displayUrl} alt={tr('团队内容图片')} style={{ width: '100%', height: '100%', objectFit: large ? 'contain' : 'cover' }} /> : error ? <span>{tr('图片暂不可访问')}</span> : <span role="status" className="arkme-media-shimmer" style={{ width: '100%', height: '100%' }} aria-label={tr('正在读取图片…')} />}
   </span>
 }
 export function TeamWorldImages({ imageRefs, compact = false }: { imageRefs: readonly string[]; compact?: boolean }) {

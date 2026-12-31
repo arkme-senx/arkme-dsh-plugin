@@ -330,6 +330,9 @@ export class MediaRefreshBroker {
             .slice(0, 16)
       return `asset-link\0${String(viewerUserId)}\0${target.fileAssetUid}\0${tokenHash}\0${fwdHash}`
     }
+    if (target.kind === 'file_asset') {
+      return `file-asset\0${String(viewerUserId)}\0${target.fileAssetUid}`
+    }
     return `record\0${String(viewerUserId)}\0${target.recordUid}`
   }
 
@@ -529,6 +532,21 @@ export class MediaRefreshBroker {
           const resolvedUid = stringValue(resolved.file_asset_uid).trim() || target.fileAssetUid
           if (resolvedUid !== '') itemsByUid.set(resolvedUid, resolved)
           if (target.fileAssetUid !== '') itemsByUid.set(target.fileAssetUid, resolved)
+          return itemsByUid
+        }
+        if (target.kind === 'file_asset') {
+          const data = await this.runtime.authenticatedPost<Record<string, unknown>>(
+            '/api/v1/files/assets/query',
+            { file_asset_uids: [target.fileAssetUid] },
+            session,
+            undefined,
+            { lane: 'interactive-read', bypassCache: true },
+          )
+          for (const rawItem of listValue(data.items)) {
+            const item = objectValue(rawItem)
+            const uid = stringValue(item.file_asset_uid).trim()
+            if (uid !== '') itemsByUid.set(uid, item)
+          }
           return itemsByUid
         }
         const data = await this.runtime.authenticatedPost<Record<string, unknown>>(

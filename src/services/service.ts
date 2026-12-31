@@ -79,6 +79,12 @@ export interface PersistedMediaRefRecovery {
         readonly preferPreview: boolean
         readonly videoVariant?: 'h264' | 'hevc' | 'poster'
       }
+    | {
+        readonly kind: 'file_asset'
+        readonly fileAssetUid: string
+        readonly preferPreview: boolean
+        readonly videoVariant?: 'h264' | 'hevc' | 'poster'
+      }
 }
 
 export interface StateStore extends RecentEmojiStore {
@@ -164,6 +170,7 @@ arkoFileRefs(userId:number):Promise<string[]>
   readonly commonGroups?: import('../common-groups.js').CommonGroupStore
   readonly teamTimeline?: import('../team-timeline-cache.js').TeamTimelineCache
   readonly readReceipts?: import('../local-read-receipts.js').LocalReadReceiptCache
+  readonly mediaThumbnails?: import('../media-thumbnail-cache.js').MediaThumbnailStorePort
   readRecordingSpeakerCache?(scope: string, userId: number): Promise<import('../types.js').ArkmeRecordingSpeakerCandidate[] | undefined>
   writeRecordingSpeakerCache?(scope: string, userId: number, candidates: import('../types.js').ArkmeRecordingSpeakerCandidate[]): Promise<void>
   clearRecordingSpeakerCache?(scope: string, userId: number): Promise<void>

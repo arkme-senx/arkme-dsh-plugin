@@ -1,21 +1,25 @@
 export interface GalleryImageDimensions { width: number; height: number }
 
-// URLs are resolved by the owning conversation's authorized media resolver.
-// Keep only a bounded in-memory size cache; do not persist private media URLs.
+// Keys may be stable viewer-scoped asset identities or authorized media URLs.
+// Keep only a bounded in-memory size cache; clear on account switch.
 const sizes = new Map<string, GalleryImageDimensions>()
 const maxCachedSizes = 256
 
-export function galleryImageDimensions(url: string): GalleryImageDimensions | undefined {
-  return sizes.get(url)
+export function galleryImageDimensions(key: string): GalleryImageDimensions | undefined {
+  return sizes.get(key)
 }
 
-export function rememberGalleryImageDimensions(url: string, width: number, height: number): GalleryImageDimensions | undefined {
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return undefined
+export function rememberGalleryImageDimensions(key: string, width: number, height: number): GalleryImageDimensions | undefined {
+  if (!key || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return undefined
   const dimensions = { width, height }
-  sizes.delete(url)
-  sizes.set(url, dimensions)
+  sizes.delete(key)
+  sizes.set(key, dimensions)
   if (sizes.size > maxCachedSizes) sizes.delete(sizes.keys().next().value!)
   return dimensions
+}
+
+export function clearGalleryImageDimensions(): void {
+  sizes.clear()
 }
 
 export function isLongGalleryImage(dimensions: GalleryImageDimensions): boolean {

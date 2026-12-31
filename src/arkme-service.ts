@@ -856,7 +856,12 @@ export class ArkmeService {
     if (!['retry','cancel'].includes(action)) throw new TypeError('Invalid Team send action')
     return await this.executeTeamApp(action==='retry'?'team.app.send.retry-task':'team.app.send.cancel-task',{conversationRef,taskRef},signal) as TeamSendTask
   }
-  async fetchTeamMedia(mediaRef: string, range: string | undefined, signal: AbortSignal) { return await this.teamApp.fetchMedia(mediaRef, range, signal) }
+  async fetchTeamMedia(
+    mediaRef: string,
+    range: string | undefined,
+    signal: AbortSignal,
+    options?: { variant?: 'original' | 'thumb' },
+  ) { return await this.teamApp.fetchMedia(mediaRef, range, signal, options) }
   async readCachedTeamBootstrapAvatars(signal?: AbortSignal, maxBytes?: number): Promise<Record<string, import('./types.js').ArkmeImagePayload>> {
     const session = await this.runtime.requireSession()
     return await this.teamApp.readCachedBootstrapAvatars(session, signal, maxBytes)
@@ -1201,7 +1206,7 @@ export class ArkmeService {
       read: async ref => { const file=(await this.filesOwner().files()).find(file=>file.fileRef===ref);if (!file) throw new ArkmePluginError('file-ref-invalid','图片引用无效或不属于当前账号',false);return {file} },
 withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,userId,persist),
       upload: (refs, signal) => this.filesOwner().uploadRefs(refs, signal),
-      project: (raw, userId) => this.media.richContentBlocks(raw, userId),
+      project: (raw, userId) => this.media.richContentBlocks(raw, userId, [], undefined, { kind: 'file_asset' }),
       seedAvatarUrl: (userId, uid, signedUrl) => this.media.seedFileAssetAvatarUrl(userId, uid, signedUrl),
     }, (userId, chatSessionUid) => this.source.chatDirectorySourceKey(userId, chatSessionUid))
     this.memory = new MemoryService(this.runtime)
@@ -1555,6 +1560,12 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.accountResetRegistry.register('native-annotations', () => { this.nativeAnnotationService.clearAccountState() })
     this.accountResetRegistry.register('search', () => { this.search.clearAccountState() })
     this.accountResetRegistry.register('recording', () => { this.recording.clearAccountState() })
+    this.accountResetRegistry.register('team-media-thumbnails', userIds => {
+      this.teamApp.clearAccountMediaState(userIds)
+      for (const userId of userIds) {
+        try { this.runtime.stateStore.mediaThumbnails?.invalidateAccount(this.runtime.config.environment, userId) } catch {}
+      }
+    })
     this.accountResetRegistry.register('cloud-devices', () => { this.cloudDevices.resetAccountState() })
     this.accountResetRegistry.register('arko-call-start', () => { this.outgoingCall.clearArkoCallStartState() })
   }
@@ -6221,7 +6232,7 @@ recordingAnalysisV1: true,
   /** Download one short-lived Provider-authorized World image for the current account. */
   async readWorldImage(
     imageRef: string,
-    options: { maxBytes?: number; signal?: AbortSignal } = {},
+    options: { maxBytes?: number; signal?: AbortSignal; thumbnail?: boolean } = {},
   ): Promise<ArkmeImageBytes> {
     return await this.world.readWorldImage(imageRef, options)
   }
