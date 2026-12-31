@@ -134,7 +134,8 @@ export function ArkmeTeamSelfNicknameDialog(props: {
   const confirmedNickname = props.currentTeamNickname === undefined
     ? undefined
     : sanitizeTeamMemberNickname(props.currentTeamNickname)
-  const [draft, setDraft] = useState(confirmedNickname ?? '')
+  const [editedDraft, setEditedDraft] = useState<string>()
+  const draft = editedDraft ?? confirmedNickname ?? ''
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const pendingRef = useRef(false)
@@ -277,7 +278,7 @@ export function ArkmeTeamSelfNicknameDialog(props: {
             fontSize: 13,
           }}
           onChange={event => {
-            setDraft(event.target.value)
+            setEditedDraft(event.target.value)
             setError('')
           }}
           onKeyDown={event => {

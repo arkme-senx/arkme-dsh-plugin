@@ -883,4 +883,76 @@ describe('ArkmeTeamSelfNicknameDialog and TeamDetailPane integration', () => {
 
     await act(async () => { root.unmount(); await tick() })
   })
+
+  it('syncs unedited dialog input with live nickname updates without enabling stale save, while preserving edited drafts', async () => {
+    let serverNick = '旧名'
+    mocks.callArkme.mockImplementation(async (operation, params) => {
+      if (operation === 'team.app.members') {
+        return {
+          team: { key: 'team-key-sync', teamRef: params.teamRef, name: '森果云', jotmoId: 'senguo', currentUserRole: 'member', createdAtMillis: 1, updatedAtMillis: 2 },
+          items: [{
+            key: 'me', userRef: 'u-me', isMe: true, displayName: '何宏顺',
+            teamNickname: serverNick, arkmeNickname: '何宏顺', jotmoId: 'hehs',
+            identityState: 'ready', role: 'member', joinedAtMillis: 1, canRemove: false,
+          }],
+          membershipRevision: 1, canAddMembers: false, totalCount: 1, hasMore: false,
+        } satisfies TeamMembers
+      }
+      return {}
+    })
+
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(<TeamDetailPane accountKey="prod:11" teamRef="team-app-sync" />)
+      await tick()
+    })
+
+    const primaryEntry = () => container.querySelector('[data-team-self-nickname-entry="true"]') as HTMLButtonElement
+    await act(async () => { primaryEntry().click(); await tick() })
+    const input = () => document.getElementById('arkme-team-self-nickname-input') as HTMLInputElement
+    const saveBtn = () => Array.from(document.querySelectorAll('button')).find(b => b.textContent === '保存') as HTMLButtonElement
+    expect(input().value).toBe('旧名')
+    expect(saveBtn().disabled).toBe(true)
+
+    // Remote/Tool updates nickname while dialog is unedited -> input follows, save stays disabled, Enter does NOT write.
+    serverNick = '新名'
+    await act(async () => {
+      notifyTeamMemberNicknameChanged({ accountKey: 'prod:11', teamKey: 'team-key-sync' })
+      await tick()
+    })
+    expect(input().value).toBe('新名')
+    expect(saveBtn().disabled).toBe(true)
+    await act(async () => {
+      input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      await tick()
+    })
+    expect(mocks.callArkme.mock.calls.filter(c => c[0] === 'team.app.member.self-nickname.set')).toHaveLength(0)
+
+    // Clearing remotely while unedited also updates input to empty and keeps save disabled.
+    serverNick = ''
+    await act(async () => {
+      notifyTeamMemberNicknameChanged({ accountKey: 'prod:11', teamKey: 'team-key-sync' })
+      await tick()
+    })
+    expect(input().value).toBe('')
+    expect(saveBtn().disabled).toBe(true)
+
+    // Once user types a draft, subsequent live updates must NOT overwrite the user's draft.
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+    await act(async () => {
+      setter.call(input(), '我的草稿')
+      input().dispatchEvent(new Event('input', { bubbles: true }))
+      await tick()
+    })
+    expect(saveBtn().disabled).toBe(false)
+    serverNick = '另一端更新'
+    await act(async () => {
+      notifyTeamMemberNicknameChanged({ accountKey: 'prod:11', teamKey: 'team-key-sync' })
+      await tick()
+    })
+    expect(input().value).toBe('我的草稿')
+    expect(saveBtn().disabled).toBe(false)
+
+    await act(async () => { root.unmount(); await tick() })
+  })
 })
