@@ -881,6 +881,12 @@ export interface ArkmeMiniAppSDK {
     getSupportedActions(): Promise<{ actions: string[] }>
     dispatchAction(params: { action: string; payload?: Record<string, unknown>; dismiss?: boolean }): Promise<{ status: string; invalidated_scopes?: string[] }>
   }
+  /** Official personal hardware devices bridge (requires trust_tier="system", system_slug="hardware-devices", scope="system:hardware.devices", range="all", bridge >= 2.17.0). */
+  systemHardware?: {
+    getCapabilities(): Promise<Record<string, unknown>>
+    getSnapshot(params?: { refresh?: boolean; probe_usb?: boolean; case_id?: string }): Promise<Record<string, unknown>>
+    invoke(params: { action: string; payload?: Record<string, unknown>; op_id?: string }): Promise<Record<string, unknown>>
+  }
   room: {
     getContext(): Promise<MiniAppRoomContext>
     inviteToChat(params?: {

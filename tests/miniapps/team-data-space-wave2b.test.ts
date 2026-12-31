@@ -182,8 +182,8 @@ function createSandboxMp(script: string, handler: (method: string, params: Recor
 }
 
 describe('Team Data Space Wave 2B', () => {
-  it('advertises bridge 2.15.0 everywhere and keeps sdk-types.generated.d.ts in sync', async () => {
-    expect(DESKTOP_MINIAPP_BRIDGE_VERSION).toBe('2.15.0')
+  it('advertises bridge 2.17.0 everywhere and keeps sdk-types.generated.d.ts in sync', async () => {
+    expect(DESKTOP_MINIAPP_BRIDGE_VERSION).toBe('2.17.0')
     expect(verifyMiniAppSDKTypesUpToDate().ok).toBe(true)
 
     const resolveCalls: Array<Record<string, unknown>> = []
@@ -196,7 +196,7 @@ describe('Team Data Space Wave 2B', () => {
       path: '/api/v1/extensions/resolve-install',
       body: {
         extension_id: SAMPLE_SRC_EXT,
-        client_bridge_version: '2.15.0',
+        client_bridge_version: '2.17.0',
         team_id: 901,
       },
     })
@@ -323,7 +323,7 @@ describe('Team Data Space Wave 2B', () => {
         envelope: { v: 1, type: 'request', id: 'caps', source: 'web', target: 'host', method: '__bridge.capabilities.get', params: {} },
       })
       const capData = caps.reply?.result?.data as { bridgeVersion: string; capabilities: Array<{ method: string }> }
-      expect(capData.bridgeVersion).toBe('2.15.0')
+      expect(capData.bridgeVersion).toBe('2.17.0')
       expect(capData.capabilities.some(c => c.method === 'mp.teamCollection.listMounts')).toBe(true)
 
       // Direct handleTeamCollectionMethod test for cloud allowlist & key stripping
