@@ -50,7 +50,16 @@ import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import { createPortal } from 'react-dom'
 import { MagnifyingGlass } from '@phosphor-icons/react/dist/icons/MagnifyingGlass'
 import { Plus } from '@phosphor-icons/react/dist/icons/Plus'
+import { EnvelopeSimple } from '@phosphor-icons/react/dist/icons/EnvelopeSimple'
 import { RobotIcon } from '@phosphor-icons/react/dist/csr/Robot'
+import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
+import {
+  filterExternalMailSourcesForChatFilter,
+  resolveExternalMailAutoExpandToken,
+  shouldFoldSourceIntoExternalMailFolder,
+  shouldShowExternalMailFolderForFilter,
+  summarizeExternalMailSources,
+} from './external-mail-folder.js'
 import type {
   ArkmeArkoHistoryPage, ArkmeArkoProfile, ArkmeAuthSnapshot, ArkmeBotSummary, ArkmeConversationDirectoryVisibility,
   ArkmeOfficialAuthorProfile, ArkmeOpenPrivateChatResult,
@@ -1143,6 +1152,8 @@ export function ArkmeNavigation({
   }
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false)
   const [chatFilter, setChatFilter] = useState<'all' | 'unread' | 'team' | 'personal'>('all')
+  const [externalMailExpanded, setExternalMailExpanded] = useState(false)
+  const lastAutoExpandedMailTokenRef = useRef('')
   const [quickAddBlockingOpen, setQuickAddBlockingOpen] = useState(false)
   const [activeDirectoryEntryId, setActiveDirectoryEntryId] = useState<string>()
   const activateDirectoryEntry = useCallback((entryId?: string) => { setActiveDirectoryEntryId(entryId) }, [])
@@ -1817,7 +1828,7 @@ export function ArkmeNavigation({
       list.scrollTo({ top: list.scrollTop + row.getBoundingClientRect().top - list.getBoundingClientRect().top, behavior: 'instant' })
     }
     directoryScrollTopRef.current = list.scrollTop
-  }, [active, directory, unreadJumpTarget])
+  }, [active, directory, unreadJumpTarget, externalMailExpanded])
 
   useEffect(() => {
     if (!active || directory !== 'root' || activeDirectoryEntryId !== undefined || ui.mode !== 'source' || ui.selectedSource === undefined
@@ -1836,7 +1847,7 @@ export function ArkmeNavigation({
       const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
       element.scrollIntoView?.({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' })
     }
-  }, [activeDirectoryEntryId, directory, rootSources, ui.mode, ui.selectedSource])
+  }, [activeDirectoryEntryId, directory, rootSources, ui.mode, ui.selectedSource, externalMailExpanded])
   useEffect(() => {
     if (!active || directory !== 'send_to_self' || pendingRevealSourceRef === undefined || typeof window === 'undefined') return
     const element = topicRowElementsRef.current.get(pendingRevealSourceRef)
@@ -2411,9 +2422,47 @@ export function ArkmeNavigation({
     if (row.kind === 'team-folder') return `team-folder:${row.group.key}`
     return `team:${row.conversation.key}`
   }
+  const foldedExternalMailRows = rootDirectoryRows.filter(
+    (row): row is Extract<(typeof rootDirectoryRows)[number], { kind: 'source' }> =>
+      row.kind === 'source' && shouldFoldSourceIntoExternalMailFolder(row.source, row.pinned),
+  )
+  const foldedExternalMailKeys = new Set(foldedExternalMailRows.map(row => arkmeSourceIdentityKey(row.source)))
+  const visibleFoldedExternalMailSources = filterExternalMailSourcesForChatFilter(
+    foldedExternalMailRows.map(row => row.source),
+    effectiveChatFilter,
+  )
+  const visibleFoldedExternalMailKeySet = new Set(visibleFoldedExternalMailSources.map(source => arkmeSourceIdentityKey(source)))
+  const visibleFoldedExternalMailRows = foldedExternalMailRows.filter(row =>
+    visibleFoldedExternalMailKeySet.has(arkmeSourceIdentityKey(row.source)),
+  )
+  const externalMailSummary = summarizeExternalMailSources(visibleFoldedExternalMailSources)
+  const showExternalMailFolder = shouldShowExternalMailFolderForFilter(effectiveChatFilter, externalMailSummary)
+  const selectedSourceIdentity = ui.mode === 'source' && ui.selectedSource !== undefined
+    ? arkmeSourceIdentityKey(ui.selectedSource)
+    : undefined
+  const autoExpandMailToken = resolveExternalMailAutoExpandToken({
+    foldedKeys: foldedExternalMailKeys,
+    selectedSourceIdentity,
+    unreadJumpKey: unreadJumpTarget?.key,
+    unreadJumpRevision: unreadJumpTarget?.revision,
+  })
+  useEffect(() => {
+    if (autoExpandMailToken === '') {
+      lastAutoExpandedMailTokenRef.current = ''
+      return
+    }
+    if (lastAutoExpandedMailTokenRef.current !== autoExpandMailToken) {
+      lastAutoExpandedMailTokenRef.current = autoExpandMailToken
+      setExternalMailExpanded(true)
+    }
+  }, [autoExpandMailToken])
   const rootDirectoryItems = rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, sortKey: rootDirectoryRowSortKey(row), node: renderConversationDirectoryRow(row) }))
   const orderedDirectoryRows = orderConversationDirectoryRows([
-    ...rootDirectoryItems.filter((_, index) => rowMatchesChatFilter(rootDirectoryRows[index]!)),
+    ...rootDirectoryItems.filter((_, index) => {
+      const row = rootDirectoryRows[index]!
+      if (row.kind === 'source' && foldedExternalMailKeys.has(arkmeSourceIdentityKey(row.source))) return false
+      return rowMatchesChatFilter(row)
+    }),
     ...builtinDirectoryEntries.map(entry => ({
       activeAtMillis: builtinActivity[entry], pinned: !!builtinPins[entry],
       sortKey: `builtin:${entry}`,
@@ -2615,6 +2664,89 @@ export function ArkmeNavigation({
         })}
         <ArkmeConversationRemovalStyles />
         <ArkmeDirectoryWindow revealKey={unreadJumpTarget?.key} activeKey={activeConversationKey}>{ordinaryDirectoryRows}</ArkmeDirectoryWindow>
+        {showExternalMailFolder && externalMailSummary !== null && <div data-arkme-external-mail-folder-group="true" role="none">
+          <button
+            type="button"
+            role="treeitem"
+            aria-selected={false}
+            aria-level={1}
+            aria-expanded={externalMailExpanded}
+            data-arkme-external-mail-folder="true"
+            data-arkme-feedback="neutral"
+            style={styles.chatRow}
+            onClick={() => setExternalMailExpanded(prev => !prev)}
+          >
+            <span style={styles.sourceAvatarWrap} aria-hidden>
+              <span style={{ ...styles.avatar, background: arkmeTheme.subtle, color: arkmeTheme.secondary }}>
+                <EnvelopeSimple size={20} weight="fill" />
+              </span>
+              {!externalMailSummary.effectiveMuted && externalMailSummary.displayUnread > 0 && (
+                <span style={styles.mentionUnread}>
+                  {externalMailSummary.displayUnread > 99 ? '99+' : externalMailSummary.displayUnread}
+                </span>
+              )}
+              {externalMailSummary.showsMutedRedDot && (
+                <span aria-label={tr('有静音未读消息')} style={styles.mutedUnreadDot} />
+              )}
+            </span>
+            <span data-arkme-conversation-content style={styles.chatContent}>
+              <span style={styles.chatTop}>
+                <span style={styles.entryName}>{tr('外部来信')}</span>
+                <ArkmeTopicTagBadge label={String(externalMailSummary.count)} selected={false} />
+                <span style={{ ...styles.chatTime, marginLeft: 'auto' }}>{timeLabel(externalMailSummary.latestAtMillis)}</span>
+              </span>
+              <span style={styles.chatBottom}>
+                <span style={styles.preview} data-arkme-preview-muted={externalMailSummary.effectiveMuted ? 'true' : undefined}>
+                  {externalMailSummary.previewText}
+                </span>
+                {externalMailSummary.effectiveMuted && <span style={styles.muteIcon}><ArkmeMuteIcon size={15} /></span>}
+              </span>
+            </span>
+          </button>
+          {externalMailExpanded && <div data-arkme-external-mail-drawer="true" role="group" aria-label={tr('外部来信')}>
+            <div role="none" style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              padding: '4px 14px 6px 26px',
+              fontSize: 11.5,
+              color: arkmeTheme.secondary,
+            }}>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {tr('未绑定外部邮箱对话已收纳于此')}
+              </span>
+              <button
+                type="button"
+                data-arkme-external-mail-open-app="true"
+                data-arkme-feedback="neutral"
+                onClick={() => arkmeMailMiniApp.open({ route: 'home' })}
+                style={{
+                  flex: 'none',
+                  border: `1px solid ${arkmeTheme.border}`,
+                  borderRadius: 999,
+                  background: arkmeTheme.subtle,
+                  color: arkmeTheme.text,
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  padding: '2px 9px',
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                }}
+              >
+                <EnvelopeSimple size={13} weight="fill" aria-hidden />
+                <span>{tr('打开邮箱')}</span>
+              </button>
+            </div>
+            {visibleFoldedExternalMailRows.map(mailRow => (
+              <div key={`ext-mail:${arkmeSourceIdentityKey(mailRow.source)}`} role="none" style={{ paddingLeft: 14 }}>
+                {renderConversationDirectoryRow(mailRow)}
+              </div>
+            ))}
+          </div>}
+        </div>}
         {directorySyncPresentation.kind === 'empty-retry' && <div data-arkme-directory-empty-retry>
           <div style={styles.status}>{tr('暂时无法加载会话列表')}</div>
           <button data-arkme-feedback="neutral" type="button" style={styles.rootDirectoryRetry}
