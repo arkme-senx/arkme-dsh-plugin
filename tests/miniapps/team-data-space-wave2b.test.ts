@@ -238,7 +238,7 @@ describe('Team Data Space Wave 2B', () => {
       [{ mount_key: 'ok_slot', label: 'x'.repeat(65), collections: [{ name: 'c1', access: 'read' }] }],
       [{ mount_key: 'ok_slot', label: 'A', suggested_slug: 'BAD SLUG', collections: [{ name: 'c1', access: 'read' }] }],
       [{ mount_key: 'ok_slot', label: 'A', collections: [{ name: 'attendance_devices', access: 'read' }] }],
-      [{ mount_key: 'ok_slot', label: 'A', collections: [{ name: 'c1', access: 'write' }] }],
+      [{ mount_key: 'ok_slot', label: 'A', collections: [{ name: 'c1', access: 'BAD ACCESS' }] }],
     ]) {
       expect(validateMiniAppManifest(makeValidManifest({ team_data_mounts: badMount })).errors.length).toBeGreaterThan(0)
     }
@@ -528,15 +528,15 @@ describe('Team Data Space Wave 2B', () => {
       return { teamIds: [] }
     }
 
-    // 1. Single Host Owner rejects write grants and strips raw fields
+    // 1. Single Host Owner forwards write grants (backend authoritative) and strips raw fields
     const owner = createTeamDataSpaceHostOwner({ resolveTeamRefs, client: cloudClient })
     await expect(owner.grantBinding({
       teamRef: 'teamref_ok',
       spaceId: SAMPLE_SPACE_ID,
       extensionId: SAMPLE_DST_EXT,
       mountKey: 'attendance_src',
-      collectionGrants: { checkin_rules: { read: true, write: true } },
-    })).rejects.toMatchObject({ code: 'team-data-space-mount-read-only' })
+      collectionGrants: { checkin_rules: {} },
+    })).rejects.toMatchObject({ code: 'team-data-space-grants-invalid' })
 
     const listRes = await owner.list({ teamRef: 'teamref_ok' })
     expect(JSON.stringify(listRes)).not.toContain('901')

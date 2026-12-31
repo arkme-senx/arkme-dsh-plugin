@@ -53,6 +53,14 @@ export type MiniAppErrorCode =
   | 'team_data_space_binding_not_found'
   | 'team_data_space_binding_conflict'
   | 'team_data_space_mount_read_only'
+  | 'team_data_space_write_disabled'
+  | 'team_data_space_mount_write_denied'
+  | 'team_data_space_mount_action_denied'
+  | 'team_data_space_mount_collection_reserved'
+  | 'team_data_space_binding_revision_conflict'
+  | 'team_data_space_collection_conflict'
+  | 'team_data_space_collection_limit_exceeded'
+  | 'team_data_space_policy_revision_conflict'
   | 'team_data_space_mount_not_bound'
   | 'team_data_space_mount_reapproval_required'
   | 'team_data_space_mount_collection_denied'
@@ -694,8 +702,10 @@ export interface ArkmeMiniAppSDK {
     delete(params: { team_id: number; mount?: string; items: CollectionDeleteItem[]; client_schema_version?: number }): Promise<CollectionWriteResult>
     query(params: { team_id: number; mount?: string; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }): Promise<{ stored_schema_version: number; latest_seq: number; acl_version?: string; items: CollectionDoc[]; has_more: boolean; next_cursor?: string }>
     sync(params: { team_id: number; mount?: string; acl_version?: string; collection?: string; since_seq: number; limit?: number }): Promise<{ stored_schema_version: number; latest_seq: number; scanned_seq?: number; acl_version?: string; min_available_seq: number; items: CollectionDoc[]; has_more: boolean; full_resync_required: boolean }>
-    listMounts(params: { team_id: number }): Promise<{ team_id: number; mounts: Array<{ mount_key: string; label: string; suggested_slug?: string; status: 'bound' | 'unbound' | 'reapproval_required'; space_id?: string; space_slug?: string; space_display_name?: string; policy_revision?: number; binding_revision?: number; granted_collections: string[] }> }>
-    attendanceRemind(params: { team_id: number; target_user_id: number; date: string; slot: 'in' | 'out'; kind?: 'punch' | 'makeup' | '' }): Promise<Record<string, unknown>>
+    listMounts(params: { team_id: number }): Promise<{ team_id: number; mounts: Array<{ mount_key: string; label: string; suggested_slug?: string; status: 'bound' | 'unbound' | 'reapproval_required'; space_id?: string; space_slug?: string; space_display_name?: string; policy_revision?: number; binding_revision?: number; write_enabled?: boolean; granted_collections: string[]; granted_collection_permissions?: Record<string, { read: boolean; write: boolean; delete: boolean; actions?: string[] }> }> }>
+    attendanceWifiCheck(params: { team_id: number; mount?: string }): Promise<Record<string, unknown>>
+    attendancePunch(params: { team_id: number; mount?: string; punch_type: 'wifi' | 'field'; direction?: 'in' | 'out' | 'auto'; note?: string; field_location_label?: string; idempotency_key?: string; client_schema_version?: number }): Promise<Record<string, unknown>>
+    attendanceRemind(params: { team_id: number; mount?: string; target_user_id: number; date: string; slot: 'in' | 'out'; kind?: 'punch' | 'makeup' | '' }): Promise<Record<string, unknown>>
     resync(params: { team_id: number; mount?: string; acl_version?: string; collection: string; limit?: number; anchor_seq?: number; stored_schema_version?: number }): Promise<{ team_id: number; items: CollectionDoc[]; latest_seq: number; scanned_seq: number; stored_schema_version: number; acl_version?: string }>
   }
   /** Optional foreground location attestation (location:attest, Bridge >= 2.12.0; unsupported on Desktop). */

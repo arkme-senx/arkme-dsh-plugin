@@ -397,46 +397,70 @@ export async function handleCollectionMethod(
   throw new Error(`本地未上架预览不支持 ${method}`)
 }
 
-export function mapTeamCollectionError(error: unknown): { code: string; message: string } {
+const KNOWN_TEAM_COLLECTION_ERROR_CODES = new Set([
+  'invalid_request',
+  'permission_denied',
+  'team_access_denied',
+  'miniapp_team_write_forbidden',
+  'miniapp_team_delete_forbidden',
+  'team_data_space_schema_locked',
+  'team_data_space_schema_incompatible',
+  'team_data_space_conflict',
+  'team_data_space_not_found',
+  'team_data_space_adopt_disabled',
+  'team_data_space_binding_not_found',
+  'team_data_space_binding_conflict',
+  'team_data_space_binding_revision_conflict',
+  'team_data_space_collection_conflict',
+  'team_data_space_collection_limit_exceeded',
+  'team_data_space_policy_revision_conflict',
+  'team_data_space_mount_read_only',
+  'team_data_space_write_disabled',
+  'team_data_space_mount_write_denied',
+  'team_data_space_mount_action_denied',
+  'team_data_space_mount_collection_reserved',
+  'team_data_space_mount_not_bound',
+  'team_data_space_mount_reapproval_required',
+  'team_data_space_mount_collection_denied',
+  'team_data_space_store_unavailable',
+  'resync_truncated',
+  'full_resync_required',
+  'version_conflict',
+  'quota_exceeded',
+])
+const DYNAMIC_TEAM_ERROR_CODE_RE = /^(?:team_data_space|miniapp_team)_[a-z0-9_]+$/
+
+function extractSafeTeamCollectionMeta(raw: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!raw) return {}
+  const meta: Record<string, unknown> = {}
+  if (typeof raw.collection === 'string' && raw.collection.trim() !== '') meta.collection = raw.collection
+  if (typeof raw.doc_id === 'string' && raw.doc_id.trim() !== '') meta.doc_id = raw.doc_id
+  if (typeof raw.expected_version === 'number' && Number.isFinite(raw.expected_version)) meta.expected_version = raw.expected_version
+  if (typeof raw.current_version === 'number' && Number.isFinite(raw.current_version)) meta.current_version = raw.current_version
+  if (typeof raw.retry_after_ms === 'number' && Number.isFinite(raw.retry_after_ms) && raw.retry_after_ms >= 0) meta.retry_after_ms = raw.retry_after_ms
+  return meta
+}
+
+export function mapTeamCollectionError(error: unknown): { code: string; message: string; meta: Record<string, unknown> } {
   const message = error instanceof Error ? error.message : String(error)
   if (error && typeof error === 'object') {
-    const maybeData = (error as { data?: unknown }).data
-    const dataErrorCode = maybeData && typeof maybeData === 'object' && !Array.isArray(maybeData)
-      ? String((maybeData as { error_code?: unknown }).error_code ?? '').trim()
-      : ''
+    const asRec = error as { data?: unknown; responseData?: unknown; code?: unknown }
+    // `service.extensionPost` throws `ArkmeUpstreamResponseError` with `responseData`; mocks may use `data`.
+    const maybeData = asRec.responseData !== undefined ? asRec.responseData : asRec.data
+    const dataObj = maybeData && typeof maybeData === 'object' && !Array.isArray(maybeData)
+      ? maybeData as Record<string, unknown>
+      : undefined
+    const meta = extractSafeTeamCollectionMeta(dataObj)
+    const dataErrorCode = dataObj ? String(dataObj.error_code ?? '').trim() : ''
     if (dataErrorCode !== '') {
-      return { code: dataErrorCode, message }
+      return { code: dataErrorCode, message, meta }
     }
-    const errCode = typeof (error as { code?: unknown }).code === 'string'
-      ? (error as { code: string }).code.trim()
-      : ''
-    if (
-      errCode === 'invalid_request' ||
-      errCode === 'permission_denied' ||
-      errCode === 'team_access_denied' ||
-      errCode === 'miniapp_team_write_forbidden' ||
-      errCode === 'miniapp_team_delete_forbidden' ||
-      errCode === 'team_data_space_schema_locked' ||
-      errCode === 'team_data_space_schema_incompatible' ||
-      errCode === 'team_data_space_conflict' ||
-      errCode === 'team_data_space_not_found' ||
-      errCode === 'team_data_space_adopt_disabled' ||
-      errCode === 'team_data_space_binding_not_found' ||
-      errCode === 'team_data_space_binding_conflict' ||
-      errCode === 'team_data_space_mount_read_only' ||
-      errCode === 'team_data_space_mount_not_bound' ||
-      errCode === 'team_data_space_mount_reapproval_required' ||
-      errCode === 'team_data_space_mount_collection_denied' ||
-      errCode === 'team_data_space_store_unavailable' ||
-      errCode === 'resync_truncated' ||
-      errCode === 'full_resync_required' ||
-      errCode === 'version_conflict' ||
-      errCode === 'quota_exceeded'
-    ) {
-      return { code: errCode, message }
+    const errCode = typeof asRec.code === 'string' ? asRec.code.trim() : ''
+    if (KNOWN_TEAM_COLLECTION_ERROR_CODES.has(errCode) || DYNAMIC_TEAM_ERROR_CODE_RE.test(errCode)) {
+      return { code: errCode, message, meta }
     }
   }
-  return { code: 'upstream_unavailable', message }
+  return { code: 'upstream_unavailable', message, meta: {} }
 }
 
 export function getOrCreateLocalTeamCollectionBucket(
@@ -470,11 +494,25 @@ export async function handleTeamCollectionMethod(
     'mp.teamCollection.query': { action: 'query', path: '/api/v1/miniapps/team-collection/query', isWrite: false },
     'mp.teamCollection.sync': { action: 'sync', path: '/api/v1/miniapps/team-collection/sync', isWrite: false },
     'mp.teamCollection.listMounts': { action: 'mounts', path: '/api/v1/miniapps/team-collection/mounts', isWrite: false },
+    'mp.teamCollection.attendanceWifiCheck': { action: 'attendance/wifi-check', path: '/api/v1/miniapps/team-collection/attendance/wifi-check', isWrite: false },
+    'mp.teamCollection.attendancePunch': { action: 'attendance/punch', path: '/api/v1/miniapps/team-collection/attendance/punch', isWrite: true },
     'mp.teamCollection.attendanceRemind': { action: 'attendance/remind', path: '/api/v1/miniapps/team-collection/attendance/remind', isWrite: false },
   }
   const spec = actionMap[method]
   if (!spec) {
     throw Object.assign(new Error(`不支持的 teamCollection 方法: ${method}`), { code: 'invalid_request' })
+  }
+  const extractOptionalMount = (): string | undefined => {
+    if (params.mount === undefined || params.mount === null) return undefined
+    if (typeof params.mount !== 'string') {
+      throw Object.assign(new Error('mount 必须为字符串'), { code: 'invalid_request' })
+    }
+    const mount = params.mount.trim()
+    if (mount === '') return undefined
+    if (mount === 'default') {
+      throw Object.assign(new Error('mount 不可使用保留名 default'), { code: 'invalid_request' })
+    }
+    return mount
   }
   if (MINIAPP_ID_RE.test(session.extensionId)) {
     // Fail closed if another window updated the shared installation_id to a newer artifact version/hash.
@@ -489,7 +527,45 @@ export async function handleTeamCollectionMethod(
         extension_id: session.extensionId,
         team_id: teamId,
       }
+    } else if (method === 'mp.teamCollection.attendanceWifiCheck') {
+      const mount = extractOptionalMount()
+      payload = {
+        installation_id: session.installationId,
+        extension_id: session.extensionId,
+        team_id: teamId,
+        ...(mount ? { mount } : {}),
+      }
+    } else if (method === 'mp.teamCollection.attendancePunch') {
+      const mount = extractOptionalMount()
+      const punchType = typeof params.punch_type === 'string' ? params.punch_type.trim() : ''
+      if (punchType !== 'wifi' && punchType !== 'field') {
+        throw Object.assign(new Error('punch_type 仅支持 wifi 或 field'), { code: 'invalid_request' })
+      }
+      // Mounted writes are decoupled from consumer local storage.schema_version; omit when unset so
+      // Wave 3A resolves space.SchemaVersion instead of rejecting cross-version spaces with 400.
+      const resolvedClientSchemaVersion = typeof params.client_schema_version === 'number' && Number.isFinite(params.client_schema_version)
+        ? params.client_schema_version
+        : (!mount ? session.storageSchemaVersion : undefined)
+      payload = {
+        installation_id: session.installationId,
+        extension_id: session.extensionId,
+        team_id: teamId,
+        punch_type: punchType,
+        ...(resolvedClientSchemaVersion !== undefined ? { client_schema_version: resolvedClientSchemaVersion } : {}),
+        ...(mount ? { mount } : {}),
+      }
+      if (typeof params.direction === 'string' && params.direction.trim() !== '') {
+        const direction = params.direction.trim()
+        if (direction !== 'in' && direction !== 'out' && direction !== 'auto') {
+          throw Object.assign(new Error('direction 仅支持 in、out 或 auto'), { code: 'invalid_request' })
+        }
+        payload.direction = direction
+      }
+      if (typeof params.note === 'string') payload.note = params.note
+      if (typeof params.field_location_label === 'string') payload.field_location_label = params.field_location_label
+      if (typeof params.idempotency_key === 'string' && params.idempotency_key.trim() !== '') payload.idempotency_key = params.idempotency_key.trim()
     } else if (method === 'mp.teamCollection.attendanceRemind') {
+      const mount = extractOptionalMount()
       const targetUserId = typeof params.target_user_id === 'number' && Number.isSafeInteger(params.target_user_id) && params.target_user_id > 0
         ? params.target_user_id
         : 0
@@ -517,6 +593,7 @@ export async function handleTeamCollectionMethod(
         installation_id: session.installationId,
         extension_id: session.extensionId,
         team_id: teamId,
+        ...(mount ? { mount } : {}),
         target_user_id: targetUserId,
         date: dateStr,
         slot,
@@ -547,10 +624,13 @@ export async function handleTeamCollectionMethod(
         if (reservedKeys.has(k.trim().toLowerCase())) continue
         payload[k] = v
       }
+      const mount = extractOptionalMount()
+      if (mount) payload.mount = mount
+      else delete payload.mount
       payload.team_id = teamId
       payload.installation_id = session.installationId
       payload.extension_id = session.extensionId
-      if (spec.isWrite && typeof payload.client_schema_version !== 'number') {
+      if (spec.isWrite && !mount && typeof payload.client_schema_version !== 'number') {
         payload.client_schema_version = session.storageSchemaVersion
       }
     }
@@ -575,13 +655,14 @@ export async function handleTeamCollectionMethod(
       mounts: [],
     }
   }
-  if (method === 'mp.teamCollection.attendanceRemind') {
-    throw Object.assign(new Error('本地未上架预览暂不支持发送打卡提醒'), { code: 'upstream_unavailable' })
+  if (
+    method === 'mp.teamCollection.attendanceWifiCheck'
+    || method === 'mp.teamCollection.attendancePunch'
+    || method === 'mp.teamCollection.attendanceRemind'
+  ) {
+    throw Object.assign(new Error('本地未上架预览暂不支持云端考勤受控操作'), { code: 'upstream_unavailable' })
   }
   if (typeof params.mount === 'string' && params.mount.trim() !== '') {
-    if (spec.isWrite) {
-      throw Object.assign(new Error('共享数据空间挂载为只读模式'), { code: 'team_data_space_mount_read_only' })
-    }
     throw Object.assign(new Error('本地未上架预览未绑定共享数据空间挂载'), { code: 'team_data_space_mount_not_bound' })
   }
 

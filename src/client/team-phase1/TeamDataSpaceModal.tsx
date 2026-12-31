@@ -1,7 +1,8 @@
-// PARITY_SPEC: docs/feature-parity/miniapp-platform.md (跨端对齐必读：团队共享数据空间认领、只读挂载授权与撤权桌面端 UI)
+// PARITY_SPEC: docs/feature-parity/miniapp-platform.md (跨端对齐必读：团队共享数据空间认领、动态权限挂载授权、CAS 冲突刷新与即时撤权桌面端 UI)
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { Database } from '@phosphor-icons/react/dist/icons/Database'
 import { LinkSimple } from '@phosphor-icons/react/dist/icons/LinkSimple'
+import { PencilSimple } from '@phosphor-icons/react/dist/icons/PencilSimple'
 import { Plus } from '@phosphor-icons/react/dist/icons/Plus'
 import { Trash } from '@phosphor-icons/react/dist/icons/Trash'
 import { X } from '@phosphor-icons/react/dist/icons/X'
@@ -12,6 +13,7 @@ import type {
   ArkmeTeamDataSpaceBindingView,
   ArkmeTeamDataSpaceBindingsListResult,
   ArkmeTeamDataSpaceCollectionGrant,
+  ArkmeTeamDataSpaceCollectionGrantSpec,
   ArkmeTeamDataSpaceView,
   ArkmeTeamDataSpacesListResult,
 } from '../../extensions/types.js'
@@ -41,6 +43,83 @@ function appendUniqueById<T>(prev: T[], next: T[], getId: (item: T) => string): 
     }
   }
   return out
+}
+
+const TEAM_DATA_SPACE_MAX_COLLECTIONS = 48
+
+function resolveGrantableSpecs(space: ArkmeTeamDataSpaceView): ArkmeTeamDataSpaceCollectionGrantSpec[] {
+  if (Array.isArray(space.grantable_collections)) {
+    return space.grantable_collections
+  }
+  // Graceful read-only fallback for older servers that do not send grantable_collections.
+  return space.collection_names
+    .filter(name => name !== 'attendance_devices')
+    .map(name => ({
+      name,
+      can_grant_read: true,
+      can_grant_write: false,
+      can_grant_delete: false,
+      write_policy: '',
+      delete_policy: '',
+      visibility_mode: '',
+      mountable: true,
+      write_enabled_in_env: false,
+    }))
+}
+
+function hasAnyGrantPermission(grant: ArkmeTeamDataSpaceCollectionGrant | undefined): boolean {
+  if (!grant) return false
+  return grant.read === true
+    || grant.write === true
+    || grant.delete === true
+    || (Array.isArray(grant.actions) && grant.actions.length > 0)
+}
+
+function cloneGrantDraftMap(raw: Record<string, ArkmeTeamDataSpaceCollectionGrant>): Record<string, ArkmeTeamDataSpaceCollectionGrant> {
+  const out: Record<string, ArkmeTeamDataSpaceCollectionGrant> = {}
+  for (const [k, g] of Object.entries(raw)) {
+    out[k] = {
+      ...(g.read ? { read: true } : {}),
+      ...(g.write ? { write: true } : {}),
+      ...(g.delete ? { delete: true } : {}),
+      ...(Array.isArray(g.actions) && g.actions.length > 0 ? { actions: [...g.actions] } : {}),
+      ...(g.extra && typeof g.extra === 'object' && !Array.isArray(g.extra) ? { extra: structuredClone(g.extra) } : {}),
+    }
+  }
+  return out
+}
+
+function formatGrantSummary(grants: Record<string, ArkmeTeamDataSpaceCollectionGrant>): string {
+  const parts: string[] = []
+  for (const [col, g] of Object.entries(grants).sort(([a], [b]) => a.localeCompare(b))) {
+    const perms: string[] = []
+    if (g.read) perms.push(tr('读'))
+    if (g.write) perms.push(tr('写'))
+    if (g.delete) perms.push(tr('删'))
+    if (Array.isArray(g.actions) && g.actions.length > 0) perms.push(`actions:${g.actions.join('/')}`)
+    if (perms.length > 0) parts.push(`${col}(${perms.join('·')})`)
+  }
+  return parts.join(', ') || tr('无')
+}
+
+function isGrantRevisionConflictError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { code?: unknown; body?: { code?: unknown; reason?: unknown }; reason?: unknown }
+  const codes = [e.code, e.reason, e.body?.code, e.body?.reason].filter((v): v is string => typeof v === 'string')
+  return codes.includes('team_data_space_binding_revision_conflict')
+    || codes.includes('team_data_space_policy_revision_conflict')
+}
+
+interface PendingGrantConfirmState {
+  reasons: string[]
+  payload: {
+    spaceId: string
+    extensionId: string
+    mountKey: string
+    expectedBindingRevision: number
+    extra?: Record<string, unknown>
+    collectionGrants: Record<string, ArkmeTeamDataSpaceCollectionGrant>
+  }
 }
 
 export function TeamDataSpaceModal({
@@ -95,11 +174,20 @@ export function TeamDataSpaceModal({
   const [adoptSubmitting, setAdoptSubmitting] = useState(false)
   const [adoptError, setAdoptError] = useState('')
 
-  // Grant form state
+  // Grant / edit form state (write/delete/actions/new collection default UNCHECKED)
   const [showGrantForm, setShowGrantForm] = useState(false)
+  const [editingBindingId, setEditingBindingId] = useState('')
+  const editingBindingIdRef = useRef(editingBindingId)
+  editingBindingIdRef.current = editingBindingId
+  const [grantExpectedRevision, setGrantExpectedRevision] = useState(0)
+  const [grantBindingExtra, setGrantBindingExtra] = useState<Record<string, unknown> | undefined>(undefined)
   const [grantConsumerExtId, setGrantConsumerExtId] = useState('')
   const [grantMountKey, setGrantMountKey] = useState('')
-  const [grantCollections, setGrantCollections] = useState<string[]>([])
+  const [grantDrafts, setGrantDrafts] = useState<Record<string, ArkmeTeamDataSpaceCollectionGrant>>({})
+  const [enableNewCol, setEnableNewCol] = useState(false)
+  const [newColName, setNewColName] = useState('')
+  const [newColGrant, setNewColGrant] = useState<ArkmeTeamDataSpaceCollectionGrant>({ read: true })
+  const [grantPendingConfirm, setGrantPendingConfirm] = useState<PendingGrantConfirmState | null>(null)
   const [grantSubmitting, setGrantSubmitting] = useState(false)
   const [grantError, setGrantError] = useState('')
 
@@ -147,12 +235,12 @@ export function TeamDataSpaceModal({
     }
   }, [accountKey, scopeKey, teamRef])
 
-  const loadBindings = useCallback(async (spaceId: string, options?: { cursor?: string; signal?: AbortSignal }) => {
+  const loadBindings = useCallback(async (spaceId: string, options?: { cursor?: string; signal?: AbortSignal }): Promise<{ items: ArkmeTeamDataSpaceBindingView[]; hasMore: boolean } | null> => {
     if (!spaceId || !canManageTeam) {
       setBindings([])
       setBindingsHasMore(false)
       setBindingsNextCursor('')
-      return
+      return null
     }
     const cursor = options?.cursor?.trim() ?? ''
     const isLoadMore = cursor !== ''
@@ -179,11 +267,13 @@ export function TeamDataSpaceModal({
         || scopeKeyRef.current !== capturedScope
         || reqSeq !== bindingsReqSeqRef.current
         || selectedSpaceIdRef.current !== spaceId
-      ) return
+      ) return null
       const nextItems = (Array.isArray(res?.items) ? res.items : []).filter(b => b.space_id === spaceId)
+      const nextHasMore = res?.has_more === true && typeof res.next_cursor === 'string' && res.next_cursor.trim() !== ''
       setBindings(prev => (isLoadMore ? appendUniqueById(prev.filter(b => b.space_id === spaceId), nextItems, b => b.binding_id) : nextItems))
-      setBindingsHasMore(res?.has_more === true && typeof res.next_cursor === 'string' && res.next_cursor.trim() !== '')
+      setBindingsHasMore(nextHasMore)
       setBindingsNextCursor(typeof res?.next_cursor === 'string' ? res.next_cursor.trim() : '')
+      return { items: nextItems, hasMore: nextHasMore }
     } catch (err) {
       if (
         options?.signal?.aborted
@@ -191,8 +281,9 @@ export function TeamDataSpaceModal({
         || scopeKeyRef.current !== capturedScope
         || reqSeq !== bindingsReqSeqRef.current
         || selectedSpaceIdRef.current !== spaceId
-      ) return
+      ) return null
       setBindingsError(err instanceof Error ? err.message : tr('加载挂载绑定失败'))
+      return null
     } finally {
       if (
         !options?.signal?.aborted
@@ -227,6 +318,10 @@ export function TeamDataSpaceModal({
     setPendingRevokeId('')
     setRevokeError('')
     setBindingsError('')
+    setGrantPendingConfirm(null)
+    setEditingBindingId('')
+    setGrantExpectedRevision(0)
+    setGrantBindingExtra(undefined)
     if (!selectedSpace?.space_id || !spacesLoaded || !canManageTeam) {
       setBindingsLoading(false)
       return
@@ -279,42 +374,181 @@ export function TeamDataSpaceModal({
     }
   }
 
-  const submitGrant = async () => {
-    if (grantSubmitting || !selectedSpace) return
-    const targetSpaceId = selectedSpace.space_id
-    const capturedScope = scopeKey
-    const extId = grantConsumerExtId.trim()
-    const mountKey = grantMountKey.trim()
-    if (!extId || !mountKey || grantCollections.length === 0) {
-      setGrantError(tr('请选择或输入消费端小程序 ID、填写挂载槽名并至少勾选一个只读集合'))
+  const resetGrantForm = () => {
+    setEditingBindingId('')
+    setGrantExpectedRevision(0)
+    setGrantBindingExtra(undefined)
+    setGrantMountKey('')
+    setGrantDrafts({})
+    setEnableNewCol(false)
+    setNewColName('')
+    setNewColGrant({ read: true })
+    setGrantPendingConfirm(null)
+    setGrantError('')
+  }
+
+  const openCreateGrantForm = () => {
+    if (!selectedSpace) return
+    if (showGrantForm && !editingBindingId) {
+      setShowGrantForm(false)
+      resetGrantForm()
       return
     }
+    resetGrantForm()
+    const fallbackConsumer = teamMiniApps.find(a => a.extension_id !== selectedSpace.source_extension_id)
+    setGrantConsumerExtId(fallbackConsumer?.extension_id ?? '')
+    setShowGrantForm(true)
+  }
+
+  const openEditGrantForm = (binding: ArkmeTeamDataSpaceBindingView) => {
+    resetGrantForm()
+    setEditingBindingId(binding.binding_id)
+    setGrantExpectedRevision(binding.binding_revision)
+    setGrantBindingExtra(binding.extra ? structuredClone(binding.extra) : undefined)
+    setGrantConsumerExtId(binding.extension_id)
+    setGrantMountKey(binding.mount_key)
+    setGrantDrafts(cloneGrantDraftMap(binding.collection_grants))
+    setShowGrantForm(true)
+  }
+
+  const executeGrantSubmit = async (payload: PendingGrantConfirmState['payload']) => {
+    if (grantSubmitting) return
+    const capturedScope = scopeKey
     setGrantSubmitting(true)
     setGrantError('')
-    const collectionGrants: Record<string, ArkmeTeamDataSpaceCollectionGrant> = {}
-    for (const col of grantCollections) collectionGrants[col] = { read: true }
     try {
       await callArkme<ArkmeTeamDataSpaceBindingGrantResult>('miniapps.team.data-spaces.bindings.grant', {
         expectedAccountKey: accountKey,
         teamRef,
-        spaceId: targetSpaceId,
-        extensionId: extId,
-        mountKey,
-        collectionGrants,
+        spaceId: payload.spaceId,
+        extensionId: payload.extensionId,
+        mountKey: payload.mountKey,
+        expectedBindingRevision: payload.expectedBindingRevision,
+        ...(payload.extra ? { extra: payload.extra } : {}),
+        collectionGrants: payload.collectionGrants,
       })
       if (!mountedRef.current || scopeKeyRef.current !== capturedScope) return
       setShowGrantForm(false)
-      setGrantMountKey('')
-      setGrantCollections([])
-      if (selectedSpaceIdRef.current === targetSpaceId) {
-        await loadBindings(targetSpaceId)
+      resetGrantForm()
+      if (selectedSpaceIdRef.current === payload.spaceId) {
+        await Promise.all([loadSpaces(), loadBindings(payload.spaceId)])
       }
     } catch (err) {
       if (!mountedRef.current || scopeKeyRef.current !== capturedScope) return
-      setGrantError(err instanceof Error ? err.message : tr('授权只读挂载失败'))
+      setGrantPendingConfirm(null)
+      if (isGrantRevisionConflictError(err)) {
+        const capturedEditingId = editingBindingIdRef.current
+        setGrantError(tr('该挂载授权或空间策略版本已变更，已自动刷新最新状态，请核对后重新提交。'))
+        if (selectedSpaceIdRef.current === payload.spaceId) {
+          const [, freshBindings] = await Promise.all([loadSpaces(), loadBindings(payload.spaceId)])
+          if (
+            !mountedRef.current
+            || scopeKeyRef.current !== capturedScope
+            || selectedSpaceIdRef.current !== payload.spaceId
+            || editingBindingIdRef.current !== capturedEditingId
+          ) return
+          if (capturedEditingId && freshBindings !== null) {
+            const fresh = freshBindings.items.find(b => b.binding_id === capturedEditingId)
+            if (fresh) {
+              setGrantExpectedRevision(fresh.binding_revision)
+              setGrantBindingExtra(fresh.extra ? structuredClone(fresh.extra) : undefined)
+              setGrantDrafts(cloneGrantDraftMap(fresh.collection_grants))
+              setGrantError(tr('该挂载授权或空间策略版本已变更，已同步最新权限与版本号（rev {v0}），请核对后重新提交。', { v0: String(fresh.binding_revision) }))
+            } else if (!freshBindings.hasMore) {
+              setShowGrantForm(false)
+              resetGrantForm()
+              setBindingsError(tr('该挂载授权已被并发撤销或移除，已退出编辑态并刷新列表。'))
+            }
+          }
+        }
+      } else {
+        setGrantError(err instanceof Error ? err.message : tr('授权挂载失败'))
+      }
     } finally {
       if (mountedRef.current && scopeKeyRef.current === capturedScope) setGrantSubmitting(false)
     }
+  }
+
+  const submitGrant = async () => {
+    if (grantSubmitting || !selectedSpace) return
+    const targetSpaceId = selectedSpace.space_id
+    const extId = grantConsumerExtId.trim()
+    const mountKey = grantMountKey.trim()
+    if (!extId || !mountKey) {
+      setGrantError(tr('请选择或输入消费端小程序 ID 并填写挂载槽名'))
+      return
+    }
+    const collectionGrants: Record<string, ArkmeTeamDataSpaceCollectionGrant> = {}
+    const elevatedReasons: string[] = []
+    const existingColSet = new Set(selectedSpace.collection_names)
+
+    for (const [col, draft] of Object.entries(grantDrafts)) {
+      if (!hasAnyGrantPermission(draft)) continue
+      const next: ArkmeTeamDataSpaceCollectionGrant = {
+        ...(draft.read ? { read: true } : {}),
+        ...(draft.write ? { write: true } : {}),
+        ...(draft.delete ? { delete: true } : {}),
+        ...(Array.isArray(draft.actions) && draft.actions.length > 0 ? { actions: [...draft.actions] } : {}),
+        ...(draft.extra && typeof draft.extra === 'object' && !Array.isArray(draft.extra) ? { extra: structuredClone(draft.extra) } : {}),
+      }
+      collectionGrants[col] = next
+      if (next.write) elevatedReasons.push(tr('{v0}: 写入（write）', { v0: col }))
+      if (next.delete) elevatedReasons.push(tr('{v0}: 删除（delete）', { v0: col }))
+      if (next.actions && next.actions.length > 0) elevatedReasons.push(tr('{v0}: 受控动作（{v1}）', { v0: col, v1: next.actions.join(', ') }))
+      if (!existingColSet.has(col)) elevatedReasons.push(tr('{v0}: 注册新扩展集合（create_if_absent）', { v0: col }))
+    }
+
+    if (enableNewCol) {
+      const colName = newColName.trim()
+      if (!colName || !/^[a-zA-Z0-9_-]{1,48}$/.test(colName) || colName === 'attendance_devices') {
+        setGrantError(tr('请填写合法的新扩展集合名（1..48 位字母/数字/下划线/短横线）'))
+        return
+      }
+      if (existingColSet.has(colName)) {
+        setGrantError(tr('集合「{v0}」已存在于该空间，请直接在上方动态能力矩阵中勾选权限。', { v0: colName }))
+        return
+      }
+      if (!hasAnyGrantPermission(newColGrant)) {
+        setGrantError(tr('新扩展集合至少需要勾选一项权限'))
+        return
+      }
+      const nextNew: ArkmeTeamDataSpaceCollectionGrant = {
+        ...(newColGrant.read ? { read: true } : {}),
+        ...(newColGrant.write ? { write: true } : {}),
+        ...(newColGrant.delete ? { delete: true } : {}),
+      }
+      collectionGrants[colName] = nextNew
+      elevatedReasons.push(tr('{v0}: 注册新扩展集合（create_if_absent）', { v0: colName }))
+      if (nextNew.write) elevatedReasons.push(tr('{v0}: 写入（write）', { v0: colName }))
+      if (nextNew.delete) elevatedReasons.push(tr('{v0}: 删除（delete）', { v0: colName }))
+    }
+
+    if (Object.keys(collectionGrants).length === 0) {
+      setGrantError(tr('请至少为一个集合勾选权限'))
+      return
+    }
+
+    const matchedExisting = !editingBindingId
+      ? bindings.find(b => b.space_id === targetSpaceId && b.extension_id === extId && b.mount_key === mountKey && b.status === 'active')
+      : undefined
+    const effectiveRevision = editingBindingId ? grantExpectedRevision : (matchedExisting?.binding_revision ?? 0)
+    const effectiveExtra = editingBindingId
+      ? grantBindingExtra
+      : (matchedExisting?.extra ? structuredClone(matchedExisting.extra) : undefined)
+    const payload: PendingGrantConfirmState['payload'] = {
+      spaceId: targetSpaceId,
+      extensionId: extId,
+      mountKey,
+      expectedBindingRevision: effectiveRevision,
+      ...(effectiveExtra ? { extra: effectiveExtra } : {}),
+      collectionGrants,
+    }
+    if (elevatedReasons.length > 0) {
+      setGrantError('')
+      setGrantPendingConfirm({ reasons: elevatedReasons, payload })
+      return
+    }
+    await executeGrantSubmit(payload)
   }
 
   const confirmRevoke = async (binding: ArkmeTeamDataSpaceBindingView) => {
@@ -343,9 +577,44 @@ export function TeamDataSpaceModal({
     }
   }
 
-  const toggleGrantCollection = (col: string) => {
-    setGrantCollections(prev => (prev.includes(col) ? prev.filter(item => item !== col) : [...prev, col]))
+  const toggleGrantFlag = (col: string, flag: 'read' | 'write' | 'delete') => {
+    setGrantPendingConfirm(null)
+    setGrantDrafts(prev => {
+      const cur = prev[col] ?? {}
+      const nextVal = !cur[flag]
+      const updated: ArkmeTeamDataSpaceCollectionGrant = {
+        ...cur,
+        [flag]: nextVal,
+        ...(flag === 'write' && !nextVal ? { delete: false } : {}),
+      }
+      if (!nextVal) delete updated[flag]
+      if (flag === 'write' && !nextVal) delete updated.delete
+      return { ...prev, [col]: updated }
+    })
   }
+
+  const toggleGrantAction = (col: string, action: string) => {
+    setGrantPendingConfirm(null)
+    setGrantDrafts(prev => {
+      const cur = prev[col] ?? {}
+      const existing = Array.isArray(cur.actions) ? cur.actions : []
+      const nextActions = existing.includes(action)
+        ? existing.filter(a => a !== action)
+        : [...existing, action]
+      const updated: ArkmeTeamDataSpaceCollectionGrant = { ...cur }
+      if (nextActions.length > 0) updated.actions = nextActions
+      else delete updated.actions
+      return { ...prev, [col]: updated }
+    })
+  }
+
+  const grantableSpecs = selectedSpace ? resolveGrantableSpecs(selectedSpace) : []
+  const writeEnabledInEnv = grantableSpecs.length > 0
+    ? grantableSpecs.some(s => s.write_enabled_in_env)
+    : false
+  const spaceAtCollectionLimit = selectedSpace
+    ? selectedSpace.collection_names.length >= TEAM_DATA_SPACE_MAX_COLLECTIONS
+    : false
 
   const inputStyle: CSSProperties = {
     height: 34,
@@ -402,7 +671,7 @@ export function TeamDataSpaceModal({
             <Database size={19} color={accent} weight="duotone" aria-hidden />
             <div>
               <div style={{ fontSize: 15, fontWeight: 650 }}>{tr('团队共享数据空间')}</div>
-              <div style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('数据归属「{v0}」· 只读跨应用挂载与即时撤权', { v0: teamName })}</div>
+              <div style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('数据归属「{v0}」· 受控跨应用挂载授权与即时撤权', { v0: teamName })}</div>
             </div>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -637,14 +906,7 @@ export function TeamDataSpaceModal({
                       <button
                         type="button"
                         data-team-data-space-open-grant="true"
-                        onClick={() => {
-                          setShowGrantForm(v => !v)
-                          setGrantError('')
-                          if (!grantConsumerExtId) {
-                            const fallbackConsumer = teamMiniApps.find(a => a.extension_id !== selectedSpace.source_extension_id)
-                            setGrantConsumerExtId(fallbackConsumer?.extension_id ?? '')
-                          }
-                        }}
+                        onClick={openCreateGrantForm}
                         style={{
                           height: 28, padding: '0 10px', borderRadius: 7,
                           border: `1px solid ${accent}`, background: 'transparent', color: accent,
@@ -653,24 +915,31 @@ export function TeamDataSpaceModal({
                         }}
                       >
                         <LinkSimple size={13} aria-hidden />
-                        {tr('授权只读挂载')}
+                        {tr('授权挂载')}
                       </button>
                     )}
                   </div>
 
                   {showGrantForm && canManageTeam && (
                     <div
+                      data-team-data-space-grant-form="true"
                       style={{
                         padding: 12, borderRadius: 10, border: `1px solid ${arkmeTheme.borderSoft}`,
-                        background: arkmeTheme.base, display: 'grid', gap: 9,
+                        background: arkmeTheme.base, display: 'grid', gap: 10,
                       }}
                     >
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {editingBindingId
+                          ? tr('编辑挂载授权（rev {v0}）', { v0: String(grantExpectedRevision) })
+                          : tr('新建挂载授权')}
+                      </div>
                       <label style={{ display: 'grid', gap: 4, fontSize: 12, color: arkmeTheme.secondary }}>
                         {tr('消费端小程序（可选择或直接输入 mp-...）')}
                         <select
                           data-team-data-space-grant-consumer-select="true"
+                          disabled={Boolean(editingBindingId)}
                           value={teamMiniApps.some(a => a.extension_id === grantConsumerExtId) ? grantConsumerExtId : ''}
-                          onChange={e => { if (e.target.value) setGrantConsumerExtId(e.target.value) }}
+                          onChange={e => { if (e.target.value) { setGrantConsumerExtId(e.target.value); setGrantPendingConfirm(null) } }}
                           style={inputStyle}
                         >
                           <option value="">{tr('从当前列表选择，或在下方手动输入')}</option>
@@ -680,48 +949,245 @@ export function TeamDataSpaceModal({
                         </select>
                         <input
                           data-team-data-space-grant-consumer="true"
+                          disabled={Boolean(editingBindingId)}
                           placeholder="mp-..."
                           value={grantConsumerExtId}
-                          onChange={e => setGrantConsumerExtId(e.target.value)}
+                          onChange={e => { setGrantConsumerExtId(e.target.value); setGrantPendingConfirm(null) }}
                           style={inputStyle}
                         />
                       </label>
                       <div style={{ fontSize: 11.5, color: arkmeTheme.secondary }}>
-                        {tr('请填写消费端小程序 manifest.json#team_data_mounts 声明的挂载槽名称并勾选只读集合，提交时服务端会权威校验清单。')}
+                        {tr('由后端可授权集合清单动态驱动；写、删、受控动作与新集合注册默认不勾选，勾选后提交前需二次确认。')}
                       </div>
+                      {!writeEnabledInEnv && (
+                        <div
+                          data-team-data-space-write-disabled-notice="true"
+                          style={{
+                            padding: '7px 10px', borderRadius: 8,
+                            border: '1px solid rgba(217, 155, 38, 0.4)',
+                            background: 'rgba(217, 155, 38, 0.1)',
+                            fontSize: 11.5, color: arkmeTheme.text,
+                          }}
+                        >
+                          {tr('当前环境暂未开放共享写入与受控动作，仍可正常授予只读权限。')}
+                        </div>
+                      )}
                       <label style={{ display: 'grid', gap: 4, fontSize: 12, color: arkmeTheme.secondary }}>
                         {tr('挂载槽 mount_key')}
                         <input
                           data-team-data-space-grant-mount-key="true"
+                          disabled={Boolean(editingBindingId)}
                           placeholder="attendance_src"
                           value={grantMountKey}
-                          onChange={e => setGrantMountKey(e.target.value)}
+                          onChange={e => { setGrantMountKey(e.target.value); setGrantPendingConfirm(null) }}
                           style={inputStyle}
                         />
                       </label>
-                      <div style={{ display: 'grid', gap: 5 }}>
-                        <span style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('只读授权集合（read: true）')}</span>
-                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                          {selectedSpace.collection_names.filter(n => n !== 'attendance_devices').map(col => {
-                            const checked = grantCollections.includes(col)
+                      <div style={{ display: 'grid', gap: 7 }}>
+                        <span style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('集合授权（动态能力矩阵）')}</span>
+                        <div style={{ display: 'grid', gap: 6 }}>
+                          {grantableSpecs.filter(spec => spec.mountable !== false).map(spec => {
+                            const draft = grantDrafts[spec.name] ?? {}
+                            const actions = Array.isArray(spec.available_actions) ? spec.available_actions : []
+                            const selectedActions = Array.isArray(draft.actions) ? draft.actions : []
+                            const extraActions = selectedActions.filter(a => !actions.includes(a))
+                            const allActionChoices = [...actions, ...extraActions]
                             return (
-                              <label key={col} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}>
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => toggleGrantCollection(col)}
-                                />
-                                <span>{col}</span>
-                              </label>
+                              <div
+                                key={spec.name}
+                                data-team-data-space-grant-col={spec.name}
+                                style={{
+                                  padding: '8px 10px', borderRadius: 8,
+                                  border: `1px solid ${arkmeTheme.borderSoft}`,
+                                  background: arkmeTheme.layer1,
+                                  display: 'grid', gap: 5,
+                                }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                                  <strong style={{ fontSize: 12.5, fontFamily: 'monospace' }}>{spec.name}</strong>
+                                  <span style={{ fontSize: 10.5, color: arkmeTheme.caption }}>
+                                    {[
+                                      spec.server_only_write ? tr('仅受控动作') : '',
+                                      spec.write_policy ? `write:${spec.write_policy}` : '',
+                                      spec.visibility_mode ? `vis:${spec.visibility_mode}` : '',
+                                      spec.owner_extension_id ? `ext:${spec.owner_extension_id.slice(0, 9)}…` : '',
+                                    ].filter(Boolean).join(' · ')}
+                                  </span>
+                                </div>
+                                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+                                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, cursor: spec.can_grant_read ? 'pointer' : 'default' }}>
+                                    <input
+                                      type="checkbox"
+                                      data-grant-col={spec.name}
+                                      data-grant-perm="read"
+                                      checked={draft.read === true}
+                                      disabled={!spec.can_grant_read && draft.read !== true}
+                                      onChange={() => toggleGrantFlag(spec.name, 'read')}
+                                    />
+                                    <span>{tr('读取 (read)')}</span>
+                                  </label>
+                                  {(spec.can_grant_write || draft.write === true || (!spec.server_only_write && !spec.write_enabled_in_env)) && (
+                                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, opacity: spec.can_grant_write || draft.write === true ? 1 : 0.55 }}>
+                                      <input
+                                        type="checkbox"
+                                        data-grant-col={spec.name}
+                                        data-grant-perm="write"
+                                        checked={draft.write === true}
+                                        disabled={!spec.can_grant_write && draft.write !== true}
+                                        onChange={() => toggleGrantFlag(spec.name, 'write')}
+                                      />
+                                      <span>{tr('写入 (write)')}</span>
+                                    </label>
+                                  )}
+                                  {(spec.can_grant_delete || draft.delete === true || (!spec.server_only_write && !spec.write_enabled_in_env)) && (
+                                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, opacity: (spec.can_grant_delete && draft.write === true) || draft.delete === true ? 1 : 0.55 }}>
+                                      <input
+                                        type="checkbox"
+                                        data-grant-col={spec.name}
+                                        data-grant-perm="delete"
+                                        checked={draft.delete === true}
+                                        disabled={(!spec.can_grant_delete || draft.write !== true) && draft.delete !== true}
+                                        onChange={() => toggleGrantFlag(spec.name, 'delete')}
+                                      />
+                                      <span>{tr('删除 (delete)')}</span>
+                                    </label>
+                                  )}
+                                  {allActionChoices.map(action => {
+                                    const checked = selectedActions.includes(action)
+                                    const enabled = actions.includes(action)
+                                    return (
+                                      <label key={action} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, opacity: enabled || checked ? 1 : 0.55 }}>
+                                        <input
+                                          type="checkbox"
+                                          data-grant-col={spec.name}
+                                          data-grant-action={action}
+                                          checked={checked}
+                                          disabled={!enabled && !checked}
+                                          onChange={() => toggleGrantAction(spec.name, action)}
+                                        />
+                                        <span style={{ fontFamily: 'monospace', fontSize: 11 }}>{action}</span>
+                                      </label>
+                                    )
+                                  })}
+                                </div>
+                              </div>
                             )
                           })}
                         </div>
+
+                        {/* Optional new extension collection registration (default UNCHECKED) */}
+                        <div style={{ paddingTop: 4, display: 'grid', gap: 6 }}>
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: arkmeTheme.secondary, opacity: writeEnabledInEnv && !spaceAtCollectionLimit ? 1 : 0.6 }}>
+                            <input
+                              type="checkbox"
+                              data-team-data-space-enable-new-col="true"
+                              checked={enableNewCol}
+                              disabled={!writeEnabledInEnv || spaceAtCollectionLimit}
+                              onChange={e => { setEnableNewCol(e.target.checked); setGrantPendingConfirm(null) }}
+                            />
+                            <span>
+                              {spaceAtCollectionLimit
+                                ? tr('空间集合数已达上限（48），无法注册新集合')
+                                : tr('同时批准新扩展集合注册（create_if_absent）')}
+                            </span>
+                          </label>
+                          {enableNewCol && writeEnabledInEnv && !spaceAtCollectionLimit && (
+                            <div style={{ padding: 9, borderRadius: 8, border: `1px dashed ${arkmeTheme.borderSoft}`, display: 'grid', gap: 6 }}>
+                              <input
+                                data-team-data-space-new-col-name="true"
+                                placeholder={tr('新扩展集合名（需已在消费端 manifest 声明 create_if_absent）')}
+                                value={newColName}
+                                onChange={e => { setNewColName(e.target.value); setGrantPendingConfirm(null) }}
+                                style={inputStyle}
+                              />
+                              <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 12 }}>
+                                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                  <input
+                                    type="checkbox"
+                                    data-team-data-space-new-col-perm="read"
+                                    checked={newColGrant.read === true}
+                                    onChange={() => { setGrantPendingConfirm(null); setNewColGrant(prev => ({ ...prev, read: !prev.read })) }}
+                                  />
+                                  <span>{tr('读取 (read)')}</span>
+                                </label>
+                                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                  <input
+                                    type="checkbox"
+                                    data-team-data-space-new-col-perm="write"
+                                    checked={newColGrant.write === true}
+                                    onChange={() => { setGrantPendingConfirm(null); setNewColGrant(prev => ({ ...prev, write: !prev.write, ...(!prev.write ? {} : { delete: false }) })) }}
+                                  />
+                                  <span>{tr('写入 (write)')}</span>
+                                </label>
+                                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, opacity: newColGrant.write === true ? 1 : 0.55 }}>
+                                  <input
+                                    type="checkbox"
+                                    data-team-data-space-new-col-perm="delete"
+                                    checked={newColGrant.delete === true}
+                                    disabled={newColGrant.write !== true}
+                                    onChange={() => { setGrantPendingConfirm(null); setNewColGrant(prev => ({ ...prev, delete: !prev.delete })) }}
+                                  />
+                                  <span>{tr('删除 (delete)')}</span>
+                                </label>
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       </div>
+
+                      {grantPendingConfirm && (
+                        <div
+                          data-team-data-space-grant-confirm-box="true"
+                          style={{
+                            padding: '9px 11px', borderRadius: 8,
+                            border: '1px solid rgba(217, 83, 79, 0.45)',
+                            background: 'rgba(217, 83, 79, 0.08)',
+                            display: 'grid', gap: 6, fontSize: 12,
+                          }}
+                        >
+                          <strong style={{ color: '#c0392b' }}>{tr('高权限授权二次确认')}</strong>
+                          <div style={{ color: arkmeTheme.text }}>
+                            {tr('本次授权包含写入、删除、受控动作或新集合注册：')}
+                          </div>
+                          <ul style={{ margin: 0, paddingLeft: 18, color: arkmeTheme.text }}>
+                            {grantPendingConfirm.reasons.map(reason => (
+                              <li key={reason}>{reason}</li>
+                            ))}
+                          </ul>
+                          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                            <button
+                              type="button"
+                              onClick={() => setGrantPendingConfirm(null)}
+                              style={{
+                                height: 26, padding: '0 10px', borderRadius: 6,
+                                border: `1px solid ${arkmeTheme.borderSoft}`, background: 'transparent', color: arkmeTheme.text,
+                                font: 'inherit', fontSize: 11.5, cursor: 'pointer',
+                              }}
+                            >
+                              {tr('返回修改')}
+                            </button>
+                            <button
+                              type="button"
+                              data-team-data-space-grant-confirm-submit="true"
+                              disabled={grantSubmitting}
+                              onClick={() => { void executeGrantSubmit(grantPendingConfirm.payload) }}
+                              style={{
+                                height: 26, padding: '0 11px', borderRadius: 6, border: 0,
+                                background: '#c0392b', color: '#fff',
+                                font: 'inherit', fontSize: 11.5, fontWeight: 600, cursor: grantSubmitting ? 'default' : 'pointer',
+                              }}
+                            >
+                              {grantSubmitting ? tr('授权中…') : tr('确认授予上述权限')}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       {grantError && <div role="alert" style={{ fontSize: 12, color: '#d9534f' }}>{grantError}</div>}
                       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                         <button
                           type="button"
-                          onClick={() => setShowGrantForm(false)}
+                          onClick={() => { setShowGrantForm(false); resetGrantForm() }}
                           style={{
                             height: 28, padding: '0 11px', borderRadius: 7,
                             border: `1px solid ${arkmeTheme.borderSoft}`, background: 'transparent', color: arkmeTheme.text,
@@ -741,7 +1207,7 @@ export function TeamDataSpaceModal({
                             cursor: grantSubmitting ? 'default' : 'pointer',
                           }}
                         >
-                          {grantSubmitting ? tr('授权中…') : tr('确认只读授权')}
+                          {grantSubmitting ? tr('授权中…') : editingBindingId ? tr('保存授权') : tr('提交授权')}
                         </button>
                       </div>
                     </div>
@@ -758,7 +1224,7 @@ export function TeamDataSpaceModal({
                       </div>
                     ) : (
                       <>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>{tr('已授权只读挂载（{v0}）', { v0: String(visibleBindings.length) })}</div>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>{tr('已授权挂载（{v0}）', { v0: String(visibleBindings.length) })}</div>
                         {revokeError && <div role="alert" style={{ fontSize: 12, color: '#d9534f' }}>{revokeError}</div>}
                         {bindingsLoading ? (
                           <div style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('加载绑定列表中…')}</div>
@@ -769,10 +1235,7 @@ export function TeamDataSpaceModal({
                         ) : (
                           <div style={{ display: 'grid', gap: 7 }}>
                             {visibleBindings.map(binding => {
-                              const readCols = Object.entries(binding.collection_grants)
-                                .filter(([, g]) => g.read === true)
-                                .map(([k]) => k)
-                                .sort()
+                              const grantSummary = formatGrantSummary(binding.collection_grants)
                               const isPendingConfirm = pendingRevokeId === binding.binding_id
                               return (
                                 <div
@@ -792,11 +1255,28 @@ export function TeamDataSpaceModal({
                                       </span>
                                     </div>
                                     <div style={{ fontSize: 11.5, color: arkmeTheme.secondary }}>
-                                      {tr('只读集合：{v0}', { v0: readCols.join(', ') || tr('无') })}
+                                      {tr('权限：{v0}', { v0: grantSummary })}
+                                      {` · rev ${binding.binding_revision}`}
                                       {binding.approved_version ? ` · v${binding.approved_version}` : ''}
                                     </div>
                                   </div>
                                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                    {!isPendingConfirm && (
+                                      <button
+                                        type="button"
+                                        data-team-data-space-edit={binding.binding_id}
+                                        onClick={() => openEditGrantForm(binding)}
+                                        style={{
+                                          height: 26, padding: '0 9px', borderRadius: 6,
+                                          border: `1px solid ${arkmeTheme.borderSoft}`, background: 'transparent', color: arkmeTheme.text,
+                                          display: 'inline-flex', alignItems: 'center', gap: 4,
+                                          font: 'inherit', fontSize: 11.5, cursor: 'pointer',
+                                        }}
+                                      >
+                                        <PencilSimple size={12} aria-hidden />
+                                        {tr('编辑权限')}
+                                      </button>
+                                    )}
                                     {isPendingConfirm ? (
                                       <>
                                         <button

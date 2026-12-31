@@ -48,7 +48,7 @@ export const ARKME_MINIAPP_AUTHORING_PROMPT = [
   '- `arkme_miniapp_publish`: deterministically pack a verified bundle directory into a Contract v4 ZIP and publish it to Jiwo, automatically recording owner-private `desktop_dsh` `origin_context` from the current Agent session. Follow the frozen "改一改" 3-branch rules: (A1) updating owner\'s private MiniApp -> pass `extension_id` with `channel="stable"`; (A2) updating owner\'s OR team collaborator\'s (`can_update_team=true`) already-public MiniApp -> pass `extension_id` with `channel="draft"` to create an isolated preview draft (team preview draft for team-published MiniApps) without impacting public users — NEVER refuse draft publishing as "non-owner" when `can_update_team=true`; (B) customizing ("改一改") another user\'s public MiniApp where `is_owner=false` and `can_update_team!=true` -> omit `extension_id` and pass `derived_from_extension_id` + `derived_from_version` to create a brand-new private MiniApp with immutable attribution.',
   '- `arkme_miniapp_publish_public` / `arkme_miniapp_unpublish`: promote an owner\'s private MiniApp (or public draft `version`) to `public` after mandatory safety audit, or return a public MiniApp to `private` ("设为私有/下架"). Both enforce two-turn conversational confirmation (`status="confirmation_required"` on first call; execute only after a later direct human confirmation message).',
   '- `arkme_miniapp_notifications_list` / `arkme_miniapp_notifications_read` / `arkme_miniapp_notification_rules_list` / `arkme_miniapp_notification_rule_manage`: inspect the signed-in user\'s MiniApp notification inbox and cloud reminder rules, or after explicit user confirmation mark notifications read / toggle or delete a cloud reminder rule.',
-  '- `arkme_miniapp_team_data_spaces_list` / `arkme_miniapp_team_data_spaces_get` / `arkme_miniapp_team_data_spaces_bindings_list` / `arkme_miniapp_team_data_spaces_adopt` / `arkme_miniapp_team_data_spaces_binding_grant` / `arkme_miniapp_team_data_spaces_binding_revoke`: inspect or govern Team Data Spaces and read-only cross-app mounts using opaque `team_ref` (writes enforce two-turn conversational confirmation).',
+  '- `arkme_miniapp_team_data_spaces_list` / `arkme_miniapp_team_data_spaces_get` / `arkme_miniapp_team_data_spaces_bindings_list` / `arkme_miniapp_team_data_spaces_adopt` / `arkme_miniapp_team_data_spaces_binding_grant` / `arkme_miniapp_team_data_spaces_binding_revoke`: inspect or govern Team Data Spaces and controlled cross-app mounts using opaque `team_ref` (writes enforce two-turn conversational confirmation and CAS `expected_binding_revision`).',
   '',
   ARKME_MINIAPP_ARKO_SKILL_MD,
 ].join('\n')
@@ -907,14 +907,17 @@ export function registerArkmeMiniAppTools(
 
     ctx.tools.register(defineTool({
       name: 'arkme_miniapp_team_data_spaces_binding_grant',
-      description: 'Grant a read-only mount binding from a shared data space to a consumer MiniApp declaring team_data_mounts (team admin only). First call returns status=confirmation_required.',
+      description: 'Grant or update a mount binding from a shared data space to a consumer MiniApp declaring team_data_mounts (team admin only). Supports read/write/delete/actions via collection_grants_json, CAS expected_binding_revision, and extra_json round-trip. First call returns status=confirmation_required.',
       parameters: {
         team_ref: { type: 'string', required: true, description: 'Opaque teamRef.' },
         space_id: { type: 'string', required: true, description: 'Space ID (tds_<32hex>).' },
         extension_id: { type: 'string', required: true, description: 'Consumer MiniApp ID (mp-<32hex>).' },
         mount_key: { type: 'string', required: true, description: 'Declared mount_key from consumer manifest.json#team_data_mounts.' },
         approved_version: { type: 'string', description: 'Optional pinned consumer version.' },
-        collections: { type: 'array', items: { type: 'string' }, required: true, description: 'Read-only collection names to grant (1..32).' },
+        expected_binding_revision: { type: 'number', description: 'Optional CAS binding revision (>=0; 0 for new binding).' },
+        collections: { type: 'array', items: { type: 'string' }, description: 'Legacy shortcut for read-only collection names (1..32).' },
+        collection_grants_json: { type: 'string', description: 'JSON object mapping collection name to { read?, write?, delete?, actions?, extra? }.' },
+        extra_json: { type: 'string', description: 'Optional JSON object for binding-level extra round-trip metadata.' },
       },
       output: TEXT_OUTPUT,
       async execute(args, exec) {
@@ -924,9 +927,41 @@ export function registerArkmeMiniAppTools(
         const extensionId = args.extension_id.trim()
         const mountKey = args.mount_key.trim()
         const approvedVersion = args.approved_version?.trim()
-        const collections = [...new Set((args.collections ?? []).map(c => c.trim()).filter(Boolean))]
+        const expectedBindingRevision = typeof args.expected_binding_revision === 'number'
+          ? args.expected_binding_revision
+          : undefined
+        let extra: Record<string, unknown> | undefined
+        if (args.extra_json?.trim()) {
+          const parsedExtra: unknown = JSON.parse(args.extra_json.trim())
+          if (!parsedExtra || typeof parsedExtra !== 'object' || Array.isArray(parsedExtra)) {
+            throw new Error('extra_json 必须是 JSON 对象')
+          }
+          extra = parsedExtra as Record<string, unknown>
+        }
         const collectionGrants: Record<string, ArkmeTeamDataSpaceCollectionGrant> = {}
-        for (const col of collections) collectionGrants[col] = { read: true }
+        if (args.collection_grants_json?.trim()) {
+          const parsedGrants: unknown = JSON.parse(args.collection_grants_json.trim())
+          if (!parsedGrants || typeof parsedGrants !== 'object' || Array.isArray(parsedGrants)) {
+            throw new Error('collection_grants_json 必须是 JSON 对象')
+          }
+          for (const [k, v] of Object.entries(parsedGrants as Record<string, unknown>)) {
+            if (!v || typeof v !== 'object' || Array.isArray(v)) {
+              throw new Error(`collection_grants_json.${k} 必须是 JSON 对象`)
+            }
+            collectionGrants[k] = v as ArkmeTeamDataSpaceCollectionGrant
+          }
+        } else {
+          const collections = [...new Set((args.collections ?? []).map(c => c.trim()).filter(Boolean))]
+          for (const col of collections) collectionGrants[col] = { read: true }
+        }
+        const summary = Object.entries(collectionGrants).map(([col, g]) => {
+          const parts: string[] = []
+          if (g.read) parts.push('read')
+          if (g.write) parts.push('write')
+          if (g.delete) parts.push('delete')
+          if (Array.isArray(g.actions) && g.actions.length > 0) parts.push(`actions:${g.actions.join('|')}`)
+          return `${col}(${parts.join(',') || 'none'})`
+        }).join(', ')
         const confirmed = await visibilityConfirmation.prepareOrExecute({
           agent,
           callId: exec.callId,
@@ -939,15 +974,19 @@ export function registerArkmeMiniAppTools(
             extension_id: extensionId,
             mount_key: mountKey,
             ...(approvedVersion ? { approved_version: approvedVersion } : {}),
-            collections,
+            ...(expectedBindingRevision !== undefined ? { expected_binding_revision: expectedBindingRevision } : {}),
+            ...(extra ? { extra } : {}),
+            collection_grants: collectionGrants,
           },
-          question: `是否确认向小程序 ${extensionId} 的挂载槽「${mountKey}」授予共享数据空间 ${spaceId} 中集合 [${collections.join(', ')}] 的只读权限？`,
+          question: `是否确认向小程序 ${extensionId} 的挂载槽「${mountKey}」授予共享数据空间 ${spaceId} 的以下权限：[${summary}]？`,
           execute: async () => await teamDataSpaceOwner.grantBinding({
             teamRef,
             spaceId,
             extensionId,
             mountKey,
             ...(approvedVersion ? { approvedVersion } : {}),
+            ...(expectedBindingRevision !== undefined ? { expectedBindingRevision } : {}),
+            ...(extra ? { extra } : {}),
             collectionGrants,
           }, exec.signal),
         })
