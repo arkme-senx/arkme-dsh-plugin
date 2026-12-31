@@ -8,7 +8,7 @@ import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { resolveDingTalkImportMiniAppExtensionId } from './chat-import-miniapp-config.js'
 import { tr, useArkmeLocale } from './locale.js'
-import { miniAppWindowBridge, openMiniAppInWindowOrFallback } from './miniapp-window.js'
+import { miniAppWindowBridge, normalizeMiniAppLaunchParams, openMiniAppInWindowOrFallback } from './miniapp-window.js'
 import { resolveCalendarMiniAppExtensionId } from './calendar-miniapp-config.js'
 import { arkmeTagSpaceMiniAppPref, resolveTagSpaceMiniAppExtensionId } from './tag-space-miniapp-config.js'
 import { arkmeUi } from './ui-controller.js'
@@ -143,6 +143,7 @@ export function ArkmeMiniAppPlayerHost() {
   const launchRequest = ui.miniAppLaunchRequest
 
   const [session, setSession] = useState<DesktopMiniAppSessionSummary>()
+  const [modalLiveLaunchParams, setModalLiveLaunchParams] = useState<{ revision: number; initialRevision?: number; params: Record<string, string> }>()
   const [activeAccountKey, setActiveAccountKey] = useState<string>()
   const [activeShareUrl, setActiveShareUrl] = useState<string>()
   const [activeTeamMeta, setActiveTeamMeta] = useState<{ teamLabel?: string; teamScene?: string; teamAccentColor?: string }>({})
@@ -152,6 +153,10 @@ export function ArkmeMiniAppPlayerHost() {
   const handledRevisionRef = useRef<number>(0)
   const abortRef = useRef<AbortController | null>(null)
   const lastAuthScopeRef = useRef<string | undefined>(authScope)
+  const activeModalSessionRef = useRef<DesktopMiniAppSessionSummary | undefined>(undefined)
+  activeModalSessionRef.current = session
+  const activeModalAccountKeyRef = useRef<string | undefined>(undefined)
+  activeModalAccountKeyRef.current = activeAccountKey
 
   useEffect(() => {
     if (lastAuthScopeRef.current === authScope) return
@@ -159,6 +164,7 @@ export function ArkmeMiniAppPlayerHost() {
     abortRef.current?.abort()
     abortRef.current = null
     setSession(undefined)
+    setModalLiveLaunchParams(undefined)
     setActiveAccountKey(undefined)
     setActiveShareUrl(undefined)
     setLoading(false)
@@ -230,19 +236,41 @@ export function ArkmeMiniAppPlayerHost() {
       arkmeUi.dismissMiniAppLaunch(launchRequest.revision)
       return
     }
+    const { revision, extensionId, systemSlug, version, shareRef, launchParams, conversationContext, singleInstance, launchTeamRef, launchTeamHint, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel, teamLabel, teamScene, teamAccentColor } = launchRequest
+    const resolvedLaunchAccountKey = accountKey ?? authScope
+    const existingModalSession = activeModalSessionRef.current
+    if (
+      miniAppWindowBridge() === undefined &&
+      existingModalSession !== undefined &&
+      existingModalSession.sourceKind === 'cloud' &&
+      existingModalSession.trustTier === 'system' &&
+      existingModalSession.systemSlug === 'mail' &&
+      existingModalSession.conversationKind === undefined &&
+      conversationContext === undefined &&
+      systemSlug === 'mail' &&
+      (resolvedLaunchAccountKey === undefined || resolvedLaunchAccountKey === activeModalAccountKeyRef.current)
+    ) {
+      const nextParams = normalizeMiniAppLaunchParams(launchParams) ?? { route: 'home' }
+      setModalLiveLaunchParams((prev) => ({
+        revision: (prev?.revision ?? 0) + 1,
+        initialRevision: prev?.initialRevision ?? 0,
+        params: nextParams,
+      }))
+      arkmeUi.dismissMiniAppLaunch(revision)
+      return
+    }
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
     // Unmount any currently open modal so its cleanup invokes miniapps.desktop.close
     // and the loading dialog is immediately visible to the user.
     setSession(undefined)
+    setModalLiveLaunchParams(undefined)
     setActiveAccountKey(undefined)
     setActiveShareUrl(undefined)
     setLoading(true)
     setOpenError(undefined)
 
-    const { revision, extensionId, systemSlug, version, shareRef, launchParams, conversationContext, singleInstance, launchTeamRef, launchTeamHint, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel, teamLabel, teamScene, teamAccentColor } = launchRequest
-    const resolvedLaunchAccountKey = accountKey ?? authScope
     void openMiniAppInWindowOrFallback({
       ...(extensionId === undefined ? {} : { extensionId }),
       ...(systemSlug === undefined ? {} : { systemSlug }),
@@ -273,7 +301,8 @@ export function ArkmeMiniAppPlayerHost() {
         (resolvedLaunchAccountKey !== undefined &&
           resolvedExtensionId !== '' &&
           resolveDingTalkImportMiniAppExtensionId(resolvedLaunchAccountKey) === resolvedExtensionId)
-      if (resolvedLaunchAccountKey && resolvedExtensionId !== '' && !isStrictIsolatedOpen) {
+      const isMailSystemOpen = openedSession?.systemSlug === 'mail' || systemSlug === 'mail'
+      if (resolvedLaunchAccountKey && resolvedExtensionId !== '' && !isStrictIsolatedOpen && !isMailSystemOpen) {
         const lastPage = typeof launchParams?.page === 'string' ? launchParams.page.trim() : ''
         const directTeamId = launchTeamHint?.teamId
         const teamJotmoId = launchTeamHint?.teamJotmoId?.trim() ?? ''
@@ -341,6 +370,7 @@ export function ArkmeMiniAppPlayerHost() {
     return (
       <ArkmeMiniAppPlayerModal
         session={session}
+        {...(modalLiveLaunchParams === undefined ? {} : { liveLaunchParams: modalLiveLaunchParams })}
         {...(activeAccountKey === undefined ? {} : { accountKey: activeAccountKey })}
         {...(activeShareUrl === undefined ? {} : { shareUrl: activeShareUrl })}
         {...(activeTeamMeta.teamLabel ? { teamLabel: activeTeamMeta.teamLabel } : {})}
@@ -352,6 +382,7 @@ export function ArkmeMiniAppPlayerHost() {
           abortRef.current = null
           setLoading(false)
           setSession(undefined)
+          setModalLiveLaunchParams(undefined)
           setActiveAccountKey(undefined)
           setActiveShareUrl(undefined)
           if (closingSession.conversationKind !== undefined) {
@@ -366,6 +397,7 @@ export function ArkmeMiniAppPlayerHost() {
             abortRef.current = null
             setLoading(false)
             setSession(undefined)
+            setModalLiveLaunchParams(undefined)
             setActiveAccountKey(undefined)
             setActiveShareUrl(undefined)
             if (closingSession.conversationKind !== undefined) {

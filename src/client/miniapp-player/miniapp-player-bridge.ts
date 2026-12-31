@@ -30,6 +30,11 @@ import type {
 } from '../../miniapps/desktop-runtime.js'
 import type { ArkmeSourceItem } from '../../types.js'
 import {
+  SUPPORTED_MAIL_HOST_ACTIONS,
+  isSupportedMailHostAction,
+  isVerifiedMailSystemSession,
+} from './mail-system-host-actions.js'
+import {
   COLLECTION_WAIT_TIMEOUT_MS,
   PUBLISHED_MINIAPP_ID_RE,
   TRUSTED_TASK_FORM_URL_RE,
@@ -136,6 +141,12 @@ export interface UseMiniAppBridgeAndInputOptions {
     dismiss: boolean,
     signal?: AbortSignal,
   ) => Promise<{ status: string }>) | undefined>
+  onMailHostActionRef?: MutableRefObject<((
+    sessionId: string,
+    action: string,
+    payload: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) => Promise<Record<string, unknown>>) | undefined>
   accountKey: string | undefined
   resolvedAccountKey: string
   shareUrl: string | undefined
@@ -241,6 +252,7 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
     conversationReadingDateRef,
     lastPushedReadingDateRef,
     onLocateConversationMessageRef,
+    onMailHostActionRef,
     accountKey,
     resolvedAccountKey,
     shareUrl,
@@ -470,6 +482,27 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
             }
           }
         }
+        if (
+          ok &&
+          method === 'mp.host.getSupportedActions' &&
+          onMailHostActionRef?.current &&
+          isVerifiedMailSystemSession(activeSessionRef.current)
+        ) {
+          const currentResult = (outboundReply.result && typeof outboundReply.result === 'object'
+            ? outboundReply.result
+            : result) as Record<string, unknown> | undefined
+          const rawData = currentResult?.data && typeof currentResult.data === 'object'
+            ? (currentResult.data as Record<string, unknown>)
+            : {}
+          const existingActions = Array.isArray(rawData.actions)
+            ? rawData.actions.filter((a): a is string => typeof a === 'string')
+            : []
+          const mergedActions = Array.from(new Set([...existingActions, ...SUPPORTED_MAIL_HOST_ACTIONS]))
+          outboundReply = {
+            ...outboundReply,
+            result: { ...currentResult, data: { ...rawData, actions: mergedActions } },
+          }
+        }
         postReplyToIframe(outboundReply, callSessionId)
         if (activeSessionRef.current.privacyTier === 'strict_isolated') {
           clearCompanionSessionState?.()
@@ -676,6 +709,43 @@ export function useMiniAppBridgeAndInput(opts: UseMiniAppBridgeAndInputOptions) 
               postReplyToIframe({
                 v: 1, type: 'response', id: reqId, source: 'host', target: 'web', method,
                 result: { ok: false, data: null, error: { code: errorCode, message }, meta: {} },
+              }, callSessionId)
+            })
+          return
+        }
+        if (
+          isVerifiedMailSystemSession(activeSessionRef.current) &&
+          isSupportedMailHostAction(action)
+        ) {
+          const reqId = typeof envelope.id === 'string' ? envelope.id : ''
+          const callSessionId = activeSessionIdRef.current
+          const callGen = bridgeGenRef.current
+          const mailHandler = onMailHostActionRef?.current
+          if (!mailHandler) {
+            pushDiag({ method, ok: true, durationMs: Math.max(0, Date.now() - startedAt) })
+            postReplyToIframe({
+              v: 1, type: 'response', id: reqId, source: 'host', target: 'web', method,
+              result: { ok: true, data: { status: 'unsupported' }, error: null, meta: {} },
+            }, callSessionId)
+            return
+          }
+          const actionPayload = (params.payload && typeof params.payload === 'object' && !Array.isArray(params.payload) ? params.payload : {}) as Record<string, unknown>
+          void mailHandler(callSessionId, action, actionPayload, bridgeAbortRef.current?.signal)
+            .then((actionRes) => {
+              if (bridgeGenRef.current !== callGen || activeSessionIdRef.current !== callSessionId) return
+              pushDiag({ method, ok: true, durationMs: Math.max(0, Date.now() - startedAt) })
+              postReplyToIframe({
+                v: 1, type: 'response', id: reqId, source: 'host', target: 'web', method,
+                result: { ok: true, data: actionRes, error: null, meta: {} },
+              }, callSessionId)
+            })
+            .catch((err) => {
+              if (bridgeGenRef.current !== callGen || activeSessionIdRef.current !== callSessionId) return
+              const message = err instanceof Error ? err.message : tr('宿主动作执行失败')
+              pushDiag({ method, ok: false, code: 'host_action_failed', message, durationMs: Math.max(0, Date.now() - startedAt) })
+              postReplyToIframe({
+                v: 1, type: 'response', id: reqId, source: 'host', target: 'web', method,
+                result: { ok: false, data: null, error: { code: 'host_action_failed', message }, meta: {} },
               }, callSessionId)
             })
           return

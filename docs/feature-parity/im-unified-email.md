@@ -1,15 +1,18 @@
-# Arkme即我邮箱（`@arkme.cn`）桌面薄宿主契约 v3
+# Arkme即我邮箱（`@arkme.cn`）桌面薄宿主契约 v4
 
-> 最新编辑时间：2026-12-27 10:05 (UTC-08:00)
+> 最新编辑时间：2026-12-31 02:30 (UTC-08:00)
 
 ## 1. 定位与边界
 - 与 iOS / Android 100% 对齐，复用同一套 `mail-miniapp` 官方系统小程序（`trust_tier="system"`, `system_slug="mail"`, `scope="system:mail"`, `range="all"`）。
-- 桌面端只保留极薄宿主层：`ArkmeMailMiniAppWorkspace`、`desktop-runtime` / `sdk-runtime` / `validator` 注册、静态纯文本 `displayKind === 2` 邮件卡片（单击开 `route="detail"`，回复按钮开 `route="reply"`，覆盖个人私聊、外部邮箱单侧会话与团队消息通道）、团队外部邮箱新对话（`TeamAppService` 解码 `external_email`/`external_name`/`can_send_team_mail`/`isExternalEmail` 与顶层/合成 `mail_card`，`TeamMessagingPanel` 渲染信封头像、「外部邮箱」标签、邮件回复栏或只读权限条，且 `TeamConversationMessage` 按 `message.side === conversationSide` 修正成员自发本团队邮件的左右对齐）、以及顶部快捷 `+ -> 写邮件`、单聊与团队会话输入区 `+ -> 邮件`、侧栏「即我邮箱」、设置「即我邮箱」入口。
+- **桌面端统一走小程序独立新窗口（严禁再在主窗口内覆盖全屏自绘遮罩）**：所有桌面邮箱入口（侧栏「即我邮箱」、顶部快捷 `+ -> 写邮件`、单聊/团队会话输入区 `+ -> 邮件`、设置「即我邮箱」、静态邮件卡片点击 `route="detail"` 与回复按钮 `route="reply"`、以及独立会话窗内触发）统一经 `arkmeMailMiniApp.open(...)` → `arkmeUi.openMiniApp({ systemSlug: 'mail', singleInstance: true, ... })` → `ArkmeMiniAppPlayerHost` → `openMiniAppInWindowOrFallback` 在 Electron 独立 `BrowserWindow`（`?arkmeMiniApp=1`，`ArkmeMiniAppWindow` + `ArkmeMiniAppPlayerModal` + 统一 36px `ArkmeMiniAppWindowHeader`）中打开；老壳（`<= 3.0.44`）/Web 模式优雅回退至统一 `ArkmeMiniAppPlayerModal`（带 `role="dialog"` 与 `-webkit-app-region: no-drag`，并在已打开时支持原位热传 `liveLaunchParams`）。
+- **按账号单例复用与实时 `launch.params` 热切换**：`buildMiniAppWindowKey` 对 `systemSlug === 'mail'` 固定生成按账号单例键 `cloud:<accountKey>:system:mail`（不受 `route` / `team_ref` 拆分）；窗口已打开时复用 `bridge.focusExisting` 0ms 唤起聚焦并经 `BroadcastChannel` + `localStorage` 实时投递 `launch.params` 至已运行 iframe，触发 `mail-miniapp` `handleHotRelaunch` 无闪烁切路由。
+- 桌面端保留极薄宿主层：`mail-miniapp-controller`、`miniapp-player/mail-system-host-actions`（仅对验签通过的 `trustTier === 'system' && systemSlug === 'mail'` 暴露并执行 9 项邮件宿主动作，其中 `open_chat` / `open_user_world` / `open_team_world` / `open_miniapp` 在独立窗口内经 `publishMiniAppHostEvent` 回主窗 `bindMiniAppWindowMainHost` 执行）、`desktop-runtime` / `sdk-runtime` / `validator` 注册、静态纯文本 `displayKind === 2` 邮件卡片与团队外部邮箱通道。
 
-## 2. DO NOTs（安全红线）
+## 2. DO NOTs（安全与体验红线）
+- **严禁在主窗口内挂载无规范标题栏的 `position: fixed; inset: 0` 全屏自绘邮箱遮罩**（历史 `ArkmeMailMiniAppWorkspace` 已移除；防止与 macOS 红绿灯重叠或被 `#arkme-mac-window-drag-region` 吞掉关闭点击导致困死主界面）。
 - 严禁在聊天流中直接解析或渲染第三方 HTML 邮件。
-- 严禁在 `about:` / `data:` / `blob:` 子 iframe 注入 `window.mp`；宿主 `iframe` 锁定 `sandbox="allow-scripts allow-forms allow-modals"`（无 `allow-same-origin`），`postMessage` 必须校验 `event.source === iframeRef.current.contentWindow`。
-- 严禁放开社区小程序或 `system:contacts` 调用 `mp.data.mail.{query,mutate}`，也严禁 `system:mail` 调用 `mp.data.contacts.*`。
+- 严禁在 `about:` / `data:` / `blob:` 子 iframe 注入 `window.mp`；宿主 `iframe` 锁定 `sandbox="allow-scripts allow-forms allow-downloads"`（严禁 `allow-same-origin`），`postMessage` 必须校验 `event.source === iframeRef.current.contentWindow`。
+- 严禁放开社区小程序或 `system:contacts` 调用 `mp.data.mail.{query,mutate}` 或邮件专属 `mp.host.dispatchAction` 动作，也严禁 `system:mail` 调用 `mp.data.contacts.*`。
 
 ## 3. 源码锚点（arkme-dsh-plugin）
 - `src/miniapps/desktop-runtime.ts`
@@ -17,4 +20,8 @@
 - `src/miniapps/validator.ts`
 - `src/mail-card-metadata.ts`
 - `src/client/mail-miniapp-controller.ts`
-- `src/client/ArkmeMailMiniAppWorkspace.tsx`
+- `src/client/miniapp-window.ts`
+- `src/client/ArkmeMiniAppPlayerModal.tsx`
+- `src/client/ArkmeMiniAppPlayerHost.tsx`
+- `src/client/miniapp-player/miniapp-player-bridge.ts`
+- `src/client/miniapp-player/mail-system-host-actions.ts`

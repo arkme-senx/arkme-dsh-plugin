@@ -27,6 +27,7 @@ export const ARKME_MINIAPP_HASH_MAX_PAGE_LEN = 128
 const MINIAPP_EXTENSION_ID_RE = /^(?:mp-[0-9a-f]{32}|sys-[a-z0-9-]{1,124})$/
 const DESKTOP_SYSTEM_MINIAPP_SLUGS: Readonly<Record<string, string>> = {
 	'sys-account-devices': 'account-devices',
+	'sys-mail': 'mail',
 }
 const SHARE_REF_RE = /^extshare_[0-9a-f]{32}$/
 const MINIAPP_PAGE_RE = /^[a-zA-Z0-9/_-]{1,128}$/
