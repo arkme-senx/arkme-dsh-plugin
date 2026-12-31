@@ -17,6 +17,7 @@ import {
   openTrustedTaskFormExternalUrl,
 } from './miniapps/desktop-runtime.js'
 import { createDesktopSystemAccountBridge } from './miniapps/system-account-host-bridge.js'
+import { createDesktopSystemHardwareBridge } from './miniapps/system-hardware-host-bridge.js'
 import { scavengeRecordingImportTemporaryFiles } from './recording-import-routes.js'
 import {
   createArkmePooledFetch,
@@ -115,6 +116,10 @@ export interface CreateArkmeDesktopMiniAppRuntimeParams {
   readonly trustedSigningKeysInput?: string
   readonly openExternalUrl?: (url: string) => void | Promise<void>
   readonly fetchImpl?: typeof fetch
+  readonly getLocalHardwareOwners?: () => {
+    localCase?: LocalCaseOwner
+    localRecorder?: LocalRecorderOwner
+  }
 }
 
 export interface ArkmeDesktopMiniAppRuntimeHandle {
@@ -135,6 +140,7 @@ export function createArkmeDesktopMiniAppRuntime(
     trustedSigningKeysInput = ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
     openExternalUrl,
     fetchImpl,
+    getLocalHardwareOwners,
   } = params
   const runtime = new ArkmeDesktopMiniAppRuntime({
     extensionPost: async <T>(
@@ -170,6 +176,12 @@ export function createArkmeDesktopMiniAppRuntime(
     activityLedger: service.activityLedger,
     chatArchiveBridge: createDesktopChatArchiveBridge(service),
     systemAccountBridge: createDesktopSystemAccountBridge(service),
+    systemHardwareBridge: createDesktopSystemHardwareBridge({
+      service,
+      environment,
+      getActiveUserId: async () => (await sessionStore.read())?.userId ?? null,
+      ...(getLocalHardwareOwners ? { getLocalHardwareOwners } : {}),
+    }),
     resolveCommonGroupTarget: (target, signal) => service.resolveCommonGroupMiniAppTarget(target, signal),
     loadBoundConversationStats: async ({ conversationContext, timezone, timezoneOffsetMillis, startDate, endDate }, signal) => {
       const sourceRef = conversationContext.sourceRef?.trim() ?? ''

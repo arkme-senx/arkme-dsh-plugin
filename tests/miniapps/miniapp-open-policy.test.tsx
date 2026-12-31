@@ -183,6 +183,7 @@ describe('Desktop MiniApp Open Policy v2 (1B redline-safe direct open & single-c
         extensionId: 'mp-6677889900aabbccddeeff1122334455',
         grants: [{ scope: 'team_intake:read', range: 'all' }],
         declaredScopes: ['team_intake:read'],
+        declaredRequiredScopes: ['team_intake:read'],
       },
       extensionId: 'mp-6677889900aabbccddeeff1122334455',
     })
@@ -365,6 +366,59 @@ describe('Desktop MiniApp Open Policy v2 (1B redline-safe direct open & single-c
     })
     expect(failClosed.planMode).toBe('single_card')
     expect(failClosed.singleCardUsesAI).toBe(true)
+
+    // Ungranted required:false optional capabilities (e.g. location:attest, tag:manage, ai:complete)
+    // do not block public community direct_open, while auto-granted optional ai:complete still fails closed.
+    const withOptionalCaps = [
+      ...readOnlyPerms,
+      { scope: 'location:attest', default_range: 'all', reason: '可选定位证明', required: false },
+      { scope: 'tag:manage', default_range: 'all', reason: '可选标签整理', required: false },
+      { scope: 'ai:complete', default_range: 'all', reason: '可选 AI 摘要', required: false },
+    ]
+    const optionalDirectOpen = evaluateDesktopMiniAppOpenPolicy({
+      appName: '社区只读工具',
+      trustTier: 'community',
+      firstPartyOfficial: false,
+      isPublic: true,
+      openPolicy: {
+        policy_version: 'v2',
+        mode: 'direct_auto',
+        reason: 'community_l2_readonly_plus_optional',
+        redline_safe: true,
+        auto_grants: [
+          { scope: 'record:read', range: 'all' },
+          { scope: 'storage:private', range: 'created_by_app' },
+        ],
+      },
+      manifest: { name: '社区只读工具', permissions: withOptionalCaps },
+      normalizedPermissions: withOptionalCaps,
+      hasAcknowledgedPublicSocial: true,
+      extensionId: 'mp-cccccccccccccccccccccccccccccccc',
+    })
+    expect(optionalDirectOpen.planMode).toBe('direct_open')
+
+    const optionalAutoGrantedAI = evaluateDesktopMiniAppOpenPolicy({
+      appName: '社区只读工具',
+      trustTier: 'community',
+      firstPartyOfficial: false,
+      isPublic: true,
+      openPolicy: {
+        policy_version: 'v2',
+        mode: 'direct_auto',
+        reason: 'buggy_auto_grant_optional_ai',
+        redline_safe: true,
+        auto_grants: [
+          { scope: 'record:read', range: 'all' },
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'ai:complete', range: 'all' },
+        ],
+      },
+      manifest: { name: '社区只读工具', permissions: withOptionalCaps },
+      normalizedPermissions: withOptionalCaps,
+      hasAcknowledgedPublicSocial: true,
+      extensionId: 'mp-cccccccccccccccccccccccccccccccc',
+    })
+    expect(optionalAutoGrantedAI.planMode).toBe('single_card')
   })
 })
 
@@ -589,8 +643,9 @@ describe('ArkmeMiniAppPlayerModal one-time social & single-card consent UI', () 
     })
     expect(badRangePlan.planMode).toBe('single_card')
 
-    // 5. Post-merge invariant: priorSaved narrowed team_intake:read to [1], while new version adds team_intake:write(all) -> fails closed to legacy
-    const postMergeExceeds = evaluateDesktopMiniAppOpenPolicy({
+    // 5. Post-merge invariant: priorSaved narrowed team_intake:read to [1]; newly added optional team_intake:write(all) stays OFF,
+    //    while required team_intake:write(all) fails closed to legacy.
+    const postMergeOptional = evaluateDesktopMiniAppOpenPolicy({
       appName: '官方团队中枢',
       trustTier: 'official',
       firstPartyOfficial: true,
@@ -613,8 +668,157 @@ describe('ArkmeMiniAppPlayerModal one-time social & single-card consent UI', () 
         extensionId: 'mp-e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5',
         grants: [{ scope: 'team_intake:read', range: 'selected_teams', allowed_team_ids: [1] }],
         declaredScopes: ['team_intake:read'],
+        declaredRequiredScopes: ['team_intake:read'],
       },
     })
-    expect(postMergeExceeds.planMode).toBe('legacy')
+    expect(postMergeOptional.planMode).toBe('direct_open')
+    expect(postMergeOptional.autoGrants).toEqual([
+      { scope: 'team_intake:read', range: 'selected_teams', allowed_team_ids: [1] },
+    ])
+    const requiredIntakePerms = [
+      { scope: 'team_intake:read', default_range: 'selected_teams', reason: '读取需求', required: true },
+      { scope: 'team_intake:write', default_range: 'selected_teams', reason: '写入需求', required: true },
+    ]
+    const postMergeRequired = evaluateDesktopMiniAppOpenPolicy({
+      appName: '官方团队中枢',
+      trustTier: 'official',
+      firstPartyOfficial: true,
+      isPublic: true,
+      openPolicy: {
+        policy_version: 'v2',
+        mode: 'direct_auto',
+        redline_safe: true,
+        first_party_official: true,
+        auto_grants: [
+          { scope: 'team_intake:read', range: 'all' },
+          { scope: 'team_intake:write', range: 'all' },
+        ],
+      },
+      manifest: { name: '官方团队中枢', permissions: requiredIntakePerms },
+      normalizedPermissions: requiredIntakePerms,
+      hasAcknowledgedPublicSocial: true,
+      extensionId: 'mp-e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5',
+      priorSaved: {
+        extensionId: 'mp-e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5',
+        grants: [{ scope: 'team_intake:read', range: 'selected_teams', allowed_team_ids: [1] }],
+        declaredScopes: ['team_intake:read'],
+        declaredRequiredScopes: ['team_intake:read'],
+      },
+    })
+    expect(postMergeRequired.planMode).toBe('legacy')
+  })
+
+  it('never silently grants newly added read scopes on upgrade even when optional location:attest is exempted (R2-006)', () => {
+    const baseInput = {
+      appName: '社区读取工具',
+      trustTier: 'community' as const,
+      firstPartyOfficial: false,
+      isPublic: true,
+      hasAcknowledgedPublicSocial: true,
+      extensionId: 'mp-f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6',
+      priorSaved: {
+        extensionId: 'mp-f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6',
+        grants: [{ scope: 'storage:private', range: 'created_by_app' as const }],
+        declaredScopes: ['storage:private'],
+        declaredRequiredScopes: ['storage:private'],
+      },
+    }
+    const optionalReadPerms = [
+      { scope: 'storage:private', default_range: 'created_by_app', reason: '保存', required: true },
+      { scope: 'record:read', default_range: 'all', reason: '可选读取', required: false },
+      { scope: 'location:attest', default_range: 'all', reason: '定位', required: false },
+    ]
+    const optionalPlan = evaluateDesktopMiniAppOpenPolicy({
+      ...baseInput,
+      openPolicy: {
+        policy_version: 'v2',
+        mode: 'direct_auto',
+        redline_safe: true,
+        auto_grants: [
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'record:read', range: 'all' },
+        ],
+      },
+      manifest: { name: '社区读取工具', permissions: optionalReadPerms },
+      normalizedPermissions: optionalReadPerms,
+    })
+    expect(optionalPlan.planMode).toBe('direct_open')
+    expect(optionalPlan.autoGrants?.map((g) => g.scope)).toEqual(['storage:private'])
+
+    const requiredReadPerms = [
+      { scope: 'storage:private', default_range: 'created_by_app', reason: '保存', required: true },
+      { scope: 'record:read', default_range: 'all', reason: '必填读取', required: true },
+      { scope: 'location:attest', default_range: 'all', reason: '定位', required: false },
+    ]
+    const requiredPlan = evaluateDesktopMiniAppOpenPolicy({
+      ...baseInput,
+      openPolicy: {
+        policy_version: 'v2',
+        mode: 'direct_auto',
+        redline_safe: true,
+        auto_grants: [
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'record:read', range: 'all' },
+        ],
+      },
+      manifest: { name: '社区读取工具', permissions: requiredReadPerms },
+      normalizedPermissions: requiredReadPerms,
+    })
+    expect(requiredPlan.planMode).toBe('legacy')
+  })
+
+  it('fails closed to legacy when historical required status is unknown or record:read is promoted optional->required (R3-003)', () => {
+    const promotedPerms = [
+      { scope: 'storage:private', default_range: 'created_by_app', reason: '保存', required: true },
+      { scope: 'record:read', default_range: 'all', reason: '读取', required: true },
+      { scope: 'location:attest', default_range: 'all', reason: '定位', required: false },
+    ]
+    const commonArgs = {
+      appName: '社区读取工具',
+      trustTier: 'community' as const,
+      firstPartyOfficial: false,
+      isPublic: true,
+      hasAcknowledgedPublicSocial: true,
+      extensionId: 'mp-f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f7',
+      openPolicy: {
+        policy_version: 'v2' as const,
+        mode: 'direct_auto' as const,
+        redline_safe: true,
+        auto_grants: [
+          { scope: 'storage:private', range: 'created_by_app' as const },
+          { scope: 'record:read', range: 'all' as const },
+        ],
+      },
+      manifest: { name: '社区读取工具', permissions: promotedPerms },
+      normalizedPermissions: promotedPerms,
+    }
+
+    // Cloud-only history without declaredRequiredScopes must fail closed to legacy.
+    const unknownHistoryPlan = evaluateDesktopMiniAppOpenPolicy({
+      ...commonArgs,
+      priorSaved: {
+        extensionId: 'mp-f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f7',
+        grants: [
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'record:read', range: 'all' },
+        ],
+      },
+    })
+    expect(unknownHistoryPlan.planMode).toBe('legacy')
+
+    // Local history proves record:read was optional (not in declaredRequiredScopes) -> fail closed to legacy.
+    const promotedFromOptionalPlan = evaluateDesktopMiniAppOpenPolicy({
+      ...commonArgs,
+      priorSaved: {
+        extensionId: 'mp-f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f7',
+        grants: [
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'record:read', range: 'all' },
+        ],
+        declaredScopes: ['storage:private', 'record:read'],
+        declaredRequiredScopes: ['storage:private'],
+      },
+    })
+    expect(promotedFromOptionalPlan.planMode).toBe('legacy')
   })
 })

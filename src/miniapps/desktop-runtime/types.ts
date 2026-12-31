@@ -13,6 +13,10 @@ import type {
   DesktopMiniAppSystemAccountBridge,
   SystemAccountPreparedAction,
 } from '../system-account-host-bridge.js'
+import type {
+  DesktopMiniAppSystemHardwareBridge,
+  HardwareNativeFlowDirective,
+} from '../system-hardware-host-bridge.js'
 import {
   ARKME_MINIAPP_LIMITS,
   type DesktopMiniAppCommonGroupTarget,
@@ -186,6 +190,8 @@ export interface DesktopMiniAppBridgeCallResult {
   refreshSurfaces?: true
   /** Signals the renderer host to navigate to the user's self file-transfer conversation. */
   openFileTransfer?: true
+  /** Signals the renderer host to open a native hardware sub-flow (e.g. legacy USB recorder workspace or switch back). */
+  hardwareNativeFlow?: HardwareNativeFlowDirective
   /** Validated record UID when host handles mp.ui.openEvidence({ kind: 'record', uid }) via Desktop record detail drawer. */
   openEvidenceRecordUid?: string
   /** Resolved conversation source item when host handles mp.host.dispatchAction({ action: 'open_common_group' }). */
@@ -622,6 +628,8 @@ export interface ArkmeDesktopMiniAppRuntimeOptions {
   }) => Promise<void>
   /** Optional host bridge for verified `trust_tier="system"` `account-devices` System MiniApp. */
   systemAccountBridge?: DesktopMiniAppSystemAccountBridge
+  /** Optional host bridge for verified `trust_tier="system"` `hardware-devices` System MiniApp. */
+  systemHardwareBridge?: DesktopMiniAppSystemHardwareBridge
   /** Optional host callback resolving a verified common-group target into a navigable ArkmeSourceItem (personal or team-delegated). */
   resolveCommonGroupTarget?: (target: DesktopMiniAppCommonGroupTarget, signal?: AbortSignal) => Promise<ArkmeSourceItem>
   /** Bounded wait for flushing pending activity ledger events during `close()` (default 1500ms). */
@@ -774,6 +782,7 @@ export interface PersistedDesktopGrantRecord {
   webSha256: string
   grants: DesktopMiniAppGrantInput[]
   declaredScopes?: string[]
+  declaredRequiredScopes?: string[]
   declaredScopesIncomplete?: boolean
   updatedAt: number
 }
