@@ -49,6 +49,22 @@ export interface ArkmeTeamDataSpaceCollectionGrant {
   write?: boolean
   delete?: boolean
   actions?: string[]
+  extra?: Record<string, unknown>
+}
+
+export interface ArkmeTeamDataSpaceCollectionGrantSpec {
+  name: string
+  owner_extension_id?: string
+  can_grant_read: boolean
+  can_grant_write: boolean
+  can_grant_delete: boolean
+  available_actions?: string[]
+  write_policy: string
+  delete_policy: string
+  visibility_mode: string
+  server_only_write?: boolean
+  mountable: boolean
+  write_enabled_in_env: boolean
 }
 
 /** Host-internal wire model from `jotmo-extension-publish` (NEVER send raw to renderer/tools/SDK). */
@@ -67,6 +83,7 @@ export interface ArkmeTeamDataSpaceWire {
   status: string
   collection_names: string[]
   collection_policies?: Record<string, Record<string, unknown>>
+  grantable_collections?: ArkmeTeamDataSpaceCollectionGrantSpec[]
   capabilities?: ArkmeTeamDataSpaceCapabilities
   stats?: ArkmeTeamDataSpaceStats
   created_by_user_id?: number
@@ -88,6 +105,7 @@ export interface ArkmeTeamDataSpaceBindingWire {
   binding_revision: number
   status: string
   granted_by_user_id?: number
+  extra?: Record<string, unknown>
   created_at: number
   updated_at: number
 }
@@ -145,6 +163,7 @@ export interface ArkmeTeamDataSpaceView {
   policy_revision: number
   status: string
   collection_names: string[]
+  grantable_collections?: ArkmeTeamDataSpaceCollectionGrantSpec[]
   capabilities?: ArkmeTeamDataSpaceCapabilities
   stats?: ArkmeTeamDataSpaceStats
   created_at: number
@@ -163,6 +182,7 @@ export interface ArkmeTeamDataSpaceBindingView {
   approved_manifest_sha256?: string
   binding_revision: number
   status: string
+  extra?: Record<string, unknown>
   created_at: number
   updated_at: number
 }

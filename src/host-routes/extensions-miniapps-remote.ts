@@ -316,6 +316,18 @@ const reader = marketReader()
   'miniapps.team.data-spaces.bindings.grant': async (ctx) => {
     const { params, requestSignal } = ctx
     const approvedVersion = stringParam(params, 'approvedVersion').trim()
+    const rawExpectedRev = params.expectedBindingRevision
+    const expectedBindingRevision = rawExpectedRev === undefined
+      ? undefined
+      : typeof rawExpectedRev === 'number'
+        ? rawExpectedRev
+        : Number.NaN
+    const rawExtra = params.extra
+    const extra = rawExtra === undefined
+      ? undefined
+      : (rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra)
+        ? rawExtra as Record<string, unknown>
+        : null)
     const rawGrants = params.collectionGrants
     const collectionGrants = (rawGrants && typeof rawGrants === 'object' && !Array.isArray(rawGrants)
       ? rawGrants
@@ -327,6 +339,8 @@ const reader = marketReader()
       extensionId: stringParam(params, 'extensionId'),
       mountKey: stringParam(params, 'mountKey'),
       ...(approvedVersion === '' ? {} : { approvedVersion }),
+      ...(expectedBindingRevision === undefined ? {} : { expectedBindingRevision }),
+      ...(extra === undefined ? {} : { extra: extra as Record<string, unknown> }),
       collectionGrants,
       ...(expectedUserId === undefined ? {} : { expectedUserId }),
     }, requestSignal)

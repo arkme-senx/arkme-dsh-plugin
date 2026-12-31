@@ -141,9 +141,16 @@ export interface MiniAppTeamStorageDecl {
   collections?: MiniAppTeamStorageCollectionDecl[]
 }
 
+export type MiniAppTeamDataMountAccess = 'read' | 'write' | 'read_write' | (string & {})
+
 export interface MiniAppTeamDataMountCollectionDecl {
   name: string
-  access: 'read'
+  access: MiniAppTeamDataMountAccess
+  delete?: boolean
+  actions?: string[]
+  create_if_absent?: boolean
+  initial_policy?: Record<string, unknown>
+  [key: string]: unknown
 }
 
 export interface MiniAppTeamDataMountDecl {
@@ -591,6 +598,14 @@ export type MiniAppBridgeErrorCode =
   | 'team_data_space_binding_not_found'
   | 'team_data_space_binding_conflict'
   | 'team_data_space_mount_read_only'
+  | 'team_data_space_write_disabled'
+  | 'team_data_space_mount_write_denied'
+  | 'team_data_space_mount_action_denied'
+  | 'team_data_space_mount_collection_reserved'
+  | 'team_data_space_binding_revision_conflict'
+  | 'team_data_space_collection_conflict'
+  | 'team_data_space_collection_limit_exceeded'
+  | 'team_data_space_policy_revision_conflict'
   | 'team_data_space_mount_not_bound'
   | 'team_data_space_mount_reapproval_required'
   | 'team_data_space_mount_collection_denied'

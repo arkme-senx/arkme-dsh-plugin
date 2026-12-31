@@ -171,6 +171,8 @@ export const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.teamCollection.query': 'storage:team',
   'mp.teamCollection.sync': 'storage:team',
   'mp.teamCollection.listMounts': 'storage:team',
+  'mp.teamCollection.attendanceWifiCheck': 'storage:team',
+  'mp.teamCollection.attendancePunch': 'storage:team',
   'mp.teamCollection.attendanceRemind': 'storage:team',
   'mp.location.requestPermission': 'location:attest',
   'mp.location.attest': 'location:attest',
