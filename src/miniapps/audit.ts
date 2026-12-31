@@ -1293,6 +1293,14 @@ export function buildAuditMockBridgeScript(params: {
         var denied = requireScope('mp.teamCollection.listMounts', 'storage:team'); if (denied) return denied;
         return okCall('mp.teamCollection.listMounts', { team_id: (p && p.team_id) || 1, mounts: [] });
       },
+      attendanceWifiCheck: function (p) {
+        var denied = requireScope('mp.teamCollection.attendanceWifiCheck', 'storage:team'); if (denied) return denied;
+        return okCall('mp.teamCollection.attendanceWifiCheck', { matched: false, match_type: 'none', wifi_configured: false, allow_field_punch: false });
+      },
+      attendancePunch: function (p) {
+        var denied = requireScope('mp.teamCollection.attendancePunch', 'storage:team'); if (denied) return denied;
+        return Promise.reject({ code: 'upstream_unavailable', message: 'audit mock does not support attendance punch' });
+      },
       attendanceRemind: function (p) {
         var denied = requireScope('mp.teamCollection.attendanceRemind', 'storage:team'); if (denied) return denied;
         return okCall('mp.teamCollection.attendanceRemind', { sent: false });

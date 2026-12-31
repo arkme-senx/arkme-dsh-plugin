@@ -114,7 +114,7 @@ export async function executeHandleBridgeCallWithSession(
       'mp.local.get', 'mp.local.set', 'mp.local.remove', 'mp.local.listKeys', 'mp.local.getMeta', 'mp.local.clear',
       'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
       'mp.collection.upsert', 'mp.collection.delete', 'mp.collection.query', 'mp.collection.sync', 'mp.collection.beginMigration', 'mp.collection.commitMigration', 'mp.collection.abortMigration',
-      'mp.teamCollection.upsert', 'mp.teamCollection.delete', 'mp.teamCollection.query', 'mp.teamCollection.sync', 'mp.teamCollection.listMounts', 'mp.teamCollection.attendanceRemind',
+      'mp.teamCollection.upsert', 'mp.teamCollection.delete', 'mp.teamCollection.query', 'mp.teamCollection.sync', 'mp.teamCollection.listMounts', 'mp.teamCollection.attendanceWifiCheck', 'mp.teamCollection.attendancePunch', 'mp.teamCollection.attendanceRemind',
       'mp.location.getPermissionStatus', 'mp.location.requestPermission', 'mp.location.attest',
       'mp.ai.complete',
       'mp.notification.getPermissionStatus', 'mp.notification.requestPermission',
@@ -1307,7 +1307,7 @@ export async function executeHandleBridgeCallWithSession(
       return okReply(await handleTeamCollectionMethod(host, session, method, teamId, params, input.signal))
     } catch (error) {
       const mapped = mapTeamCollectionError(error)
-      return errReply(mapped.code, mapped.message)
+      return errReply(mapped.code, mapped.message, mapped.meta)
     }
   }
 

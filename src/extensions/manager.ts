@@ -901,6 +901,8 @@ export class ArkmeExtensionManager {
     extension_id: string
     mount_key: string
     approved_version?: string
+    expected_binding_revision?: number
+    extra?: Record<string, unknown>
     collection_grants: Record<string, import('./types.js').ArkmeTeamDataSpaceCollectionGrant>
   }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<import('./types.js').ArkmeTeamDataSpaceBindingGrantWire> {
     return await this.client.grantTeamDataSpaceBinding(input, signal, options)
