@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/chat-display-order-inversion.md
 import type {
   ArkmeGroupAiPolishNotice,
   ArkmeGroupAiPolishSnapshot,
@@ -25,6 +26,8 @@ export interface ArkmeConversationTimelineSnapshot {
   /** Record-owner projection revision. Chat timelines must use latestSequence instead. */
   recordRevision?: number
   latestSequence?: number
+  /** Highest known session sequence confirmed absent from the latest display tail (e.g. inverted display_order_at). */
+  exhaustedLatestSequence?: number
 }
 
 export interface ArkmeConversationTimelineSequenceRange {
@@ -100,8 +103,11 @@ export function arkmeShouldRefreshChatTimeline(
   latestSequence?: number,
 ): boolean {
   if (arkmeConversationTimelineExpired(snapshot, nowMillis)) return true
-  const cachedLatestSequence = snapshot?.unified ? unifiedTimelineMessageSequence(snapshot.unified)
-    : Math.max(snapshot?.latestSequence ?? 0, latestTimelineSequence(snapshot?.items ?? []))
+  const cachedLatestSequence = Math.max(
+    snapshot?.exhaustedLatestSequence ?? 0,
+    snapshot?.unified ? unifiedTimelineMessageSequence(snapshot.unified)
+      : Math.max(snapshot?.latestSequence ?? 0, latestTimelineSequence(snapshot?.items ?? [])),
+  )
   return latestSequence !== undefined && latestSequence > cachedLatestSequence
 }
 

@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v146
+# 跨端功能契约与避坑索引 v147
 
-> 最新编辑时间：2026-12-31 20:07 (UTC+08:00)
+> 最新编辑时间：2026-12-31 04:18 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **聊天展示时间倒挂防护（桌面端 `mode="newer"` 轮询风暴有界熔断、缓存 `exhaustedLatestSequence` 持久记忆与最新窗口底部锁定快照未读消退）** | 🟢 101/101 单测 + `preflight` + `pnpm build` + R1/R2 外部交叉评审全修与独立自审通过，合入 `dev` → `master` 发布（`fix/c20261231-chat-send-at-order-inversion`） | v2 | [chat-display-order-inversion.md](./chat-display-order-inversion.md) | `src/client/{chat-tail-exhaustion,conversation-memory-cache}.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-31 04:18 |
 | **Host 边界异常归一化、脱敏白名单诊断日志、Arko 纯读分道、本地恢复类型化、来源独立错误队列与模型目录 1024 护栏** | 🟢 跨模型交叉评审收敛 + 双 `tsc`/`build`/全量测试门禁验证后合入 `dev` → `master` 发布（`codex/c20261231-host-error-and-model-catalog-cap`） | v2 | [host-error-and-arko-model-catalog.md](./host-error-and-arko-model-catalog.md) | `src/host-api.ts`, `src/services/service-error.ts`, `src/services/arko-service/{shared,conversations-and-history,turn-execution}.ts`, `src/client/{arko/arko-surface-helpers,ArkmeArkoSurface}.ts(x)` | 2026-12-31 20:07 |
 | **桌面端「本地设备」官方系统小程序并行验证与 `mp.systemHardware.*` 薄语义宿主桥（`system_slug="hardware-devices"`、`system:hardware.devices`、`bridge 2.17.0`、零自动开 CP210x 串口、`doNotUnplug` 原生横幅常驻与 `「体验新版」` 可逆切换）** | 🧪 Phase 1 开发、单测与跨模型评审验证中（`feat/c20261231-hardware-devices-miniapp`，配套 `jotmo-extension-publish` + `jotmo-frontend-web` + `jotmo-frontend-ios`） | v1 | [hardware-devices-system-miniapp.md](./hardware-devices-system-miniapp.md) | `src/miniapps/{types,validator,self-heal,openapi-sync,system-hardware-host-bridge,desktop-runtime.ts,desktop-runtime/*}.ts`, `src/client/{hardware-devices-miniapp-pref,use-scoped-miniapp-workspace}.ts`, `src/client/recordings/{HardwareDevicesMiniAppPanel,LocalRecorderEntry}.tsx`, `src/{platform-runtime-factory,standalone-core,index}.ts` | 2026-12-31 18:30 |
 | **团队归属小程序全生命周期管理（创建者/管理员四面覆盖：`TeamMiniAppManageModal` 4 状态管理台、详情页服务端 `can_*` 治理栏、`teamMiniAppAdminV1` 11 项 SDK、DSH Tools 与 CLI、零裸 `team_id` 泄露）** | 🟢 3 轮跨模型交叉评审收敛 + 双 `tsc`/`build`/全量测试门禁通过，合入 `dev` → `master` 发布（`codex/c20261231-team-miniapp-admin`） | v1 | [team-miniapp-admin.md](./team-miniapp-admin.md) | `src/extensions/team-miniapp-admin.ts`, `src/host-routes/extensions-miniapps-remote.ts`, `src/sdk/domains/extensions-remote.ts`, `src/tools/miniapps/index.ts`, `src/miniapps/{publisher,openapi-client,cli}.ts`, `src/client/{team-phase1/TeamMiniAppManageModal,team-phase1/TeamSpacePanel,ArkmeExtensionDetailModal,ArkmeExtensionPublishDialog,ArkmeUnifiedMarketPage}.tsx` | 2026-12-31 15:58 |
