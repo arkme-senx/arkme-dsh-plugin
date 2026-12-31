@@ -1,5 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/member-join-display-name.md@v1; docs/feature-parity/desktop-proxy-im-latency.md@v3; docs/feature-parity/chat-display-order-inversion.md@v1 (跨端对齐必读：群聊入群提示、全局代理连接池传输、发送结果待确认单主权草稿恢复与展示时间倒挂未读熔断)
-import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
+// PARITY_SPEC: docs/feature-parity/member-join-display-name.md@v1; docs/feature-parity/desktop-proxy-im-latency.md@v3; docs/feature-parity/chat-display-order-inversion.md@v2 (跨端对齐必读：群聊入群提示、全局代理连接池传输、发送结果待确认单主权草稿恢复与展示时间倒挂未读熔断)
 import { arkmeTimelineConversationPreview, combineMediaPreviewPrefix, formatContentBlocksMediaMarker, normalizePreviewDisplayText } from '../message-preview.js'
 import { findConversationRecord, matchesConversationRecord, type ConversationRecordTarget } from '../timeline-record-target.js'
 import { ArkmeRecallDetail, ArkmeRecallPolicyCard, ArkmeRecallPolicyPanel, ArkmeRecalledMessage,

@@ -179,6 +179,13 @@ export async function executeHandleBridgeCallWithSession(
             'mp.systemAccount.openFileTransfer',
           ]
         : []),
+      ...(session.trustTier === 'system' && session.systemSlug === 'hardware-devices'
+        ? [
+            'mp.systemHardware.getCapabilities',
+            'mp.systemHardware.getSnapshot',
+            'mp.systemHardware.invoke',
+          ]
+        : []),
     ].filter((m) => !isStrictIsolated || (!m.startsWith('mp.ai.') && !m.startsWith('mp.activity.') && !m.startsWith('mp.notification.') && !m.startsWith('mp.cache.') && !m.startsWith('mp.location.')))
   const capabilitiesPayload = {
     platform: 'desktop-preview',
@@ -1063,6 +1070,69 @@ export async function executeHandleBridgeCallWithSession(
       return okReply(await host.options.chatArchiveBridge.manageWechatImport(action, actionParams, input.signal))
     } catch (error) {
       return errReply('handler_error', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  if (method.startsWith('mp.systemHardware.')) {
+    // Fail-closed per-call security gate: ONLY cryptographically verified trust_tier="system",
+    // systemSlug="hardware-devices", confirmed granted scope "system:hardware.devices", and active matching user.
+    if (session.trustTier !== 'system' || session.systemSlug !== 'hardware-devices') {
+      return errReply('permission_denied', 'mp.systemHardware.* 仅对官方签名的「我的设备」系统小程序开放')
+    }
+    const grantedScopes = session.grantsConfirmed ? session.grantedPermissions : []
+    if (!grantedScopes.some((g) => g.scope === 'system:hardware.devices')) {
+      return errReply('permission_denied', '缺少已确认的 system:hardware.devices 权限')
+    }
+    if (!host.options.systemHardwareBridge) {
+      return errReply('bridge_unsupported', '当前桌面宿主未启用个人硬件设备桥接服务')
+    }
+    const activeUserId = await host.options.currentUserId().catch(() => undefined)
+    if (!activeUserId || (session.userId !== undefined && session.userId > 0 && activeUserId !== session.userId)) {
+      return errReply('account_changed', '账号状态已变化，请关闭后重新打开')
+    }
+    const hwBridge = host.options.systemHardwareBridge
+    try {
+      if (method === 'mp.systemHardware.getCapabilities') {
+        return okReply(await hwBridge.getCapabilities(activeUserId))
+      }
+      if (method === 'mp.systemHardware.getSnapshot') {
+        const snap = await hwBridge.getSnapshot(
+          {
+            refresh: params.refresh !== false,
+            probeUsb: params.probe_usb === true,
+            ...(typeof params.case_id === 'string' && params.case_id.trim() ? { caseId: params.case_id.trim() } : {}),
+            expectedUserId: activeUserId,
+          },
+          input.signal,
+        )
+        return okReply(snap)
+      }
+      if (method === 'mp.systemHardware.invoke') {
+        const action = typeof params.action === 'string' ? params.action.trim() : ''
+        const actionPayload = params.payload && typeof params.payload === 'object' && !Array.isArray(params.payload)
+          ? (params.payload as Record<string, unknown>)
+          : {}
+        const opId = typeof params.op_id === 'string' ? params.op_id.trim() : undefined
+        const outcome = await hwBridge.invoke(
+          {
+            action,
+            payload: actionPayload,
+            ...(opId ? { opId } : {}),
+            expectedUserId: activeUserId,
+          },
+          input.signal,
+        )
+        return {
+          ...okReply(outcome.data),
+          ...(outcome.hardwareNativeFlow ? { hardwareNativeFlow: outcome.hardwareNativeFlow } : {}),
+        }
+      }
+      return errReply('bridge_unsupported', `不支持的硬件桥方法：${method}`)
+    } catch (error) {
+      const errCode = typeof (error as { code?: unknown })?.code === 'string'
+        ? String((error as { code: string }).code)
+        : 'handler_error'
+      return errReply(errCode, error instanceof Error ? error.message : String(error))
     }
   }
 

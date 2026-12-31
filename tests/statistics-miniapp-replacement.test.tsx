@@ -761,6 +761,7 @@ describe('Official Statistics MiniApp Desktop Replacement', () => {
         policy_version: 'v2',
         mode: 'direct_auto',
         reason: 'official_direct_auto',
+        first_party_official: true,
         redline_safe: true,
         auto_grants: [
           { scope: 'record:read', range: 'all' },
@@ -808,6 +809,7 @@ describe('Official Statistics MiniApp Desktop Replacement', () => {
                   policy_version: 'v2',
                   mode: 'direct_auto',
                   reason: 'official_direct_auto',
+                  first_party_official: true,
                   redline_safe: true,
                   auto_grants: [
                     { scope: 'record:read', range: 'all' },

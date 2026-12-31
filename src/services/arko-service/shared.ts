@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/host-error-and-arko-model-catalog.md (跨端对齐必读：Host 边界异常归一化、脱敏日志、Arko 模型目录 1024 护栏与来源作用域错误横幅)
 import { executionMetadata } from '../../model-execution.js'
 import type { ArkmeLocalFile } from '../../file-transfer-contract.js'
 import type { GeneratedArtifacts } from '../../generated-artifacts.js'
@@ -85,6 +86,7 @@ export const ARKO_COMPLETED_STATUS = 'completed'
 export const ARKO_STREAM_TIMEOUT_STATUS = 'stream_timeout'
 export const ARKO_HISTORY_PAGE_LIMIT = 50
 export const ARKO_MODEL_ROUTE_MAX_LENGTH = 320
+export const ARKO_MODEL_CATALOG_MAX_OPTIONS = 1024
 const ARKO_MODEL_ROUTE_PATTERN = /^[a-z0-9][a-z0-9.-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9._:@-]*){1,4}$/
 
 export const ARKO_RUN_STATUSES = new Set([
@@ -224,14 +226,24 @@ function arkoModelOptionFromData(value: unknown): ArkmeArkoModelOption {
 }
 
 export function arkoModelCatalogFromData(data: Record<string, unknown>): ArkmeArkoModelCatalog {
+  const rawItems = listValue(data.items)
+  if (rawItems.length === 0 || rawItems.length > ARKO_MODEL_CATALOG_MAX_OPTIONS) {
+    if (rawItems.length > ARKO_MODEL_CATALOG_MAX_OPTIONS) {
+      console.warn('dsh-arkme: arko_model_catalog_limit_exceeded', {
+        count: rawItems.length,
+        limit: ARKO_MODEL_CATALOG_MAX_OPTIONS,
+      })
+    }
+    throw new ArkmePluginError('arko-model-contract-invalid', 'Arko 模型目录响应无效', true, 502)
+  }
   const defaultRouteKey = arkoModelRouteKey(data.default_route_key)
   const effectiveRouteKey = arkoModelRouteKey(data.effective_route_key)
   const selectionSource = stringValue(data.selection_source)
-  const options = listValue(data.items).map(arkoModelOptionFromData)
+  const options = rawItems.map(arkoModelOptionFromData)
   const routeKeys = new Set(options.map(option => option.routeKey))
   const selected = options.filter(option => option.selected)
   if ((selectionSource !== 'default' && selectionSource !== 'personal' && selectionSource !== 'unavailable')
-    || options.length === 0 || options.length > 256 || routeKeys.size !== options.length
+    || routeKeys.size !== options.length
     || !routeKeys.has(defaultRouteKey)
     || (selectionSource === 'unavailable'
       ? routeKeys.has(effectiveRouteKey) || selected.length !== 0

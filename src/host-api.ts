@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/host-error-and-arko-model-catalog.md (跨端对齐必读：Host 边界异常归一化、脱敏日志、Arko 模型目录 1024 护栏与来源作用域错误横幅)
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AppMigrationManager } from './app-migration.js'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
@@ -36,12 +37,59 @@ import { RECORD_MANIFEST_IMPORT_MAX_HTTP_REQUEST_BYTES } from './record-manifest
 import { RECORDING_DELETION_CONFIRMATION_QUERY } from './recording-deletion-contract.js'
 import { RecordingImportContractError } from './recording-import-contract.js'
 import { ArkmeDirectMessageAdmissionError } from './services/direct-message-admission-service.js'
+import { extractSafeErrorDiagnostic, normalizeHostCoordinatorError } from './services/service-error.js'
 import type { TeamServicePort } from './services/team-service.js'
 import type { TeamAppOperation } from './team-app-contract.js'
 import { ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES, type ArkmePluginRequest, type ArkmePluginResponse } from './types.js'
 import { isOriginTrusted } from './web-cookie-session-store.js'
 
 export type { ArkmeExtensionRuntimeInvoker }
+
+const HOST_DIAGNOSTIC_SPECIAL_OPERATIONS = new Set([
+  'recording.deletion.confirmation',
+  'calendar.day-review.confirmation',
+  'remote.session.observe',
+  'remote.sessions.observe',
+  'arko.export',
+  'data.export',
+])
+
+const HOST_DIAGNOSTIC_LOCAL_RECORDER_OPERATIONS = new Set([
+  'recorders.local.snapshot',
+  'recorders.local.discover',
+  'recorders.local.sync',
+  'recorders.local.stop',
+  'recorders.local.recordings',
+  'recorders.local.prepare',
+  'recorders.local.import',
+  'recorders.local.import-batch',
+  'recorders.local.pendant.probe',
+  'recorders.local.pendant.sync',
+  'recorders.local.pendant.stop',
+  'recorders.local.pendant.sync-time',
+  'recorders.local.pendant.reclaim',
+  'recorders.local.case.refresh',
+  'recorders.local.case.upgrade',
+  'recorders.local.case.diagnostics',
+  'recorders.local.case.wifi.list',
+  'recorders.local.case.wifi.scan',
+  'recorders.local.case.wifi.set',
+  'recorders.local.case.wifi.delete',
+  'recorders.local.case.sd.auto-clean',
+  'recorders.local.case.sd.clean',
+  'recorders.local.case.sd.clean-status',
+])
+
+function safeDiagnosticOperationName(operation: string | undefined): string {
+  if (!operation) return 'unknown'
+  if (HOST_DIAGNOSTIC_SPECIAL_OPERATIONS.has(operation)
+    || Object.hasOwn(HOST_ROUTE_TABLE, operation)
+    || HOST_DIAGNOSTIC_LOCAL_RECORDER_OPERATIONS.has(operation)) {
+    return operation
+  }
+  if (operation.startsWith('team.app.')) return 'team.app'
+  return 'unknown'
+}
 
 const MAX_STANDARD_REQUEST_BYTES = 128 * 1024
 
@@ -320,9 +368,11 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       if (!res.writableEnded) controller.abort(new Error('Arkme Browser request disconnected'))
     }
     res.once('close', abortDisconnectedRequest)
+    let operationName: string | undefined
     try {
       const confirmationUrl = new URL(req.url ?? '/', `http://localhost:${options.expectedPort}`)
       if (confirmationUrl.searchParams.has(RECORDING_DELETION_CONFIRMATION_QUERY)) {
+        operationName = 'recording.deletion.confirmation'
         if (!isLoopback(req.socket.remoteAddress) || ![`localhost:${options.expectedPort}`, `127.0.0.1:${options.expectedPort}`].includes(req.headers.host ?? '')) {
           throw new ArkmePluginError('loopback-required', '请在当前电脑上确认录音删除', false, 403)
         }
@@ -330,6 +380,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         return
       }
       if (confirmationUrl.searchParams.has('dayReviewConfirmation')) {
+        operationName = 'calendar.day-review.confirmation'
         if (!isLoopback(req.socket.remoteAddress) || ![`localhost:${options.expectedPort}`, `127.0.0.1:${options.expectedPort}`].includes(req.headers.host ?? '')) throw new ArkmePluginError('loopback-required', '确认只能从当前本机页面打开', false, 403)
         const id = confirmationUrl.searchParams.get('dayReviewConfirmation')!
         if (req.method === 'GET' && confirmationUrl.searchParams.has('intent')) {
@@ -358,6 +409,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         }
       }
       const request = await readRequest(req)
+      operationName = request.operation
       const params = request.params ?? {}
       if ((request.operation === 'external-ai.local-client.connect'
         || request.operation === 'external-ai.antigravity-remote.status'
@@ -536,7 +588,8 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       const value = await (lane === undefined ? dispatch() : service.runWithReadPriority(lane, dispatch))
       writeJson(res, 200, { ok: true, value }, started, phases)
     } catch (error) {
-      if (controller.signal.aborted && res.destroyed) return
+      if (res.writableEnded || res.destroyed || (controller.signal.aborted && res.destroyed)) return
+      const normalizedCoordinator = normalizeHostCoordinatorError(error)
       const known = error instanceof ArkmePluginError
         ? error
         : error instanceof ArkmePluginUpdateError
@@ -547,7 +600,16 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
           ? new ArkmePluginError(error.code, error.message, error.retryable, error.code.endsWith('-conflict') ? 409 : 400)
         : error instanceof DshRemoteError
           ? new ArkmePluginError(error.code, error.message, error.retryable, error.retryable ? 503 : 409)
+        : normalizedCoordinator !== undefined
+          ? normalizedCoordinator
           : new ArkmePluginError('internal-error', 'Arkme 插件处理失败', true, 500, { cause: error })
+      if (known.code === 'internal-error' && !(error instanceof ArkmePluginError)) {
+        console.error('dsh-arkme: host_api_internal_error', {
+          operation: safeDiagnosticOperationName(operationName),
+          httpStatus: known.httpStatus,
+          ...extractSafeErrorDiagnostic(error),
+        })
+      }
       writeJson(res, known.httpStatus, {
         ok: false,
         error: { code: known.code, message: known.message, retryable: known.retryable,

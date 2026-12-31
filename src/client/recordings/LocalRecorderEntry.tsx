@@ -36,6 +36,8 @@ import { parseArkmeLocalDateTime } from '../ArkmeLocalDateTimeInput.js'
 import { CloudCaseDetail } from './CloudCaseDetail.js'
 import { CaseStorageSheet } from './CaseStorageSheet.js'
 import { CaseWifiSheet } from './CaseWifiSheet.js'
+import { HardwareDevicesMiniAppPanel } from './HardwareDevicesMiniAppPanel.js'
+import { arkmeHardwareDevicesMiniAppPref } from '../hardware-devices-miniapp-pref.js'
 import { LegacyRecorderDetailPane, LegacyRecorderListPane } from './LegacyRecorderWorkspace.js'
 import { formatStorageBytes as bytes } from './device-format.js'
 import { LocalCaseDetail } from './LocalCaseDetail.js'
@@ -110,7 +112,17 @@ function findBackgroundBanner(snap: LocalRecorderSnapshot | undefined) {
 export function LocalRecorderEntry({ style, accountKey, mediaPath, onShowImports, onImportsAccepted }: { style?: CSSProperties | undefined; accountKey?: string | undefined; mediaPath: string; onShowImports(): void; onImportsAccepted?: ((startTimestampsMillis: number[]) => void) | undefined }) {
   const [open, setOpen] = useState(false)
   const [initialTarget, setInitialTarget] = useState('')
+  const [forceLegacyWorkspace, setForceLegacyWorkspace] = useState(false)
+  const [useMiniApp, setUseMiniApp] = useState(() => arkmeHardwareDevicesMiniAppPref.isEnabled(accountKey))
   const [bgSnapshot, setBgSnapshot] = useState<LocalRecorderSnapshot>()
+
+  useEffect(() => {
+    setForceLegacyWorkspace(false)
+    setUseMiniApp(arkmeHardwareDevicesMiniAppPref.isEnabled(accountKey))
+    return arkmeHardwareDevicesMiniAppPref.subscribe(() => {
+      setUseMiniApp(arkmeHardwareDevicesMiniAppPref.isEnabled(accountKey))
+    })
+  }, [accountKey])
 
   // Lightweight zero-port-open passive watcher when panel is collapsed so running upgrades,
   // do-not-unplug guards, and connected badges remain visible without opening any serial port.
@@ -142,6 +154,7 @@ export function LocalRecorderEntry({ style, accountKey, mediaPath, onShowImports
       (bgSnapshot?.presentRecorderSerials?.length ?? 0) > 0,
   )
   const openWithTarget = (target = '') => {
+    setForceLegacyWorkspace(false)
     setInitialTarget(target)
     setOpen(true)
   }
@@ -198,16 +211,33 @@ export function LocalRecorderEntry({ style, accountKey, mediaPath, onShowImports
       </button>
     )}
     {open && (
-      <LocalRecorderPanel
-        key={accountKey ?? 'local'}
-        accountKey={accountKey}
-        initialTarget={initialTarget}
-        mediaPath={mediaPath}
-        onSnapshotChange={setBgSnapshot}
-        onClose={() => setOpen(false)}
-        onShowImports={onShowImports}
-        onImportsAccepted={onImportsAccepted}
-      />
+      accountKey && useMiniApp && !forceLegacyWorkspace ? (
+        <HardwareDevicesMiniAppPanel
+          key={`hw-miniapp:${accountKey}`}
+          accountKey={accountKey}
+          onSnapshotChange={setBgSnapshot}
+          onClose={() => { setOpen(false); setForceLegacyWorkspace(false) }}
+          onSwitchToLegacy={(target = '') => {
+            setInitialTarget(target)
+            setForceLegacyWorkspace(true)
+          }}
+        />
+      ) : (
+        <LocalRecorderPanel
+          key={accountKey ?? 'local'}
+          accountKey={accountKey}
+          initialTarget={initialTarget}
+          mediaPath={mediaPath}
+          onSnapshotChange={setBgSnapshot}
+          onClose={() => { setOpen(false); setForceLegacyWorkspace(false) }}
+          onSwitchToMiniApp={accountKey ? () => {
+            arkmeHardwareDevicesMiniAppPref.setEnabled(accountKey, true)
+            setForceLegacyWorkspace(false)
+          } : undefined}
+          onShowImports={onShowImports}
+          onImportsAccepted={onImportsAccepted}
+        />
+      )
     )}
   </>
 }
@@ -216,6 +246,7 @@ export function LocalRecorderPanel({
   accountKey,
   mediaPath,
   onClose,
+  onSwitchToMiniApp,
   onShowImports,
   onImportsAccepted,
   initialTarget = '',
@@ -224,6 +255,7 @@ export function LocalRecorderPanel({
   accountKey?: string | undefined
   mediaPath: string
   onClose(): void
+  onSwitchToMiniApp?: (() => void) | undefined
   onShowImports(): void
   onImportsAccepted?: ((startTimestampsMillis: number[]) => void) | undefined
   initialTarget?: string | undefined
@@ -1132,6 +1164,17 @@ export function LocalRecorderPanel({
         {desktopUsbSupported && (
           <button type="button" className="arkme-rec-button arkme-rec-ghost" aria-label={discoverLabel} disabled={discoverDisabled} onClick={() => discover()}>
             <Glyph name="search" size={15} /><span>{discoverLabel}</span>
+          </button>
+        )}
+        {onSwitchToMiniApp && (
+          <button
+            type="button"
+            className="arkme-rec-button arkme-rec-ghost"
+            disabled={Boolean(upgradingCase?.upgradeJob?.doNotUnplug)}
+            title={upgradingCase?.upgradeJob?.doNotUnplug ? tr('升级关键阶段暂不可切换页面') : tr('并行体验新版通用设备小程序')}
+            onClick={onSwitchToMiniApp}
+          >
+            <span>{tr('体验新版')}</span>
           </button>
         )}
         <span className="arkme-rec-header-divider" aria-hidden="true" />

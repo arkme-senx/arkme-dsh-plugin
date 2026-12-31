@@ -5,6 +5,7 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：未适配 activity:write 只读态与平台能力支持清单)
 // PARITY_SPEC: docs/feature-parity/miniapp-auto-audit.md (跨端对齐必读：桌面端播放器实时体验体检面板、视口/深浅色切换与一键让 Arko 修复)
 // PARITY_SPEC: docs/feature-parity/device-security-system-miniapp.md (跨端对齐必读：system:account.devices 官方专属权限说明、实时事件转发与表面刷新)
+// PARITY_SPEC: docs/feature-parity/im-unified-email.md (跨端对齐必读：官方即我邮箱系统小程序统一独立窗口宿主动作与实时 launch.params 投递)
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -72,6 +73,10 @@ import {
   ArkmeMiniAppInlineHeader,
   ArkmeMiniAppUnadaptedWideBanner,
 } from './miniapp-player/ArkmeMiniAppToolbarAndBanners.js'
+import {
+  SUPPORTED_MAIL_HOST_ACTIONS,
+  useMailSystemHostActions,
+} from './miniapp-player/mail-system-host-actions.js'
 import { useMiniAppBridgeAndInput } from './miniapp-player/miniapp-player-bridge.js'
 import {
   MINIAPP_DARK_PAGE_BG,
@@ -97,6 +102,13 @@ const LazyArkmeFloatingArkoCompanion = lazy(async () => {
   const mod = await import('./ArkmeFloatingArkoCompanion.js')
   return { default: mod.ArkmeFloatingArkoCompanion }
 })
+
+const LazyArkmeBeansDialog = lazy(async () => {
+  const mod = await import('./ArkmeBeansDialog.js')
+  return { default: mod.ArkmeBeansDialog }
+})
+
+export { SUPPORTED_MAIL_HOST_ACTIONS }
 
 export type { MiniAppPlayerSizeMode, PlayerViewportPreset } from './miniapp-player-layout.js'
 export {
@@ -712,9 +724,25 @@ export function ArkmeMiniAppPlayerModal({
     [activeSession.extensionId, activeSession.sourceKind, resolvedAccountKey],
   )
 
-  const deliverLiveLaunchParams = useCallback((nextParams: Record<string, string>, seq: number) => {
-    if (seq > 0 && seq <= lastAppliedLaunchSeqRef.current) return
-    if (seq > 0) lastAppliedLaunchSeqRef.current = seq
+  const mailSystemWindowKey = useMemo(
+    () => (
+      activeSession.sourceKind === 'cloud' &&
+      activeSession.trustTier === 'system' &&
+      activeSession.systemSlug === 'mail' &&
+      activeSession.conversationKind === undefined
+        ? buildMiniAppWindowKey(resolvedAccountKey, { sourceKind: 'cloud', systemSlug: 'mail' })
+        : null
+    ),
+    [activeSession.conversationKind, activeSession.sourceKind, activeSession.systemSlug, activeSession.trustTier, resolvedAccountKey],
+  )
+
+  const singletonLaunchWindowKey = officialStatsWindowKey ?? mailSystemWindowKey
+
+  const deliverLiveLaunchParams = useCallback((nextParams: Record<string, string>, seq: number, trackEpochSeq = true) => {
+    if (trackEpochSeq) {
+      if (seq > 0 && seq <= lastAppliedLaunchSeqRef.current) return
+      if (seq > 0) lastAppliedLaunchSeqRef.current = seq
+    }
     const sid = activeSessionIdRef.current
     setActiveSession((prev) => (prev.sessionId === sid ? { ...prev, launchParams: { ...nextParams } } : prev))
     void Promise.resolve(callArkme('miniapps.desktop.update-launch-params', { sessionId: sid, launchParams: nextParams })).catch(() => undefined)
@@ -726,10 +754,10 @@ export function ArkmeMiniAppPlayerModal({
     }
   }, [])
 
-  const deliverOfficialStatsLaunchParams = useCallback((nextParams: Record<string, string>, seq: number) => {
-    if (!isOfficialStatisticsMiniAppId(activeSession.extensionId)) return
-    deliverLiveLaunchParams(nextParams, seq)
-  }, [activeSession.extensionId, deliverLiveLaunchParams])
+  const deliverSingletonLaunchParams = useCallback((nextParams: Record<string, string>, seq: number) => {
+    if (!singletonLaunchWindowKey) return
+    deliverLiveLaunchParams(nextParams, seq, true)
+  }, [deliverLiveLaunchParams, singletonLaunchWindowKey])
 
   const lastDeliveredExternalRevRef = useRef<number>(
     liveLaunchParams?.initialRevision ?? liveLaunchParams?.revision ?? 0,
@@ -738,26 +766,40 @@ export function ArkmeMiniAppPlayerModal({
     if (!liveLaunchParams) return
     if (liveLaunchParams.revision <= lastDeliveredExternalRevRef.current) return
     lastDeliveredExternalRevRef.current = liveLaunchParams.revision
-    deliverLiveLaunchParams(liveLaunchParams.params, liveLaunchParams.revision)
+    deliverLiveLaunchParams(liveLaunchParams.params, liveLaunchParams.revision, false)
   }, [liveLaunchParams, deliverLiveLaunchParams])
 
   useEffect(() => {
-    if (!officialStatsWindowKey) return
-    const latest = readLatestOfficialStatsLaunchParams(officialStatsWindowKey, activeSession.createdAt)
-    if (latest && latest.accountKey === resolvedAccountKey && latest.extensionId === activeSession.extensionId) {
-      deliverOfficialStatsLaunchParams(latest.launchParams, latest.seq)
+    if (!singletonLaunchWindowKey) return
+    const latest = readLatestOfficialStatsLaunchParams(singletonLaunchWindowKey, activeSession.createdAt)
+    if (!latest || latest.accountKey !== resolvedAccountKey) return
+    if (officialStatsWindowKey && latest.extensionId === activeSession.extensionId) {
+      deliverSingletonLaunchParams(latest.launchParams, latest.seq)
+      return
     }
-  }, [activeSession.createdAt, activeSession.extensionId, deliverOfficialStatsLaunchParams, officialStatsWindowKey, resolvedAccountKey])
+    if (mailSystemWindowKey && (latest.systemSlug === 'mail' || latest.windowKey === mailSystemWindowKey)) {
+      deliverSingletonLaunchParams(latest.launchParams, latest.seq)
+    }
+  }, [activeSession.createdAt, activeSession.extensionId, deliverSingletonLaunchParams, mailSystemWindowKey, officialStatsWindowKey, resolvedAccountKey, singletonLaunchWindowKey])
 
   useEffect(() => {
-    if (!officialStatsWindowKey) return
+    if (!singletonLaunchWindowKey) return
     return subscribeMiniAppHostEvents((ev) => {
       if (ev.type !== 'launch-params') return
-      if (ev.accountKey !== resolvedAccountKey || ev.extensionId !== activeSession.extensionId) return
-      if (ev.windowKey && ev.windowKey !== officialStatsWindowKey) return
-      deliverOfficialStatsLaunchParams(ev.launchParams, ev.seq ?? Date.now() * 1000)
+      if (ev.accountKey !== resolvedAccountKey) return
+      if (officialStatsWindowKey) {
+        if (ev.extensionId !== activeSession.extensionId) return
+        if (ev.windowKey && ev.windowKey !== officialStatsWindowKey) return
+        deliverSingletonLaunchParams(ev.launchParams, ev.seq ?? Date.now() * 1000)
+        return
+      }
+      if (mailSystemWindowKey) {
+        if (ev.systemSlug !== 'mail' && ev.windowKey !== mailSystemWindowKey) return
+        if (ev.windowKey && ev.windowKey !== mailSystemWindowKey) return
+        deliverSingletonLaunchParams(ev.launchParams, ev.seq ?? Date.now() * 1000)
+      }
     })
-  }, [activeSession.extensionId, deliverOfficialStatsLaunchParams, officialStatsWindowKey, resolvedAccountKey])
+  }, [activeSession.extensionId, deliverSingletonLaunchParams, mailSystemWindowKey, officialStatsWindowKey, resolvedAccountKey, singletonLaunchWindowKey])
 
   const geometry = useMemo(
     () => resolveMiniAppPlayerGeometry({
@@ -857,6 +899,19 @@ export function ArkmeMiniAppPlayerModal({
     setReloadSeq((n) => n + 1)
   }
 
+  const mailHostActions = useMailSystemHostActions({
+    activeSession,
+    activeSessionRef,
+    activeSessionIdRef,
+    resolvedAccountKey,
+    resolvedAccountKeyRef,
+    isWindow,
+    showToast,
+    onClose,
+  })
+  const onMailHostActionRef = useRef(mailHostActions.handleMailHostAction)
+  onMailHostActionRef.current = mailHostActions.handleMailHostAction
+
   const bridge = useMiniAppBridgeAndInput({
     activeSession,
     activeSessionRef,
@@ -937,6 +992,7 @@ export function ArkmeMiniAppPlayerModal({
     conversationReadingDateRef,
     lastPushedReadingDateRef,
     onLocateConversationMessageRef,
+    onMailHostActionRef,
     accountKey,
     resolvedAccountKey,
     shareUrl,
@@ -1327,6 +1383,14 @@ export function ArkmeMiniAppPlayerModal({
               }}
               sandbox="allow-scripts allow-forms allow-downloads"
             />
+            {mailHostActions.isMailSystemSession && (
+              <input
+                ref={mailHostActions.fileInputRef}
+                type="file"
+                style={{ display: 'none' }}
+                onChange={(e) => { void mailHostActions.onFilesPicked(e.target.files) }}
+              />
+            )}
             {toast !== '' && <div style={miniAppPlayerStyles.toast} role="status">{toast}</div>}
             {settingsOpen && (
               <ArkmeMiniAppSettingsPanel
@@ -1404,6 +1468,16 @@ export function ArkmeMiniAppPlayerModal({
         onRetryRecord={handleRetryEvidenceRecord}
         onCloseLocation={() => setEvidenceLocationDate(undefined)}
       />
+
+      {mailHostActions.beansTopupOpen && (
+        <Suspense fallback={null}>
+          <LazyArkmeBeansDialog
+            accountScope={resolvedAccountKey}
+            initialMode="topup"
+            onClose={mailHostActions.closeBeansTopup}
+          />
+        </Suspense>
+      )}
 
       {pendingAskArko && (
         <ArkmeMiniAppAskArkoOverlay

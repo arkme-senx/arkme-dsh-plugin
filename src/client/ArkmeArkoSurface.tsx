@@ -46,11 +46,14 @@ import {
   arkoSurfaceColors as colors,
   arkoSurfaceStyles as baseStyles,
   errorMessage,
+  formatArkoSurfaceError,
   historyMessage,
   isActiveRunStatus,
   isActivityPlaceholderText,
   isExpiredArkoCursorError,
   isImageTurnDraft,
+  isRetryableArkoSurfaceError,
+  isSilentArkoSurfaceError,
   latestActiveRun,
   latestContinuation,
   mergeCachedMessages,
@@ -61,6 +64,7 @@ import {
   type ActiveArkoRun,
   type ArkoMessage,
   type ArkoMessageStatus,
+  type ArkoSurfaceErrorSource,
   arkoQuestionMaxLength,
 } from './arko/arko-surface-helpers.js'
 
@@ -261,6 +265,12 @@ function ArkoThinkingPanel({ reasoning, activity }: { reasoning?: string; activi
 export interface ArkmeArkoSurfaceProps {
   homeMode?: boolean
   visitRevision?: number
+}
+
+type PersistentArkoErrorSource = 'session' | 'pending-read' | 'model-catalog'
+
+function isPersistentArkoErrorSource(source: ArkoSurfaceErrorSource | undefined): source is PersistentArkoErrorSource {
+  return source === 'session' || source === 'pending-read' || source === 'model-catalog'
 }
 
 export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeArkoSurfaceProps = {}) {
@@ -638,27 +648,110 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const modelDialogOpen = modelAnchor !== null
   const [modelError, setModelError] = useState('')
   const closeModelMenu = useCallback(() => setModelAnchor(null), [])
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
+  const [errorState, setErrorState] = useState<{
+    message: string
+    suggestModelSwitch: boolean
+    source?: ArkoSurfaceErrorSource
+    retryable?: boolean
+  }>({
+    message: '',
+    suggestModelSwitch: false,
+  })
+  const [persistentErrors, setPersistentErrors] = useState<
+    Partial<Record<PersistentArkoErrorSource, { message: string; retryable: boolean }>>
+  >({})
+  const activePersistentSource: PersistentArkoErrorSource | undefined = persistentErrors.session !== undefined
+    ? 'session'
+    : persistentErrors['pending-read'] !== undefined
+      ? 'pending-read'
+      : persistentErrors['model-catalog'] !== undefined
+        ? 'model-catalog'
+        : undefined
+  const activePersistentError = activePersistentSource === undefined ? undefined : persistentErrors[activePersistentSource]
+  const error = errorState.message
+  const setError = useCallback((
+    message: string,
+    options?: { suggestModelSwitch?: boolean; source?: ArkoSurfaceErrorSource; retryable?: boolean },
+  ) => {
+    setErrorState({
+      message,
+      suggestModelSwitch: message !== '' && options?.suggestModelSwitch === true,
+      ...(message !== '' && options?.source !== undefined ? { source: options.source } : {}),
+      ...(message !== '' && options?.retryable === true ? { retryable: true } : {}),
+    })
+  }, [])
+  const clearErrorSource = useCallback((source: ArkoSurfaceErrorSource) => {
+    if (isPersistentArkoErrorSource(source)) {
+      setPersistentErrors(current => {
+        if (current[source] === undefined) return current
+        const next = { ...current }
+        delete next[source]
+        return next
+      })
+    }
+    setErrorState(current => current.source === source ? { message: '', suggestModelSwitch: false } : current)
+  }, [])
+  const reportSurfaceError = useCallback((source: ArkoSurfaceErrorSource, caught: unknown) => {
+    if (isSilentArkoSurfaceError(caught)) return
+    const formatted = formatArkoSurfaceError(source, caught)
+    if (formatted === '') return
+    const retryable = isRetryableArkoSurfaceError(caught)
+    if (isPersistentArkoErrorSource(source)) {
+      setPersistentErrors(current => ({
+        ...current,
+        [source]: { message: formatted, retryable },
+      }))
+      return
+    }
+    setError(formatted, {
+      source,
+      retryable,
+    })
+  }, [setError])
+  const [retryingFeedbackError, setRetryingFeedbackError] = useState(false)
+  const [retryingSession, setRetryingSession] = useState(false)
+  const retryingSessionRef = useRef(false)
+  const retrySeqRef = useRef(0)
+  const contextEpochRef = useRef(0)
+  const sessionEpochRef = useRef(0)
+  const pendingTurnEpochRef = useRef(0)
+  const latestRestorableHistoryItemsRef = useRef<ArkmeArkoHistoryItem[]>([])
+  const sessionRetryControllerRef = useRef<AbortController>()
+  useEffect(() => {
+    setRetryingFeedbackError(false)
+    retryingSessionRef.current = false
+    setRetryingSession(false)
+    setPersistentErrors({})
+    latestRestorableHistoryItemsRef.current = []
+    contextEpochRef.current += 1
+    sessionEpochRef.current += 1
+    pendingTurnEpochRef.current += 1
+    return () => {
+      retrySeqRef.current += 1
+      retryingSessionRef.current = false
+      contextEpochRef.current += 1
+      sessionEpochRef.current += 1
+      pendingTurnEpochRef.current += 1
+      sessionRetryControllerRef.current?.abort()
+    }
+  }, [accountKey])
+  useEffect(() => {
+    if (catalog !== undefined) clearErrorSource('model-catalog')
+  }, [catalog, clearErrorSource])
   const refreshModelMenu = useCallback(async () => {
     setModelError('')
-    try { await refreshModelCatalog(true) }
-    catch (caught) { setModelError(errorMessage(caught)) }
-  }, [refreshModelCatalog])
+    try {
+      await refreshModelCatalog(true)
+      clearErrorSource('model-catalog')
+    } catch (caught) {
+      setModelError(errorMessage(caught))
+    }
+  }, [clearErrorSource, refreshModelCatalog])
   const toggleModelMenu = (anchor: HTMLButtonElement) => {
     if (!modelDialogOpen) void refreshModelMenu()
     setModelAnchor(current => current === anchor ? null : anchor)
   }
-  const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
-  const [errorState, setErrorState] = useState<{ message: string; suggestModelSwitch: boolean }>({
-    message: '',
-    suggestModelSwitch: false,
-  })
-  const error = errorState.message
-  const setError = useCallback((message: string, options?: { suggestModelSwitch?: boolean }) => {
-    setErrorState({
-      message,
-      suggestModelSwitch: message !== '' && options?.suggestModelSwitch === true,
-    })
-  }, [])
   const [dismissedImageValidationKey, setDismissedImageValidationKey] = useState('')
   const imageDraft = useArkoImageDraft(profileUserId, composerDraftKey, setError)
   const [addMenuOpen, setAddMenuOpen] = useState(false)
@@ -681,6 +774,18 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   )
   const [notice, setNotice] = useState('')
   const [activeRun, setActiveRun] = useState<ActiveArkoRun>()
+  const activeRunRef = useRef<ActiveArkoRun | undefined>(activeRun)
+  useLayoutEffect(() => {
+    activeRunRef.current = activeRun
+  }, [activeRun])
+  const restoreActiveRunForSession = useCallback((sessionId: number, items = latestRestorableHistoryItemsRef.current) => {
+    if (activeRunRef.current !== undefined || items.length === 0) return
+    const restoredRun = latestActiveRun(items, sessionId)
+    if (restoredRun) {
+      setActiveRun(restoredRun)
+      setSending(true)
+    }
+  }, [])
   const [pendingTurn, setPendingTurn] = useState<ArkmeArkoPendingTurn>()
   const [discardingPending, setDiscardingPending] = useState(false)
   // The pending message owns the visible send. Keep the editor document mounted
@@ -811,14 +916,16 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [messages, profileUserId, lifecycle])
 
   useEffect(() => {
+    const pendingEpoch = ++pendingTurnEpochRef.current
     if (profileUserId === undefined) {
       setPendingTurn(undefined)
       return
     }
     let active=true
     void readArkoPendingTurn(profileUserId).then(restored=>{
-    if (!active) return
+    if (!active || pendingTurnEpochRef.current !== pendingEpoch) return
     setPendingTurn(restored)
+    clearErrorSource('pending-read')
     if (restored === undefined) return
     setMessages(current => {
       if (current.some(item => item.id === restored.localAssistantMessageId)) return current
@@ -840,13 +947,17 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       }]
     })
     scrollToBottom()
-    }).catch(caught=>{if(active)setError(errorMessage(caught))})
+    }).catch(caught=>{ if (active && pendingTurnEpochRef.current === pendingEpoch) reportSurfaceError('pending-read', caught) })
     return ()=>{active=false}
-  }, [profileUserId, scrollToBottom])
+  }, [clearErrorSource, profileUserId, reportSurfaceError, scrollToBottom])
 
   useEffect(() => {
     if (!accountKey) return
     const controller = new AbortController()
+    const contextEpoch = contextEpochRef.current
+    const sessionEpoch = ++sessionEpochRef.current
+    sessionRetryControllerRef.current?.abort()
+    latestRestorableHistoryItemsRef.current = []
     setError(''); setHistoryError(''); setDismissedImageValidationKey('')
     void (async () => {
       let cached = arkoTimelineMemory.get(accountKey)
@@ -856,7 +967,11 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         if (cached) {
           const cachedMessages = cached.messages
           arkoTimelineMemory.set(accountKey, cached)
-          setMessages(current => mergeCachedMessages(current, cachedMessages)); setSession(cached.session)
+          setMessages(current => mergeCachedMessages(current, cachedMessages))
+          if (sessionEpochRef.current === sessionEpoch) {
+            sessionIdRef.current = cached.session?.sessionId
+            setSession(cached.session)
+          }
           setHistoryCursor(cached.historyCursor)
           setHistoryBeforeMillis(cached.historyBeforeMillis)
           setLoading(false)
@@ -877,11 +992,13 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       }).then(async first => {
         let page = first, cursor: string | undefined
         const visited = new Set<string>()
+        const collectedItems: ArkmeArkoHistoryItem[] = []
         do {
           if (controller.signal.aborted) return
           if (!followTailRef.current && !pendingSnapToBottomRef.current && bodyRef.current) {
             pendingHistoryViewport.current = arkmeConversationViewport(bodyRef.current)
           }
+          collectedItems.push(...page.items)
           setMessages(current => mergeHistory(current, page.items)); setLoading(false)
           if (!cached?.messages.length || fellBackToLatest) { setHistoryCursor(first.nextCursor); setHistoryBeforeMillis(undefined) }
           if (page.items.length > 0 && followTailRef.current) scrollToBottom()
@@ -890,10 +1007,16 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
             page = await callArkme<ArkmeArkoMessagePage>('arko.messages', { cursor, startAtMillis: latestAt, direction: 'asc', limit: 50 }, controller.signal) }
         } while (cursor)
         setHistoryError('')
-        const restoredSession = await sessionRead
-        if (controller.signal.aborted) return
-        const restoredRun = latestActiveRun(first.items, restoredSession.sessionId)
-        if (restoredRun) { setActiveRun(restoredRun); setSending(true) }
+        if (contextEpochRef.current === contextEpoch) {
+          latestRestorableHistoryItemsRef.current = collectedItems
+        }
+        const restoredSession = await sessionRead.catch(() => undefined)
+        if (controller.signal.aborted || contextEpochRef.current !== contextEpoch) return
+        const resolvedSessionId = (sessionEpochRef.current === sessionEpoch ? restoredSession?.sessionId : undefined)
+          ?? sessionIdRef.current
+        if (resolvedSessionId !== undefined) {
+          restoreActiveRunForSession(resolvedSessionId, collectedItems)
+        }
         if (!cached && followTailRef.current) scrollToBottom()
       }).catch(caught => {
         if (!controller.signal.aborted) {
@@ -901,14 +1024,25 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           setHistoryError(tr('加载 Arko 对话记录失败：{v0}', { v0: errorMessage(caught) }))
         }
       })
-      const applySession = sessionRead.then(value => { if (!controller.signal.aborted) setSession(value) }).catch(caught => { if (!controller.signal.aborted) setError(errorMessage(caught)) })
+      const applySession = sessionRead.then(value => {
+        if (!controller.signal.aborted && sessionEpochRef.current === sessionEpoch) {
+          sessionIdRef.current = value.sessionId
+          setSession(value)
+          clearErrorSource('session')
+          restoreActiveRunForSession(value.sessionId)
+        }
+      }).catch(caught => {
+        if (!controller.signal.aborted && sessionEpochRef.current === sessionEpoch) {
+          reportSurfaceError('session', caught)
+        }
+      })
       const profileStartedAt = Date.now()
       const profileRead = callArkme<ArkmeArkoProfile>('arko.profile', undefined, controller.signal).then(value => { if (!controller.signal.aborted && profileUserId !== undefined) arkmeArkoProfileStore.setProfile(profileUserId, value, { environment: profileEnvironment, observedAt: profileStartedAt }) })
       const userRead = callArkme<ArkmeUserProfileSnapshot>('user.profile', undefined, controller.signal).then(async value => value.profile ? value : callArkme<ArkmeUserProfileSnapshot>('user.profile.refresh', undefined, controller.signal)).then(value => { if (!controller.signal.aborted) setUserProfile(value.profile) })
       await Promise.allSettled([applyHistory, applySession, profileRead, userRead])
     })().finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
-  }, [accountKey, profileUserId, scrollToBottom])
+  }, [accountKey, clearErrorSource, profileUserId, reportSurfaceError, restoreActiveRunForSession, scrollToBottom])
 
   const refreshLatestMessagesIncremental = useCallback(async (signal: AbortSignal, options?: { fullTail?: boolean }) => {
     if (!accountKey) return
@@ -1337,12 +1471,13 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
 
   const retryHistory = useCallback(async () => {
     if (historyLoading) return
+    const contextEpoch = contextEpochRef.current
     setHistoryLoading(true)
     setHistoryError('')
     const controller = new AbortController(); historyController.current = controller
     try {
       const page = await readLatestArkoMessages(controller.signal)
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted || contextEpochRef.current !== contextEpoch) return
       if (page) {
         if (!followTailRef.current && !pendingSnapToBottomRef.current && bodyRef.current) {
           pendingHistoryViewport.current = arkmeConversationViewport(bodyRef.current)
@@ -1350,26 +1485,26 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         setMessages(current => mergeHistory(current, page.items))
         setHistoryCursor(page.nextCursor)
         setHistoryBeforeMillis(undefined)
+        latestRestorableHistoryItemsRef.current = page.items
       }
 
       if (followTailRef.current) scrollToBottom()
-      if (session !== undefined) {
-        const restoredRun = latestActiveRun(page.items, session.sessionId)
-        if (restoredRun !== undefined) {
-          setActiveRun(restoredRun)
-          setSending(true)
-        }
+      const resolvedSessionId = sessionIdRef.current ?? session?.sessionId
+      if (resolvedSessionId !== undefined && page) {
+        restoreActiveRunForSession(resolvedSessionId, page.items)
       }
     } catch (caught) {
-      setHistoryErrorKind('latest')
-      setHistoryError(tr("加载 Arko 对话记录失败：{v0}", { v0: errorMessage(caught) }))
+      if (!controller.signal.aborted && contextEpochRef.current === contextEpoch) {
+        setHistoryErrorKind('latest')
+        setHistoryError(tr("加载 Arko 对话记录失败：{v0}", { v0: errorMessage(caught) }))
+      }
     } finally {
       setHistoryLoading(false)
     }
-  }, [historyLoading, scrollToBottom, session])
+  }, [historyLoading, restoreActiveRunForSession, scrollToBottom, session])
 
-  const submitTurn = useCallback(async (turn: ArkmeArkoPendingTurn) => {
-    if (sending || activeRun !== undefined || discardingPending) return
+  const submitTurn = useCallback(async (turn: ArkmeArkoPendingTurn, options?: { fromSend?: boolean }) => {
+    if (sending || activeRun !== undefined || discardingPending || (!options?.fromSend && (preparingTurn || sendInFlightRef.current))) return
     let handedOffToPolling = false
     setSending(true)
     setError('')
@@ -1409,8 +1544,17 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           arkmeComposerDraftStore.clear(key)
         }
       }
+      pendingTurnEpochRef.current += 1
       setPendingTurn(current => current?.clientTurnUid === turn.clientTurnUid ? undefined : current)
-      setSession(current => current === undefined ? current : { ...current, sessionId: result.sessionId })
+      if (result.sessionId > 0) {
+        sessionEpochRef.current += 1
+        sessionRetryControllerRef.current?.abort()
+        sessionIdRef.current = result.sessionId
+        setSession(current => current === undefined
+          ? { sessionId: result.sessionId, name: arkoPresentationName(result.profile), created: false }
+          : { ...current, sessionId: result.sessionId })
+        clearErrorSource('session')
+      }
       if (result.profile !== undefined && profileUserId !== undefined) {
         arkmeArkoProfileStore.setProfile(profileUserId, result.profile, { environment: profileEnvironment, observedAt: askStartedAt })
       }
@@ -1485,6 +1629,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       const message = errorMessage(caught)
       const retryable = !(caught instanceof ArkmeClientError) || caught.body.retryable
       if (retryable) {
+        pendingTurnEpochRef.current += 1
         setPendingTurn(turn)
         await writeArkoPendingTurn(turn)
         setError(`Arko 发送结果暂未确认：${message}。请重试确认，系统会复用同一次请求，不会重复执行。`)
@@ -1492,6 +1637,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           ...item, role: 'assistant', text: '', status: 'error',
         } : item))
       } else {
+        pendingTurnEpochRef.current += 1
         await removeArkoPendingTurn(turn.userId,turn.clientTurnUid)
         setPendingTurn(current => current?.clientTurnUid === turn.clientTurnUid ? undefined : current)
         const formatted = formatFloatingArkoError(caught, { hasImages: Boolean(turn.images?.length) })
@@ -1511,10 +1657,10 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     } finally {
       if (stillCurrent() && !handedOffToPolling) setSending(false)
     }
-  }, [accountKey, activeRun, detailScope, discardingPending, homeMode, profileUserId, refreshModelCatalog, sending, setError])
+  }, [accountKey, activeRun, clearErrorSource, detailScope, discardingPending, homeMode, preparingTurn, profileUserId, refreshModelCatalog, sending, setError])
 
   const discardPendingTurn = useCallback(async (turn: ArkmeArkoPendingTurn) => {
-    if (sending || activeRun !== undefined || discardingPending) return
+    if (sending || preparingTurn || sendInFlightRef.current || activeRun !== undefined || discardingPending) return
     setDiscardingPending(true)
     const stillCurrent = () => {
       const auth = arkmeAuthStore.getSnapshot().auth
@@ -1522,8 +1668,10 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         && `${auth.environment}:${auth.userId}` === accountKey
     }
     try {
+      pendingTurnEpochRef.current += 1
       await removeArkoPendingTurn(turn.userId, turn.clientTurnUid)
       if (!stillCurrent()) return
+      pendingTurnEpochRef.current += 1
       setPendingTurn(current => current?.clientTurnUid === turn.clientTurnUid ? undefined : current)
       setMessages(current => current.filter(item => item.id !== turn.localUserMessageId && item.id !== turn.localAssistantMessageId))
       setDetailSelection(current => current?.scope === detailScope
@@ -1539,11 +1687,11 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         }
       }
     } catch (caught) {
-      if (stillCurrent()) setError(errorMessage(caught))
+      if (stillCurrent()) reportSurfaceError('pending-discard', caught)
     } finally {
       setDiscardingPending(false)
     }
-  }, [accountKey, activeRun, composerDraftKey, detailScope, discardingPending, sending])
+  }, [accountKey, activeRun, composerDraftKey, detailScope, discardingPending, preparingTurn, reportSurfaceError, sending])
 
   const interactionLocked = sending || preparingTurn || pendingTurn !== undefined || activeRun !== undefined || localHandoffBusy
   const isRemoteDestination = isRemoteArkoDestination(destination)
@@ -1575,13 +1723,25 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const visibleImageValidationError = imageDraftValidationError !== '' && dismissedImageValidationKey !== imageValidationKey
     ? imageDraftValidationError
     : ''
-  const activeErrorMessage = error !== '' ? error : visibleImageValidationError
+  const activeErrorSource: ArkoSurfaceErrorSource | undefined = error !== ''
+    ? errorState.source
+    : activePersistentSource
+  const activeErrorMessage = error !== ''
+    ? error
+    : activePersistentError !== undefined
+      ? activePersistentError.message
+      : visibleImageValidationError
   const activeErrorSuggestsModelSwitch = error !== ''
     ? errorState.suggestModelSwitch
-    : visibleImageValidationError !== '' && selectedModelOption?.imageInput === undefined
+    : activePersistentError !== undefined
+      ? false
+      : visibleImageValidationError !== '' && selectedModelOption?.imageInput === undefined
+  const activeErrorCanRetry = error !== ''
+    ? errorState.retryable === true && isPersistentArkoErrorSource(errorState.source)
+    : activePersistentError !== undefined && activePersistentError.retryable === true
   const sendDisabled = isDesktopDestination
     ? dictationBusy || localHandoffBusy || imageDraft.preparing !== '' || profileUserId === undefined || accountKey === undefined
-    : dictationBusy || loading || interactionLocked || clearing || selectingModel || (continuation === undefined && catalog?.selectionSource === 'unavailable')
+    : dictationBusy || loading || interactionLocked || clearing || selectingModel || retryingSession || (continuation === undefined && catalog?.selectionSource === 'unavailable')
       || imageDraft.preparing !== ''
       || session === undefined || profileUserId === undefined
   const inputDisabled = isDesktopDestination
@@ -1594,9 +1754,101 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     setModelAnchor(anchor)
   }, [clearing, interactionLocked, modelDialogOpen, refreshModelMenu, selectingModel])
   const dismissFeedbackError = useCallback(() => {
-    setError('')
+    if (error !== '') {
+      setError('')
+    } else if (activePersistentSource !== undefined) {
+      clearErrorSource(activePersistentSource)
+    }
     if (imageValidationKey !== '') setDismissedImageValidationKey(imageValidationKey)
-  }, [imageValidationKey, setError])
+  }, [activePersistentSource, clearErrorSource, error, imageValidationKey, setError])
+  const retryFeedbackError = useCallback(async () => {
+    if (retryingFeedbackError || !accountKey) return
+    const source = activeErrorSource
+    if (!isPersistentArkoErrorSource(source)) return
+    if (source === 'session' && (sendInFlightRef.current || interactionLocked || clearing)) return
+    const targetAccountKey = accountKey
+    const seq = ++retrySeqRef.current
+    let sessionController: AbortController | undefined
+    let targetSessionEpoch: number | undefined
+    let targetPendingEpoch: number | undefined
+    setRetryingFeedbackError(true)
+    if (source === 'session') {
+      retryingSessionRef.current = true
+      setRetryingSession(true)
+    }
+    try {
+      if (source === 'session') {
+        targetSessionEpoch = ++sessionEpochRef.current
+        sessionRetryControllerRef.current?.abort()
+        sessionController = new AbortController()
+        sessionRetryControllerRef.current = sessionController
+        const value = await callArkme<ArkmeArkoSession>('arko.session', undefined, sessionController.signal)
+        if (sessionController.signal.aborted
+          || !mountedRef.current
+          || accountKeyRef.current !== targetAccountKey
+          || sessionEpochRef.current !== targetSessionEpoch) return
+        sessionIdRef.current = value.sessionId
+        setSession(value)
+        clearErrorSource('session')
+        restoreActiveRunForSession(value.sessionId)
+      } else if (source === 'pending-read') {
+        if (profileUserId === undefined) return
+        targetPendingEpoch = ++pendingTurnEpochRef.current
+        const restored = await readArkoPendingTurn(profileUserId)
+        if (!mountedRef.current
+          || accountKeyRef.current !== targetAccountKey
+          || pendingTurnEpochRef.current !== targetPendingEpoch) return
+        setPendingTurn(restored)
+        clearErrorSource('pending-read')
+        if (restored !== undefined) {
+          setMessages(current => {
+            if (current.some(item => item.id === restored.localAssistantMessageId)) return current
+            return [...current, {
+              id: restored.localUserMessageId,
+              sessionId: restored.sessionId,
+              role: 'user',
+              text: restored.text,
+              ...(restored.images === undefined ? {} : { contentBlocks: restored.images.map(localFileBlock) }),
+              status: 'done',
+              createdAtMillis: restored.createdAtMillis,
+            }, {
+              id: restored.localAssistantMessageId,
+              sessionId: restored.sessionId,
+              role: 'assistant',
+              text: '',
+              status: 'error',
+              createdAtMillis: restored.createdAtMillis + 1,
+            }]
+          })
+          scrollToBottom()
+        }
+      } else {
+        setModelError('')
+        await refreshModelCatalog(true)
+        if (!mountedRef.current || accountKeyRef.current !== targetAccountKey) return
+        setModelError('')
+        clearErrorSource('model-catalog')
+      }
+    } catch (caught) {
+      if (sessionController?.signal.aborted
+        || !mountedRef.current
+        || accountKeyRef.current !== targetAccountKey
+        || (targetSessionEpoch !== undefined && sessionEpochRef.current !== targetSessionEpoch)
+        || (targetPendingEpoch !== undefined && pendingTurnEpochRef.current !== targetPendingEpoch)) return
+      if (source === 'model-catalog' && arkoModelCache.get(targetAccountKey) === undefined) {
+        setModelError(errorMessage(caught))
+      }
+      reportSurfaceError(source, caught)
+    } finally {
+      if (retrySeqRef.current === seq) {
+        if (source === 'session') retryingSessionRef.current = false
+        if (mountedRef.current) {
+          setRetryingFeedbackError(false)
+          if (source === 'session') setRetryingSession(false)
+        }
+      }
+    }
+  }, [accountKey, activeErrorSource, clearErrorSource, clearing, interactionLocked, profileUserId, refreshModelCatalog, reportSurfaceError, restoreActiveRunForSession, retryingFeedbackError, scrollToBottom])
 
   const insertEmoji = useCallback((emoji: ArkmeEmoji): boolean => {
     if (inputDisabled || composerDraftKey === undefined) return false
@@ -1633,7 +1885,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         setDestination('cloud')
         arkmeUi.showArkoThread(nextThreadId)
       } catch (caught) {
-        setError(errorMessage(caught))
+        reportSurfaceError('thread-create', caught)
       } finally {
         sendInFlightRef.current = false
         setLocalHandoffBusy(false)
@@ -1669,7 +1921,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           () => { arkmeUi.showHarness() },
         )
       } catch (caught) {
-        setError(errorMessage(caught))
+        reportSurfaceError('remote-handoff', caught)
       } finally {
         sendInFlightRef.current = false
         setLocalHandoffBusy(false)
@@ -1733,7 +1985,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
             setDestination('cloud')
           }
         } catch (caught) {
-          setError(errorMessage(caught))
+          reportSurfaceError('local-handoff', caught)
         } finally {
           sendInFlightRef.current = false
           setLocalHandoffBusy(false)
@@ -1744,7 +1996,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     }
 
     const images = attachments.flatMap(attachment => attachment.localFile ? [attachment.localFile] : [])
-    if (arkmeAttachmentsPending(attachments) || (text === '' && attachments.length === 0) || sendInFlightRef.current || sendDisabled
+    if (arkmeAttachmentsPending(attachments) || (text === '' && attachments.length === 0) || sendInFlightRef.current || retryingSessionRef.current || sendDisabled
       || session === undefined || profileUserId === undefined || composerDraftKey === undefined) return
     if (text.length > arkoQuestionMaxLength) {
       setError('内容长度超过上限，请删减后再发送')
@@ -1758,7 +2010,36 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     let persistedTurnForRollback: ArkmeArkoPendingTurn | undefined
     let optimisticIdsForRollback: { user: string; assistant: string } | undefined
     let draftClearedForRollback = false
+    let draftSnapshotForRollback: ArkmeComposerDraftSnapshot | undefined
     let submittedToBackend = false
+    const rollbackLocalSend = () => {
+      const sameAccount = accountKeyRef.current === sendAccountKey
+      if (persistedTurnForRollback !== undefined) {
+        const rollbackTurn = persistedTurnForRollback
+        persistedTurnForRollback = undefined
+        if (sameAccount) pendingTurnEpochRef.current += 1
+        void removeArkoPendingTurn(rollbackTurn.userId, rollbackTurn.clientTurnUid).catch(() => undefined)
+        if (sameAccount) {
+          setPendingTurn(current => current?.clientTurnUid === rollbackTurn.clientTurnUid ? undefined : current)
+        }
+      }
+      if (optimisticIdsForRollback !== undefined) {
+        const ids = optimisticIdsForRollback
+        optimisticIdsForRollback = undefined
+        if (sameAccount) {
+          setMessages(current => current.filter(item => item.id !== ids.user && item.id !== ids.assistant))
+        }
+      }
+      if (draftClearedForRollback && draftSnapshotForRollback !== undefined) {
+        const restoreSnapshot = draftSnapshotForRollback
+        draftClearedForRollback = false
+        draftSnapshotForRollback = undefined
+        const snap = arkmeComposerDraftStore.get(composerDraftKey)
+        if (snap.text === '' && snap.attachments.length === 0) {
+          arkmeComposerDraftStore.restore(composerDraftKey, restoreSnapshot)
+        }
+      }
+    }
     try {
       setPreparingTurn(true)
       // Only new tasks validate against the account model catalog. Continuations are checked by Host against the original run.
@@ -1771,7 +2052,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           try {
             await refreshModelCatalog(cachedInvalid !== undefined)
           } catch (caught) {
-            if (mountedRef.current && accountKeyRef.current === sendAccountKey) setError(errorMessage(caught))
+            if (mountedRef.current && accountKeyRef.current === sendAccountKey) reportSurfaceError('model-catalog', caught)
             return
           }
           if (!mountedRef.current || accountKeyRef.current !== sendAccountKey || sessionIdRef.current !== targetSessionId) return
@@ -1842,12 +2123,14 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       }
       // Persist pendingTurn BEFORE clearing draft or rendering optimistic UI so a reload/crash during
       // lazy engine wakeup never loses the user's typed prompt or leaves an unrecoverable phantom bubble.
+      pendingTurnEpochRef.current += 1
       await writeArkoPendingTurn(turn)
       persistedTurnForRollback = turn
       if (accountKeyRef.current !== sendAccountKey || sessionIdRef.current !== targetSessionId) {
-        await removeArkoPendingTurn(turn.userId, turn.clientTurnUid).catch(() => undefined)
+        rollbackLocalSend()
         return
       }
+      pendingTurnEpochRef.current += 1
       setPendingTurn(turn)
 
       if (homeMode) {
@@ -1871,6 +2154,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       pendingComposerFocusRef.current = true
       shortcutFocusOriginRef.current = focusOrigin
       if (presetText === undefined && images.length === 0) {
+        draftSnapshotForRollback = arkmeComposerDraftStore.get(composerDraftKey)
         arkmeComposerDraftStore.clear(composerDraftKey)
         draftClearedForRollback = true
       }
@@ -1968,8 +2252,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       }
 
       if (accountKeyRef.current !== sendAccountKey || sessionIdRef.current !== targetSessionId) {
-        await removeArkoPendingTurn(turn.userId, turn.clientTurnUid).catch(() => undefined)
-        setPendingTurn(current => current?.clientTurnUid === turn.clientTurnUid ? undefined : current)
+        rollbackLocalSend()
         return
       }
       const engineNow = getDesktopDshEngineState()
@@ -1997,35 +2280,20 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         persistedTurnForRollback = turn
         await writeArkoPendingTurn(turn).catch(() => undefined)
         if (accountKeyRef.current !== sendAccountKey || sessionIdRef.current !== targetSessionId) {
-          await removeArkoPendingTurn(turn.userId, turn.clientTurnUid).catch(() => undefined)
-          setPendingTurn(current => current?.clientTurnUid === turn.clientTurnUid ? undefined : current)
+          rollbackLocalSend()
           return
         }
         setPendingTurn(turn)
       }
       submittedToBackend = true
       setPreparingTurn(false)
-      await submitTurn(turn)
+      await submitTurn(turn, { fromSend: true })
     } catch (caught) {
       if (!submittedToBackend) {
-        if (persistedTurnForRollback !== undefined) {
-          const rollbackTurn = persistedTurnForRollback
-          void removeArkoPendingTurn(rollbackTurn.userId, rollbackTurn.clientTurnUid).catch(() => undefined)
-          setPendingTurn(current => current?.clientTurnUid === rollbackTurn.clientTurnUid ? undefined : current)
-        }
-        if (optimisticIdsForRollback !== undefined) {
-          const ids = optimisticIdsForRollback
-          setMessages(current => current.filter(item => item.id !== ids.user && item.id !== ids.assistant))
-        }
-        if (draftClearedForRollback && text !== '') {
-          const snap = arkmeComposerDraftStore.get(composerDraftKey)
-          if (snap.text === '') {
-            arkmeComposerDraftStore.setRichText(composerDraftKey, text, [])
-          }
-        }
+        rollbackLocalSend()
       }
       if (accountKeyRef.current === sendAccountKey) {
-        setError(errorMessage(caught))
+        reportSurfaceError('send', caught)
       }
     } finally {
       setPreparingTurn(false)
@@ -2047,6 +2315,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     messages,
     profileUserId,
     refreshModelCatalog,
+    reportSurfaceError,
     scrollToBottom,
     selectedModelOption?.imageInput,
     sendDisabled,
@@ -2089,11 +2358,11 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       })
       setNotice('已请求停止当前任务，正在确认最终状态')
     } catch (caught) {
-      setError(tr("停止 Arko 任务失败：{v0}", { v0: errorMessage(caught) }))
+      reportSurfaceError('cancel', caught)
     } finally {
       setCancelling(false)
     }
-  }, [activeRun, cancelling])
+  }, [activeRun, cancelling, reportSurfaceError])
 
   const clearContext = useCallback(async () => {
     if (sending || preparingTurn || clearing || pendingTurn !== undefined) return
@@ -2101,9 +2370,18 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     setClearing(true)
     setError('')
     setNotice('')
+    const clearEpoch = ++sessionEpochRef.current
+    sessionRetryControllerRef.current?.abort()
     try {
       const nextSession = await callArkme<ArkmeArkoSession>('arko.new-session')
+      if (!mountedRef.current || sessionEpochRef.current !== clearEpoch) return
+      sessionEpochRef.current += 1
+      contextEpochRef.current += 1
+      sessionRetryControllerRef.current?.abort()
+      latestRestorableHistoryItemsRef.current = []
+      sessionIdRef.current = nextSession.sessionId
       setSession(nextSession)
+      clearErrorSource('session')
       pendingSnapToBottomRef.current = true
       followTailRef.current = true
       setMessages(current => [...current, {
@@ -2112,11 +2390,13 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       scrollToBottom()
       setNotice('上下文已清除，历史记录仍然保留')
     } catch (caught) {
-      setError(errorMessage(caught))
+      if (mountedRef.current && sessionEpochRef.current === clearEpoch) {
+        reportSurfaceError('clear-context', caught)
+      }
     } finally {
-      setClearing(false)
+      if (mountedRef.current) setClearing(false)
     }
-  }, [clearing, pendingTurn, preparingTurn, scrollToBottom, sending])
+  }, [clearErrorSource, clearing, pendingTurn, preparingTurn, reportSurfaceError, scrollToBottom, sending])
 
   const displayName = arkoPresentationName(profile)
   const effectiveLocalReady = !isWebMode && (desktopEngine.upright ? desktopEngine.status === 'ready' : localReady)
@@ -2543,9 +2823,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       const nextId = await arkoWorkroomsStore.createThread(accountKey)
       arkmeUi.showArkoThread(nextId)
     } catch (caught) {
-      setError(errorMessage(caught))
+      reportSurfaceError('thread-create', caught)
     }
-  }, [accountKey])
+  }, [accountKey, reportSurfaceError])
 
   const openCloudWorkroomTarget = useCallback((sessionId: number, title?: string, preferSplit = false) => {
     const shellWidth = shellRef.current?.clientWidth ?? 0
@@ -2705,6 +2985,18 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         {activeErrorMessage !== '' && <div role="alert" data-arkme-arko-error="true" style={{ ...styles.error, ...styles.feedbackRow, width: '100%', margin: 0, boxSizing: 'border-box' }}>
           <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{activeErrorMessage}</span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+            {activeErrorCanRetry && (
+              <button
+                data-arkme-feedback="neutral"
+                data-arkme-arko-error-retry="true"
+                type="button"
+                style={styles.retryButton}
+                disabled={retryingFeedbackError || clearing || selectingModel || (activeErrorSource === 'session' && interactionLocked)}
+                onClick={() => { void retryFeedbackError() }}
+              >
+                {tr('重试')}
+              </button>
+            )}
             {activeErrorSuggestsModelSwitch && !isDesktopDestination && (
               <button
                 data-arkme-feedback="neutral"
@@ -2856,7 +3148,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         />
         <div style={styles.hintRow}>
           {hint !== '' && <span style={{ ...styles.hint, ...(thinking.error ? { color: colors.danger } : {}) }} title={hint}>{hint}</span>}
-          {pendingTurn !== undefined && !sending && activeRun === undefined && <span style={styles.pendingActions}>
+          {pendingTurn !== undefined && !sending && !preparingTurn && activeRun === undefined && <span style={styles.pendingActions}>
             <button data-arkme-feedback="neutral" type="button" style={styles.pendingRetryButton} disabled={discardingPending} onClick={() => { void submitTurn(pendingTurn) }}>{tr("重试确认")}</button>
             <button data-arkme-feedback="neutral" type="button" style={styles.pendingDiscardButton} disabled={discardingPending} onClick={() => { void discardPendingTurn(pendingTurn) }}>{tr("放弃本次发送")}</button>
           </span>}
@@ -2867,7 +3159,11 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           aria-label={tr("选择模型")}
           aria-haspopup="dialog"
           aria-expanded={modelDialogOpen}
-          title={selectedModelOption ? `${selectedModel}（${selectedModelOption.imageInput ? tr('支持图片') : tr('仅文本')}）` : selectedModel}
+          title={selectedModelOption
+            ? `${selectedModel}（${selectedModelOption.imageInput ? tr('支持图片') : tr('仅文本')}）`
+            : modelError !== ''
+              ? tr('{v0}：{v1}（点击重试）', { v0: selectedModel, v1: modelError })
+              : selectedModel}
           style={{ ...styles.modelTrigger, opacity: interactionLocked || clearing || selectingModel ? .55 : 1 }}
           disabled={interactionLocked || clearing || selectingModel}
           onClick={event => { toggleModelMenu(event.currentTarget) }}
