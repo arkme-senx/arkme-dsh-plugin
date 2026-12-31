@@ -81,3 +81,90 @@ export function withNotWrittenOutcome(error: unknown, options: { clearUnknown?: 
 export function isBackendRouteUnavailable(error: unknown): boolean {
   return error instanceof ArkmePluginError && [404, 405].includes(error.upstreamStatus ?? 0)
 }
+
+/** Opaque upstream body, for the owning business adapter only. Never serialize this error wholesale. */
+export class ArkmeUpstreamResponseError extends ArkmePluginError {
+  constructor(code: string, message: string, retryable: boolean, httpStatus: number, readonly responseData: unknown, options?: ConstructorParameters<typeof ArkmePluginError>[4]) {
+    super(code, message, retryable, httpStatus, options)
+  }
+}
+
+export const CLIENT_BRIDGE_VERSION_TOO_OLD_REASON = 'client_bridge_version_too_old'
+const SERVICE_ERROR_CODE_SUFFIX_RE = /[（(]\s*服务错误码\s*\d+\s*[）)]\s*$/
+const DESKTOP_UPGRADE_ACTION_RE = /(?:升级|更新)[^，。；！!]*桌面端|桌面端[^，。；！!]*(?:升级|更新)/
+
+export function formatClientBridgeUpgradeMessage(rawMessage: string): string {
+  const cleaned = rawMessage.trim().replace(SERVICE_ERROR_CODE_SUFFIX_RE, '').trim()
+  if (cleaned === '') {
+    return '当前即我桌面端版本过低，暂无法运行该小程序，请升级即我桌面端至最新版本后重试'
+  }
+  if (cleaned.includes('请升级以运行该小程序')) {
+    return cleaned.replace('请升级以运行该小程序', '请升级即我桌面端至最新版本后重试')
+  }
+  if (DESKTOP_UPGRADE_ACTION_RE.test(cleaned)) {
+    return cleaned
+  }
+  return `${cleaned.replace(/[。！!；;，,]+$/, '')}，请升级即我桌面端至最新版本后重试`
+}
+
+export function normalizeClientBridgeUpgradeError(error: unknown, context?: { path?: string }): unknown {
+  if (!(error instanceof ArkmePluginError)) return error
+  const effectiveStatus = error.upstreamStatus ?? error.httpStatus
+  if (effectiveStatus !== 426) return error
+  const responseData = error instanceof ArkmeUpstreamResponseError
+    && error.responseData !== null
+    && typeof error.responseData === 'object'
+    && !Array.isArray(error.responseData)
+    ? error.responseData as Record<string, unknown>
+    : {}
+  const dataReasonCode = typeof responseData.reason_code === 'string' ? responseData.reason_code.trim() : ''
+  if (dataReasonCode !== '' && dataReasonCode !== CLIENT_BRIDGE_VERSION_TOO_OLD_REASON) {
+    return error
+  }
+  const dataErrorCode = typeof responseData.error_code === 'string' ? responseData.error_code.trim() : ''
+  if (dataErrorCode !== '' && dataErrorCode !== CLIENT_BRIDGE_VERSION_TOO_OLD_REASON) {
+    return error
+  }
+  const explicitReason = error.reason?.trim() ?? ''
+  if (explicitReason !== '' && explicitReason !== CLIENT_BRIDGE_VERSION_TOO_OLD_REASON) {
+    return error
+  }
+  if (
+    error.code !== CLIENT_BRIDGE_VERSION_TOO_OLD_REASON
+    && error.code !== 'arkme-http-error'
+    && !/^arkme-code-\d+$/.test(error.code)
+  ) {
+    return error
+  }
+  const effectiveReasonCode = CLIENT_BRIDGE_VERSION_TOO_OLD_REASON
+  const formattedMessage = formatClientBridgeUpgradeMessage(error.message)
+  if (
+    error.code === effectiveReasonCode
+    && error.reason === effectiveReasonCode
+    && error.message === formattedMessage
+    && error.retryable === false
+  ) {
+    return error
+  }
+  console.warn('dsh-arkme: client_bridge_version_too_old', {
+    ...(context?.path ? { path: context.path } : {}),
+    status: effectiveStatus,
+    originalCode: error.code,
+    reasonCode: effectiveReasonCode,
+  })
+  return new ArkmeUpstreamResponseError(
+    effectiveReasonCode,
+    formattedMessage,
+    false,
+    effectiveStatus,
+    error instanceof ArkmeUpstreamResponseError && error.responseData !== undefined
+      ? error.responseData
+      : { reason_code: effectiveReasonCode },
+    {
+      cause: error,
+      reason: effectiveReasonCode,
+      upstreamStatus: effectiveStatus,
+      ...(error.retryAfterMillis === undefined ? {} : { retryAfterMillis: error.retryAfterMillis }),
+    },
+  )
+}
