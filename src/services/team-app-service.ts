@@ -199,8 +199,43 @@ export class TeamAppService {
   private readonly teamAvatarValidatorScopesLoaded = new Set<string>()
   private readonly teamAvatarRevalidations = new Map<string, Promise<void>>()
   private readonly groupAvatarBackgroundFetches = new Map<string, Promise<void>>()
+  private readonly hardwareDoorRequiresNoCache = new Map<string, { capabilitiesVersion: string; doorOpenRequiresDoorNo: boolean }>()
   private teamDirectory?: Pick<TeamServicePort, 'listMembers'>
   private selfNicknameListener?: (event: { teamKey: string }) => void
+  private rememberHardwareDoorCapability(
+    actor: number,
+    teamId: number | string,
+    deviceId: string,
+    capabilitiesVersion: string,
+    doorOpenRequiresDoorNo: boolean,
+  ): void {
+    const key = `${this.runtime.config.environment}:${String(actor)}:${String(teamId)}:${deviceId}`
+    if (this.hardwareDoorRequiresNoCache.has(key)) this.hardwareDoorRequiresNoCache.delete(key)
+    this.hardwareDoorRequiresNoCache.set(key, { capabilitiesVersion, doorOpenRequiresDoorNo })
+    while (this.hardwareDoorRequiresNoCache.size > 256) {
+      const oldest = this.hardwareDoorRequiresNoCache.keys().next().value
+      if (oldest === undefined) break
+      this.hardwareDoorRequiresNoCache.delete(oldest)
+    }
+  }
+  private lookupHardwareDoorRequiresNo(
+    actor: number,
+    teamId: number | string,
+    deviceId: string,
+    expectedCapabilitiesVersion: string,
+  ): boolean | undefined {
+    const key = `${this.runtime.config.environment}:${String(actor)}:${String(teamId)}:${deviceId}`
+    const cached = this.hardwareDoorRequiresNoCache.get(key)
+    if (!cached || cached.capabilitiesVersion !== expectedCapabilitiesVersion) return undefined
+    return cached.doorOpenRequiresDoorNo
+  }
+  private forgetHardwareDoorCapability(
+    actor: number,
+    teamId: number | string,
+    deviceId: string,
+  ): void {
+    this.hardwareDoorRequiresNoCache.delete(`${this.runtime.config.environment}:${String(actor)}:${String(teamId)}:${deviceId}`)
+  }
   constructor(private readonly runtime: ServiceRuntime, private readonly avatars: TeamMemberAvatarPort,
     private readonly privateChat?: Pick<ChatService, 'openPrivateChatFromUser'> & Partial<Pick<ChatService, 'chatSharedRecordingPreview'|'readSourceAround'>>,
     private readonly contacts?: Pick<SourceService, 'privateRemarksByUserIds'> & Partial<Pick<SourceService, 'openSourceRef'|'sealSourceRef'|'sourceItem'|'groupDirectoryAvatars'|'cachedGroupDirectoryAvatars'|'chatDirectorySourceKey'>>,
@@ -1484,7 +1519,7 @@ export class TeamAppService {
     }
     const teamID = async () => {
       const value = await this.open('team', p.teamRef, actor)
-      if ((operation === 'team.app.member-candidates' || operation.startsWith('team.app.members.add') || operation === 'team.app.member.self-nickname.set') && value.environment !== this.runtime.config.environment) throw invalid()
+      if ((operation === 'team.app.member-candidates' || operation.startsWith('team.app.members.add') || operation === 'team.app.member.self-nickname.set' || operation.startsWith('team.app.invite.') || operation.startsWith('team.app.hardware.')) && value.environment !== this.runtime.config.environment) throw invalid()
       const id = recordOwnerId(value.team_id)
       if (!id) throw invalid()
       return id
@@ -2118,6 +2153,273 @@ export class TeamAppService {
         return result
       }
       case 'team.app.leave': return await post('members/leave', { team_id: await teamID() })
+      case 'team.app.invite.get':
+      case 'team.app.invite.manage': {
+        const id = await teamID()
+        const isManage = operation === 'team.app.invite.manage'
+        const shareOrigin = this.runtime.config.environment === 'prod' ? 'https://jiwo.cc' : 'https://jotmo-app.senguo.me'
+        const body: Record<string, unknown> = { team_id: id }
+        if (isManage) {
+          const action = str(p.action)
+          if (!['create', 'rotate', 'enable', 'disable', 'update'].includes(action)) throw invalid()
+          body.action = action
+          if (p.expiresDays !== undefined) {
+            if (typeof p.expiresDays !== 'number' || !Number.isSafeInteger(p.expiresDays) || p.expiresDays < 1 || p.expiresDays > 30) {
+              throw invalid()
+            }
+            body.expires_days = p.expiresDays
+          }
+          if (p.maxUses !== undefined) {
+            if (typeof p.maxUses !== 'number' || !Number.isSafeInteger(p.maxUses) || p.maxUses < 1 || p.maxUses > 1000) {
+              throw invalid()
+            }
+            body.max_uses = p.maxUses
+          }
+        }
+        const subPath = isManage ? 'invites/manage' : 'invites/get'
+        let raw: Record<string, unknown>
+        try {
+          raw = await post(subPath, body, !isManage)
+        } catch (error) {
+          if (!isBackendRouteUnavailable(error)) throw error
+          raw = obj(await this.runtime.authenticatedTeamPost<unknown>(
+            `/api/v1/team-agent/${subPath}`,
+            body,
+            session,
+            signal,
+            !isManage,
+          ))
+        }
+        if (!('invite' in raw)) {
+          throw new ArkmePluginError('team-invite-invalid-response', '团队邀请链接响应格式异常，请稍后重试', true, 502)
+        }
+        if (raw.invite === null) {
+          if (isManage) {
+            throw new ArkmePluginError('team-invite-invalid-response', '团队邀请链接更新响应缺少有效链接，请刷新确认', true, 502)
+          }
+          return { invite: null } satisfies import('../team-app-contract.js').TeamExternalInviteResponse
+        }
+        if (typeof raw.invite !== 'object' || Array.isArray(raw.invite)) {
+          throw new ArkmePluginError('team-invite-invalid-response', '团队邀请链接响应格式异常，请稍后重试', true, 502)
+        }
+        const inv = obj(raw.invite)
+        const code = str(inv.code).trim()
+        if (!code) {
+          throw new ArkmePluginError('team-invite-invalid-response', '团队邀请链接缺少有效邀请码，请稍后重试', true, 502)
+        }
+        return {
+          invite: {
+            inviteId: str(inv.invite_id),
+            code,
+            shareUrl: `${shareOrigin}/team/join?invite=${encodeURIComponent(code)}`,
+            status: str(inv.status),
+            effectiveStatus: str(inv.effective_status) || str(inv.status),
+            inviterName: str(inv.inviter_name),
+            expiresAt: num(inv.expires_at),
+            maxUses: num(inv.max_uses),
+            usedCount: num(inv.used_count),
+            createdAt: num(inv.created_at),
+            updatedAt: num(inv.updated_at),
+          },
+        } satisfies import('../team-app-contract.js').TeamExternalInviteResponse
+      }
+      case 'team.app.hardware.self-status': {
+        const id = await teamID()
+        const shareOrigin = this.runtime.config.environment === 'prod' ? 'https://jiwo.cc' : 'https://jotmo-app.senguo.me'
+        const raw = obj(await this.runtime.extensionPost<unknown>(
+          '/api/v1/hardware/self-enroll/status',
+          { team_id: id },
+          signal,
+          { expectedUserId: actor, lane: 'interactive-read' },
+        ))
+        const devices = list(raw.devices).map(row => {
+          const d = obj(row)
+          const allowed = Array.isArray(d.door_open_allowed_user_ids)
+            ? d.door_open_allowed_user_ids.map(v => num(v)).filter(v => v > 0)
+            : undefined
+          const mapped = {
+            deviceId: str(d.device_id),
+            name: str(d.name),
+            location: str(d.location),
+            online: d.online === true,
+            bindingEpoch: num(d.binding_epoch),
+            capabilitiesVersion: str(d.capabilities_version),
+            supportsSelfEnroll: d.supports_self_enroll === true,
+            supportsSelfDelete: d.supports_self_delete === true,
+            supportsDoorOpen: d.supports_door_open === true,
+            doorOpenRequiresDoorNo: d.door_open_requires_door_no === true,
+            canOpenDoor: d.can_open_door === true,
+            doorOpenPolicy: str(d.door_open_policy) || 'admin_only',
+            ...(allowed && allowed.length > 0 ? { doorOpenAllowedUserIds: allowed } : {}),
+            faceStatus: str(d.face_status) || 'not_enrolled',
+            displayName: str(d.display_name),
+            enrolledAt: num(d.enrolled_at),
+            lastErrorCode: str(d.last_error_code),
+            lastErrorMessage: str(d.last_error_message),
+          }
+          if (mapped.deviceId !== '') {
+            // Backend Go struct uses `json:"door_open_requires_door_no,omitempty"` (omitted == false),
+            // but non-boolean malformed values or missing capabilities_version must invalidate cache.
+            const rawReqDoor = d.door_open_requires_door_no
+            const validDoorNoCap = mapped.supportsDoorOpen && mapped.capabilitiesVersion !== '' &&
+              (rawReqDoor === undefined || typeof rawReqDoor === 'boolean')
+            if (validDoorNoCap) {
+              this.rememberHardwareDoorCapability(actor, id, mapped.deviceId, mapped.capabilitiesVersion, rawReqDoor === true)
+            } else {
+              this.forgetHardwareDoorCapability(actor, id, mapped.deviceId)
+            }
+          }
+          return mapped
+        }).filter(d => d.deviceId !== '')
+        return {
+          isAdmin: raw.is_admin === true,
+          webFaceEnrollUrl: `${shareOrigin}/team/face-enroll?team_id=${encodeURIComponent(String(id))}`,
+          devices,
+        } satisfies import('../team-app-contract.js').TeamHardwareSelfStatusResult
+      }
+      case 'team.app.hardware.door-open': {
+        const id = await teamID()
+        const deviceId = str(p.deviceId).trim()
+        const idempotencyKey = str(p.idempotencyKey).trim()
+        const expectedCapabilitiesVersion = str(p.expectedCapabilitiesVersion).trim()
+        if (!deviceId || !idempotencyKey || !expectedCapabilitiesVersion) throw invalid()
+        let timeoutMs = 15_000
+        if (p.timeoutMs !== undefined) {
+          if (typeof p.timeoutMs !== 'number' || !Number.isSafeInteger(p.timeoutMs) || p.timeoutMs < 1_000 || p.timeoutMs > 60_000) {
+            throw invalid()
+          }
+          timeoutMs = p.timeoutMs
+        }
+        const body: Record<string, unknown> = {
+          team_id: id,
+          device_id: deviceId,
+          idempotency_key: idempotencyKey,
+          expected_capabilities_version: expectedCapabilitiesVersion,
+          timeout_ms: timeoutMs,
+        }
+        if (p.doorNo !== undefined) {
+          if (typeof p.doorNo !== 'number' || !Number.isSafeInteger(p.doorNo) || p.doorNo < 1 || p.doorNo > 64) {
+            throw invalid()
+          }
+          body.door_no = p.doorNo
+        } else {
+          // Verify trusted device capability before allowing omitted door_no (multi-door controllers MUST specify doorNo).
+          let requiresDoorNo = this.lookupHardwareDoorRequiresNo(actor, id, deviceId, expectedCapabilitiesVersion)
+          if (requiresDoorNo === undefined) {
+            const statusRaw = obj(await this.runtime.extensionPost<unknown>(
+              '/api/v1/hardware/self-enroll/status',
+              { team_id: id },
+              signal,
+              { expectedUserId: actor, lane: 'interactive-read' },
+            ))
+            for (const row of list(statusRaw.devices)) {
+              const d = obj(row)
+              const did = str(d.device_id)
+              if (did !== '') {
+                const capVer = str(d.capabilities_version)
+                const rawReqDoor = d.door_open_requires_door_no
+                if (d.supports_door_open === true && capVer !== '' && (rawReqDoor === undefined || typeof rawReqDoor === 'boolean')) {
+                  this.rememberHardwareDoorCapability(actor, id, did, capVer, rawReqDoor === true)
+                } else {
+                  this.forgetHardwareDoorCapability(actor, id, did)
+                }
+              }
+            }
+            requiresDoorNo = this.lookupHardwareDoorRequiresNo(actor, id, deviceId, expectedCapabilitiesVersion)
+          }
+          if (requiresDoorNo === undefined) {
+            throw new ArkmePluginError('hardware-capability-unverified', '无法确认目标门禁设备能力或版本已过期，请刷新设备状态后重试', false, 409)
+          }
+          if (requiresDoorNo) {
+            throw new ArkmePluginError('hardware-door-no-required', '该多门控制器必须显式指定目标门号（1~64）', false, 400)
+          }
+        }
+        const raw = obj(await this.runtime.extensionPost<unknown>(
+          '/api/v1/hardware/door/open',
+          body,
+          signal,
+          { expectedUserId: actor, lane: 'write' },
+        ))
+        const j = obj(raw.job)
+        return {
+          job: {
+            jobId: str(j.job_id),
+            deviceId: str(j.device_id) || deviceId,
+            action: str(j.action) || 'door.open',
+            status: str(j.status) || 'queued',
+            errorCode: str(j.error_code),
+            errorMessage: str(j.error_message),
+            deadlineAt: num(j.deadline_at),
+            createdAt: num(j.created_at),
+            updatedAt: num(j.updated_at),
+          } satisfies import('../team-app-contract.js').TeamHardwareJobView,
+        }
+      }
+      case 'team.app.hardware.door-job': {
+        const id = await teamID()
+        const jobId = str(p.jobId).trim()
+        if (!jobId) throw invalid()
+        const raw = obj(await this.runtime.extensionPost<unknown>(
+          '/api/v1/hardware/door/job',
+          { team_id: id, job_id: jobId },
+          signal,
+          { expectedUserId: actor, lane: 'interactive-read' },
+        ))
+        const j = obj(raw.job)
+        return {
+          job: {
+            jobId: str(j.job_id) || jobId,
+            deviceId: str(j.device_id),
+            action: str(j.action) || 'door.open',
+            status: str(j.status) || 'queued',
+            errorCode: str(j.error_code),
+            errorMessage: str(j.error_message),
+            deadlineAt: num(j.deadline_at),
+            createdAt: num(j.created_at),
+            updatedAt: num(j.updated_at),
+          } satisfies import('../team-app-contract.js').TeamHardwareJobView,
+        }
+      }
+      case 'team.app.hardware.door-policy': {
+        const id = await teamID()
+        const deviceId = str(p.deviceId).trim()
+        const policy = str(p.policy).trim()
+        const expectedBindingEpoch = num(p.expectedBindingEpoch)
+        const expectedCapabilitiesVersion = str(p.expectedCapabilitiesVersion).trim()
+        if (!deviceId || !Number.isSafeInteger(expectedBindingEpoch) || expectedBindingEpoch <= 0 || !expectedCapabilitiesVersion || !['admin_only', 'whitelist', 'all_members'].includes(policy)) {
+          throw invalid()
+        }
+        const body: Record<string, unknown> = {
+          team_id: id,
+          device_id: deviceId,
+          expected_binding_epoch: expectedBindingEpoch,
+          expected_capabilities_version: expectedCapabilitiesVersion,
+          policy,
+        }
+        if (policy === 'whitelist' && Array.isArray(p.allowedUserIds)) {
+          const validIds: number[] = []
+          for (const v of p.allowedUserIds) {
+            if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0) throw invalid()
+            validIds.push(v)
+          }
+          body.allowed_user_ids = validIds
+        }
+        const raw = obj(await this.runtime.extensionPost<unknown>(
+          '/api/v1/hardware/devices/door-policy/set',
+          body,
+          signal,
+          { expectedUserId: actor, lane: 'write' },
+        ))
+        const dev = raw.device && typeof raw.device === 'object' ? obj(raw.device) : raw
+        const allowed = Array.isArray(dev.door_open_allowed_user_ids)
+          ? dev.door_open_allowed_user_ids.map(v => num(v)).filter(v => v > 0)
+          : undefined
+        return {
+          deviceId: str(dev.device_id) || deviceId,
+          doorOpenPolicy: str(dev.door_open_policy) || policy,
+          ...(allowed && allowed.length > 0 ? { doorOpenAllowedUserIds: allowed } : {}),
+        }
+      }
       case 'team.app.create.check': return await this.checkTeamJotmoId(str(p.jotmoId).trim(), session, signal)
       case 'team.app.create': {
         const scene = normalizeTeamScene(p.scene)
