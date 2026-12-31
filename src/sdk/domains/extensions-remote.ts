@@ -420,7 +420,7 @@ export class ArkmeSdkExtensionsRemote extends ArkmeSdkMediaFiles {
     }, signal)
   }
 
-  /** Grant a read-only mount binding to a consumer MiniApp (admin only; call after explicit human action). */
+  /** Grant or update a mount binding to a consumer MiniApp (admin only; call after explicit human action). */
   async grantTeamDataSpaceBinding(
     input: {
       teamRef: string
@@ -428,6 +428,8 @@ export class ArkmeSdkExtensionsRemote extends ArkmeSdkMediaFiles {
       extensionId: string
       mountKey: string
       approvedVersion?: string
+      expectedBindingRevision?: number
+      extra?: Record<string, unknown>
       collectionGrants: Record<string, ArkmeTeamDataSpaceCollectionGrant>
     },
     signal?: AbortSignal,
@@ -442,6 +444,8 @@ export class ArkmeSdkExtensionsRemote extends ArkmeSdkMediaFiles {
       extensionId: input.extensionId.trim(),
       mountKey: input.mountKey.trim(),
       ...(input.approvedVersion === undefined || input.approvedVersion.trim() === '' ? {} : { approvedVersion: input.approvedVersion.trim() }),
+      ...(input.expectedBindingRevision === undefined ? {} : { expectedBindingRevision: input.expectedBindingRevision }),
+      ...(input.extra === undefined ? {} : { extra: input.extra }),
       collectionGrants: input.collectionGrants,
     }, signal)
   }

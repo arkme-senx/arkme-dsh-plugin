@@ -151,7 +151,10 @@ const TEAM_STORAGE_DELETE_POLICIES = new Set<string>(['', 'admin_only', 'creator
 const TEAM_DATA_MOUNT_MIN_BRIDGE_VERSION = '2.15.0'
 const TEAM_DATA_MAX_MOUNTS = 8 // Matches PROD jotmo-extension-publish MiniAppTeamDataMaxMounts=8
 const TEAM_DATA_MAX_MOUNT_COLS = 32
+const TEAM_DATA_MAX_MOUNT_ACTIONS = 16
 const TEAM_DATA_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/
+const TEAM_DATA_ACCESS_FORMAT_RE = /^[a-z][a-z0-9_]{0,31}$/
+const TEAM_DATA_ACTION_FORMAT_RE = /^[a-z][a-z0-9_:-]{0,63}$/
 const TEAM_DATA_FORBIDDEN_COLLECTION_NAME = 'attendance_devices'
 const TEAM_DATA_LIST_MOUNTS_CALL_RE = /\bmp\s*(?:(?:\?\.|\.)\s*team(?:Collection|\s*(?:\?\.|\.)\s*collection)|(?:\?\.\s*)?\[\s*['"]teamCollection['"]\s*\]|(?:\?\.\s*)?\[\s*['"]team['"]\s*\]\s*(?:\?\.\s*)?\[\s*['"]collection['"]\s*\])\s*(?:(?:\?\.|\.)\s*listMounts\b|(?:\?\.\s*)?\[\s*['"]listMounts['"]\s*\])|['"]mp\.team(?:Collection|\.collection)\.listMounts['"]/
 const LOCATION_ATTEST_CALL_RE = /\bmp\s*(?:(?:\?\.|\.)\s*location|(?:\?\.\s*)?\[\s*['"]location['"]\s*\])\s*(?:(?:\?\.|\.)\s*(?:getPermissionStatus|requestPermission|attest)\b|(?:\?\.\s*)?\[\s*['"](?:getPermissionStatus|requestPermission|attest)['"]\s*\])|['"]mp\.location\.(?:getPermissionStatus|requestPermission|attest)['"]/
@@ -1165,12 +1168,59 @@ export function validateMiniAppManifest(
               seenCols.add(colName)
             }
             const access = typeof col.access === 'string' ? col.access.trim() : ''
-            if (access !== 'read') {
+            if (!TEAM_DATA_ACCESS_FORMAT_RE.test(access)) {
               errors.push({
                 severity: 'error',
                 code: 'manifest_team_data_mounts_invalid',
                 path: `${colPath}.access`,
-                message: `当前阶段 team_data_mounts.collections.access 仅支持 "read": ${String(col.access)}`,
+                message: `team_data_mounts.collections.access 格式无效（需为小写字母开头的标识符，如 read / write / read_write）: ${String(col.access)}`,
+              })
+            }
+            if (col.delete !== undefined && typeof col.delete !== 'boolean') {
+              errors.push({
+                severity: 'error',
+                code: 'manifest_team_data_mounts_invalid',
+                path: `${colPath}.delete`,
+                message: 'team_data_mounts.collections.delete 必须为布尔值',
+              })
+            }
+            if (col.actions !== undefined) {
+              if (!Array.isArray(col.actions) || col.actions.length > TEAM_DATA_MAX_MOUNT_ACTIONS) {
+                errors.push({
+                  severity: 'error',
+                  code: 'manifest_team_data_mounts_invalid',
+                  path: `${colPath}.actions`,
+                  message: `team_data_mounts.collections.actions 必须为长度 ≤ ${TEAM_DATA_MAX_MOUNT_ACTIONS} 的字符串数组`,
+                })
+              } else {
+                for (let ai = 0; ai < col.actions.length; ai++) {
+                  const rawAction = col.actions[ai]
+                  const action = typeof rawAction === 'string' ? rawAction.trim() : ''
+                  if (!TEAM_DATA_ACTION_FORMAT_RE.test(action)) {
+                    errors.push({
+                      severity: 'error',
+                      code: 'manifest_team_data_mounts_invalid',
+                      path: `${colPath}.actions[${ai}]`,
+                      message: `team_data_mounts.collections.actions 格式无效: ${String(rawAction)}`,
+                    })
+                  }
+                }
+              }
+            }
+            if (col.create_if_absent !== undefined && typeof col.create_if_absent !== 'boolean') {
+              errors.push({
+                severity: 'error',
+                code: 'manifest_team_data_mounts_invalid',
+                path: `${colPath}.create_if_absent`,
+                message: 'team_data_mounts.collections.create_if_absent 必须为布尔值',
+              })
+            }
+            if (col.initial_policy !== undefined && (!col.initial_policy || typeof col.initial_policy !== 'object' || Array.isArray(col.initial_policy))) {
+              errors.push({
+                severity: 'error',
+                code: 'manifest_team_data_mounts_invalid',
+                path: `${colPath}.initial_policy`,
+                message: 'team_data_mounts.collections.initial_policy 必须为对象',
               })
             }
           }
@@ -1850,7 +1900,7 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})collection(?:${dot})(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)\b|['"]mp\.collection\.(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)['"]`, 'g'), 'storage:private'],
     [new RegExp(TEAM_DATA_LIST_MOUNTS_CALL_RE.source, 'g'), 'storage:team'],
     [new RegExp(LOCATION_ATTEST_CALL_RE.source, 'g'), 'location:attest'],
-    [new RegExp(String.raw`\bmp(?:${dot})team(?:Collection|(?:${dot})collection)(?:${dot})(?:upsert|delete|query|sync|resync|listMounts|attendanceRemind)\b|['"]mp\.team(?:Collection|\.collection)\.(?:upsert|delete|query|sync|resync|listMounts|attendanceRemind)['"]`, 'g'), 'storage:team'],
+    [new RegExp(String.raw`\bmp\s*(?:(?:\?\.|\.)\s*team(?:Collection|\s*(?:\?\.|\.)\s*collection)|(?:\?\.\s*)?\[\s*['"]teamCollection['"]\s*\]|(?:\?\.\s*)?\[\s*['"]team['"]\s*\]\s*(?:\?\.\s*)?\[\s*['"]collection['"]\s*\])\s*(?:(?:\?\.|\.)\s*(?:upsert|delete|query|sync|resync|listMounts|attendanceWifiCheck|attendancePunch|attendanceRemind)\b|(?:\?\.\s*)?\[\s*['"](?:upsert|delete|query|sync|resync|listMounts|attendanceWifiCheck|attendancePunch|attendanceRemind)['"]\s*\])|['"]mp\.team(?:Collection|\.collection)\.(?:upsert|delete|query|sync|resync|listMounts|attendanceWifiCheck|attendancePunch|attendanceRemind)['"]`, 'g'), 'storage:team'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:pickImage|pickVideo)\b|['"]mp\.media\.(?:pickImage|pickVideo)['"]`, 'g'), 'media:pick'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:takePhoto|scanCode)\b|['"]mp\.media\.(?:takePhoto|scanCode)['"]`, 'g'), 'media:camera'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})recordAudio\b|['"]mp\.media\.recordAudio['"]`, 'g'), 'media:microphone'],

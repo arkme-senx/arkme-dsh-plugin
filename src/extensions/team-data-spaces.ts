@@ -11,6 +11,7 @@ import type {
   ArkmeTeamDataSpaceBindingsListResult,
   ArkmeTeamDataSpaceBindingsListWire,
   ArkmeTeamDataSpaceCollectionGrant,
+  ArkmeTeamDataSpaceCollectionGrantSpec,
   ArkmeTeamDataSpaceGetResult,
   ArkmeTeamDataSpaceGetWire,
   ArkmeTeamDataSpaceView,
@@ -24,6 +25,59 @@ const TEAM_DATA_SPACE_BINDING_ID_RE = /^tdsb_[0-9a-f]{32}$/
 const TEAM_DATA_SPACE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/
 const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 const COLLECTION_NAME_RE = /^[a-zA-Z0-9_-]{1,48}$/
+const ACTION_NAME_RE = /^[a-z][a-z0-9_:-]{0,63}$/
+const MAX_GRANT_ACTIONS = 16
+const FORBIDDEN_EXTRA_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function cloneExtraValue(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return undefined
+    seen.add(value)
+    const out = value.map(item => cloneExtraValue(item, seen)).filter(item => item !== undefined)
+    seen.delete(value)
+    return out
+  }
+  if (typeof value === 'object') {
+    if (seen.has(value as object)) return undefined
+    seen.add(value as object)
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (FORBIDDEN_EXTRA_KEYS.has(k) || v === undefined) continue
+      const cloned = cloneExtraValue(v, seen)
+      if (cloned !== undefined) out[k] = cloned
+    }
+    seen.delete(value as object)
+    return out
+  }
+  return undefined
+}
+
+function cloneExtraObject(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const cloned = cloneExtraValue(raw) as Record<string, unknown> | undefined
+  if (!cloned || Object.keys(cloned).length === 0) return undefined
+  return cloned
+}
+
+function cloneGrantSpec(spec: ArkmeTeamDataSpaceCollectionGrantSpec): ArkmeTeamDataSpaceCollectionGrantSpec {
+  return {
+    name: spec.name,
+    ...(spec.owner_extension_id ? { owner_extension_id: spec.owner_extension_id } : {}),
+    can_grant_read: spec.can_grant_read === true,
+    can_grant_write: spec.can_grant_write === true,
+    can_grant_delete: spec.can_grant_delete === true,
+    ...(Array.isArray(spec.available_actions) && spec.available_actions.length > 0
+      ? { available_actions: [...spec.available_actions] }
+      : {}),
+    write_policy: spec.write_policy ?? '',
+    delete_policy: spec.delete_policy ?? '',
+    visibility_mode: spec.visibility_mode ?? '',
+    ...(spec.server_only_write === true ? { server_only_write: true } : {}),
+    mountable: spec.mountable !== false,
+    write_enabled_in_env: spec.write_enabled_in_env === true,
+  }
+}
 
 export interface TeamDataSpaceWireClient {
   listTeamDataSpaces(input: {
@@ -58,6 +112,8 @@ export interface TeamDataSpaceWireClient {
     extension_id: string
     mount_key: string
     approved_version?: string
+    expected_binding_revision?: number
+    extra?: Record<string, unknown>
     collection_grants: Record<string, ArkmeTeamDataSpaceCollectionGrant>
   }, signal?: AbortSignal, options?: { expectedUserId?: number }): Promise<ArkmeTeamDataSpaceBindingGrantWire>
   revokeTeamDataSpaceBinding(input: {
@@ -116,7 +172,7 @@ export function validateTeamDataSpaceMiniAppId(extensionId: string, label = 'ext
   return normalized
 }
 
-export function sanitizeReadOnlyCollectionGrants(
+export function sanitizeCollectionGrants(
   raw: Record<string, ArkmeTeamDataSpaceCollectionGrant>,
 ): Record<string, ArkmeTeamDataSpaceCollectionGrant> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -132,13 +188,40 @@ export function sanitizeReadOnlyCollectionGrants(
     if (!COLLECTION_NAME_RE.test(colName) || colName === 'attendance_devices') {
       throw new ArkmePluginError('team-data-space-grants-invalid', `集合名不合法或不允许外部挂载：${rawName}`, false, 400)
     }
-    if (!grant || typeof grant !== 'object' || Array.isArray(grant) || grant.read !== true) {
-      throw new ArkmePluginError('team-data-space-grants-invalid', `集合「${colName}」必须显式授予 read: true`, false, 400)
+    if (!grant || typeof grant !== 'object' || Array.isArray(grant)) {
+      throw new ArkmePluginError('team-data-space-grants-invalid', `集合「${colName}」授权项必须为对象`, false, 400)
     }
-    if (grant.write === true || grant.delete === true || (Array.isArray(grant.actions) && grant.actions.length > 0)) {
-      throw new ArkmePluginError('team-data-space-mount-read-only', '当前阶段共享数据空间挂载仅支持只读授权（read: true）', false, 400)
+    const read = grant.read === true
+    const write = grant.write === true
+    const del = grant.delete === true
+    let actions: string[] = []
+    if (grant.actions !== undefined) {
+      if (!Array.isArray(grant.actions) || grant.actions.length > MAX_GRANT_ACTIONS) {
+        throw new ArkmePluginError('team-data-space-grants-invalid', `集合「${colName}」actions 必须为长度 ≤ ${MAX_GRANT_ACTIONS} 的字符串数组`, false, 400)
+      }
+      const seenActions = new Set<string>()
+      for (const rawAct of grant.actions) {
+        const act = typeof rawAct === 'string' ? rawAct.trim() : ''
+        if (!ACTION_NAME_RE.test(act)) {
+          throw new ArkmePluginError('team-data-space-grants-invalid', `集合「${colName}」包含格式无效的 action：${String(rawAct)}`, false, 400)
+        }
+        if (!seenActions.has(act)) {
+          seenActions.add(act)
+          actions.push(act)
+        }
+      }
     }
-    out[colName] = { read: true }
+    if (!read && !write && !del && actions.length === 0) {
+      throw new ArkmePluginError('team-data-space-grants-invalid', `集合「${colName}」至少需要授予一项权限（read / write / delete / actions）`, false, 400)
+    }
+    const extra = cloneExtraObject(grant.extra)
+    out[colName] = {
+      ...(read ? { read: true } : {}),
+      ...(write ? { write: true } : {}),
+      ...(del ? { delete: true } : {}),
+      ...(actions.length > 0 ? { actions } : {}),
+      ...(extra ? { extra } : {}),
+    }
   }
   return out
 }
@@ -157,6 +240,9 @@ export function projectTeamDataSpace(wire: ArkmeTeamDataSpaceWire, teamRef: stri
     policy_revision: wire.policy_revision,
     status: wire.status,
     collection_names: Array.isArray(wire.collection_names) ? [...wire.collection_names] : [],
+    ...(Array.isArray(wire.grantable_collections)
+      ? { grantable_collections: wire.grantable_collections.map(cloneGrantSpec) }
+      : {}),
     ...(wire.capabilities ? { capabilities: { ...wire.capabilities } } : {}),
     ...(wire.stats ? { stats: { ...wire.stats } } : {}),
     created_at: wire.created_at,
@@ -164,19 +250,22 @@ export function projectTeamDataSpace(wire: ArkmeTeamDataSpaceWire, teamRef: stri
   }
 }
 
-/** Strips raw `team_id`, `team_epoch`, and `granted_by_user_id`. */
+/** Strips raw `team_id`, `team_epoch`, and `granted_by_user_id`. Preserves unknown `extra` fields for round-trip. */
 export function projectTeamDataSpaceBinding(wire: ArkmeTeamDataSpaceBindingWire, teamRef: string): ArkmeTeamDataSpaceBindingView {
   const safeGrants: Record<string, ArkmeTeamDataSpaceCollectionGrant> = {}
   if (wire.collection_grants && typeof wire.collection_grants === 'object') {
     for (const [k, g] of Object.entries(wire.collection_grants)) {
+      const colExtra = cloneExtraObject(g.extra)
       safeGrants[k] = {
         ...(g.read ? { read: true } : {}),
         ...(g.write ? { write: true } : {}),
         ...(g.delete ? { delete: true } : {}),
         ...(Array.isArray(g.actions) && g.actions.length > 0 ? { actions: [...g.actions] } : {}),
+        ...(colExtra ? { extra: colExtra } : {}),
       }
     }
   }
+  const bindingExtra = cloneExtraObject(wire.extra)
   return {
     binding_id: wire.binding_id,
     team_ref: teamRef,
@@ -188,6 +277,7 @@ export function projectTeamDataSpaceBinding(wire: ArkmeTeamDataSpaceBindingWire,
     ...(wire.approved_manifest_sha256 ? { approved_manifest_sha256: wire.approved_manifest_sha256 } : {}),
     binding_revision: wire.binding_revision,
     status: wire.status,
+    ...(bindingExtra ? { extra: bindingExtra } : {}),
     created_at: wire.created_at,
     updated_at: wire.updated_at,
   }
@@ -353,6 +443,8 @@ export function createTeamDataSpaceHostOwner(deps: TeamDataSpaceHostOwnerDeps) {
       extensionId: string
       mountKey: string
       approvedVersion?: string
+      expectedBindingRevision?: number
+      extra?: Record<string, unknown>
       collectionGrants: Record<string, ArkmeTeamDataSpaceCollectionGrant>
       expectedUserId?: number
     }, signal?: AbortSignal): Promise<ArkmeTeamDataSpaceBindingGrantResult> {
@@ -363,14 +455,29 @@ export function createTeamDataSpaceHostOwner(deps: TeamDataSpaceHostOwnerDeps) {
       if (mountKey === 'default') {
         throw new ArkmePluginError('team-data-space-mount-key-invalid', 'mountKey 不可使用保留名 default', false, 400)
       }
-      const collectionGrants = sanitizeReadOnlyCollectionGrants(input.collectionGrants)
+      if (input.expectedBindingRevision !== undefined) {
+        if (
+          typeof input.expectedBindingRevision !== 'number'
+          || !Number.isSafeInteger(input.expectedBindingRevision)
+          || input.expectedBindingRevision < 0
+        ) {
+          throw new ArkmePluginError('team-data-space-binding-revision-invalid', 'expectedBindingRevision 必须为 >= 0 的整数', false, 400)
+        }
+      }
+      if (input.extra !== undefined && (!input.extra || typeof input.extra !== 'object' || Array.isArray(input.extra))) {
+        throw new ArkmePluginError('team-data-space-extra-invalid', 'extra 必须为对象', false, 400)
+      }
+      const collectionGrants = sanitizeCollectionGrants(input.collectionGrants)
       const approvedVersion = input.approvedVersion?.trim() ?? ''
+      const extra = cloneExtraObject(input.extra)
       const payload = {
         team_id: teamId,
         space_id: spaceId,
         extension_id: extensionId,
         mount_key: mountKey,
         ...(approvedVersion ? { approved_version: approvedVersion } : {}),
+        ...(input.expectedBindingRevision !== undefined ? { expected_binding_revision: input.expectedBindingRevision } : {}),
+        ...(extra ? { extra } : {}),
         collection_grants: collectionGrants,
       }
       const opts = callOptions(input.expectedUserId)

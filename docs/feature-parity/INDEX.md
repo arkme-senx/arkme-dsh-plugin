@@ -1,11 +1,12 @@
 # 跨端功能契约与避坑索引 v142
 
-> 最新编辑时间：2026-12-31 16:10 (UTC+08:00)
+> 最新编辑时间：2026-12-31 16:23 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **团队通用外部邀请链接二维码分享 & 成员自助门禁人脸与策略受控远程开门（Host/SDK/DSH Tools/UI 全覆盖、E2EE 密钥隔离、多门 `doorNo` 严检、跨弹窗未知结果锁定与显式确认钩子）** | 🔵 开发验证与多模型交叉评审收敛中（`feat/c20261231-team-invite-face`） | v1 | [team-invite-and-face-enroll.md](./team-invite-and-face-enroll.md) | `src/services/team-app-service.ts`, `src/sdk/domains/teams-contacts.ts`, `src/tools/business/contacts/team-members.ts`, `src/client/redesign/contacts/{TeamDetailPane,TeamInviteShareDialog,TeamHardwareAccessDialog}.tsx` | 2026-12-31 13:22 |
 | **跨端统一转发目标目录与个人 Bot 可达性（4→1 收口至 `UnifiedForwardDialog` + `useUnifiedForwardDirectory`、合并 Chat-owned 个人 Bot、搜索穿透隐藏/分页与 `openBotChat` 延迟解析、免社交手机门禁误拦）** | 🟢 3 轮交叉评审收敛 + 16 套件单测/双 `tsc`/`build`/`.tgz` 验证通过，合入 `dev` → `master` 发布（`codex/c20261230-unified-forward-directory`） | v4 | [unified-forward-target-directory.md](./unified-forward-target-directory.md) | `src/client/{unified-forward-targets,unified-forward-directory}.ts`, `src/client/{UnifiedForwardDialog,TeamForwardDialog,ArkmeSidebar,ArkmeMessageActions,recordings/RecordingTranscriptForward}.tsx`, `src/services/bot-service.ts` | 2026-12-31 00:16 |
 | **桌面端团队内部群机制（单团队绑定 `internal_team_id`、普通↔内部双向转换替代 `backend_pending`、隐藏发言身份切换、建群三选一与离队移除强提醒）** | 🚀 2 轮跨模型评审 APPROVE + 37/37 单测与 `arkme-gh preflight` 全绿，合入 `dev` 发布（`feat/c20261229-team-internal-groups`） | v1 | [team-internal-groups.md](./team-internal-groups.md) | `src/{team-group-contract,team-app-contract,arkme-service}.ts`, `src/services/{team-app-service,group-service}.ts`, `src/host-routes/social-directory.ts`, `src/client/{ArkmeQuickAdd,TeamInternalGroupDialog,ArkmeGroupSettingsMenu,ArkmeGroupChatControls,redesign/contacts/TeamDetailPane}.tsx` | 2026-12-29 12:20 |
 | **退役对话中已失效的 `@阿森` 提及候选、自聊 `@` 面板与失败态重新提问引导（保留旧本地草稿静默剥离降级与历史只读展示）** | 🧪 单测验证与跨模型交叉评审中（`feat/retire-at-asen-mention-20261229`） | v1 | [retire-at-asen-mention.md](./retire-at-asen-mention.md) | `src/client/{mention-candidates.ts,ArkmeMentionSuggestionRow.tsx,ArkmeConversationComposer.tsx,RecordThoughts.tsx}`, `src/services/chat-service/message-writes.ts` | 2026-12-29 08:45 |

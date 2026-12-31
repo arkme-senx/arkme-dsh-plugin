@@ -3,26 +3,32 @@ import type { CSSProperties, ReactNode, Ref } from 'react'
 import { ArkmeReadReceiptIcon } from './ArkmeReadReceiptIcon.js'
 import { readReceiptStyles as styles } from './ArkmeReadReceiptPanel.js'
 import { arkmeTheme } from './arkme-theme.js'
+import { useDelayedSendingSpinner } from './sending-spinner-delay.js'
 
 export const readReceiptLineStyle: CSSProperties = {
   maxWidth: '100%', minWidth: 0, display: 'flex', alignItems: 'flex-end',
 }
 
 /** Shared accessory geometry and interaction; receipt truth belongs to the caller. */
-export function ArkmeReadReceiptControl({ state, status, count, tone, label, onClick, onEscape, hostRef, buttonRef, children, placement = 'before' }: {
+export function ArkmeReadReceiptControl({ state, status, count, tone, label, sendingKey, sendingStartedAtMillis, onClick, onEscape, hostRef, buttonRef, children, placement = 'before' }: {
   state: 'unread' | 'all-read' | 'partial-read' | 'count' | 'error' | 'placeholder' | 'sending'
-  status?: string; count?: number; label: string; onClick?: () => void; onEscape?: () => void
+  status?: string; count?: number; label: string; sendingKey?: string; sendingStartedAtMillis?: number
+  onClick?: () => void; onEscape?: () => void
   /** Team counts and external-contact status are independent; color identifies the latter. */
   tone?: 'neutral' | 'info'
   placement?: 'before' | 'after'
   hostRef?: Ref<HTMLSpanElement>; buttonRef?: Ref<HTMLButtonElement>; children?: ReactNode
 }) {
+  const showSendingSpinner = useDelayedSendingSpinner(state === 'sending', sendingKey, sendingStartedAtMillis)
   const boundedCount = count === undefined ? undefined : Math.min(999, Math.max(0, count))
   const toneStyle: CSSProperties = tone ? { color: tone === 'info' ? arkmeTheme.info : arkmeTheme.caption, opacity: tone === 'info' ? 0.5 : 0.8 } : {}
   const statusStyle: CSSProperties = { ...styles.status, ...(placement === 'after' ? { padding: '0 0 0 6px', justifyContent: 'flex-start' } : {}) }
   if (state === 'sending') {
-    return <span role="img" aria-label={label}
-      style={{ ...statusStyle, alignSelf: 'center', alignItems: 'center', flex: 'none', height: 14 }}>
+    const sendingSlotStyle: CSSProperties = { ...statusStyle, alignSelf: 'center', alignItems: 'center', flex: 'none', height: 14 }
+    if (!showSendingSpinner) {
+      return <span aria-hidden style={sendingSlotStyle} />
+    }
+    return <span role="img" aria-label={label} style={sendingSlotStyle}>
       <CircleNotch size={14} aria-hidden className="arkme-message-send-spinner" data-arkme-message-send-loading />
     </span>
   }

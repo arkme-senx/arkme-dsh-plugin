@@ -50,6 +50,14 @@ export type { TeamRecallResult } from '../team-message-contract.js'
 export type {TeamMemberManagementRequest, TeamMemberManagementResult, TeamMemberCandidatePage, TeamMemberAddResult, TeamMemberAdditionRecovery} from '../team-member-add-contract.js'
 export type { TeamHistoryAction, TeamHistoryOptions, TeamHistoryResponse, TeamHistoryExportChunk, TeamHistoryPort, TeamHistoryWord, TeamHistoryDay } from '../team-history-contract.js'
 export type * from '../team-entry-preference-contract.js'
+export type {
+  TeamExternalInviteView,
+  TeamExternalInviteResponse,
+  TeamHardwareDoorOpenPolicy,
+  TeamHardwareSelfDeviceStatus,
+  TeamHardwareSelfStatusResult,
+  TeamHardwareJobView,
+} from '../team-app-contract.js'
 export * from '../recording-strategy-contract.js'
 export type { RecordingFileImportInput, PublicRecordingImportJob } from '../recording-import-contract.js'
 export type {

@@ -26,6 +26,7 @@ import { ArkmeConversationDate } from './ArkmeConversationDate.js'
 import { ArkmeConversationMessageBubble } from './ArkmeConversationMessageBubble.js'
 import { ArkmeExtensionParentPreview } from './ArkmeExtensionParentPreview.js'
 import { ArkmeMessageAuditStatus, ArkmeMessageReadReceiptLine } from './ArkmeMessageReadReceipt.js'
+import { resolveConversationSendingTiming } from './sending-spinner-delay.js'
 import { ArkmeGroupMemberPresenceDot } from './ArkmePresenceDot.js'
 import { ArkmeReactionPreview, ArkmeReactionSelections } from './ArkmeReactionPreview.js'
 import { ArkmeRecallPolicyCard, ArkmeRecalledMessage, recallPolicyUpdatedText } from './ArkmeConversationRecall.js'
@@ -757,6 +758,11 @@ const MessageItemTimelineRow = memo(function MessageItemTimelineRow(props: Conve
               ? tr(pendingTask.state === 'queued' ? '等待发送' : '正在发送…')
               : chatSendAccessory && !messageFileTasks.length && defaultUnread && item.status === 0
                 ? tr('正在发送…') : undefined
+            const sendingTiming = sendingLabel === undefined
+              ? undefined
+              : resolveConversationSendingTiming(item.itemUid, item.sendAtMillis, pendingTask)
+            const sendingKey = sendingTiming?.sendingKey
+            const sendingStartedAtMillis = sendingTiming?.sendingStartedAtMillis
             const hideReceipt = chatSendAccessory && messageFileTasks.some(task => task.state !== 'sent'
               && task.result?.localState !== 'synced')
             const fileSendStatus = messageFileTasks
@@ -843,6 +849,8 @@ const MessageItemTimelineRow = memo(function MessageItemTimelineRow(props: Conve
                 item={item}
                 defaultUnread={defaultUnread}
                 {...(sendingLabel === undefined ? {} : { sendingLabel })}
+                {...(sendingKey === undefined ? {} : { sendingKey })}
+                {...(sendingStartedAtMillis === undefined ? {} : { sendingStartedAtMillis })}
                 hideReceipt={hideReceipt}
                 wide={isStructuredMessageCard}
                 onOpenMember={(...args) => timelineActions.current.openMemberProfile(...args)}

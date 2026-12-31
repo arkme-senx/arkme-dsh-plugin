@@ -293,6 +293,8 @@ export function ArkmeMessageReadReceiptLine(props: {
   item: ArkmeTimelineItem
   defaultUnread?: boolean
   sendingLabel?: string
+  sendingKey?: string
+  sendingStartedAtMillis?: number
   hideReceipt?: boolean
   wide?: boolean
   onOpenMember?: ((member: MemberActionTarget) => void) | undefined
@@ -312,7 +314,9 @@ export function ArkmeMessageReadReceiptLine(props: {
     }}
   >
     {props.item.isMe && (props.sendingLabel
-      ? <ArkmeReadReceiptControl state="sending" label={props.sendingLabel} />
+      ? <ArkmeReadReceiptControl state="sending" label={props.sendingLabel}
+          sendingKey={props.sendingKey ?? props.item.itemUid}
+          {...(props.sendingStartedAtMillis === undefined ? {} : { sendingStartedAtMillis: props.sendingStartedAtMillis })} />
       : !props.hideReceipt && <ArkmeMessageReadReceipt source={props.source} item={props.item} defaultUnread={props.defaultUnread === true} {...(props.onOpenMember === undefined ? {} : { onOpenMember: props.onOpenMember })} />)}
     {props.children}
   </div>

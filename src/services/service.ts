@@ -7,9 +7,20 @@ import {
   type ArkmeHttpPool,
   type ArkmePooledRequestInit,
 } from './http-transport.js'
-import { ArkmePluginError } from './service-error.js'
+import {
+  ArkmePluginError,
+  ArkmeUpstreamResponseError,
+  CLIENT_BRIDGE_VERSION_TOO_OLD_REASON,
+  formatClientBridgeUpgradeMessage,
+  normalizeClientBridgeUpgradeError,
+} from './service-error.js'
 import { OrderedChatSends, type OrderedChatSend } from './ordered-chat-send.js'
-export { ArkmePluginError } from './service-error.js'
+export {
+  ArkmePluginError,
+  ArkmeUpstreamResponseError,
+  formatClientBridgeUpgradeMessage,
+  normalizeClientBridgeUpgradeError,
+} from './service-error.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { measureReaction, bindReactionTrace, reactionQueueObserver } from '../reaction-host-diagnostics.js'
 import { parseOwnerJson, stringifyOwnerJson } from '../record-owner-id.js'
@@ -341,13 +352,6 @@ export interface ArkmeRemoteRequestOptions {
   expectedUserId?: number
 }
 
-/** Opaque upstream body, for the owning business adapter only. Never serialize this error wholesale. */
-export class ArkmeUpstreamResponseError extends ArkmePluginError {
-  constructor(code: string, message: string, retryable: boolean, httpStatus: number, readonly responseData: unknown, options?: ConstructorParameters<typeof ArkmePluginError>[4]) {
-    super(code, message, retryable, httpStatus, options)
-  }
-}
-
 const GROUP_MODERATION_RESTRICTION_MESSAGES: Readonly<Record<string, string>> = {
   GROUP_MODERATION_MENTION_ALL_RESTRICTED: '因近期多次因群内消息违规被移出并撤回，暂不可使用 @所有人',
   GROUP_MODERATION_APPROVAL_REQUIRED: '因近期多次群聊违规记录，已转为群主审批，请等待审核',
@@ -375,6 +379,59 @@ function resolveGroupModerationRestrictionError(
     envelope.data,
     {
       reason,
+      upstreamStatus: httpStatus,
+      ...(retryAfter === undefined ? {} : { retryAfterMillis: retryAfter }),
+    },
+  )
+}
+
+const CLIENT_BRIDGE_NEGOTIATION_PATHS = new Set<string>([
+  '/api/v1/extensions/resolve-install',
+])
+
+function resolveClientBridgeUpgradeRequiredError(
+  envelope: (ArkmeEnvelope<unknown> & { msg?: unknown; reason_code?: unknown }) | undefined,
+  httpStatus: number,
+  path: string,
+  retryAfter?: number,
+): ArkmeUpstreamResponseError | undefined {
+  if (httpStatus !== 426) {
+    return undefined
+  }
+  const rawEnvelope = objectValue(envelope)
+  const data = objectValue(rawEnvelope.data)
+  const reasonCode = stringValue(data.reason_code).trim()
+    || stringValue(rawEnvelope.reason_code).trim()
+  if (reasonCode !== '' && reasonCode !== CLIENT_BRIDGE_VERSION_TOO_OLD_REASON) {
+    return undefined
+  }
+  const explicitErrorCode = stringValue(rawEnvelope.error_code).trim()
+    || stringValue(data.error_code).trim()
+  if (reasonCode === '' && explicitErrorCode !== '' && explicitErrorCode !== CLIENT_BRIDGE_VERSION_TOO_OLD_REASON) {
+    return undefined
+  }
+  if (reasonCode === '' && !CLIENT_BRIDGE_NEGOTIATION_PATHS.has(path)) {
+    return undefined
+  }
+  const effectiveReasonCode = CLIENT_BRIDGE_VERSION_TOO_OLD_REASON
+  const serviceCode = typeof envelope?.code === 'number' && Number.isFinite(envelope.code)
+    ? envelope.code
+    : undefined
+  const rawMessage = clippedText(envelope?.message ?? rawEnvelope.msg, 1_000)
+  console.warn('dsh-arkme: client_bridge_version_too_old', {
+    path,
+    status: httpStatus,
+    ...(serviceCode === undefined ? {} : { serviceCode }),
+    reasonCode: effectiveReasonCode,
+  })
+  return new ArkmeUpstreamResponseError(
+    effectiveReasonCode,
+    formatClientBridgeUpgradeMessage(rawMessage),
+    false,
+    httpStatus,
+    envelope?.data ?? { reason_code: effectiveReasonCode },
+    {
+      reason: effectiveReasonCode,
       upstreamStatus: httpStatus,
       ...(retryAfter === undefined ? {} : { retryAfterMillis: retryAfter }),
     },
@@ -1148,9 +1205,23 @@ export class ServiceRuntime {
           catch { await response.body?.cancel().catch(() => undefined) /* Non-JSON upstream failures retain the HTTP fallback below. */ }
           const moderationError = resolveGroupModerationRestrictionError(errorEnvelope, response.status, retryAfter)
           if (moderationError) throw moderationError
+          const bridgeUpgradeError = resolveClientBridgeUpgradeRequiredError(errorEnvelope, response.status, path, retryAfter)
+          if (bridgeUpgradeError) throw bridgeUpgradeError
           const rawEnvelope = objectValue(errorEnvelope)
+          const rawDataValue = errorEnvelope?.data
+          const rawData = objectValue(rawDataValue)
+          const isPlainDataObject = rawDataValue !== null && typeof rawDataValue === 'object' && !Array.isArray(rawDataValue)
           const upstreamErrorCode = stringValue(rawEnvelope.error_code).trim()
-            || stringValue(objectValue(rawEnvelope.data).error_code).trim()
+            || stringValue(rawData.error_code).trim()
+          const topLevelReasonCode = response.status === 426 ? stringValue(rawEnvelope.reason_code).trim() : ''
+          const effectiveReason = upstreamErrorCode || topLevelReasonCode
+          const responseData = topLevelReasonCode !== '' && stringValue(rawData.reason_code).trim() === ''
+            ? (rawDataValue === undefined || rawDataValue === null
+              ? { reason_code: topLevelReasonCode }
+              : isPlainDataObject
+                ? { ...(rawDataValue as Record<string, unknown>), reason_code: topLevelReasonCode }
+                : rawDataValue)
+            : (rawDataValue ?? (upstreamErrorCode !== '' ? { error_code: upstreamErrorCode } : undefined))
           const serviceCode = typeof errorEnvelope?.code === 'number' && Number.isFinite(errorEnvelope.code)
             ? errorEnvelope.code
             : undefined
@@ -1164,9 +1235,9 @@ export class ServiceRuntime {
                 : `${serviceMessage}（服务错误码 ${serviceCode ?? response.status}）`,
             response.status === 408 || response.status === 429 || response.status >= 500,
             response.status,
-            errorEnvelope?.data ?? (upstreamErrorCode !== '' ? { error_code: upstreamErrorCode } : undefined),
+            responseData,
             {
-              ...(upstreamErrorCode === '' ? {} : { reason: upstreamErrorCode }),
+              ...(effectiveReason === '' ? {} : { reason: effectiveReason }),
               upstreamStatus: response.status,
               ...(retryAfter === undefined ? {} : { retryAfterMillis: retryAfter }),
             },

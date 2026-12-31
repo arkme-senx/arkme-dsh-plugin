@@ -326,6 +326,8 @@ describe('External Agent & Team MiniApp Desktop UI', () => {
     await flushPromises(8)
 
     expect(el.textContent).toContain('当前团队暂未发布团队小程序')
+    expect(el.textContent).not.toContain('共享数据空间')
+    expect(el.querySelector('[data-team-space-data-spaces]')).toBeNull()
     expect(el.querySelector('[data-team-space-empty-create="true"]')).toBeTruthy()
     expect(el.querySelector('[data-team-space-empty-publish="true"]')).toBeTruthy()
   })
