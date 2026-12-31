@@ -1,6 +1,6 @@
-# 桌面端充电盒与在仓吊坠 USB 管理与升级契约 v4
+# 桌面端充电盒与在仓吊坠 USB 管理与升级契约 v5
 
-> 最新编辑时间：2026-12-30 23:36 (UTC-08:00)  
+> 最新编辑时间：2026-12-31 02:20 (UTC-08:00)  
 > 关联代码：`src/local-case/{contract,state,uart-client,owner,upgrade-runner}.ts`、`src/local-recorder/{contract,owner,routes,v4-packager,pendant-usb-bridge}.ts`、`src/local-device/{cloud-contract,cloud-device-service,projection}.ts`、`src/client/recordings/{LocalCaseDetail,LocalRecorderEntry,CloudCaseDetail,PendantDetailView}.tsx`
 
 ## 1. 范围与单向权威事实
@@ -83,6 +83,6 @@ macOS 打开 CP2102N 串口会硬件复位 ESP32-S3，且 `CHARGE_V1_3` 为 2 �
   - `projectDeviceCenterOverview()` 按完整 16 位大写序列号将已绑定吊坠与 USB 直连端口精准融合：未在盒且 USB 已插时显示 **`USB 直连`**（或 **`USB 同步中`** / **`USB 上传中`** / **`释放空间中`**）而非「未在盒中」，并从 `overview.directRecorders` 剔除已融合项防止底部重复；他人/未绑定/老款 V2 录音器继续严格隔离在 `directRecorders`。
 - **零密钥外泄无状态桥接与三段式托管流**：
   - 通过 `jotmo-device` `/api/v1/device/recorder/usb-bridge/{begin,finish,read-step,control-step}` 在零固件改动下操作 `JW_Recoder v2.5.6`，桌面端永不接触 `PairKey` 或 `(tx_key, rx_key)`；
-  - **① 只读本机保全**：`0x10` → `0x14` → 16 块流水线 `0x17 READ_HANDOFF_RAW` + `AKRH` CRC32/JRH1 校验 + 本地 `rawSha256Hex` 断点续传校验，**不自动擦除吊坠**；
+  - **① 只读本机保全**：严格按 `JW_Station` 顺序执行 `0x11 PREPARE_RETENTION`（单往返 `prepare_retention_continue` 最多 64 步，建立 `retention.ready` 并通过元数据检查点封口半满尾块、不改写历史音频；`status=4` 时按只读路径降级继续）→ `0x10 PREPARE_EXPORT`（支持单往返 `prepare_export_continue` 最多 600 步及 `completed/total` 进度展示）→ `0x14 LIST_BLOCKS`（严格使用 64 位复合键 `(sequence << 32) | physical` 游标与单往返 `list_blocks_continue`）→ 16 块流水线 `0x17 READ_HANDOFF_RAW`（单块 `BUSY` 自动重试、`BAD_BLOCK(7)`/`UNAUTHORIZED(8)` 跳过且永不入可释放集、429 限流自动退避）+ `AKRH` CRC32/JRH1 校验 + 本地 `rawSha256Hex` 断点续传校验，**不自动擦除吊坠**；
   - **② 零转码打包与硬件直传**：`v4-packager.ts` 1:1 对齐 iOS `PendantCapturePackager`（64B `JLC3` / 44B `WAV`、`type=10` 同 boot 最早时间锚点，无锚点绝不伪造本机时间），通过 `/api/v1/device/recorder/upload/*`（`carrier_kind="desktop_usb"`）幂等上传（与充电盒按 `SessionID` 去重），封口后自动进入云端转写与整理；
   - **③ 人工二次确认释放空间（R2）**：仅当块内无损坏/未解析页且覆盖的全部 `capture_id` 均收到云端 `complete` 回执时解锁，经前端二次确认弹窗后逐块将原始 256 KiB 文件交由 `POST /api/v1/device/recorder/usb-bridge/verify-reclaim-block` 服务端解析+向 `jotmo-audio` 权威对账并签发 `reclaim_tickets`，再经 `control-step` 签发 `0x13 ACCEPT_HANDOFF` + `0x15 MAINTAIN`，同时提供「校准设备时间」（`0x0E` 服务端可信时间）。
