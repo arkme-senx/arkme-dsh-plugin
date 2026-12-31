@@ -1,6 +1,6 @@
 import { generateKeyPairSync, sign as signData, createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -311,23 +311,374 @@ describe('official system mail MiniApp (system_slug="mail")', () => {
     })
     expect((deniedMail.reply as { result: { ok: boolean } }).result.ok).toBe(false)
 
-    // Unified Desktop MiniApp window path (`openCloud({ systemSlug: 'mail' })`) auto-grants system:mail and passes bridge gates
-    const cloudMailSession = await runtime.openCloud({
+    // Unified Desktop MiniApp window path (`openCloud({ systemSlug: 'mail' })`) MUST persist the cloud
+    // installation grant via `/grants/upsert-conditional` before returning, and self-heal once if cloud
+    // grant state later drifts (preventing RuntimeAuthorize HTTP 403 grant_not_found).
+    const cloudGrantTable = new Map<string, {
+      extension_id: string
+      version: string
+      web_sha256: string
+      grants: Array<{ scope: string; range: string }>
+      grant_revision: number
+    }>()
+    let failBusiness403 = false
+    let upsertCalls = 0
+    let runtimeInvokeCalls = 0
+    const strictRuntime = new ArkmeDesktopMiniAppRuntime({
+      environment: 'test',
+      webPort: 18080,
+      cacheDirectory: path.join(tmpDir, 'strict-cache'),
+      persistGrantsToDisk: true,
+      currentUserId: async () => 11,
+      trustedSigningKeys: {
+        'test-sys-ed25519-unit': sysPubPem,
+        'test-ed25519-unit': commPubPem,
+      },
+      fetchImpl: (async () => new Response(new Uint8Array(mailZip), { status: 200 })) as unknown as typeof fetch,
+      extensionPost: async <T>(apiPath: string, body: Record<string, unknown>) => {
+        if (apiPath === '/api/v1/extensions/resolve-install') {
+          return {
+            extension_id: mailExtId,
+            version: '1.0.0',
+            artifact_kind: 'arkme-miniapp',
+            artifact_url: 'https://oss.example.com/mail.zip',
+            artifact_sha256: sha256Hex(mailZip),
+            manifest_sha256: sha256Hex(mailManifestBuf),
+            published_at: 1735000000000,
+            signing_key_id: 'test-sys-ed25519-unit',
+            signature: mailSig,
+            trust_tier: 'system',
+            system_slug: 'mail',
+          } as T
+        }
+        if (apiPath === '/api/v1/miniapps/grants/get') {
+          const key = `${String(body.installation_id)}:${String(body.extension_id)}`
+          const found = cloudGrantTable.get(key)
+          if (!found) throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+          return found as T
+        }
+        if (apiPath === '/api/v1/miniapps/grants/upsert-conditional') {
+          upsertCalls += 1
+          const key = `${String(body.installation_id)}:${String(body.extension_id)}`
+          const existing = cloudGrantTable.get(key)
+          const expectedRev = Number(body.expected_grant_revision)
+          if (expectedRev === -1 && existing) {
+            throw Object.assign(new Error('grant_conflict'), { upstreamStatus: 409, code: 'grant_conflict' })
+          }
+          if (expectedRev >= 0 && (!existing || existing.grant_revision !== expectedRev)) {
+            throw Object.assign(new Error('grant_conflict'), { upstreamStatus: 409, code: 'grant_conflict' })
+          }
+          const nextRev = (existing?.grant_revision ?? 0) + 1
+          const record = {
+            extension_id: String(body.extension_id),
+            version: String(body.version),
+            web_sha256: String(body.web_sha256),
+            grants: (body.grants as Array<{ scope: string; range: string }>),
+            grant_revision: nextRev,
+          }
+          cloudGrantTable.set(key, record)
+          return { ok: true, grant_revision: nextRev } as T
+        }
+        throw new Error(`unexpected path: ${apiPath}`)
+      },
+      runtimeInvoke: async (body: Record<string, unknown>) => {
+        runtimeInvokeCalls += 1
+        const key = `${String(body.installation_id)}:${String(body.extension_id)}`
+        const grant = cloudGrantTable.get(key)
+        if (
+          !grant ||
+          grant.version !== String(body.version) ||
+          grant.web_sha256 !== String(body.web_sha256) ||
+          !grant.grants.some((g) => g.scope === 'system:mail' && g.range === 'all')
+        ) {
+          return { ok: false, code: 'permission_denied', message: 'Runtime invoke failed (HTTP 403)' }
+        }
+        if (failBusiness403) {
+          return { ok: false, code: 'permission_denied', message: '无该团队邮箱管理权限' }
+        }
+        return { ok: true, result: { ok: true, data: { items: [] } } }
+      },
+    })
+    runtimes.push(strictRuntime)
+
+    const cloudMailSession = await strictRuntime.openCloud({
       systemSlug: 'mail',
       launchParams: { route: 'home' },
     })
     expect(cloudMailSession.trustTier).toBe('system')
     expect(cloudMailSession.systemSlug).toBe('mail')
     expect(cloudMailSession.grantsConfirmed).toBe(true)
-    expect(await runtime.verifyActiveSystemSession(cloudMailSession.sessionId, 'mail')).toBe(true)
-    const cloudQ = await runtime.handleBridgeCall({
+    expect(upsertCalls).toBe(1)
+    expect(await strictRuntime.verifyActiveSystemSession(cloudMailSession.sessionId, 'mail')).toBe(true)
+
+    // First query succeeds immediately because openCloud persisted the cloud grant record
+    const cloudQ = await strictRuntime.handleBridgeCall({
       sessionId: cloudMailSession.sessionId,
       envelope: {
         v: 1, type: 'request', id: 'm-cloud-1', method: 'mp.data.mail.query',
-        params: { action: 'contacts/suggest', payload: { query: 'zhang', limit: 5 } },
+        params: { action: 'mail/list', payload: { page: 1 } },
       },
     })
     expect((cloudQ.reply as { result: { ok: boolean } }).result.ok).toBe(true)
+    expect(runtimeInvokeCalls).toBe(1)
+
+    // Simulate cloud grant table wipe while local cache still holds confirmed grants ->
+    // TWO concurrent startup queries (`identity/overview` + `mail/list`) MUST BOTH self-heal
+    // cleanly with a single cloud grant upsert!
+    cloudGrantTable.clear()
+    const [selfHealedList, selfHealedIdentity] = await Promise.all([
+      strictRuntime.handleBridgeCall({
+        sessionId: cloudMailSession.sessionId,
+        envelope: {
+          v: 1, type: 'request', id: 'm-cloud-heal-1', method: 'mp.data.mail.query',
+          params: { action: 'mail/list', payload: { page: 1 } },
+        },
+      }),
+      strictRuntime.handleBridgeCall({
+        sessionId: cloudMailSession.sessionId,
+        envelope: {
+          v: 1, type: 'request', id: 'm-cloud-heal-2', method: 'mp.data.mail.query',
+          params: { action: 'identity/overview', payload: {} },
+        },
+      }),
+    ])
+    expect((selfHealedList.reply as { result: { ok: boolean } }).result.ok).toBe(true)
+    expect((selfHealedIdentity.reply as { result: { ok: boolean } }).result.ok).toBe(true)
+    expect(upsertCalls).toBe(2) // only 1 extra upsert shared by both concurrent callers
+    expect(runtimeInvokeCalls).toBe(5) // 1 initial + 2 denied + 2 retried after shared self-heal
+
+    // Genuine business 403 while cloud grant IS valid must NOT rewrite grants, retry, or churn local revision/disk
+    failBusiness403 = true
+    const sessionBeforeBiz403 = strictRuntime.getLatestSession()
+    const grantRevisionBeforeBiz403 = sessionBeforeBiz403?.grantRevision
+    const persistedPath = path.join(tmpDir, 'strict-cache', 'grants-v1.json')
+    const persistedBeforeBiz403 = readFileSync(persistedPath, 'utf8')
+    const businessDeniedQ = await strictRuntime.handleBridgeCall({
+      sessionId: cloudMailSession.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'm-cloud-biz403', method: 'mp.data.mail.query',
+        params: { action: 'team/settings', payload: { team_id: 99 } },
+      },
+    })
+    expect((businessDeniedQ.reply as { result: { ok: boolean; error: { message: string } } }).result.ok).toBe(false)
+    expect((businessDeniedQ.reply as { result: { error: { message: string } } }).result.error.message).toBe('无该团队邮箱管理权限')
+    expect(upsertCalls).toBe(2)
+    expect(runtimeInvokeCalls).toBe(6)
+    expect(strictRuntime.getLatestSession()?.grantRevision).toBe(grantRevisionBeforeBiz403)
+    expect(strictRuntime.getLatestSession()?.grantedPermissions).toEqual(sessionBeforeBiz403?.grantedPermissions)
+    expect(readFileSync(persistedPath, 'utf8')).toBe(persistedBeforeBiz403)
+
+    // F2 regression: drifted range (non-'all' on all-only system:mail) MUST be normalized and healed to 'all'
+    failBusiness403 = false
+    const mailGrantKey = `dsh-preview-11-${mailExtId}:${mailExtId}`
+    const existingMailGrant = cloudGrantTable.get(mailGrantKey)!
+    cloudGrantTable.set(mailGrantKey, {
+      ...existingMailGrant,
+      grants: [{ scope: 'system:mail', range: 'created_by_app' }],
+    })
+    const rangeHealedQ = await strictRuntime.handleBridgeCall({
+      sessionId: cloudMailSession.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'm-cloud-range-heal', method: 'mp.data.mail.query',
+        params: { action: 'mail/list', payload: { page: 1 } },
+      },
+    })
+    expect((rangeHealedQ.reply as { result: { ok: boolean } }).result.ok).toBe(true)
+    expect(upsertCalls).toBe(3)
+    expect(cloudGrantTable.get(mailGrantKey)?.grants).toEqual([{ scope: 'system:mail', range: 'all' }])
+
+    // F1 regression: when cloud grant already upgraded to a newer version (1.1.0), an older active session (1.0.0)
+    // MUST NOT downgrade cloud grant back to 1.0.0 or retry on 403!
+    const upgradedRev = (cloudGrantTable.get(mailGrantKey)?.grant_revision ?? 0) + 1
+    cloudGrantTable.set(mailGrantKey, {
+      extension_id: mailExtId,
+      version: '1.1.0',
+      web_sha256: 'f'.repeat(64),
+      grants: [{ scope: 'system:mail', range: 'all' }],
+      grant_revision: upgradedRev,
+    })
+    const staleVersionDeniedQ = await strictRuntime.handleBridgeCall({
+      sessionId: cloudMailSession.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'm-cloud-stale-ver', method: 'mp.data.mail.query',
+        params: { action: 'mail/list', payload: { page: 1 } },
+      },
+    })
+    expect((staleVersionDeniedQ.reply as { result: { ok: boolean } }).result.ok).toBe(false)
+    expect(upsertCalls).toBe(3) // MUST NOT overwrite newer 1.1.0 grant
+    expect(cloudGrantTable.get(mailGrantKey)?.version).toBe('1.1.0')
+    expect(cloudGrantTable.get(mailGrantKey)?.grant_revision).toBe(upgradedRev)
+
+    // Fail-closed & CAS 409 retry, revoked, grants/get 500, newer-version guard, and contacts openCloud coverage:
+    let casConflictInjected = false
+    let failUpsert500 = true
+    let failGrantsGet500 = false
+    let simulateRevoked = false
+    let retryUpsertAttempts = 0
+    const casGrantTable = new Map<string, {
+      extension_id: string
+      version: string
+      web_sha256: string
+      grants: Array<{ scope: string; range: string }>
+      grant_revision: number
+      revoked?: boolean
+    }>()
+
+    const casRuntime = new ArkmeDesktopMiniAppRuntime({
+      environment: 'test',
+      webPort: 18080,
+      cacheDirectory: path.join(tmpDir, 'cas-cache'),
+      persistGrantsToDisk: true,
+      currentUserId: async () => 11,
+      trustedSigningKeys: {
+        'test-sys-ed25519-unit': sysPubPem,
+        'test-ed25519-unit': commPubPem,
+      },
+      fetchImpl: (async (url: string | URL) => {
+        const u = String(url)
+        return new Response(new Uint8Array(u.includes('contacts') ? contactsZip : mailZip), { status: 200 })
+      }) as unknown as typeof fetch,
+      extensionPost: async <T>(apiPath: string, body: Record<string, unknown>) => {
+        if (apiPath === '/api/v1/extensions/resolve-install') {
+          if (body.system_slug === 'contacts') {
+            return {
+              extension_id: contactsExtId,
+              version: '1.0.0',
+              artifact_kind: 'arkme-miniapp',
+              artifact_url: 'https://oss.example.com/contacts.zip',
+              artifact_sha256: sha256Hex(contactsZip),
+              manifest_sha256: sha256Hex(contactsManifestBuf),
+              published_at: 1735000000000,
+              signing_key_id: 'test-sys-ed25519-unit',
+              signature: contactsSig,
+              trust_tier: 'system',
+              system_slug: 'contacts',
+            } as T
+          }
+          return {
+            extension_id: mailExtId,
+            version: '1.0.0',
+            artifact_kind: 'arkme-miniapp',
+            artifact_url: 'https://oss.example.com/mail.zip',
+            artifact_sha256: sha256Hex(mailZip),
+            manifest_sha256: sha256Hex(mailManifestBuf),
+            published_at: 1735000000000,
+            signing_key_id: 'test-sys-ed25519-unit',
+            signature: mailSig,
+            trust_tier: 'system',
+            system_slug: 'mail',
+          } as T
+        }
+        if (apiPath === '/api/v1/miniapps/grants/get') {
+          if (failGrantsGet500) {
+            throw Object.assign(new Error('grants get 500'), { upstreamStatus: 500 })
+          }
+          if (simulateRevoked) {
+            return { extension_id: String(body.extension_id), grant_revision: 5, revoked: true, grants: [] } as T
+          }
+          const key = `${String(body.installation_id)}:${String(body.extension_id)}`
+          const found = casGrantTable.get(key)
+          if (!found) throw Object.assign(new Error('not found'), { upstreamStatus: 404 })
+          return found as T
+        }
+        if (apiPath === '/api/v1/miniapps/grants/upsert-conditional') {
+          retryUpsertAttempts += 1
+          if (failUpsert500) {
+            throw Object.assign(new Error('upstream 500'), { upstreamStatus: 500 })
+          }
+          const key = `${String(body.installation_id)}:${String(body.extension_id)}`
+          if (!casConflictInjected && body.extension_id === mailExtId) {
+            casConflictInjected = true
+            // Simulate concurrent writer creating an older-version grant right before our CAS write
+            casGrantTable.set(key, {
+              extension_id: mailExtId,
+              version: '0.9.0',
+              web_sha256: '0'.repeat(64),
+              grants: [{ scope: 'system:mail', range: 'all' }],
+              grant_revision: 1,
+            })
+            throw Object.assign(new Error('grant_conflict'), { upstreamStatus: 409, code: 'grant_conflict' })
+          }
+          const existing = casGrantTable.get(key)
+          expect(body.expected_grant_revision).toBe(existing?.grant_revision ?? -1)
+          const nextRev = (existing?.grant_revision ?? 0) + 1
+          casGrantTable.set(key, {
+            extension_id: String(body.extension_id),
+            version: String(body.version),
+            web_sha256: String(body.web_sha256),
+            grants: body.grants as Array<{ scope: string; range: string }>,
+            grant_revision: nextRev,
+          })
+          return { ok: true, grant_revision: nextRev } as T
+        }
+        throw new Error(`unexpected path: ${apiPath}`)
+      },
+      runtimeInvoke: async (body: Record<string, unknown>) => {
+        const key = `${String(body.installation_id)}:${String(body.extension_id)}`
+        const grant = casGrantTable.get(key)
+        if (!grant || grant.version !== String(body.version) || grant.web_sha256 !== String(body.web_sha256)) {
+          return { ok: false, code: 'permission_denied', message: 'Runtime invoke failed (HTTP 403)' }
+        }
+        return { ok: true, result: { ok: true } }
+      },
+    })
+    runtimes.push(casRuntime)
+
+    // grants/get 500 and cloud revoked MUST fail closed on openCloud
+    failGrantsGet500 = true
+    await expect(casRuntime.openCloud({ systemSlug: 'mail' })).rejects.toThrow(/无法读取云端系统组件权限状态/)
+    failGrantsGet500 = false
+    simulateRevoked = true
+    await expect(casRuntime.openCloud({ systemSlug: 'mail' })).rejects.toThrow(/已被撤销/)
+    simulateRevoked = false
+
+    // Newer cloud grant (1.1.0) MUST fail closed on older openCloud (1.0.0) without overwriting cloud
+    const casMailKey = `dsh-preview-11-${mailExtId}:${mailExtId}`
+    casGrantTable.set(casMailKey, {
+      extension_id: mailExtId,
+      version: '1.1.0',
+      web_sha256: 'e'.repeat(64),
+      grants: [{ scope: 'system:mail', range: 'all' }],
+      grant_revision: 9,
+    })
+    await expect(casRuntime.openCloud({ systemSlug: 'mail' })).rejects.toThrow(/新版本/)
+    expect(retryUpsertAttempts).toBe(0)
+    expect(casGrantTable.get(casMailKey)?.grant_revision).toBe(9)
+    casGrantTable.delete(casMailKey)
+
+    // 500 on upsert-conditional MUST fail closed (never return a broken 403 session)
+    await expect(casRuntime.openCloud({ systemSlug: 'mail' })).rejects.toThrow(/upstream 500/)
+    // 409 grant_conflict on attempt 0 MUST re-fetch latest revision and succeed on attempt 1
+    failUpsert500 = false
+    const casSession = await casRuntime.openCloud({ systemSlug: 'mail' })
+    expect(casSession.grantsConfirmed).toBe(true)
+    expect(retryUpsertAttempts).toBe(3) // 1 failed 500 + 1 failed 409 + 1 succeeded CAS retry
+
+    // Runtime resync error (grants/get 500) swallows cleanly and returns original 403 without retry
+    casGrantTable.delete(casMailKey)
+    failGrantsGet500 = true
+    const failedHealQ = await casRuntime.handleBridgeCall({
+      sessionId: casSession.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'm-heal-err', method: 'mp.data.mail.query',
+        params: { action: 'mail/list', payload: { page: 1 } },
+      },
+    })
+    expect((failedHealQ.reply as { result: { ok: boolean; error: { message: string } } }).result.ok).toBe(false)
+    expect((failedHealQ.reply as { result: { error: { message: string } } }).result.error.message).toContain('HTTP 403')
+    failGrantsGet500 = false
+
+    // Contacts openCloud path also syncs cloud installation grant and authorizes queryContacts
+    const cloudContactsSession = await casRuntime.openCloud({ systemSlug: 'contacts' })
+    expect(cloudContactsSession.grantsConfirmed).toBe(true)
+    const contactsQ = await casRuntime.handleBridgeCall({
+      sessionId: cloudContactsSession.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'c-cloud-1', method: 'mp.data.contacts.query',
+        params: { action: 'directory/overview', payload: {} },
+      },
+    })
+    expect((contactsQ.reply as { result: { ok: boolean } }).result.ok).toBe(true)
   })
 
   it('installs window.mp under opaque sandboxed http origin while blocking about:/data:/blob: subframes, and enforces schema_version=1', () => {
