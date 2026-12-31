@@ -18,9 +18,7 @@ const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffec
 import { ARKO_IMAGE_DRAFT_LIMIT, ARKO_IMAGE_DRAFT_MAX_BYTES, ARKO_IMAGE_MIME_TYPES } from '../arko-image-contract.js'
 import { ARKO_INPUT_FILE_MAX_BYTES, isAllowedArkoInputFileMime } from '../arko-turn-contract.js'
 import { createArkmeSdk } from '../sdk/index.js'
-import type { ArkmeArkoAskResult, ArkmeArkoProfile, ArkmeArkoRunStatus } from '../types.js'
-import type { ArkmeArkoMessagePage } from '../arko-history-contract.js'
-import { ARKO_CALL_START_CLIENT_ACTION_KIND, handleArkoCallStartClientAction } from './arko-call-start-action.js'
+import type { ArkmeArkoAskResult, ArkmeArkoProfile } from '../types.js'
 import { callArkme } from './api.js'
 import { ArkoThinkingModePill } from './ArkoComposerModePills.js'
 import { ArkmeArkoAvatar } from './ArkmeArkoAvatar.js'
@@ -44,7 +42,14 @@ import { ArkmeMarkdownBody, arkmeMarkdownStyles } from './ArkmeMarkdownBody.js'
 import { arkmeUi } from './ui-controller.js'
 
 
-import { abortableSleep, useManagedTimeouts } from './arko/arko-polling.js'
+import { useManagedTimeouts } from './arko/arko-polling.js'
+import {
+  FLOATING_ARKO_ASK_WAIT_SECONDS,
+  FLOATING_ARKO_LONG_WAIT_THRESHOLD_MS,
+  formatFloatingElapsedTime,
+  reconcileFloatingArkoRun,
+  type FloatingReconcileResult,
+} from './arko/floating-run-reconciler.js'
 import {
   DesktopScreenshotConfirmCard,
   parseDesktopScreenshotAction,
@@ -117,6 +122,15 @@ export {
   type FloatingDrawerRect,
   type FloatingTurnErrorDisplay,
 } from './arko/floating-companion-helpers.js'
+export {
+  fetchFloatingAssistantMessageWithRetry,
+  FLOATING_ARKO_ASK_WAIT_SECONDS,
+  FLOATING_ARKO_LONG_WAIT_THRESHOLD_MS,
+  formatFloatingElapsedTime,
+  reconcileFloatingArkoRun,
+  type FloatingReconcileResult,
+  type FloatingReconcileState,
+} from './arko/floating-run-reconciler.js'
 
 // Re-export the shared overlay mount counter from the lightweight helper module so
 // ArkmeMiniAppPlayerModal does not pull in the full floating companion bundle on boot.
@@ -255,6 +269,32 @@ export function ArkmeFloatingArkoCompanion({
   const turnsRef = useRef<FloatingChatTurn[]>(turns)
   turnsRef.current = turns
   const activeRunAbortRef = useRef<AbortController | null>(null)
+  const activeRunWakeRef = useRef<(() => void) | null>(null)
+  const [elapsedNowMillis, setElapsedNowMillis] = useState(() => Date.now())
+  const isStandaloneMiniAppWindow = surface === 'miniapp'
+    && typeof window !== 'undefined'
+    && new URLSearchParams(window.location.search).get('arkmeMiniApp') === '1'
+  const canOpenLocalModelSettings = surface !== 'quick-window' && !isStandaloneMiniAppWindow
+  const openMainArkoChat = useCallback(() => {
+    if ((surface === 'quick-window' || isStandaloneMiniAppWindow) && typeof window !== 'undefined' && window.arkmeArkoFloat?.openMainArko) {
+      void Promise.resolve(window.arkmeArkoFloat.openMainArko())
+        .then(opened => {
+          if (opened === false && surface !== 'quick-window') {
+            setPanelOpen(false)
+            arkmeUi.showArkoHome()
+          }
+        })
+        .catch(() => {
+          if (surface !== 'quick-window') {
+            setPanelOpen(false)
+            arkmeUi.showArkoHome()
+          }
+        })
+    } else {
+      setPanelOpen(false)
+      arkmeUi.showArkoHome()
+    }
+  }, [isStandaloneMiniAppWindow, surface])
   const setDraftSynced = useCallback((next: string) => {
     draftRef.current = next
     setDraft(next)
@@ -370,6 +410,7 @@ export function ArkmeFloatingArkoCompanion({
       resizeStateRef.current = null
       interactionModeRef.current = 'idle'
       activeRunAbortRef.current?.abort()
+      activeRunWakeRef.current = null
       stageScopeAbortRef.current?.abort()
       if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
         attachmentsRef.current.forEach(item => { if (item.previewUrl) URL.revokeObjectURL(item.previewUrl) })
@@ -468,6 +509,7 @@ export function ArkmeFloatingArkoCompanion({
       accountKeyRef.current = accountKey
       activeRunAbortRef.current?.abort()
       activeRunAbortRef.current = null
+      activeRunWakeRef.current = null
       stageScopeAbortRef.current?.abort()
       stageScopeAbortRef.current = new AbortController()
       sendingRef.current = false
@@ -804,6 +846,230 @@ export function ArkmeFloatingArkoCompanion({
     }
   }, [addAttachmentFiles])
 
+  // While a floating Arko run is active, update elapsed timer once per second and wake
+  // the single-flight reconciler immediately when the window regains focus or visibility.
+  useEffect(() => {
+    if (!sending) return
+    setElapsedNowMillis(Date.now())
+    const timer = setInterval(() => {
+      setElapsedNowMillis(Date.now())
+    }, 1_000)
+    const wakeIfVisible = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        activeRunWakeRef.current?.()
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', wakeIfVisible)
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', wakeIfVisible)
+    }
+    return () => {
+      clearInterval(timer)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', wakeIfVisible)
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', wakeIfVisible)
+      }
+    }
+  }, [sending])
+
+  const applyReconcileOutcome = useCallback((
+    assistantTurnId: string,
+    reconciled: FloatingReconcileResult,
+    options: { hasImages: boolean; finalizeAborted: () => void },
+  ) => {
+    if (reconciled.outcome === 'aborted') {
+      options.finalizeAborted()
+      return
+    }
+    if (reconciled.outcome === 'screenshot') {
+      setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
+        ...item,
+        content: reconciled.text || item.content || tr('已为你准备好当前窗口截图确认卡：'),
+        status: 'waiting_action',
+        reconcileState: undefined,
+        statusNotice: undefined,
+        errorTitle: undefined,
+        errorMessage: undefined,
+        suggestModelSettings: undefined,
+        suggestOpenMainChat: undefined,
+        retryPayload: undefined,
+        pendingScreenshot: reconciled.pendingScreenshot,
+      } : item))
+      return
+    }
+    if (reconciled.outcome === 'failed') {
+      const failedDisplay = formatFloatingArkoError(
+        { code: reconciled.errorCode || '', message: reconciled.errorMessage },
+        { hasImages: options.hasImages },
+      )
+      setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
+        ...item,
+        content: reconciled.text,
+        status: 'failed',
+        assistantMsgId: reconciled.assistantMsgId ?? item.assistantMsgId,
+        reconcileState: undefined,
+        statusNotice: undefined,
+        errorTitle: tr(failedDisplay.title),
+        errorMessage: tr(failedDisplay.message),
+        suggestModelSettings: failedDisplay.suggestModelSettings,
+        suggestOpenMainChat: true,
+        retryPayload: undefined,
+        pendingScreenshot: undefined,
+      } : item))
+      return
+    }
+    if (reconciled.outcome === 'message_sync_failed') {
+      setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
+        ...item,
+        content: reconciled.text || item.content,
+        status: 'completed',
+        assistantMsgId: reconciled.assistantMsgId ?? item.assistantMsgId,
+        reconcileState: 'stopped',
+        statusNotice: tr(reconciled.statusNotice),
+        errorTitle: undefined,
+        errorMessage: undefined,
+        suggestModelSettings: undefined,
+        suggestOpenMainChat: true,
+        retryPayload: undefined,
+      } : item))
+      return
+    }
+    if (reconciled.outcome === 'partial') {
+      const partialSuggestModel = Boolean(
+        reconciled.errorCode
+        && formatFloatingArkoError({ code: reconciled.errorCode, message: '' }).suggestModelSettings,
+      )
+      setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
+        ...item,
+        content: reconciled.text || item.content,
+        status: 'completed',
+        assistantMsgId: reconciled.assistantMsgId ?? item.assistantMsgId,
+        reconcileState: undefined,
+        statusNotice: tr(reconciled.statusNotice),
+        errorTitle: undefined,
+        errorMessage: undefined,
+        suggestModelSettings: partialSuggestModel || undefined,
+        suggestOpenMainChat: true,
+        retryPayload: undefined,
+      } : item))
+      return
+    }
+    if (reconciled.outcome === 'unsupported_waiting_tool') {
+      setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
+        ...item,
+        content: reconciled.text || item.content,
+        status: 'completed',
+        assistantMsgId: reconciled.assistantMsgId ?? item.assistantMsgId,
+        reconcileState: 'stopped',
+        statusNotice: tr(reconciled.statusNotice),
+        errorTitle: undefined,
+        errorMessage: undefined,
+        suggestOpenMainChat: true,
+        retryPayload: undefined,
+      } : item))
+      return
+    }
+    if (reconciled.outcome === 'ceiling_reached') {
+      setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
+        ...item,
+        content: reconciled.text || item.content,
+        status: 'completed',
+        assistantMsgId: reconciled.assistantMsgId ?? item.assistantMsgId,
+        reconcileState: 'stopped',
+        statusNotice: tr(reconciled.statusNotice),
+        errorTitle: undefined,
+        errorMessage: undefined,
+        suggestOpenMainChat: true,
+        retryPayload: undefined,
+      } : item))
+      return
+    }
+    setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
+      ...item,
+      content: reconciled.text || item.content,
+      status: 'completed',
+      assistantMsgId: reconciled.assistantMsgId ?? item.assistantMsgId,
+      reconcileState: undefined,
+      statusNotice: undefined,
+      errorTitle: undefined,
+      errorMessage: undefined,
+      suggestModelSettings: undefined,
+      suggestOpenMainChat: undefined,
+      retryPayload: undefined,
+    } : item))
+  }, [])
+
+  const handleRefreshTurn = useCallback(async (turn: FloatingChatTurn) => {
+    if (sendingRef.current) {
+      activeRunWakeRef.current?.()
+      return
+    }
+    if (!isAuthenticated || !turn.runUid || !turn.runSessionId) return
+    const turnOwner = accountKeyRef.current
+    const controller = new AbortController()
+    activeRunAbortRef.current = controller
+    sendingRef.current = true
+    setSending(true)
+    const refreshStartedAt = turn.startedAtMillis ?? Date.now()
+    setTurns(prev => prev.map(item => item.id === turn.id ? {
+      ...item,
+      status: 'streaming',
+      startedAtMillis: refreshStartedAt,
+      reconcileState: 'tracking',
+      statusNotice: undefined,
+      errorTitle: undefined,
+      errorMessage: undefined,
+    } : item))
+
+    const finalizeStopped = () => {
+      if (accountKeyRef.current !== turnOwner) return
+      setTurns(prev => prev.map(item => item.id === turn.id ? {
+        ...item,
+        status: 'completed',
+        reconcileState: 'stopped',
+        statusNotice: tr('已停止等待，任务可能仍在后台执行，可点击「立即刷新」或「前往完整对话 ↗」查看结果。'),
+        suggestOpenMainChat: true,
+      } : item))
+    }
+
+    try {
+      const reconciled = await reconcileFloatingArkoRun({
+        sessionId: turn.runSessionId,
+        runUid: turn.runUid,
+        assistantMsgId: turn.assistantMsgId,
+        initialText: turn.content,
+        timedOut: true,
+        signal: controller.signal,
+        isCurrent: () => accountKeyRef.current === turnOwner,
+        registerWake: wake => { activeRunWakeRef.current = wake },
+        onProgress: ({ reconcileState, assistantMsgId }) => {
+          if (accountKeyRef.current !== turnOwner || controller.signal.aborted) return
+          setTurns(prev => prev.map(item => item.id === turn.id && (item.reconcileState !== reconcileState || (assistantMsgId !== undefined && item.assistantMsgId !== assistantMsgId))
+            ? { ...item, reconcileState, ...(assistantMsgId !== undefined ? { assistantMsgId } : {}) }
+            : item))
+        },
+      })
+      if (accountKeyRef.current !== turnOwner) return
+      applyReconcileOutcome(turn.id, reconciled, {
+        hasImages: false,
+        finalizeAborted: finalizeStopped,
+      })
+    } finally {
+      if (activeRunAbortRef.current === controller) {
+        activeRunAbortRef.current = null
+      }
+      activeRunWakeRef.current = null
+      if (accountKeyRef.current === turnOwner) {
+        sendingRef.current = false
+        setSending(false)
+      }
+    }
+  }, [applyReconcileOutcome, isAuthenticated])
+
   const handleSend = useCallback(async (overrideText?: string, opts?: { skipLinkDetection?: boolean; retryAttachments?: FloatingAttachmentItem[] }) => {
     if (taskPhase === 'loading' || taskPhase === 'exiting') return
     if (taskPhase === 'mounted') {
@@ -867,6 +1133,7 @@ export function ArkmeFloatingArkoCompanion({
     activeRunAbortRef.current = controller
     sendingRef.current = true
     setSending(true)
+    const sendStartedAt = Date.now()
     setTurns(prev => [
       ...clearStaleRetryPayloads(prev),
       {
@@ -876,7 +1143,7 @@ export function ArkmeFloatingArkoCompanion({
         status: 'completed',
         ...(turnBadges.length > 0 ? { attachments: turnBadges } : {}),
       },
-      { id: assistantTurnId, role: 'assistant', content: '', status: 'streaming' },
+      { id: assistantTurnId, role: 'assistant', content: '', status: 'streaming', startedAtMillis: sendStartedAt },
     ])
 
     const finalizeAborted = () => {
@@ -884,7 +1151,12 @@ export function ArkmeFloatingArkoCompanion({
       setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
         ...item,
         status: 'completed',
-        content: item.content || tr('已停止本次等待，可前往「完整对话 ↗」查看。'),
+        reconcileState: item.runUid ? 'stopped' : undefined,
+        statusNotice: item.runUid
+          ? tr('已停止等待，任务可能仍在后台执行，可点击「立即刷新」或「前往完整对话 ↗」查看结果。')
+          : undefined,
+        content: item.content || (item.runUid ? '' : tr('已停止本次等待，可前往「完整对话 ↗」查看。')),
+        suggestOpenMainChat: true,
       } : item))
     }
 
@@ -908,7 +1180,7 @@ export function ArkmeFloatingArkoCompanion({
       const askStartedAt = Date.now()
       const result = await callArkme<ArkmeArkoAskResult>('arko.ask', {
         text: content,
-        waitSeconds: 55,
+        waitSeconds: FLOATING_ARKO_ASK_WAIT_SECONDS,
         ...(userId ? { expectedUserId: userId } : {}),
         ...(imageFileRefs.length > 0 ? { imageFileRefs } : {}),
         ...(inputFileRef ? { inputFileRef } : {}),
@@ -921,17 +1193,21 @@ export function ArkmeFloatingArkoCompanion({
         arkmeArkoProfileStore.setProfile(userId, result.profile, { environment, observedAt: askStartedAt })
       }
 
-      let pendingScreenshot = parseDesktopScreenshotAction(result)
-      let finalText = result.text || ''
-      let finalStatus: FloatingChatTurn['status'] = pendingScreenshot
-        ? 'waiting_action'
-        : result.status === 'failed'
-          ? 'failed'
-          : 'completed'
-      let finalError = result.errorMessage
-      let finalErrorCode = String(result.run?.errorCode || '').trim()
-
+      const pendingScreenshot = parseDesktopScreenshotAction(result)
+      const finalText = result.text || ''
+      const finalError = result.errorMessage
+      const finalErrorCode = String(result.run?.errorCode || '').trim()
       const rawRunStatus = (result.run?.status ?? result.status ?? '').trim().toLowerCase()
+
+      if (result.runUid || result.sessionId || result.assistantMsgId) {
+        setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
+          ...item,
+          ...(result.sessionId ? { runSessionId: result.sessionId } : {}),
+          ...(result.runUid ? { runUid: result.runUid } : {}),
+          ...(result.assistantMsgId ? { assistantMsgId: result.assistantMsgId } : {}),
+        } : item))
+      }
+
       const needsRunStatusReconcile =
         !pendingScreenshot
         && Boolean(result.runUid)
@@ -939,116 +1215,102 @@ export function ArkmeFloatingArkoCompanion({
           rawRunStatus === 'waiting_tool'
           || rawRunStatus === 'running'
           || rawRunStatus === 'queued'
+          || rawRunStatus === 'accepted'
+          || rawRunStatus === 'stream_timeout'
           || result.timedOut === true
+          || ((rawRunStatus === 'completed' || rawRunStatus === 'waiting_user' || rawRunStatus === '') && finalText.trim() === '')
         )
 
       if (needsRunStatusReconcile && result.runUid) {
-        if (finalText) {
-          setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
-            ...item,
-            content: finalText,
-          } : item))
-        }
-        let settled = false
-        for (let attempt = 0; attempt < 30; attempt++) {
-          if (accountKeyRef.current !== turnOwner) return
-          if (controller.signal.aborted) { finalizeAborted(); return }
-          try {
-            const runStatus = await callArkme<ArkmeArkoRunStatus>('arko.run.status', {
-              sessionId: result.sessionId,
-              runUid: result.runUid,
-            }, controller.signal)
-            if (accountKeyRef.current !== turnOwner) return
-            if (controller.signal.aborted) { finalizeAborted(); return }
-            const parsedFromStatus = parseDesktopScreenshotActionFromRaw(
-              runStatus.clientAction as Record<string, unknown> | undefined,
-              {
-                sessionId: result.sessionId,
-                assistantMsgId: runStatus.surfaceAssistantMsgId || result.assistantMsgId,
-                runUid: result.runUid,
-              },
-            )
-            if (parsedFromStatus) {
-              pendingScreenshot = parsedFromStatus
-              finalStatus = 'waiting_action'
-              settled = true
-              break
-            }
-            const st = String(runStatus.status || '').trim().toLowerCase()
-            if (st === 'waiting_tool') {
-              const rawAction = runStatus.clientAction as Record<string, unknown> | undefined
-              if (rawAction && rawAction.kind === ARKO_CALL_START_CLIENT_ACTION_KIND) {
-                void handleArkoCallStartClientAction({
-                  sessionId: result.sessionId,
-                  assistantMsgId: runStatus.surfaceAssistantMsgId || result.assistantMsgId,
-                  runUid: result.runUid,
-                  clientAction: rawAction,
-                })
-              } else if (attempt >= 1) {
-                settled = true
-                finalError = finalError || tr('当前操作需在完整 Arko 对话中继续处理，可点击右上角「完整对话 ↗」查看。')
-                break
-              }
-            } else if (st !== 'queued' && st !== 'running') {
-              settled = true
-              if (st === 'failed') {
-                finalStatus = 'failed'
-                if (runStatus.errorCode) finalErrorCode = String(runStatus.errorCode).trim()
-                finalError = finalError || tr('Arko 执行失败，请前往完整对话查看或重试')
-              } else {
-                finalStatus = 'completed'
-              }
-              if (result.timedOut || !finalText.trim()) {
-                try {
-                  const page = await callArkme<ArkmeArkoMessagePage>('arko.messages', {
-                    sessionId: result.sessionId,
-                    limit: 10,
-                    direction: 'desc',
-                  }, controller.signal)
-                  const matchedMsg = page?.items?.find(m => m.messageId === result.assistantMsgId)
-                  if (matchedMsg?.text) finalText = matchedMsg.text
-                } catch {
-                  // keep available text
-                }
-              }
-              break
-            }
-          } catch {
-            if (controller.signal.aborted) { finalizeAborted(); return }
-            if (attempt >= 2) break
-          }
-          if (!await abortableSleep(1200, controller.signal)) { finalizeAborted(); return }
-        }
-        if (!settled && !pendingScreenshot && !finalError) {
-          finalError = tr('任务仍在后台处理中，可点击右上角「完整对话 ↗」查看最新回复。')
-        }
+        setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
+          ...item,
+          status: 'streaming',
+          reconcileState: 'tracking',
+          ...(finalText ? { content: finalText } : {}),
+        } : item))
+        const reconciled = await reconcileFloatingArkoRun({
+          sessionId: result.sessionId,
+          runUid: result.runUid,
+          assistantMsgId: result.assistantMsgId,
+          initialText: finalText,
+          initialError: finalError,
+          initialErrorCode: finalErrorCode,
+          timedOut: result.timedOut,
+          signal: controller.signal,
+          isCurrent: () => accountKeyRef.current === turnOwner,
+          registerWake: wake => { activeRunWakeRef.current = wake },
+          onProgress: ({ reconcileState, assistantMsgId }) => {
+            if (accountKeyRef.current !== turnOwner || controller.signal.aborted) return
+            setTurns(prev => prev.map(item => item.id === assistantTurnId && (item.reconcileState !== reconcileState || (assistantMsgId !== undefined && item.assistantMsgId !== assistantMsgId))
+              ? { ...item, reconcileState, ...(assistantMsgId !== undefined ? { assistantMsgId } : {}) }
+              : item))
+          },
+        })
+        if (accountKeyRef.current !== turnOwner) return
+        applyReconcileOutcome(assistantTurnId, reconciled, {
+          hasImages: imageFileRefs.length > 0,
+          finalizeAborted,
+        })
+      } else if (pendingScreenshot) {
+        applyReconcileOutcome(assistantTurnId, {
+          outcome: 'screenshot',
+          pendingScreenshot,
+          text: finalText || undefined,
+        }, {
+          hasImages: imageFileRefs.length > 0,
+          finalizeAborted,
+        })
+      } else if (rawRunStatus === 'failed' || rawRunStatus === 'expired' || result.status === 'failed') {
+        const isExpired = rawRunStatus === 'expired'
+        const errMsg = finalError
+          || finalText
+          || (isExpired
+            ? '这次处理等待过久已超时，请前往完整对话重新发起。'
+            : 'Arko 执行失败，请前往完整对话查看或重试')
+        applyReconcileOutcome(assistantTurnId, {
+          outcome: 'failed',
+          text: finalText && finalText.trim() !== errMsg.trim() ? finalText : '',
+          errorCode: finalErrorCode || (isExpired ? 'execution_expired' : undefined),
+          errorMessage: errMsg,
+          assistantMsgId: result.assistantMsgId,
+        }, {
+          hasImages: imageFileRefs.length > 0,
+          finalizeAborted,
+        })
+      } else if (rawRunStatus === 'cancelled') {
+        applyReconcileOutcome(assistantTurnId, {
+          outcome: 'completed',
+          text: finalText || tr('已取消这次处理。'),
+          assistantMsgId: result.assistantMsgId,
+        }, {
+          hasImages: imageFileRefs.length > 0,
+          finalizeAborted,
+        })
+      } else if (rawRunStatus === 'partial') {
+        applyReconcileOutcome(assistantTurnId, {
+          outcome: 'partial',
+          text: finalText,
+          errorCode: finalErrorCode || undefined,
+          statusNotice: '本次处理已阶段性结束，可前往「完整对话 ↗」查看完整记录或继续。',
+          assistantMsgId: result.assistantMsgId,
+        }, {
+          hasImages: imageFileRefs.length > 0,
+          finalizeAborted,
+        })
+      } else {
+        setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
+          ...item,
+          content: finalText || item.content,
+          status: 'completed',
+          reconcileState: undefined,
+          statusNotice: finalError ? tr(finalError) : undefined,
+          errorTitle: undefined,
+          errorMessage: undefined,
+          suggestModelSettings: undefined,
+          suggestOpenMainChat: finalError ? true : undefined,
+          retryPayload: undefined,
+        } : item))
       }
-
-      if (accountKeyRef.current !== turnOwner) return
-      if (controller.signal.aborted) { finalizeAborted(); return }
-      if (result.profile !== undefined && userId !== undefined) {
-        arkmeArkoProfileStore.setProfile(userId, result.profile, { environment, observedAt: askStartedAt })
-      }
-      // Post-acceptance run failure: the user message is already persisted in the main Arko
-      // conversation, so avoid attaching a raw arko.ask retryPayload (which would duplicate the
-      // user turn) and instead guide the user to open full chat (and switch models if needed).
-      const failedDisplay = finalStatus === 'failed'
-        ? formatFloatingArkoError(
-            { code: finalErrorCode, message: finalError || 'Arko 执行失败，请前往完整对话查看或重试' },
-            { hasImages: imageFileRefs.length > 0 },
-          )
-        : undefined
-      setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
-        ...item,
-        content: finalText || (pendingScreenshot ? tr('已为你准备好当前窗口截图确认卡：') : item.content),
-        status: pendingScreenshot ? 'waiting_action' : finalStatus,
-        errorTitle: failedDisplay ? tr(failedDisplay.title) : undefined,
-        errorMessage: failedDisplay ? tr(failedDisplay.message) : finalError,
-        suggestModelSettings: failedDisplay?.suggestModelSettings,
-        suggestOpenMainChat: Boolean(failedDisplay),
-        retryPayload: undefined,
-        pendingScreenshot,
-      } : item))
     } catch (error) {
       if (accountKeyRef.current !== turnOwner) return
       if (controller.signal.aborted) {
@@ -1091,12 +1353,13 @@ export function ArkmeFloatingArkoCompanion({
       if (activeRunAbortRef.current === controller) {
         activeRunAbortRef.current = null
       }
+      activeRunWakeRef.current = null
       if (accountKeyRef.current === turnOwner) {
         sendingRef.current = false
         setSending(false)
       }
     }
-  }, [clearAttachments, draft, handleSendDesktopTaskTurn, isAuthenticated, openDesktopLinkPreview, resolveContextBeforeSend, screenContext, taskPhase, userId])
+  }, [applyReconcileOutcome, clearAttachments, draft, environment, handleSendDesktopTaskTurn, isAuthenticated, openDesktopLinkPreview, resolveContextBeforeSend, screenContext, taskPhase, thinking.mode, userId])
 
   if (!isAuthenticated) {
     if (surface === 'quick-window') {
@@ -1777,14 +2040,7 @@ export function ArkmeFloatingArkoCompanion({
               )}
               <button
                 type="button"
-                onClick={() => {
-                  if (isQuickWindow && window.arkmeArkoFloat?.openMainArko) {
-                    void window.arkmeArkoFloat.openMainArko()
-                  } else {
-                    setPanelOpen(false)
-                    arkmeUi.showArkoHome()
-                  }
-                }}
+                onClick={openMainArkoChat}
                 style={{ padding: '4px 8px', borderRadius: 8, border: 'none', background: arkmeTheme.layer2, color: arkmeTheme.text, fontSize: 11, cursor: 'pointer', ...(isQuickWindow ? { WebkitAppRegion: 'no-drag' } as CSSProperties : {}) }}
               >
                 {tr('完整对话 ↗')}
@@ -2015,9 +2271,97 @@ export function ArkmeFloatingArkoCompanion({
                       wordBreak: 'break-word',
                     }}>
                       {turn.role === 'assistant'
-                        ? (turn.content
-                            ? <ArkmeMarkdownBody text={turn.content} highlightMentions={false} textStyle={{ fontSize: 13, lineHeight: 1.62 }} />
-                            : tr('Arko 正在思考…'))
+                        ? (
+                          <>
+                            {turn.content && (
+                              <ArkmeMarkdownBody text={turn.content} highlightMentions={false} textStyle={{ fontSize: 13, lineHeight: 1.62 }} />
+                            )}
+                            {turn.status === 'streaming' && (() => {
+                              const elapsedMs = turn.startedAtMillis ? Math.max(0, elapsedNowMillis - turn.startedAtMillis) : 0
+                              const showProgressive = Boolean(turn.reconcileState) || elapsedMs >= FLOATING_ARKO_LONG_WAIT_THRESHOLD_MS
+                              if (!showProgressive) {
+                                return turn.content ? null : <span>{tr('Arko 正在思考…')}</span>
+                              }
+                              const elapsedLabel = formatFloatingElapsedTime(elapsedMs)
+                              const phaseText = turn.reconcileState === 'syncing_message'
+                                ? tr('处理完成，正在同步回复内容…')
+                                : turn.reconcileState === 'reconnecting'
+                                  ? tr(`网络波动，正在重新同步进度（已等待 ${elapsedLabel}）…`)
+                                  : tr(`Arko 正在处理中（已等待 ${elapsedLabel}）…`)
+                              return (
+                                <div
+                                  data-arko-float-reconciling="true"
+                                  style={{
+                                    marginTop: turn.content ? 8 : 0,
+                                    paddingTop: turn.content ? 8 : 0,
+                                    borderTop: turn.content ? `1px solid ${arkmeTheme.borderSoft}` : undefined,
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    gap: 6,
+                                  }}
+                                >
+                                  <div style={{ fontSize: 12.5, fontWeight: 500, color: arkmeTheme.text }}>
+                                    {phaseText}
+                                  </div>
+                                  <div style={{ fontSize: 11.5, color: arkmeTheme.secondary, lineHeight: 1.45 }}>
+                                    {tr('任务较复杂时会自动在后台持续同步结果，切窗回来也会立即刷新。')}
+                                  </div>
+                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
+                                    {turn.runUid && (
+                                      <button
+                                        type="button"
+                                        onClick={() => { activeRunWakeRef.current?.() }}
+                                        style={{
+                                          padding: '3px 8px',
+                                          borderRadius: 7,
+                                          border: `1px solid ${arkmeTheme.borderSoft}`,
+                                          background: arkmeTheme.base,
+                                          color: arkmeTheme.text,
+                                          fontSize: 11.5,
+                                          fontWeight: 500,
+                                          cursor: 'pointer',
+                                        }}
+                                      >
+                                        {tr('立即刷新')}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={openMainArkoChat}
+                                      style={{
+                                        padding: '3px 8px',
+                                        borderRadius: 7,
+                                        border: `1px solid ${arkmeTheme.borderSoft}`,
+                                        background: arkmeTheme.base,
+                                        color: arkmeTheme.text,
+                                        fontSize: 11.5,
+                                        fontWeight: 500,
+                                        cursor: 'pointer',
+                                      }}
+                                    >
+                                      {tr('前往完整对话 ↗')}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => { activeRunAbortRef.current?.abort() }}
+                                      style={{
+                                        padding: '3px 8px',
+                                        borderRadius: 7,
+                                        border: `1px solid ${arkmeTheme.borderSoft}`,
+                                        background: 'transparent',
+                                        color: arkmeTheme.secondary,
+                                        fontSize: 11.5,
+                                        cursor: 'pointer',
+                                      }}
+                                    >
+                                      {tr('停止等待')}
+                                    </button>
+                                  </div>
+                                </div>
+                              )
+                            })()}
+                          </>
+                        )
                         : <span style={{ whiteSpace: 'pre-wrap' }}>{turn.content}</span>}
                     </div>
                   )}
@@ -2050,9 +2394,9 @@ export function ArkmeFloatingArkoCompanion({
                           {tr('已为你保留输入的文字和附件，可直接调整后重试。')}
                         </div>
                       )}
-                      {((turn.suggestModelSettings && !isQuickWindow) || turn.retryPayload || turn.suggestOpenMainChat) && (
+                      {((turn.suggestModelSettings && canOpenLocalModelSettings) || turn.retryPayload || turn.suggestOpenMainChat) && (
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
-                          {turn.suggestModelSettings && !isQuickWindow && (
+                          {turn.suggestModelSettings && canOpenLocalModelSettings && (
                             <button
                               type="button"
                               onClick={() => { arkmeUi.openDshSettings('arkme-models') }}
@@ -2099,14 +2443,7 @@ export function ArkmeFloatingArkoCompanion({
                           {turn.suggestOpenMainChat && !turn.retryPayload && (
                             <button
                               type="button"
-                              onClick={() => {
-                                if (isQuickWindow && window.arkmeArkoFloat?.openMainArko) {
-                                  void window.arkmeArkoFloat.openMainArko()
-                                } else {
-                                  setPanelOpen(false)
-                                  arkmeUi.showArkoHome()
-                                }
-                              }}
+                              onClick={openMainArkoChat}
                               style={{
                                 padding: '4px 9px',
                                 borderRadius: 7,
@@ -2125,8 +2462,83 @@ export function ArkmeFloatingArkoCompanion({
                       )}
                     </div>
                   )}
-                  {turn.errorMessage && turn.status !== 'failed' && (
-                    <div style={{ marginTop: 4, fontSize: 11, color: arkmeTheme.secondary }}>{turn.errorMessage}</div>
+                  {turn.status !== 'failed' && (turn.statusNotice || turn.errorMessage) && (
+                    <div
+                      data-arko-float-status-notice="true"
+                      style={{
+                        marginTop: turn.content ? 6 : 0,
+                        padding: '8px 10px',
+                        borderRadius: '10px 10px 10px 4px',
+                        background: arkmeTheme.layer2,
+                        border: `1px solid ${arkmeTheme.borderSoft}`,
+                        fontSize: 11.5,
+                        lineHeight: 1.5,
+                        color: arkmeTheme.secondary,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
+                    >
+                      <div>{turn.statusNotice || turn.errorMessage}</div>
+                      {(turn.suggestOpenMainChat || (turn.runUid && turn.runSessionId)) && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                          {turn.runUid && turn.runSessionId && (turn.reconcileState === 'stopped' || !turn.content) && (
+                            <button
+                              type="button"
+                              disabled={sending}
+                              onClick={() => { void handleRefreshTurn(turn) }}
+                              style={{
+                                padding: '3px 8px',
+                                borderRadius: 7,
+                                border: `1px solid ${arkmeTheme.borderSoft}`,
+                                background: arkmeTheme.base,
+                                color: arkmeTheme.text,
+                                fontSize: 11.5,
+                                fontWeight: 500,
+                                cursor: sending ? 'not-allowed' : 'pointer',
+                                opacity: sending ? 0.6 : 1,
+                              }}
+                            >
+                              {tr('立即刷新')}
+                            </button>
+                          )}
+                          {turn.suggestModelSettings && canOpenLocalModelSettings && (
+                            <button
+                              type="button"
+                              onClick={() => { arkmeUi.openDshSettings('arkme-models') }}
+                              style={{
+                                padding: '3px 8px',
+                                borderRadius: 7,
+                                border: `1px solid ${arkmeTheme.borderSoft}`,
+                                background: arkmeTheme.base,
+                                color: arkmeTheme.text,
+                                fontSize: 11.5,
+                                fontWeight: 500,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {tr('去切换模型')}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={openMainArkoChat}
+                            style={{
+                              padding: '3px 8px',
+                              borderRadius: 7,
+                              border: `1px solid ${arkmeTheme.borderSoft}`,
+                              background: arkmeTheme.base,
+                              color: arkmeTheme.text,
+                              fontSize: 11.5,
+                              fontWeight: 500,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {tr('前往完整对话 ↗')}
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   )}
                   {turn.pendingScreenshot && !turn.screenshotResolved && (
                     <DesktopScreenshotConfirmCard
