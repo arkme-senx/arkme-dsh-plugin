@@ -25,6 +25,8 @@ import { discardTeamDirectory, readTeamDirectory } from '../../team-conversation
 import type { TeamMemberNicknameUpdate, TeamMemberNicknameUpdateResult, TeamMembers } from '../../../team-app-contract.js'
 import { TeamMessageChannelDialog } from './TeamMessageChannelDialog.js'
 import { TeamMemoryDialog } from './TeamMemoryDialog.js'
+import { TeamInviteShareDialog } from './TeamInviteShareDialog.js'
+import { TeamHardwareAccessDialog } from './TeamHardwareAccessDialog.js'
 import { invalidateTeamMessages, subscribeTeamMemberNicknameChanges, subscribeTeamMessageChanges } from '../../team-messaging-events.js'
 import { useArkmeLocale } from '../../locale.js'
 import { teamText as tr } from '../../team-messaging-i18n.js'
@@ -85,6 +87,8 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   const nickEpochRef = useRef(0)
   const [messageChannelOpen, setMessageChannelOpen] = useState(false)
   const [teamMemoryOpen, setTeamMemoryOpen] = useState(false)
+  const [inviteShareOpen, setInviteShareOpen] = useState(false)
+  const [hardwareAccessOpen, setHardwareAccessOpen] = useState(false)
   const [internalGroupOpen, setInternalGroupOpen] = useState(false)
   const [internalGroupPolicy, setInternalGroupPolicy] = useState<{ loaded: boolean; allow: boolean; busy: boolean; error: string }>({ loaded: false, allow: true, busy: false, error: '' })
   const [memberAdditionRef, setMemberAdditionRef] = useState<string>()
@@ -585,6 +589,23 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
             </span>
             <span>{tr('团队记忆')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
           </button>
+          <button
+            type="button"
+            className="arkme-team-feature"
+            data-team-feature="team-hardware-access"
+            aria-haspopup="dialog"
+            aria-expanded={hardwareAccessOpen}
+            onClick={() => setHardwareAccessOpen(true)}
+          >
+            <span className="arkme-team-feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="4" y="4" width="16" height="16" rx="3" />
+                <circle cx="12" cy="10" r="2.5" />
+                <path d="M8.5 16.5c.8-1.6 2-2.3 3.5-2.3s2.7.7 3.5 2.3" />
+              </svg>
+            </span>
+            <span>{tr('门禁人脸与开关')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
+          </button>
       </TeamFeatureLinks>
       {aiBoardFallbackUrl && (
         <div className="arkme-team-features-container">
@@ -613,7 +634,12 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
     <section className="arkme-team-members" aria-label={tr("{v0}的成员", { v0: page.team.name })}>
       <div className="arkme-team-members-container">
         <div className="arkme-team-members-heading"><h2>{tr("团队成员")}</h2>
-          {page.canAddMembers && <button type="button" className="arkme-team-action" aria-haspopup="dialog" onClick={() => setMemberAdditionRef(page.team.teamRef)}>{tr('＋ 添加成员')}</button>}
+          {page.canAddMembers && (
+            <div style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+              <button type="button" className="arkme-team-action" aria-haspopup="dialog" onClick={() => setInviteShareOpen(true)}>{tr('分享邀请链接')}</button>
+              <button type="button" className="arkme-team-action" aria-haspopup="dialog" onClick={() => setMemberAdditionRef(page.team.teamRef)}>{tr('＋ 添加成员')}</button>
+            </div>
+          )}
         </div>
         <div className="arkme-team-member-list" role="list">
           {confirmRemoval && <div className="team-confirm" role="alert"><p>{tr('确认移除 {v0}？移出后，该成员将立即退出本团队所有内部群（重新加入团队也不会自动恢复原群）。', { v0: confirmRemoval.name })}</p>
@@ -693,6 +719,10 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
       onViewConversations={() => { setMessageChannelOpen(false); openTeamEntryMessages({kind:'team',teamRef:page.team.teamRef}) }} />}
     {teamMemoryOpen && <TeamMemoryDialog accountKey={accountKey} teamRef={page.team.teamRef} teamName={page.team.name}
       onClose={() => setTeamMemoryOpen(false)} />}
+    {inviteShareOpen && <TeamInviteShareDialog accountKey={accountKey} teamRef={page.team.teamRef} teamName={page.team.name}
+      onClose={() => setInviteShareOpen(false)} />}
+    {hardwareAccessOpen && <TeamHardwareAccessDialog accountKey={accountKey} teamKey={page.team.key} teamRef={page.team.teamRef} teamName={page.team.name}
+      onClose={() => setHardwareAccessOpen(false)} />}
 
     {internalGroupOpen && <TeamInternalGroupDialog
       accountKey={accountKey}
