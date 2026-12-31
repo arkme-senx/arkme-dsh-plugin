@@ -76,6 +76,24 @@ function findBackgroundBanner(snap: LocalRecorderSnapshot | undefined) {
         : `${activeCase.name} · ${tr('待确认结果，请勿拔线')}`,
     }
   }
+  const activePendantEntry = Object.values(snap.pendantUsbBySerial ?? {}).find(
+    entry => entry.sync && ['mirroring', 'uploading', 'reclaiming'].includes(entry.sync.state),
+  )
+  if (activePendantEntry?.sync) {
+    const s = activePendantEntry.sync
+    const tail = activePendantEntry.recorderId.slice(-4).toUpperCase()
+    const pct = s.state === 'mirroring' && s.totalBlocks > 0
+      ? Math.min(99, Math.round((s.mirroredBlocks / s.totalBlocks) * 100))
+      : s.state === 'uploading' && s.capturesTotal > 0
+        ? Math.min(99, Math.round(((s.capturesUploaded + s.capturesSkipped) / s.capturesTotal) * 100))
+        : null
+    const stageLabel = s.state === 'reclaiming' ? tr('释放空间中') : s.state === 'uploading' ? tr('USB 上传') : tr('USB 同步')
+    return {
+      targetValue: `pendant:${activePendantEntry.recorderId}`,
+      critical: s.state === 'reclaiming',
+      label: `${tr('吊坠')} ${tail} · ${stageLabel} ${pct === null ? '…' : `${pct}%`}`,
+    }
+  }
   const syncingRec = (snap.devices ?? []).find(row => row.job?.state === 'syncing')
   if (syncingRec?.job) {
     const t = syncingRec.job.transfer
@@ -118,7 +136,11 @@ export function LocalRecorderEntry({ style, accountKey, mediaPath, onShowImports
   }, [open, accountKey])
 
   const banner = !open ? findBackgroundBanner(bgSnapshot) : null
-  const anyConnected = Boolean((bgSnapshot?.cases ?? []).some(c => c.connected) || (bgSnapshot?.devices ?? []).some(d => d.connected))
+  const anyConnected = Boolean(
+    (bgSnapshot?.cases ?? []).some(c => c.connected) ||
+      (bgSnapshot?.devices ?? []).some(d => d.connected) ||
+      (bgSnapshot?.presentRecorderSerials?.length ?? 0) > 0,
+  )
   const openWithTarget = (target = '') => {
     setInitialTarget(target)
     setOpen(true)
@@ -239,6 +261,7 @@ export function LocalRecorderPanel({
   const selected = useRef('')
   const selectionEpochRef = useRef(0)
   const activeTargetRef = useRef('')
+  const hasActiveDirectUsbSyncRef = useRef(false)
   const startDirty = useRef(false)
   const drag = useRef<{ x: number; width: number } | undefined>(undefined)
 
@@ -271,6 +294,22 @@ export function LocalRecorderPanel({
     const localCases = value.cases
       .map(c => c.localCase)
       .filter((lc): lc is NonNullable<typeof lc> => lc !== null)
+    const allPendants = [...value.cases.flatMap(c => c.boundPendants), ...value.unassignedPendants]
+    const presentRecorderSerials: string[] = []
+    const pendantUsbBySerial: NonNullable<LocalRecorderSnapshot['pendantUsbBySerial']> = {}
+    for (const p of allPendants) {
+      if (!p.directUsb) continue
+      const key = p.id.toUpperCase()
+      if (p.directUsb.portPresent) presentRecorderSerials.push(key)
+      pendantUsbBySerial[key] = {
+        recorderId: key,
+        portPresent: p.directUsb.portPresent,
+        firmwareVersion: p.directUsb.firmwareVersion,
+        storage: p.directUsb.storage,
+        sync: p.directUsb.sync,
+        updatedAtMs: p.directUsb.updatedAtMs,
+      }
+    }
     const synthesized: LocalRecorderSnapshot = {
       supported: value.desktopUsbSupported,
       devices: value.directRecorders,
@@ -278,6 +317,8 @@ export function LocalRecorderPanel({
       casePortsPresent: value.casePortsPresent,
       recorderPortsPresent: value.recorderPortsPresent,
       recoveryPortsPresent: value.recoveryPortsPresent,
+      presentRecorderSerials,
+      pendantUsbBySerial,
     }
     acceptSnapshot(synthesized)
   }
@@ -320,7 +361,10 @@ export function LocalRecorderPanel({
         setError(cause instanceof Error ? cause.message : '设备状态读取失败')
       } finally {
         if (!controller.signal.aborted) {
-          const baseDelay = cloudModeEnabled ? 5000 : 2000
+          const activePendantSync = Boolean(
+            hasActiveDirectUsbSyncRef.current,
+          )
+          const baseDelay = activePendantSync ? 1500 : cloudModeEnabled ? 5000 : 2000
           const delayMs = consecutiveErrors === 0
             ? baseDelay
             : Math.min(20_000, baseDelay * (2 ** Math.min(consecutiveErrors - 1, 3)))
@@ -364,11 +408,19 @@ export function LocalRecorderPanel({
     ...projectedCases.flatMap(c => c.boundPendants),
     ...unassignedPendants,
   ]
+  const boundPendantSerialSet = new Set(allBoundPendants.map(p => p.id.trim().toUpperCase()))
+  hasActiveDirectUsbSyncRef.current = allBoundPendants.some(
+    p => Boolean(p.directUsb?.sync && ['mirroring', 'uploading', 'reclaiming'].includes(p.directUsb.sync.state)),
+  )
   const cases = snapshot?.cases ?? []
   // Unify direct recorder list across overview & snapshot so sync/stop & pagination stay consistent in logged-in mode.
+  // Bound cloud pendants are fused onto their own cloud cards and NEVER duplicated here.
   const recorders: LocalRecorderDevice[] = (() => {
     const base = overview?.directRecorders ?? snapshot?.devices ?? []
-    const snapDevices = snapshot?.devices ?? []
+    const snapDevices = (snapshot?.devices ?? []).filter(row => {
+      const serial = row.serialNumber?.trim().toUpperCase() ?? ''
+      return !(serial && boundPendantSerialSet.has(serial))
+    })
     if (!overview || snapDevices.length === 0) return base
     const merged = base.map(row => {
       const snapRow = snapDevices.find(item => item.id === row.id)
@@ -600,11 +652,20 @@ export function LocalRecorderPanel({
               }
             } else if (allConnectedCases.length > 0) {
               selectTarget(resolveCaseViewKey(allConnectedCases[0]!), 'auto')
-            } else if (connectedDevices.length > 0) {
-              const currentTarget = activeTargetRef.current
-              const currentAlreadyConnectedRec = connectedDevices.some(d => `recorder:${d.id}` === currentTarget)
-              if (!currentAlreadyConnectedRec && !currentTarget) {
-                selectTarget(`recorder:${connectedDevices[0]!.id}`, 'auto')
+            } else {
+              const directBoundPendant = nextOverview
+                ? [...nextOverview.cases.flatMap(c => c.boundPendants), ...nextOverview.unassignedPendants].find(
+                    p => !p.hostCaseId && p.directUsb?.portPresent,
+                  )
+                : undefined
+              if (directBoundPendant) {
+                selectTarget(`pendant:${directBoundPendant.id}`, 'auto')
+              } else if (connectedDevices.length > 0) {
+                const currentTarget = activeTargetRef.current
+                const currentAlreadyConnectedRec = connectedDevices.some(d => `recorder:${d.id}` === currentTarget)
+                if (!currentAlreadyConnectedRec && !currentTarget) {
+                  selectTarget(`recorder:${connectedDevices[0]!.id}`, 'auto')
+                }
               }
             }
           }
@@ -755,6 +816,77 @@ export function LocalRecorderPanel({
       } else {
         setNotice({ kind: 'warning', text: result.message })
       }
+    })
+  }
+
+  const probeDirectUsbPendant = (recorderId: string) => {
+    void runTargetAction(`pendant:${recorderId}`, 'pendant-probe', async () => {
+      const snap = await callArkme<LocalRecorderSnapshot>(
+        'recorders.local.pendant.probe',
+        { recorderId, ...(effectiveAccountKey ? { expectedAccountKey: effectiveAccountKey } : {}) },
+        lifetime.current?.signal,
+      )
+      if (lifetime.current?.signal.aborted) return
+      acceptSnapshot(snap)
+      if (cloudModeEnabled) await refreshCloudOverview(false).catch(() => undefined)
+    })
+  }
+
+  const startDirectUsbPendantSync = (recorderId: string) => {
+    void runTargetAction(`pendant:${recorderId}`, 'pendant-sync', async () => {
+      const tzOffsetMs = -new Date().getTimezoneOffset() * 60_000
+      const snap = await callArkme<LocalRecorderSnapshot>(
+        'recorders.local.pendant.sync',
+        { recorderId, tzOffsetMs, ...(effectiveAccountKey ? { expectedAccountKey: effectiveAccountKey } : {}) },
+        lifetime.current?.signal,
+      )
+      if (lifetime.current?.signal.aborted) return
+      acceptSnapshot(snap)
+      if (cloudModeEnabled) await refreshCloudOverview(false).catch(() => undefined)
+    })
+  }
+
+  const stopDirectUsbPendantSync = (recorderId: string) => {
+    void runTargetAction(`pendant:${recorderId}`, 'pendant-stop', async () => {
+      const snap = await callArkme<LocalRecorderSnapshot>(
+        'recorders.local.pendant.stop',
+        { recorderId, ...(effectiveAccountKey ? { expectedAccountKey: effectiveAccountKey } : {}) },
+        lifetime.current?.signal,
+      )
+      if (lifetime.current?.signal.aborted) return
+      acceptSnapshot(snap)
+      if (cloudModeEnabled) await refreshCloudOverview(false).catch(() => undefined)
+    })
+  }
+
+  const syncDirectUsbPendantTime = (recorderId: string) => {
+    void runTargetAction(`pendant:${recorderId}`, 'pendant-time', async () => {
+      const res = await callArkme<{ serverTimeMs: number; snapshot: LocalRecorderSnapshot }>(
+        'recorders.local.pendant.sync-time',
+        { recorderId, ...(effectiveAccountKey ? { expectedAccountKey: effectiveAccountKey } : {}) },
+        lifetime.current?.signal,
+      )
+      if (lifetime.current?.signal.aborted) return
+      if (res.snapshot) acceptSnapshot(res.snapshot)
+      if (cloudModeEnabled) await refreshCloudOverview(false).catch(() => undefined)
+      setNotice({ kind: 'info', text: '已使用服务端可信时间完成吊坠时钟校准' })
+    })
+  }
+
+  const reclaimDirectUsbPendantSpace = (recorderId: string) => {
+    void runTargetAction(`pendant:${recorderId}`, 'pendant-reclaim', async () => {
+      const res = await callArkme<{ acceptedBlocks: number; reclaimedBlocks: number; snapshot: LocalRecorderSnapshot }>(
+        'recorders.local.pendant.reclaim',
+        { recorderId, ...(effectiveAccountKey ? { expectedAccountKey: effectiveAccountKey } : {}) },
+        lifetime.current?.signal,
+      )
+      if (lifetime.current?.signal.aborted) return
+      if (res.snapshot) acceptSnapshot(res.snapshot)
+      if (cloudModeEnabled) await refreshCloudOverview(false).catch(() => undefined)
+      setNotice({
+        kind: 'info',
+        text: `已安全释放 ${res.acceptedBlocks} 个已入云录音区块（吊坠回收 ${res.reclaimedBlocks} 块）`,
+      })
     })
   }
 
@@ -1083,7 +1215,11 @@ export function LocalRecorderPanel({
                                     aria-current={pSelected ? 'true' : undefined}
                                     onClick={() => selectTarget(`pendant:${pendant.id}`)}
                                   >
-                                    <Microphone size={13} aria-hidden="true" />
+                                    {!pendant.hostCaseId && pendant.directUsb?.portPresent ? (
+                                      <Plug size={13} className="arkme-rail-origin-icon is-usb" aria-hidden="true" />
+                                    ) : (
+                                      <Microphone size={13} aria-hidden="true" />
+                                    )}
                                     <span className="arkme-rail-subitem-name">{pendant.name}</span>
                                     <span className={`arkme-rail-subitem-status is-${pendant.statusTone}`}>
                                       {tr(pendant.statusLabel)}
@@ -1114,7 +1250,11 @@ export function LocalRecorderPanel({
                           aria-current={pSelected ? 'true' : undefined}
                           onClick={() => selectTarget(`pendant:${pendant.id}`)}
                         >
-                          <Microphone size={14} aria-hidden="true" />
+                          {!pendant.hostCaseId && pendant.directUsb?.portPresent ? (
+                            <Plug size={14} className="arkme-rail-origin-icon is-usb" aria-hidden="true" />
+                          ) : (
+                            <Microphone size={14} aria-hidden="true" />
+                          )}
                           <span className="arkme-rail-item-copy">
                             <strong>{pendant.name}</strong>
                             <small>{tr(pendant.statusLabel)}</small>
@@ -1261,8 +1401,14 @@ export function LocalRecorderPanel({
               accountKey={effectiveAccountKey}
               pendant={activePendant}
               busyAction={activePendantBusy}
+              desktopUsbSupported={desktopUsbSupported}
               onSelectCase={caseId => selectTarget(`cloud:${caseId}`)}
               onRemovePendant={frozen => removePendant(frozen, activePendant.assignedCaseId)}
+              onProbeDirectUsb={() => probeDirectUsbPendant(activePendant.id)}
+              onStartDirectUsbSync={() => startDirectUsbPendantSync(activePendant.id)}
+              onStopDirectUsbSync={() => stopDirectUsbPendantSync(activePendant.id)}
+              onSyncDirectUsbTime={() => syncDirectUsbPendantTime(activePendant.id)}
+              onReclaimDirectUsbSpace={() => reclaimDirectUsbPendantSpace(activePendant.id)}
               onStaleRemovalDismissed={reason => setNotice({ kind: 'warning', text: reason })}
             />
           ) : activeCase ? (

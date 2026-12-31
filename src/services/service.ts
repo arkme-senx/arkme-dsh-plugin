@@ -1986,6 +1986,79 @@ export class ServiceRuntime {
     }
   }
 
+  async authenticatedDevicePostBinary<T>(
+    path: string,
+    body: Buffer,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+    timeoutMs?: number,
+  ): Promise<T> {
+    const baseUrl = this.resolveDeviceBaseUrl()
+    let targetUrl: URL
+    try {
+      targetUrl = new URL(path, baseUrl)
+    } catch {
+      throw new ArkmePluginError('device-binary-invalid', '设备服务地址无效', false, 400)
+    }
+    const isLoopback = targetUrl.hostname === '127.0.0.1' || targetUrl.hostname === 'localhost'
+    if ((targetUrl.protocol !== 'https:' && !(isLoopback && targetUrl.protocol === 'http:')) || targetUrl.username !== '' || targetUrl.password !== '') {
+      throw new ArkmePluginError('device-binary-invalid', '设备服务地址必须为安全 HTTPS 链接', false, 400)
+    }
+    const budgetMs = Math.max(1_000, timeoutMs ?? Math.max(this.config.requestTimeoutMs, 30_000))
+    const timeoutSignal = AbortSignal.timeout(budgetMs)
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+
+    let session = await this.requireSession()
+    const issue = async (accessToken: string): Promise<Response> => {
+      return await this.fetchOnPool('interactive', targetUrl.toString(), {
+        method: 'POST',
+        redirect: 'error',
+        headers: {
+          ...headers,
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/octet-stream',
+        },
+        body: new Uint8Array(body),
+        signal: combinedSignal,
+      })
+    }
+
+    let response = await issue(session.accessToken)
+    let rawText = await response.text()
+    let parsed: { code?: unknown; message?: unknown; data?: unknown } | undefined
+    try {
+      parsed = JSON.parse(rawText) as { code?: unknown; message?: unknown; data?: unknown }
+    } catch {
+      parsed = undefined
+    }
+    const isExpiredDeviceToken =
+      response.status === 401 || (response.status === 403 && parsed?.code === 40100)
+    if (isExpiredDeviceToken) {
+      session = await this.refreshAccessToken(session, combinedSignal)
+      response = await issue(session.accessToken)
+      rawText = await response.text()
+      try {
+        parsed = JSON.parse(rawText) as { code?: unknown; message?: unknown; data?: unknown }
+      } catch {
+        parsed = undefined
+      }
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      throw new ArkmePluginError(`auth-http-${response.status}`, '登录状态已失效，请重新登录即我后重试', false, response.status)
+    }
+    if (!parsed || typeof parsed.code !== 'number') {
+      throw new ArkmePluginError('arkme-network-error', `设备核验响应异常 (HTTP ${response.status})`, true, response.status || 502)
+    }
+    if (parsed.code !== 0) {
+      const msg = typeof parsed.message === 'string' && parsed.message.trim() ? parsed.message.trim() : `设备核验失败 (${parsed.code})`
+      throw new ArkmePluginError(`arkme-code-${parsed.code}`, msg, parsed.code === 50001, response.status === 200 ? 409 : response.status, {
+        upstreamStatus: response.status,
+      })
+    }
+    return parsed.data as T
+  }
+
   async requestDeviceUsbFirmwarePlan(
     body: Record<string, unknown>,
     signal?: AbortSignal,

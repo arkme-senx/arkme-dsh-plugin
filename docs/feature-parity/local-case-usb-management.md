@@ -1,7 +1,7 @@
-# 桌面端充电盒与在仓吊坠 USB 管理与升级契约 v1
+# 桌面端充电盒与在仓吊坠 USB 管理与升级契约 v4
 
-> 更新时间：2026-12-24 17:00 (UTC+08:00)  
-> 关联代码：`src/local-case/{contract,state,uart-client,owner,upgrade-runner}.ts`、`src/client/recordings/{LocalCaseDetail,LocalRecorderEntry}.tsx`
+> 最新编辑时间：2026-12-30 23:36 (UTC-08:00)  
+> 关联代码：`src/local-case/{contract,state,uart-client,owner,upgrade-runner}.ts`、`src/local-recorder/{contract,owner,routes,v4-packager,pendant-usb-bridge}.ts`、`src/local-device/{cloud-contract,cloud-device-service,projection}.ts`、`src/client/recordings/{LocalCaseDetail,LocalRecorderEntry,CloudCaseDetail,PendantDetailView}.tsx`
 
 ## 1. 范围与单向权威事实
 
@@ -72,3 +72,17 @@ macOS 打开 CP2102N 串口会硬件复位 ESP32-S3，且 `CHARGE_V1_3` 为 2 �
 - **吊坠 USB 直连分类与老款 V2 加固**：
   - 识别并隔离 MCUboot 恢复端口 `2FE3:0003`（不探测，直接引导手机端处理）；为 `local-recorder/serial.ts` 增加 `open`/`flush`/`write`/`close` 超时保护；
   - 基于 `0x02 INFO` 能力位 + `DEVICE_IDENTITY` 公开版本 + `0x03` 读能力正向实证区分新款加密 V4/LC3 吊坠（`0x08` 保活展示版本/容量与放回充电盒/手机同步引导，绝不视作断连）与老款 V2；老款新导出 WAV 脱敏去掉设备序列号同时保持已有 receipt 身份兼容，支持有界批量导入与日历刷新。
+
+## 7. v3 演进：已绑定吊坠电脑 USB 直连高速同步、投影融合与受控空间释放
+
+> 更新时间：2026-12-30  
+> 新增关联代码：`src/local-recorder/{v4-packager,pendant-usb-bridge}.ts`、`src/local-recorder/{contract,owner,routes}.ts`、`src/local-device/{cloud-contract,cloud-device-service,projection}.ts`、`src/client/recordings/{LocalRecorderEntry,CloudCaseDetail,PendantDetailView}.tsx`
+
+- **零开串口即刻融合（杜绝「未在盒中」与底部重复）**：
+  - `LocalRecorderOwner.snapshot()` 通过只读 `serial.list()` 暴露 `presentRecorderSerials` 与 `pendantUsbBySerial`（零串口打开）；
+  - `projectDeviceCenterOverview()` 按完整 16 位大写序列号将已绑定吊坠与 USB 直连端口精准融合：未在盒且 USB 已插时显示 **`USB 直连`**（或 **`USB 同步中`** / **`USB 上传中`** / **`释放空间中`**）而非「未在盒中」，并从 `overview.directRecorders` 剔除已融合项防止底部重复；他人/未绑定/老款 V2 录音器继续严格隔离在 `directRecorders`。
+- **零密钥外泄无状态桥接与三段式托管流**：
+  - 通过 `jotmo-device` `/api/v1/device/recorder/usb-bridge/{begin,finish,read-step,control-step}` 在零固件改动下操作 `JW_Recoder v2.5.6`，桌面端永不接触 `PairKey` 或 `(tx_key, rx_key)`；
+  - **① 只读本机保全**：`0x10` → `0x14` → 16 块流水线 `0x17 READ_HANDOFF_RAW` + `AKRH` CRC32/JRH1 校验 + 本地 `rawSha256Hex` 断点续传校验，**不自动擦除吊坠**；
+  - **② 零转码打包与硬件直传**：`v4-packager.ts` 1:1 对齐 iOS `PendantCapturePackager`（64B `JLC3` / 44B `WAV`、`type=10` 同 boot 最早时间锚点，无锚点绝不伪造本机时间），通过 `/api/v1/device/recorder/upload/*`（`carrier_kind="desktop_usb"`）幂等上传（与充电盒按 `SessionID` 去重），封口后自动进入云端转写与整理；
+  - **③ 人工二次确认释放空间（R2）**：仅当块内无损坏/未解析页且覆盖的全部 `capture_id` 均收到云端 `complete` 回执时解锁，经前端二次确认弹窗后逐块将原始 256 KiB 文件交由 `POST /api/v1/device/recorder/usb-bridge/verify-reclaim-block` 服务端解析+向 `jotmo-audio` 权威对账并签发 `reclaim_tickets`，再经 `control-step` 签发 `0x13 ACCEPT_HANDOFF` + `0x15 MAINTAIN`，同时提供「校准设备时间」（`0x0E` 服务端可信时间）。

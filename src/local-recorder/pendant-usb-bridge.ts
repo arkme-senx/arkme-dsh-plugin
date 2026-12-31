@@ -1,0 +1,1299 @@
+// PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：已绑定吊坠 USB 直连无状态桥接、块级断点保全、硬件直传与受控空间释放)
+import { createHash } from 'node:crypto'
+import { mkdir, open, readdir, readFile, rm, stat, unlink } from 'node:fs/promises'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import type { CaseUsbEnvironment } from '../local-case/contract.js'
+import { BLOCK_SIZE, crc32, type RecorderTransport } from './protocol.js'
+import { atomicWrite } from './volume.js'
+import {
+  packageMirroredV4Blocks,
+  type BlockCoverageRecord,
+  type MirroredBlockInput,
+  type PackagedV4Capture,
+} from './v4-packager.js'
+
+const HANDOFF_BATCH_SIZE = 16
+const RECLAIM_BATCH_MAX = 16
+const AKRH_TRAILER_BYTES = 48
+const JSC1_HEADER_BYTES = 16
+const JSC1_OVERHEAD_BYTES = 32
+const JSC1_SUCCESS_0X17_PAYLOAD_LEN = 36 // AKRS(28) + block_sequence(8)
+const SESSION_RENEW_MARGIN_MS = 180_000
+const SAFE_BLOCK_FILE_RE = /^blk_\d+_\d+\.bin$/
+
+export interface PendantUsbDeviceRpcPort {
+  environment(): CaseUsbEnvironment
+  postDevice<T>(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T>
+  postDeviceBinary<T>(path: string, body: Buffer, headers: Record<string, string>, signal?: AbortSignal): Promise<T>
+}
+
+export interface UsbBridgeVerifyReclaimBlockResponse {
+  reclaim_ticket: string
+  block_sequence: number
+  physical_block: number
+  digest_hex: string
+  capture_ids: string[]
+  expires_at_ms: number
+}
+
+export interface UsbBridgeBeginResponse {
+  environment: 'production' | 'test'
+  recorder_id: string
+  case_id: string
+  access_generation: string
+  applied_generation: string
+  hello_hex: string
+  pending_token: string
+}
+
+export interface UsbBridgeFinishResponse {
+  recorder_id: string
+  finish_hex: string
+  expected_ack_hex: string
+  session_token: string
+  expires_at_ms: number
+}
+
+export interface UsbBridgeDecodedReply {
+  kind: string
+  status: number
+  seq: number
+  address: number
+  completed?: number
+  total?: number
+  generation?: number
+  end_block?: number
+  volume_id?: string
+  blocks?: Array<{ sequence: number; physical: number }>
+  block_sequence?: number
+  digest_hex?: string
+  reclaimed?: number
+}
+
+export interface UsbBridgeSealedFrame {
+  kind: string
+  address: number
+  akrq_seq: number
+  frame_b64: string
+}
+
+export interface UsbBridgeStepResponse {
+  session_token: string
+  expires_at_ms: number
+  server_time_ms: number
+  decoded_replies?: UsbBridgeDecodedReply[]
+  next_frames?: UsbBridgeSealedFrame[]
+}
+
+export interface MirroredBlockRecord {
+  physicalBlock: number
+  blockSequence: number
+  digestHex: string
+  /** Local SHA-256 of the raw 256 KiB file on disk (distinct from firmware JRH1 digestHex) for resume integrity checks. */
+  rawSha256Hex?: string
+  fileName: string
+  bytes: number
+}
+
+export interface CloudCaptureReceipt {
+  captureId: string
+  sessionId: string
+  state: 'complete' | 'deleted'
+  carrierKind?: string
+  startAtMs?: number
+  confirmedAtMs: number
+}
+
+export interface PendantMirrorManifest {
+  version: 1
+  recorderId: string
+  generation: number
+  volumeId: string
+  totalBlocks: number
+  blocks: MirroredBlockRecord[]
+  receipts: Record<string, CloudCaptureReceipt>
+  blockCoverage?: BlockCoverageRecord[]
+  updatedAtMs: number
+}
+
+export interface PendantUsbSyncProgress {
+  phase: 'connecting' | 'mirroring' | 'packaging' | 'uploading' | 'completed' | 'reclaiming'
+  detail: string
+  mirroredBlocks: number
+  totalBlocks: number
+  mirroredBytes: number
+  totalBytes: number
+  bytesPerSec: number | null
+  capturesTotal: number
+  capturesUploaded: number
+  capturesSkipped: number
+  capturesFailed: number
+  reclaimableBlocks: number
+  reclaimableBytes: number
+}
+
+function bridgeEnvironment(env: CaseUsbEnvironment): 'production' | 'test' {
+  return env === 'test' ? 'test' : 'production'
+}
+
+/** Reads a single text response line starting with expectedPrefix from CDC0. */
+async function readTextLineWithPrefix(
+  transport: RecorderTransport,
+  prefixes: readonly string[],
+  signal: AbortSignal,
+  timeoutMs = 5_000,
+): Promise<string> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+  const bytes: number[] = []
+  for (let i = 0; i < 4096; i++) {
+    const b = (await transport.readExactly(1, deadline))[0]!
+    if (b === 0x0a) {
+      const line = Buffer.from(bytes).toString('utf8').trim()
+      bytes.length = 0
+      if (prefixes.some(p => line.startsWith(p))) return line
+      continue
+    }
+    if (b !== 0x0d) bytes.push(b)
+  }
+  throw new Error('等待吊坠响应超时或格式异常')
+}
+
+/** Reads one exact JSC1 frame by scanning for the 4-byte magic then using its 16-byte plaintext header. */
+export async function readExactJsc1Frame(
+  transport: RecorderTransport,
+  signal: AbortSignal,
+  timeoutMs = 20_000,
+): Promise<{ frame: Buffer; payloadLen: number; seq: bigint }> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+  let magic = Buffer.alloc(0)
+  for (let i = 0; ; i++) {
+    if (i > 4096) throw new Error('未收到吊坠加密响应帧')
+    magic = Buffer.concat([magic.subarray(-3), await transport.readExactly(1, deadline)])
+    if (magic.toString('ascii') === 'JSC1') break
+  }
+  const restHeader = await transport.readExactly(JSC1_HEADER_BYTES - 4, deadline)
+  const header = Buffer.concat([magic, restHeader])
+  if (header[4] !== 2 || header[5] !== 0) throw new Error('吊坠加密帧角色头无效')
+  const payloadLen = header.readUInt16LE(6)
+  if (payloadLen === 0 || payloadLen > 1024) throw new Error('吊坠加密帧载荷长度无效')
+  const seq = header.readBigUInt64LE(8)
+  const cipherAndTag = await transport.readExactly(payloadLen + 16, deadline)
+  return { frame: Buffer.concat([header, cipherAndTag]), payloadLen, seq }
+}
+
+/** Verifies the 48-byte AKRH trailer appended after 262,144 raw bytes of 0x17 READ_HANDOFF_RAW. */
+export function verifyAkrhTrailer(rawBlock: Buffer, trailer: Buffer): { status: number; digestHex: string } {
+  if (rawBlock.length !== BLOCK_SIZE || trailer.length !== AKRH_TRAILER_BYTES) {
+    throw new Error('原始块或 AKRH 尾帧长度无效')
+  }
+  if (trailer.toString('ascii', 0, 4) !== 'AKRH') {
+    throw new Error('AKRH 尾帧魔数无效')
+  }
+  const expectedTrailerCrc = trailer.readUInt32LE(44)
+  if (crc32(trailer.subarray(0, 44)) !== expectedTrailerCrc) {
+    throw new Error('AKRH 尾帧校验失败')
+  }
+  const status = trailer[4]!
+  if (status !== 0) {
+    return { status, digestHex: '' }
+  }
+  const declaredStreamCrc = trailer.readUInt32LE(8)
+  if (crc32(rawBlock) !== declaredStreamCrc) {
+    throw new Error('原始块数据 CRC32 校验失败')
+  }
+  const digestHex = trailer.subarray(12, 44).toString('hex')
+  return { status: 0, digestHex }
+}
+
+interface ActiveBridgeSession {
+  sessionToken: string
+  expiresAtMs: number
+  caseId: string
+  accessGeneration: string
+  appliedGeneration: string
+}
+
+/** Runs the 2-step zero-key-leak LINK_HELLO / LINK_FINISH handshake via jotmo-device usb-bridge. */
+export async function openUsbBridgeChannel(
+  transport: RecorderTransport,
+  rpc: PendantUsbDeviceRpcPort,
+  recorderId: string,
+  signal: AbortSignal,
+): Promise<ActiveBridgeSession> {
+  const env = bridgeEnvironment(rpc.environment())
+  const begin = await rpc.postDevice<UsbBridgeBeginResponse>(
+    '/api/v1/device/recorder/usb-bridge/begin',
+    { environment: env, recorder_id: recorderId },
+    signal,
+  )
+  await transport.write(Buffer.from(`LINK_HELLO ${begin.hello_hex}\r\n`, 'ascii'))
+  const challengeLine = await readTextLineWithPrefix(transport, ['LINK_CHALLENGE:', 'LINK_ERROR:'], signal)
+  if (challengeLine.startsWith('LINK_ERROR:')) {
+    throw new Error(
+      begin.access_generation !== begin.applied_generation
+        ? '吊坠与充电盒的授权代次尚未同步，请先放回充电盒完成一次配对同步后再试'
+        : '吊坠拒绝建立 USB 安全通道，请确认该吊坠仍绑定在当前账号下',
+    )
+  }
+  const challengeDoc = JSON.parse(challengeLine.slice('LINK_CHALLENGE:'.length).trim()) as { answer?: string }
+  if (!challengeDoc.answer) throw new Error('吊坠握手响应缺少 challenge answer')
+
+  const finish = await rpc.postDevice<UsbBridgeFinishResponse>(
+    '/api/v1/device/recorder/usb-bridge/finish',
+    { pending_token: begin.pending_token, answer_hex: challengeDoc.answer },
+    signal,
+  )
+  await transport.write(Buffer.from(`LINK_FINISH ${finish.finish_hex}\r\n`, 'ascii'))
+  const readyLine = await readTextLineWithPrefix(transport, ['LINK_READY:', 'LINK_ERROR:'], signal)
+  if (readyLine.startsWith('LINK_ERROR:')) {
+    throw new Error('吊坠未能确认 USB 安全通道握手，请重新拔插后重试')
+  }
+  const readyDoc = JSON.parse(readyLine.slice('LINK_READY:'.length).trim()) as { ack?: string }
+  if (!readyDoc.ack || readyDoc.ack.toLowerCase() !== finish.expected_ack_hex.toLowerCase()) {
+    throw new Error('吊坠握手确认校验失败')
+  }
+  return {
+    sessionToken: finish.session_token,
+    expiresAtMs: finish.expires_at_ms,
+    caseId: begin.case_id,
+    accessGeneration: begin.access_generation,
+    appliedGeneration: begin.applied_generation,
+  }
+}
+
+export async function loadMirrorManifest(mirrorDir: string): Promise<PendantMirrorManifest | null> {
+  try {
+    const parsed = JSON.parse(await readFile(join(mirrorDir, 'mirror-manifest.json'), 'utf8')) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const raw = parsed as Record<string, unknown>
+    if (
+      raw.version !== 1 ||
+      typeof raw.recorderId !== 'string' || raw.recorderId.trim() === '' ||
+      typeof raw.generation !== 'number' || !Number.isFinite(raw.generation) || raw.generation < 0 ||
+      typeof raw.volumeId !== 'string' ||
+      typeof raw.totalBlocks !== 'number' || !Number.isFinite(raw.totalBlocks) || raw.totalBlocks < 0 ||
+      !Array.isArray(raw.blocks) ||
+      !raw.receipts || typeof raw.receipts !== 'object' || Array.isArray(raw.receipts)
+    ) {
+      return null
+    }
+    const blocks: MirroredBlockRecord[] = []
+    for (const item of raw.blocks) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+      const b = item as Record<string, unknown>
+      if (
+        typeof b.physicalBlock !== 'number' || !Number.isInteger(b.physicalBlock) || b.physicalBlock < 0 ||
+        typeof b.blockSequence !== 'number' || !Number.isInteger(b.blockSequence) || b.blockSequence <= 0 ||
+        typeof b.digestHex !== 'string' ||
+        typeof b.fileName !== 'string' || !SAFE_BLOCK_FILE_RE.test(b.fileName) ||
+        typeof b.bytes !== 'number' || !Number.isInteger(b.bytes) || b.bytes <= 0
+      ) {
+        return null
+      }
+      blocks.push({
+        physicalBlock: b.physicalBlock,
+        blockSequence: b.blockSequence,
+        digestHex: b.digestHex,
+        ...(typeof b.rawSha256Hex === 'string' && b.rawSha256Hex.length === 64 ? { rawSha256Hex: b.rawSha256Hex } : {}),
+        fileName: b.fileName,
+        bytes: b.bytes,
+      })
+    }
+    const receipts: Record<string, CloudCaptureReceipt> = {}
+    for (const [k, v] of Object.entries(raw.receipts as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return null
+      const r = v as Record<string, unknown>
+      if (
+        typeof r.captureId !== 'string' || r.captureId === '' ||
+        typeof r.sessionId !== 'string' ||
+        (r.state !== 'complete' && r.state !== 'deleted') ||
+        typeof r.confirmedAtMs !== 'number' || !Number.isFinite(r.confirmedAtMs)
+      ) {
+        return null
+      }
+      receipts[k] = {
+        captureId: r.captureId,
+        sessionId: r.sessionId,
+        state: r.state,
+        ...(typeof r.carrierKind === 'string' && r.carrierKind ? { carrierKind: r.carrierKind } : {}),
+        ...(typeof r.startAtMs === 'number' && Number.isFinite(r.startAtMs) && r.startAtMs > 0 ? { startAtMs: r.startAtMs } : {}),
+        confirmedAtMs: r.confirmedAtMs,
+      }
+    }
+    let blockCoverage: BlockCoverageRecord[] | undefined
+    if (raw.blockCoverage !== undefined) {
+      if (!Array.isArray(raw.blockCoverage)) return null
+      blockCoverage = []
+      for (const item of raw.blockCoverage) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+        const c = item as Record<string, unknown>
+        if (
+          typeof c.physicalBlock !== 'number' || !Number.isInteger(c.physicalBlock) ||
+          typeof c.blockSequence !== 'number' || !Number.isInteger(c.blockSequence) ||
+          typeof c.digestHex !== 'string' ||
+          !Array.isArray(c.captureIds) || !c.captureIds.every(x => typeof x === 'string') ||
+          typeof c.hasUnpackagedOrUnknown !== 'boolean'
+        ) {
+          return null
+        }
+        blockCoverage.push({
+          physicalBlock: c.physicalBlock,
+          blockSequence: c.blockSequence,
+          digestHex: c.digestHex,
+          captureIds: c.captureIds as string[],
+          hasUnpackagedOrUnknown: c.hasUnpackagedOrUnknown,
+        })
+      }
+    }
+    return {
+      version: 1,
+      recorderId: raw.recorderId,
+      generation: raw.generation,
+      volumeId: raw.volumeId,
+      totalBlocks: raw.totalBlocks,
+      blocks,
+      receipts,
+      ...(blockCoverage ? { blockCoverage } : {}),
+      updatedAtMs: typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs) ? raw.updatedAtMs : Date.now(),
+    }
+  } catch {
+    return null
+  }
+}
+
+export async function saveMirrorManifest(mirrorDir: string, manifest: PendantMirrorManifest): Promise<void> {
+  await mkdir(mirrorDir, { recursive: true, mode: 0o700 })
+  await atomicWrite(join(mirrorDir, 'mirror-manifest.json'), JSON.stringify(manifest))
+}
+
+async function singleReadStep(
+  transport: RecorderTransport,
+  rpc: PendantUsbDeviceRpcPort,
+  session: ActiveBridgeSession,
+  op: 'prepare_export' | 'get_scan_end' | 'list_blocks',
+  extra: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<UsbBridgeDecodedReply> {
+  const step1 = await rpc.postDevice<UsbBridgeStepResponse>(
+    '/api/v1/device/recorder/usb-bridge/read-step',
+    { session_token: session.sessionToken, op, ...extra },
+    signal,
+  )
+  session.sessionToken = step1.session_token
+  session.expiresAtMs = step1.expires_at_ms
+  const sealed = step1.next_frames?.[0]
+  if (!sealed) throw new Error(`桥接未返回 ${op} 指令帧`)
+  await transport.write(Buffer.from(sealed.frame_b64, 'base64'))
+  const reply = await readExactJsc1Frame(transport, signal)
+  const step2 = await rpc.postDevice<UsbBridgeStepResponse>(
+    '/api/v1/device/recorder/usb-bridge/read-step',
+    {
+      session_token: session.sessionToken,
+      op: 'unseal_only',
+      previous_replies: [{ kind: sealed.kind, frames: [reply.frame.toString('base64')] }],
+    },
+    signal,
+  )
+  session.sessionToken = step2.session_token
+  session.expiresAtMs = step2.expires_at_ms
+  const decoded = step2.decoded_replies?.[0]
+  if (!decoded) throw new Error(`桥接未返回 ${op} 解密结果`)
+  return decoded
+}
+
+/**
+ * Mirrors all recording blocks from a bound V4/LC3 pendant via usb-bridge (0x10 -> 0x14 -> batched 0x17)
+ * into an account-isolated local directory with per-block JRH1/CRC32 verification and resume support.
+ */
+export async function mirrorBoundPendantViaUsbBridge(params: {
+  transport: RecorderTransport
+  rpc: PendantUsbDeviceRpcPort
+  recorderId: string
+  mirrorDir: string
+  signal: AbortSignal
+  onProgress?: (p: PendantUsbSyncProgress) => void
+  checkGuard?: () => Promise<void>
+}): Promise<PendantMirrorManifest> {
+  const { transport, rpc, recorderId, mirrorDir, signal, onProgress, checkGuard } = params
+  const blocksDir = join(mirrorDir, 'blocks')
+  await mkdir(blocksDir, { recursive: true, mode: 0o700 })
+
+  const report = (partial: Partial<PendantUsbSyncProgress> & Pick<PendantUsbSyncProgress, 'phase' | 'detail'>) => {
+    onProgress?.({
+      mirroredBlocks: 0,
+      totalBlocks: 0,
+      mirroredBytes: 0,
+      totalBytes: 0,
+      bytesPerSec: null,
+      capturesTotal: 0,
+      capturesUploaded: 0,
+      capturesSkipped: 0,
+      capturesFailed: 0,
+      reclaimableBlocks: 0,
+      reclaimableBytes: 0,
+      ...partial,
+    })
+  }
+
+  report({ phase: 'connecting', detail: '正在建立吊坠安全通道…' })
+  let session = await openUsbBridgeChannel(transport, rpc, recorderId, signal)
+
+  // Step 1: PREPARE_EXPORT (retry while BUSY, fail closed if never ready)
+  let exportPrepared = false
+  for (let attempt = 0; attempt < 20; attempt++) {
+    signal.throwIfAborted()
+    await checkGuard?.()
+    const prep = await singleReadStep(transport, rpc, session, 'prepare_export', {}, signal)
+    if (prep.status === 0) {
+      exportPrepared = true
+      break
+    }
+    if (prep.status === 5) {
+      report({ phase: 'connecting', detail: '正在准备吊坠录音索引…' })
+      await delay(300, undefined, { signal })
+      continue
+    }
+    throw new Error(`准备录音索引失败（状态 ${prep.status}）`)
+  }
+  if (!exportPrepared) {
+    throw new Error('吊坠录音索引长时间未就绪，请稍后重试')
+  }
+
+  // Step 2: Paginate LIST_BLOCKS (0x14) to collect authoritative deduplicated block sequence -> physical mapping
+  let generation = 0
+  let volumeId = ''
+  const inventoryByPhysical = new Map<number, { sequence: number; physical: number }>()
+  let afterSeq = 0
+  let hitPageLimit = true
+  for (let page = 0; page < 512; page++) {
+    signal.throwIfAborted()
+    await checkGuard?.()
+    const list = await singleReadStep(transport, rpc, session, 'list_blocks', { after_seq: afterSeq }, signal)
+    if (list.status !== 0) throw new Error(`读取录音块列表失败（状态 ${list.status}）`)
+    if (!generation && list.generation) generation = list.generation
+    if (!volumeId && list.volume_id) volumeId = list.volume_id
+    const batch = list.blocks ?? []
+    if (batch.length === 0) {
+      hitPageLimit = false
+      break
+    }
+    let nextAfterSeq = afterSeq
+    for (const item of batch) {
+      inventoryByPhysical.set(item.physical, item)
+      if (item.sequence > nextAfterSeq) nextAfterSeq = item.sequence
+    }
+    if (nextAfterSeq <= afterSeq) {
+      throw new Error('吊坠块列表分页游标未推进，已中止读取以防死循环')
+    }
+    afterSeq = nextAfterSeq
+  }
+  if (hitPageLimit) {
+    throw new Error('吊坠块列表分页超过上限，已中止读取')
+  }
+  const inventory = [...inventoryByPhysical.values()].sort((a, b) => a.sequence - b.sequence || a.physical - b.physical)
+
+  const existing = await loadMirrorManifest(mirrorDir)
+  const manifest: PendantMirrorManifest = existing && existing.recorderId === recorderId
+    && existing.generation === generation && existing.volumeId === volumeId
+    ? { ...existing, totalBlocks: inventory.length, updatedAtMs: Date.now() }
+    : {
+        version: 1,
+        recorderId,
+        generation,
+        volumeId,
+        totalBlocks: inventory.length,
+        blocks: [],
+        receipts: existing && existing.recorderId === recorderId ? existing.receipts : {},
+        updatedAtMs: Date.now(),
+      }
+
+  // Reconcile cached blocks strictly against current authoritative LIST_BLOCKS inventory,
+  // require valid fileName + rawSha256Hex integrity check, and prune corrupt/orphan block files.
+  const inventorySeqByPhysical = new Map<number, number>()
+  for (const item of inventory) inventorySeqByPhysical.set(item.physical, item.sequence)
+
+  const mirroredMap = new Map<number, MirroredBlockRecord>()
+  const activeFileNames = new Set<string>()
+  for (const b of manifest.blocks) {
+    if (!SAFE_BLOCK_FILE_RE.test(b.fileName)) continue
+    if (inventorySeqByPhysical.get(b.physicalBlock) !== b.blockSequence) continue
+    const filePath = join(blocksDir, b.fileName)
+    if (!b.rawSha256Hex) {
+      await unlink(filePath).catch(() => undefined)
+      continue
+    }
+    try {
+      const st = await stat(filePath)
+      if (st.size !== BLOCK_SIZE) {
+        await unlink(filePath).catch(() => undefined)
+        continue
+      }
+      const actual = createHash('sha256').update(await readFile(filePath)).digest('hex')
+      if (actual !== b.rawSha256Hex) {
+        await unlink(filePath).catch(() => undefined)
+        continue
+      }
+      mirroredMap.set(b.physicalBlock, b)
+      activeFileNames.add(b.fileName)
+    } catch { /* missing or unreadable file will be re-read */ }
+  }
+  const dirEntries = await readdir(blocksDir).catch(() => [] as string[])
+  for (const entry of dirEntries) {
+    if (SAFE_BLOCK_FILE_RE.test(entry) && !activeFileNames.has(entry)) {
+      await unlink(join(blocksDir, entry)).catch(() => undefined)
+    }
+  }
+
+  const pending = inventory.filter(item => {
+    const cached = mirroredMap.get(item.physical)
+    return !cached || cached.blockSequence !== item.sequence
+  })
+  const totalBytes = inventory.length * BLOCK_SIZE
+  const transferStartMs = Date.now()
+  let sessionBytes = 0
+
+  if (pending.length === 0) {
+    manifest.blocks = [...mirroredMap.values()].sort((a, b) => a.blockSequence - b.blockSequence)
+    manifest.totalBlocks = inventory.length
+    await saveMirrorManifest(mirrorDir, manifest)
+    report({
+      phase: 'mirroring',
+      detail: inventory.length === 0 ? '吊坠当前没有待读取的录音块' : '本机镜像已是最新',
+      mirroredBlocks: inventory.length,
+      totalBlocks: inventory.length,
+      mirroredBytes: totalBytes,
+      totalBytes,
+    })
+    return manifest
+  }
+
+  // Step 3: Batched 0x17 READ_HANDOFF_RAW with pipelined reply verification & proactive session renewal
+  let cursor = 0
+  let pendingReplies: Array<{ kind: string; frames: string[] }> = []
+
+  while (cursor < pending.length) {
+    signal.throwIfAborted()
+    await checkGuard?.()
+
+    if (Date.now() + SESSION_RENEW_MARGIN_MS >= session.expiresAtMs) {
+      if (pendingReplies.length > 0) {
+        const flush = await rpc.postDevice<UsbBridgeStepResponse>(
+          '/api/v1/device/recorder/usb-bridge/read-step',
+          { session_token: session.sessionToken, op: 'unseal_only', previous_replies: pendingReplies },
+          signal,
+        )
+        verifyDecodedHandoffReplies(flush.decoded_replies ?? [])
+        pendingReplies = []
+      }
+      session = await openUsbBridgeChannel(transport, rpc, recorderId, signal)
+    }
+
+    const batch = pending.slice(cursor, cursor + HANDOFF_BATCH_SIZE)
+    const step = await rpc.postDevice<UsbBridgeStepResponse>(
+      '/api/v1/device/recorder/usb-bridge/read-step',
+      {
+        session_token: session.sessionToken,
+        op: 'read_handoff_batch',
+        blocks: batch.map(b => b.physical),
+        ...(pendingReplies.length > 0 ? { previous_replies: pendingReplies } : {}),
+      },
+      signal,
+    )
+    session.sessionToken = step.session_token
+    session.expiresAtMs = step.expires_at_ms
+    verifyDecodedHandoffReplies(step.decoded_replies ?? [])
+    pendingReplies = []
+
+    const frames = step.next_frames ?? []
+    if (frames.length !== batch.length) throw new Error('桥接返回的块读取指令数不匹配')
+
+    for (let i = 0; i < batch.length; i++) {
+      signal.throwIfAborted()
+      const item = batch[i]!
+      const sealed = frames[i]!
+      await transport.write(Buffer.from(sealed.frame_b64, 'base64'))
+      const jsc1 = await readExactJsc1Frame(transport, signal)
+      pendingReplies.push({ kind: 'read_handoff_raw', frames: [jsc1.frame.toString('base64')] })
+
+      if (jsc1.payloadLen !== JSC1_SUCCESS_0X17_PAYLOAD_LEN) {
+        // Error AKRS reply (no raw stream follows). Flush to server to surface exact device status.
+        const errResp = await rpc.postDevice<UsbBridgeStepResponse>(
+          '/api/v1/device/recorder/usb-bridge/read-step',
+          { session_token: session.sessionToken, op: 'unseal_only', previous_replies: pendingReplies },
+          signal,
+        )
+        const stCode = errResp.decoded_replies?.[errResp.decoded_replies.length - 1]?.status ?? -1
+        throw new Error(`读取块 ${item.physical} 失败（设备状态 ${stCode}）`)
+      }
+
+      const rawBlock = await transport.readExactly(BLOCK_SIZE, AbortSignal.any([signal, AbortSignal.timeout(60_000)]))
+      const trailer = await transport.readExactly(AKRH_TRAILER_BYTES, AbortSignal.any([signal, AbortSignal.timeout(10_000)]))
+      const verified = verifyAkrhTrailer(rawBlock, trailer)
+      if (verified.status !== 0) {
+        throw new Error(`读取块 ${item.physical} 尾帧错误（状态 ${verified.status}）`)
+      }
+      const fileName = `blk_${item.physical}_${item.sequence}.bin`
+      const rawSha256Hex = createHash('sha256').update(rawBlock).digest('hex')
+      await atomicWrite(join(blocksDir, fileName), rawBlock)
+      mirroredMap.set(item.physical, {
+        physicalBlock: item.physical,
+        blockSequence: item.sequence,
+        digestHex: verified.digestHex,
+        rawSha256Hex,
+        fileName,
+        bytes: BLOCK_SIZE,
+      })
+      sessionBytes += BLOCK_SIZE
+      const mirroredBytes = mirroredMap.size * BLOCK_SIZE
+
+      const elapsedSec = Math.max(0.1, (Date.now() - transferStartMs) / 1000)
+      const speed = Math.round(sessionBytes / elapsedSec)
+      const pct = Math.min(99, Math.round((mirroredMap.size / Math.max(1, inventory.length)) * 100))
+      report({
+        phase: 'mirroring',
+        detail: `正在读取录音到电脑 (${pct}%)`,
+        mirroredBlocks: mirroredMap.size,
+        totalBlocks: inventory.length,
+        mirroredBytes,
+        totalBytes,
+        bytesPerSec: speed,
+      })
+    }
+
+    manifest.blocks = [...mirroredMap.values()].sort((a, b) => a.blockSequence - b.blockSequence)
+    manifest.updatedAtMs = Date.now()
+    await saveMirrorManifest(mirrorDir, manifest)
+    cursor += batch.length
+  }
+
+  // Final verification flush for last batch's JSC1 AKRS replies
+  if (pendingReplies.length > 0) {
+    const finalResp = await rpc.postDevice<UsbBridgeStepResponse>(
+      '/api/v1/device/recorder/usb-bridge/read-step',
+      { session_token: session.sessionToken, op: 'unseal_only', previous_replies: pendingReplies },
+      signal,
+    )
+    verifyDecodedHandoffReplies(finalResp.decoded_replies ?? [])
+  }
+
+  return manifest
+}
+
+function verifyDecodedHandoffReplies(replies: readonly UsbBridgeDecodedReply[]): void {
+  for (const r of replies) {
+    if (r.status !== 0) {
+      throw new Error(`服务端核验块 ${r.address} 响应失败（状态 ${r.status}）`)
+    }
+  }
+}
+
+interface UploadProtocolResponse {
+  protocol_version: number
+  multipart_part_bytes: number
+  supported_carriers?: string[]
+}
+
+interface UploadStatusResponse {
+  captures: Array<{
+    capture_id: string
+    session_id: string
+    state: string
+    carrier_kind?: string
+    intake_closed?: boolean
+  }>
+}
+
+interface PrepareSegmentOutcome {
+  seq: number
+  state: number
+  action?: string
+  delete_local?: boolean
+  upload_mode?: string
+  put_url?: string
+  put_method?: string
+  put_headers?: Record<string, string>
+}
+
+interface UploadPrepareResponse {
+  capture_id: string
+  binding_id: string
+  session_id: string
+  segment_ls: PrepareSegmentOutcome[]
+}
+
+interface UploadPartsResponse {
+  parts: Array<{
+    number: number
+    size: number
+    method: string
+    url: string
+    headers?: Record<string, string>
+  }>
+}
+
+interface UploadSealResponse {
+  complete: boolean
+  deleted: boolean
+  intake_closed: boolean
+}
+
+async function putFileRangeToPresignedUrl(
+  filePath: string,
+  offset: number,
+  length: number,
+  url: string,
+  method: string,
+  headers: Record<string, string> | undefined,
+  signal: AbortSignal,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(length) || length <= 0) {
+    throw new Error('分片上传偏移或长度无效')
+  }
+  const fileStat = await stat(filePath)
+  if (offset + length > fileStat.size) {
+    throw new Error('分片上传范围超出本地文件大小')
+  }
+  const handle = await open(filePath, 'r')
+  try {
+    const buf = Buffer.alloc(length)
+    let pos = 0
+    while (pos < length) {
+      const { bytesRead } = await handle.read(buf, pos, length - pos, offset + pos)
+      if (!bytesRead) throw new Error('读取上传分段文件不完整')
+      pos += bytesRead
+    }
+    const resp = await fetchImpl(url, {
+      method: method || 'PUT',
+      headers: headers ?? {},
+      body: buf,
+      signal,
+    })
+    if (!resp.ok) {
+      throw new Error(`对象存储上传失败 (HTTP ${resp.status})`)
+    }
+  } finally {
+    await handle.close()
+  }
+}
+
+/**
+ * Packages mirrored V4/LC3 blocks offline and uploads every eligible capture to jotmo-device
+ * using carrier_kind="desktop_usb" (deduplicated against charging-case uploads via SessionID).
+ */
+export async function packageAndUploadMirroredPendant(params: {
+  rpc: PendantUsbDeviceRpcPort
+  manifest: PendantMirrorManifest
+  mirrorDir: string
+  tzOffsetMs: number
+  signal: AbortSignal
+  onProgress?: (p: PendantUsbSyncProgress) => void
+  checkGuard?: () => Promise<void>
+  fetchImpl?: typeof fetch
+}): Promise<{ manifest: PendantMirrorManifest; captures: PackagedV4Capture[]; reclaimableBlocks: number; reclaimableBytes: number }> {
+  const { rpc, manifest, mirrorDir, tzOffsetMs, signal, onProgress, checkGuard, fetchImpl = fetch } = params
+  const blocksDir = join(mirrorDir, 'blocks')
+  const stagingDir = join(mirrorDir, 'packaged')
+
+  // 1. Query server upload capabilities & verify desktop_usb carrier support.
+  const proto = await rpc.postDevice<UploadProtocolResponse>(
+    '/api/v1/device/recorder/upload/protocol',
+    { supported_versions: [1] },
+    signal,
+  )
+  const partSizeBytes = proto.multipart_part_bytes > 0 ? proto.multipart_part_bytes : 8 * 1024 * 1024
+  if (Array.isArray(proto.supported_carriers) && !proto.supported_carriers.includes('desktop_usb')) {
+    throw new Error('当前服务端尚未开启 desktop_usb 承运支持，请先部署后端更新')
+  }
+
+  onProgress?.({
+    phase: 'packaging',
+    detail: '正在本地解析并零转码打包录音…',
+    mirroredBlocks: manifest.blocks.length,
+    totalBlocks: manifest.totalBlocks,
+    mirroredBytes: manifest.blocks.length * BLOCK_SIZE,
+    totalBytes: manifest.totalBlocks * BLOCK_SIZE,
+    bytesPerSec: null,
+    capturesTotal: 0,
+    capturesUploaded: 0,
+    capturesSkipped: 0,
+    capturesFailed: 0,
+    reclaimableBlocks: 0,
+    reclaimableBytes: 0,
+  })
+
+  // Clean stale temporary packaged files before fresh offline packaging (raw blocks remain intact).
+  await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+
+  const blockInputs: MirroredBlockInput[] = manifest.blocks
+    .filter(b => SAFE_BLOCK_FILE_RE.test(b.fileName))
+    .map(b => ({
+      physicalBlock: b.physicalBlock,
+      blockSequence: b.blockSequence,
+      digestHex: b.digestHex,
+      path: join(blocksDir, b.fileName),
+    }))
+  const packaged = await packageMirroredV4Blocks(blockInputs, stagingDir, { partSizeBytes, signal })
+  manifest.blockCoverage = packaged.blockCoverage
+
+  const eligible = packaged.captures.filter(c => c.complete && c.startAtMs !== null && c.endAtMs !== null)
+  const failedPackageCount = packaged.captures.filter(c => !c.complete && !c.isLegacy).length
+  const totalTracked = eligible.length + failedPackageCount
+  let uploaded = 0
+  let skipped = 0
+  let failed = failedPackageCount
+
+  const cleanupPackagedSegments = async (cap: PackagedV4Capture) => {
+    for (const seg of cap.segments) {
+      await unlink(seg.filePath).catch(() => undefined)
+    }
+  }
+
+  const emitUpload = (detail: string) => {
+    const rec = computeReclaimableBlocks(manifest)
+    onProgress?.({
+      phase: 'uploading',
+      detail,
+      mirroredBlocks: manifest.blocks.length,
+      totalBlocks: manifest.totalBlocks,
+      mirroredBytes: manifest.blocks.length * BLOCK_SIZE,
+      totalBytes: manifest.totalBlocks * BLOCK_SIZE,
+      bytesPerSec: null,
+      capturesTotal: totalTracked,
+      capturesUploaded: uploaded,
+      capturesSkipped: skipped,
+      capturesFailed: failed,
+      reclaimableBlocks: rec.length,
+      reclaimableBytes: rec.length * BLOCK_SIZE,
+    })
+  }
+
+  // 2. Batch check cloud status first so already-uploaded captures skip instantly.
+  const statusMap = new Map<string, { state: string; sessionId: string; carrierKind?: string; intakeClosed: boolean }>()
+  for (let i = 0; i < eligible.length; i += 50) {
+    signal.throwIfAborted()
+    await checkGuard?.()
+    const slice = eligible.slice(i, i + 50)
+    const resp = await rpc.postDevice<UploadStatusResponse>(
+      '/api/v1/device/recorder/upload/status',
+      { recorder_id: manifest.recorderId, capture_ids: slice.map(c => c.captureId) },
+      signal,
+    )
+    for (const item of resp.captures ?? []) {
+      statusMap.set(item.capture_id, {
+        state: item.state,
+        sessionId: item.session_id,
+        ...(item.carrier_kind ? { carrierKind: item.carrier_kind } : {}),
+        intakeClosed: Boolean(item.intake_closed),
+      })
+    }
+  }
+
+  for (const cap of eligible) {
+    signal.throwIfAborted()
+    await checkGuard?.()
+    const st = statusMap.get(cap.captureId)
+    if (st && st.intakeClosed && (st.state === 'complete' || st.state === 'deleted')) {
+      manifest.receipts[cap.captureId] = {
+        captureId: cap.captureId,
+        sessionId: st.sessionId || cap.sessionId,
+        state: st.state === 'deleted' ? 'deleted' : 'complete',
+        ...(st.carrierKind ? { carrierKind: st.carrierKind } : {}),
+        ...(cap.startAtMs !== null ? { startAtMs: cap.startAtMs } : {}),
+        confirmedAtMs: Date.now(),
+      }
+      skipped++
+      await cleanupPackagedSegments(cap)
+      emitUpload(`已上传 ${uploaded} 段 · 充电盒已同步跳过 ${skipped} 段`)
+      continue
+    }
+
+    const captureDesc = {
+      capture_id: cap.captureId,
+      recorder_id: cap.recorderId,
+      binding_id: cap.bindingId,
+      binding_generation: cap.bindingGeneration,
+      recording_proof: cap.recordingProof,
+      recorder_firmware_version: cap.firmwareVersion,
+      start_at: cap.startAtMs!,
+    }
+
+    try {
+      // Upload all segments (if non-empty capture)
+      if (cap.segments.length > 0) {
+        for (let off = 0; off < cap.segments.length; off += 50) {
+          const segBatch = cap.segments.slice(off, off + 50)
+          const prep = await rpc.postDevice<UploadPrepareResponse>(
+            '/api/v1/device/recorder/upload/prepare',
+            {
+              protocol_version: 1,
+              carrier_kind: 'desktop_usb',
+              tz_offset: tzOffsetMs,
+              capture: captureDesc,
+              segment_ls: segBatch.map(s => ({
+                seq: s.seq,
+                container: s.container,
+                start_at: s.startAtMs,
+                size: s.sizeBytes,
+                ...(s.contentMd5 ? { content_md5: s.contentMd5 } : {}),
+                ...(s.partMd5 ? { part_md5: s.partMd5 } : {}),
+              })),
+            },
+            signal,
+          )
+          const toCommit: number[] = []
+          const handledSeqs = new Set<number>()
+          for (const outcome of prep.segment_ls ?? []) {
+            const seg = segBatch.find(s => s.seq === outcome.seq)
+            if (!seg) continue
+            if (outcome.delete_local || outcome.action === 'delete_local') {
+              handledSeqs.add(seg.seq)
+              continue
+            }
+            if (outcome.upload_mode === 'multipart') {
+              if (!seg.partMd5 || seg.partMd5.length === 0) {
+                throw new Error(`分段 ${seg.seq} 缺少分片校验摘要，无法执行分片上传`)
+              }
+              const partNumbers = seg.partMd5.map((_, idx) => idx + 1)
+              const partsResp = await rpc.postDevice<UploadPartsResponse>(
+                '/api/v1/device/recorder/upload/parts',
+                {
+                  protocol_version: 1,
+                  recorder_id: cap.recorderId,
+                  capture_id: cap.captureId,
+                  binding_id: cap.bindingId,
+                  seq: seg.seq,
+                  part_numbers: partNumbers,
+                },
+                signal,
+              )
+              const grantedParts = [...(partsResp.parts ?? [])].sort((a, b) => a.number - b.number)
+              if (grantedParts.length !== partNumbers.length) {
+                throw new Error(`分段 ${seg.seq} 分片授权数量不完整`)
+              }
+              let totalPartBytes = 0
+              for (let idx = 0; idx < grantedParts.length; idx++) {
+                const part = grantedParts[idx]!
+                if (part.number !== idx + 1 || !Number.isInteger(part.size) || part.size <= 0) {
+                  throw new Error(`分段 ${seg.seq} 分片编号或大小无效`)
+                }
+                totalPartBytes += part.size
+              }
+              if (totalPartBytes !== seg.sizeBytes) {
+                throw new Error(`分段 ${seg.seq} 分片总字节数与本地分段大小不匹配`)
+              }
+              let partOffset = 0
+              for (const part of grantedParts) {
+                await putFileRangeToPresignedUrl(seg.filePath, partOffset, part.size, part.url, part.method, part.headers, signal, fetchImpl)
+                partOffset += part.size
+              }
+              toCommit.push(seg.seq)
+              handledSeqs.add(seg.seq)
+            } else if (outcome.put_url) {
+              await putFileRangeToPresignedUrl(seg.filePath, 0, seg.sizeBytes, outcome.put_url, outcome.put_method ?? 'PUT', outcome.put_headers, signal, fetchImpl)
+              toCommit.push(seg.seq)
+              handledSeqs.add(seg.seq)
+            } else {
+              throw new Error(`分段 ${seg.seq} 未返回有效的上传授权或去重状态`)
+            }
+          }
+          for (const seg of segBatch) {
+            if (!handledSeqs.has(seg.seq)) {
+              throw new Error(`服务端遗漏分段 ${seg.seq} 的上传响应，已取消封口以保护原录音`)
+            }
+          }
+          if (toCommit.length > 0) {
+            await rpc.postDevice(
+              '/api/v1/device/recorder/upload/commit',
+              {
+                protocol_version: 1,
+                recorder_id: cap.recorderId,
+                capture_id: cap.captureId,
+                binding_id: cap.bindingId,
+                seq_ls: toCommit,
+              },
+              signal,
+            )
+          }
+        }
+      }
+
+      const seal = await rpc.postDevice<UploadSealResponse>(
+        '/api/v1/device/recorder/upload/seal-capture',
+        {
+          protocol_version: 1,
+          carrier_kind: 'desktop_usb',
+          tz_offset: tzOffsetMs,
+          capture: captureDesc,
+          last_source_seq: cap.lastSourceSeq,
+          capture_end: {
+            end_at: cap.endAtMs!,
+            reason: cap.interrupted ? 'interrupted' : 'stopped',
+          },
+        },
+        signal,
+      )
+      // Strictly require seal.complete === true for 'complete' receipt; intake_closed without
+      // complete (e.g. missing-range seal) MUST fail and keep local files intact to prevent data loss.
+      if (seal.complete) {
+        manifest.receipts[cap.captureId] = {
+          captureId: cap.captureId,
+          sessionId: cap.sessionId,
+          state: 'complete',
+          carrierKind: 'desktop_usb',
+          ...(cap.startAtMs !== null ? { startAtMs: cap.startAtMs } : {}),
+          confirmedAtMs: Date.now(),
+        }
+        uploaded++
+      } else if (seal.deleted) {
+        manifest.receipts[cap.captureId] = {
+          captureId: cap.captureId,
+          sessionId: cap.sessionId,
+          state: 'deleted',
+          carrierKind: 'desktop_usb',
+          ...(cap.startAtMs !== null ? { startAtMs: cap.startAtMs } : {}),
+          confirmedAtMs: Date.now(),
+        }
+        uploaded++
+      } else {
+        failed++
+        emitUpload(`已上传 ${uploaded} 段，${failed} 段封口未完整确认（本地镜像已保留）`)
+      }
+      await saveMirrorManifest(mirrorDir, manifest)
+      if (seal.complete || seal.deleted) {
+        emitUpload(`已上传 ${uploaded} / ${totalTracked} 段，云端正在自动转写`)
+      }
+    } catch (err) {
+      if (signal.aborted) throw err
+      failed++
+      const reason = err instanceof Error && err.message ? err.message : '网络或服务端异常'
+      emitUpload(`已上传 ${uploaded} 段，${failed} 段待重试（${reason}，本地镜像已保留）`)
+    } finally {
+      // Clean temporary packaged artifacts once confirmed complete or deleted; keep raw blocks intact for audit/reclaim.
+      const stAfter = manifest.receipts[cap.captureId]?.state
+      if (stAfter === 'complete' || stAfter === 'deleted') {
+        await cleanupPackagedSegments(cap)
+      }
+    }
+  }
+
+  manifest.updatedAtMs = Date.now()
+  await saveMirrorManifest(mirrorDir, manifest)
+  const reclaimable = computeReclaimableBlocks(manifest)
+  return {
+    manifest,
+    captures: packaged.captures,
+    reclaimableBlocks: reclaimable.length,
+    reclaimableBytes: reclaimable.length * BLOCK_SIZE,
+  }
+}
+
+/**
+ * Computes the strict set of physical blocks eligible for safe custody reclamation:
+ * - Zero unpackaged/corrupt/unknown pages in the block
+ * - Every capture covered by the block has a durable cloud `complete` receipt (never unconfirmed or deleted by default)
+ */
+export function computeReclaimableBlocks(
+  manifest: PendantMirrorManifest,
+  options?: { allowDeleted?: boolean | undefined },
+): Array<{ blockSequence: number; physicalBlock: number; digestHex: string; captureIds: string[] }> {
+  const coverage = manifest.blockCoverage ?? []
+  const out: Array<{ blockSequence: number; physicalBlock: number; digestHex: string; captureIds: string[] }> = []
+  for (const blk of coverage) {
+    if (blk.hasUnpackagedOrUnknown) continue
+    if (blk.captureIds.length === 0) continue
+    const allConfirmed = blk.captureIds.every(cid => {
+      const r = manifest.receipts[cid]
+      if (!r) return false
+      return r.state === 'complete' || (options?.allowDeleted === true && r.state === 'deleted')
+    })
+    if (allConfirmed) {
+      out.push({
+        blockSequence: blk.blockSequence,
+        physicalBlock: blk.physicalBlock,
+        digestHex: blk.digestHex,
+        captureIds: blk.captureIds,
+      })
+    }
+  }
+  return out.sort((a, b) => a.blockSequence - b.blockSequence || a.physicalBlock - b.physicalBlock)
+}
+
+/** Syncs server trusted clock to the bound pendant via usb-bridge 0x0E CAPTURE_CONTEXT. */
+export async function syncBoundPendantClockViaUsbBridge(params: {
+  transport: RecorderTransport
+  rpc: PendantUsbDeviceRpcPort
+  recorderId: string
+  signal: AbortSignal
+}): Promise<{ serverTimeMs: number }> {
+  const { transport, rpc, recorderId, signal } = params
+  const session = await openUsbBridgeChannel(transport, rpc, recorderId, signal)
+  const step1 = await rpc.postDevice<UsbBridgeStepResponse>(
+    '/api/v1/device/recorder/usb-bridge/control-step',
+    { session_token: session.sessionToken, op: 'sync_time' },
+    signal,
+  )
+  const frame = step1.next_frames?.[0]
+  if (!frame) throw new Error('桥接未返回校时指令帧')
+  await transport.write(Buffer.from(frame.frame_b64, 'base64'))
+  const reply = await readExactJsc1Frame(transport, signal)
+  const step2 = await rpc.postDevice<UsbBridgeStepResponse>(
+    '/api/v1/device/recorder/usb-bridge/control-step',
+    {
+      session_token: step1.session_token,
+      op: 'unseal_only',
+      previous_replies: [{ kind: 'sync_time', frames: [reply.frame.toString('base64')] }],
+    },
+    signal,
+  )
+  const decoded = step2.decoded_replies?.[0]
+  if (!decoded || decoded.status !== 0) {
+    throw new Error(`吊坠校时失败（设备状态 ${decoded?.status ?? '未知'}）`)
+  }
+  return { serverTimeMs: step2.server_time_ms }
+}
+
+/**
+ * Reclaims ONLY blocks whose raw 256 KiB NAND content has been independently parsed and
+ * verified against jotmo-audio by jotmo-device (/verify-reclaim-block -> reclaim_tickets),
+ * before signing 0x13 ACCEPT_HANDOFF followed by 0x15 MAINTAIN drain.
+ */
+export async function reclaimConfirmedBlocksViaUsbBridge(params: {
+  transport: RecorderTransport
+  rpc: PendantUsbDeviceRpcPort
+  manifest: PendantMirrorManifest
+  mirrorDir: string
+  signal: AbortSignal
+  allowDeleted?: boolean | undefined
+  checkGuard?: () => Promise<void>
+}): Promise<{ acceptedBlocks: number; reclaimedBlocks: number; acceptedBlockSequences: number[] }> {
+  const { transport, rpc, manifest, mirrorDir, signal, allowDeleted, checkGuard } = params
+  const eligible = computeReclaimableBlocks(manifest, { allowDeleted })
+  if (eligible.length === 0) {
+    throw new Error('当前没有已完成云端确认对账的可释放区块')
+  }
+  const blockRecordByKey = new Map<string, MirroredBlockRecord>()
+  for (const b of manifest.blocks) {
+    if (SAFE_BLOCK_FILE_RE.test(b.fileName)) {
+      blockRecordByKey.set(`${b.blockSequence}:${b.physicalBlock}`, b)
+    }
+  }
+  const blocksDir = join(mirrorDir, 'blocks')
+
+  await checkGuard?.()
+  let session = await openUsbBridgeChannel(transport, rpc, manifest.recorderId, signal)
+  let acceptedBlocks = 0
+  const acceptedBlockSequences: number[] = []
+
+  for (let i = 0; i < eligible.length; i += RECLAIM_BATCH_MAX) {
+    signal.throwIfAborted()
+    await checkGuard?.()
+    if (Date.now() + SESSION_RENEW_MARGIN_MS >= session.expiresAtMs) {
+      session = await openUsbBridgeChannel(transport, rpc, manifest.recorderId, signal)
+    }
+    const batch = eligible.slice(i, i + RECLAIM_BATCH_MAX)
+    const reclaimTickets: string[] = []
+    for (const blk of batch) {
+      signal.throwIfAborted()
+      const rec = blockRecordByKey.get(`${blk.blockSequence}:${blk.physicalBlock}`)
+      if (!rec) {
+        throw new Error(`本机镜像缺少区块 #${blk.physicalBlock} 文件，已取消释放以保护原录音`)
+      }
+      const rawBlock = await readFile(join(blocksDir, rec.fileName))
+      if (rawBlock.length !== BLOCK_SIZE) {
+        throw new Error(`本机镜像区块 #${blk.physicalBlock} 大小异常，已取消释放`)
+      }
+      const startMap: Record<string, number> = {}
+      for (const cid of blk.captureIds) {
+        const startAt = manifest.receipts[cid]?.startAtMs
+        if (typeof startAt === 'number' && Number.isFinite(startAt) && startAt > 0) {
+          startMap[cid] = Math.trunc(startAt)
+        }
+      }
+      const verifyHeaders: Record<string, string> = {
+        'X-USB-Bridge-Recorder-ID': manifest.recorderId,
+        'X-USB-Bridge-Volume-ID': manifest.volumeId,
+        'X-USB-Bridge-Block-Sequence': String(blk.blockSequence),
+        'X-USB-Bridge-Physical-Block': String(blk.physicalBlock),
+        ...(allowDeleted ? { 'X-USB-Bridge-Allow-Deleted': 'true' } : {}),
+        ...(Object.keys(startMap).length > 0 ? { 'X-USB-Bridge-Capture-Start-Map': JSON.stringify(startMap) } : {}),
+      }
+      const verified = await rpc.postDeviceBinary<UsbBridgeVerifyReclaimBlockResponse>(
+        '/api/v1/device/recorder/usb-bridge/verify-reclaim-block',
+        rawBlock,
+        verifyHeaders,
+        signal,
+      )
+      if (!verified?.reclaim_ticket) {
+        throw new Error(`服务端未签发区块 #${blk.physicalBlock} 的释放凭据`)
+      }
+      reclaimTickets.push(verified.reclaim_ticket)
+    }
+
+    const step1 = await rpc.postDevice<UsbBridgeStepResponse>(
+      '/api/v1/device/recorder/usb-bridge/control-step',
+      {
+        session_token: session.sessionToken,
+        op: 'reclaim_handoff',
+        volume_id: manifest.volumeId,
+        reclaim_tickets: reclaimTickets,
+      },
+      signal,
+    )
+    const frame = step1.next_frames?.[0]
+    if (!frame) throw new Error('桥接未返回签收释放指令帧')
+    await transport.write(Buffer.from(frame.frame_b64, 'base64'))
+    const reply = await readExactJsc1Frame(transport, signal)
+    const step2 = await rpc.postDevice<UsbBridgeStepResponse>(
+      '/api/v1/device/recorder/usb-bridge/control-step',
+      {
+        session_token: step1.session_token,
+        op: 'unseal_only',
+        previous_replies: [{ kind: 'reclaim_handoff', frames: [reply.frame.toString('base64')] }],
+      },
+      signal,
+    )
+    session.sessionToken = step2.session_token
+    session.expiresAtMs = step2.expires_at_ms
+    const decoded = step2.decoded_replies?.[0]
+    if (!decoded || decoded.status !== 0) {
+      throw new Error(`吊坠签收释放失败（设备状态 ${decoded?.status ?? '未知'}）`)
+    }
+    acceptedBlocks += batch.length
+    for (const item of batch) acceptedBlockSequences.push(item.blockSequence)
+  }
+
+  // Drain reclaimed blocks via 0x15 MAINTAIN (bounded iterations)
+  let reclaimedBlocks = 0
+  for (let round = 0; round < 256; round++) {
+    signal.throwIfAborted()
+    if (Date.now() + SESSION_RENEW_MARGIN_MS >= session.expiresAtMs) {
+      session = await openUsbBridgeChannel(transport, rpc, manifest.recorderId, signal)
+    }
+    const step1 = await rpc.postDevice<UsbBridgeStepResponse>(
+      '/api/v1/device/recorder/usb-bridge/control-step',
+      { session_token: session.sessionToken, op: 'maintain' },
+      signal,
+    )
+    const frame = step1.next_frames?.[0]
+    if (!frame) break
+    await transport.write(Buffer.from(frame.frame_b64, 'base64'))
+    const reply = await readExactJsc1Frame(transport, signal)
+    const step2 = await rpc.postDevice<UsbBridgeStepResponse>(
+      '/api/v1/device/recorder/usb-bridge/control-step',
+      {
+        session_token: step1.session_token,
+        op: 'unseal_only',
+        previous_replies: [{ kind: 'maintain', frames: [reply.frame.toString('base64')] }],
+      },
+      signal,
+    )
+    session.sessionToken = step2.session_token
+    session.expiresAtMs = step2.expires_at_ms
+    const decoded = step2.decoded_replies?.[0]
+    if (!decoded || decoded.status !== 0 || !decoded.reclaimed) break
+    reclaimedBlocks += decoded.reclaimed
+  }
+  return { acceptedBlocks, reclaimedBlocks, acceptedBlockSequences }
+}

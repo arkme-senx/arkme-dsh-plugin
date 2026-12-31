@@ -34,6 +34,7 @@ export function requiresPendantPlaybackLoudnessBoost(originKind: ArkmeRecordingO
 export type ArkmeRecordingUploadChannel =
   | 'case_wifi'
   | 'mobile_ble'
+  | 'desktop_usb'
   | 'pc_import'
   | 'pc_direct'
   | 'mobile_direct'
@@ -43,6 +44,7 @@ export type ArkmeRecordingUploadChannel =
 export const READ_RECORDING_UPLOAD_CHANNELS: ReadonlySet<ArkmeRecordingUploadChannel> = new Set([
   'case_wifi',
   'mobile_ble',
+  'desktop_usb',
   'pc_import',
   'pc_direct',
   'mobile_direct',
