@@ -71,6 +71,12 @@ export interface BridgeDispatchHost extends AvatarProxyHost, BridgeActivityHost,
   readonly lastSurfaceRefreshAtBySession: Map<string, number>
   pruneExpiredConfirmations(): void
   hasBoundConversationChatRead(session: DesktopMiniAppSessionInternal): boolean
+  getSystemCloudGrantWriteSeq?(installationId: string, version: string, webSha256: string): number
+  resyncVerifiedSystemCloudGrants?(
+    session: DesktopMiniAppSessionInternal,
+    writeSeqBefore?: number,
+    signal?: AbortSignal,
+  ): Promise<boolean>
   confirmGrants(input: {
     sessionId: string
     grants?: DesktopMiniAppGrantInput[]
@@ -1607,7 +1613,7 @@ export async function executeHandleBridgeCallWithSession(
         '当前为未上架本地目录预览，请先调用 arkme_miniapp_publish 私有上架后再联调真实云端数据接口',
       )
     }
-    const invokeRes = await host.options.runtimeInvoke(
+    const invokeOnce = async () => await host.options.runtimeInvoke(
       {
         installation_id: session.installationId,
         extension_id: session.extensionId,
@@ -1619,6 +1625,26 @@ export async function executeHandleBridgeCallWithSession(
       },
       input.signal,
     )
+    const writeSeqBefore = typeof host.getSystemCloudGrantWriteSeq === 'function'
+      ? host.getSystemCloudGrantWriteSeq(session.installationId, session.version, session.webSha256)
+      : undefined
+    let invokeRes = await invokeOnce()
+    // Self-heal verified system cloud MiniApps (mail/contacts) once if server-side grant drifted or
+    // was missing for this installation_id (RuntimeAuthorize HTTP 403 -> permission_denied).
+    // Only retries when cloud grant sync actually wrote an updated/missing grant (or a sibling
+    // concurrent request just healed it after `writeSeqBefore`), never on genuine business 403s.
+    if (
+      !invokeRes.ok &&
+      invokeRes.code === 'permission_denied' &&
+      session.trustTier === 'system' &&
+      (session.systemSlug === 'mail' || session.systemSlug === 'contacts') &&
+      typeof host.resyncVerifiedSystemCloudGrants === 'function'
+    ) {
+      const wroteCloudGrant = await host.resyncVerifiedSystemCloudGrants(session, writeSeqBefore, input.signal).catch(() => false)
+      if (wroteCloudGrant) {
+        invokeRes = await invokeOnce()
+      }
+    }
     if (invokeRes.ok) {
       if (
         method === 'mp.data.teamAgent.query' ||
