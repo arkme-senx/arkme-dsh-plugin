@@ -614,10 +614,13 @@ const CLOUD_FALLBACK_READ_OPERATIONS = new Set([
   'extensions.classification.tree',
   'extensions.classification.items',
   'extensions.my-list',
+  'miniapps.detail',
   'miniapps.team.list',
+  'miniapps.team.manage-list',
   'miniapps.team.data-spaces.list',
   'miniapps.team.data-spaces.get',
   'miniapps.team.data-spaces.bindings.list',
+  'miniapps.trash.list',
   'miniapps.recent.list',
   'miniapps.installers.list',
   'miniapps.conversation.resolve',
@@ -656,7 +659,13 @@ function canFallbackOperationToCloud(operation: unknown, error: NodeJS.ErrnoExce
     || operation === 'miniapps.team.data-spaces.adopt'
     || operation === 'miniapps.team.data-spaces.bindings.grant'
     || operation === 'miniapps.team.data-spaces.bindings.revoke'
+    || operation === 'miniapps.visibility.publish'
     || operation === 'miniapps.visibility.unpublish'
+    || operation === 'miniapps.trash'
+    || operation === 'miniapps.trash.restore'
+    || operation === 'miniapps.trash.purge'
+    || operation === 'miniapps.metadata.update'
+    || operation === 'miniapps.icon.regenerate'
     || operation.startsWith('external-ai.antigravity-remote.')
   ) {
     return typeof error.code === 'string' && PRE_DELIVERY_CONNECT_ERROR_CODES.has(error.code)
@@ -2931,6 +2940,15 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                     && !parsedOp.startsWith('miniapps.desktop.')
                     && !parsedOp.startsWith('miniapps.conversation.')
                     && !parsedOp.startsWith('miniapps.team.data-spaces.')
+                    && parsedOp !== 'miniapps.detail'
+                    && parsedOp !== 'miniapps.team.list'
+                    && parsedOp !== 'miniapps.team.manage-list'
+                    && parsedOp !== 'miniapps.team.publish'
+                    && !parsedOp.startsWith('miniapps.visibility.')
+                    && parsedOp !== 'miniapps.trash'
+                    && !parsedOp.startsWith('miniapps.trash.')
+                    && parsedOp !== 'miniapps.metadata.update'
+                    && parsedOp !== 'miniapps.icon.regenerate'
                   )
                   || parsedOp.startsWith('records.import-manifest.')
                 )) {

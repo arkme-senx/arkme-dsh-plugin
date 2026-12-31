@@ -1011,6 +1011,8 @@ export function MyMiniAppCard({
   pendingUpgrades,
   opening,
   unpublishing,
+  canSwitchVisibility = false,
+  canUnpublish,
   onOpen,
   onPublish,
   onUnpublish,
@@ -1023,6 +1025,8 @@ export function MyMiniAppCard({
   pendingUpgrades: readonly MiniAppPlatformCapability[]
   opening: boolean
   unpublishing: boolean
+  canSwitchVisibility?: boolean
+  canUnpublish?: boolean
   onOpen(item: ArkmeMyExtensionItem): void
   onPublish(item: ArkmeMyExtensionItem): void
   onUnpublish(item: ArkmeMyExtensionItem): void
@@ -1144,15 +1148,30 @@ export function MyMiniAppCard({
           </button>
         )}
         {(isPublic || isTeamInternal)
-          ? <button
-              type="button"
-              data-my-miniapp-unpublish={extId}
-              disabled={unpublishing}
-              style={cardStyles.dangerBtn}
-              onClick={() => onUnpublish(item)}
-            >
-              {unpublishing ? tr('下架中…') : tr('下架')}
-            </button>
+          ? <>
+              {canSwitchVisibility && health.canExperience && (
+                <button
+                  type="button"
+                  data-my-miniapp-switch-visibility={extId}
+                  disabled={unpublishing}
+                  style={cardStyles.secondaryBtn}
+                  onClick={() => onPublish(item)}
+                >
+                  {tr('切换范围')}
+                </button>
+              )}
+              {(canUnpublish === true || (canUnpublish === undefined && !isTeamInternal)) && (
+                <button
+                  type="button"
+                  data-my-miniapp-unpublish={extId}
+                  disabled={unpublishing}
+                  style={cardStyles.dangerBtn}
+                  onClick={() => onUnpublish(item)}
+                >
+                  {unpublishing ? tr('下架中…') : tr('下架')}
+                </button>
+              )}
+            </>
           : <button
               type="button"
               data-my-miniapp-publish={extId}

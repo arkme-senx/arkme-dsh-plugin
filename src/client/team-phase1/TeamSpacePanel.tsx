@@ -26,6 +26,7 @@ import { arkmeTheme as theme } from '../arkme-theme.js'
 import { openDocsTarget } from '../docs-open.js'
 import { ArkmeExternalAgentMiniAppModal } from '../ArkmeExternalAgentMiniAppModal.js'
 import { ArkmeTeamPublishMiniAppModal } from '../ArkmeTeamPublishMiniAppModal.js'
+import { TeamMiniAppManageModal } from './TeamMiniAppManageModal.js'
 import { isExternalAgentMiniAppGuideEnabled } from '../external-agent-miniapp-guide.js'
 import { useMiniAppCompliancePolicy } from '../miniapp-compliance-store.js'
 import { tr, useArkmeLocale } from '../locale.js'
@@ -89,6 +90,8 @@ export function TeamSpacePanel({
   const [editing, setEditing] = useState(false)
   const [showDevModal, setShowDevModal] = useState(false)
   const [showPublishExistingModal, setShowPublishExistingModal] = useState(false)
+  const [showManageMiniAppsModal, setShowManageMiniAppsModal] = useState(false)
+  const [manageFocusExtId, setManageFocusExtId] = useState<string | undefined>(undefined)
   const [draftKind, setDraftKind] = useState<TeamRecommendedEntryKind>('miniapp')
   const [draftTitle, setDraftTitle] = useState('')
   const [draftTarget, setDraftTarget] = useState('')
@@ -149,6 +152,8 @@ export function TeamSpacePanel({
     setEditing(false)
     setShowDevModal(false)
     setShowPublishExistingModal(false)
+    setShowManageMiniAppsModal(false)
+    setManageFocusExtId(undefined)
     setSaveError('')
     void loadSpace(controller.signal)
     return () => controller.abort()
@@ -515,6 +520,25 @@ export function TeamSpacePanel({
               <span style={{ fontSize: 12, color: theme.secondary }}>{loading ? tr('加载中…') : `${miniapps.length}`}</span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {canManage && (
+                <button
+                  type="button"
+                  data-team-space-manage-miniapps="true"
+                  onClick={() => {
+                    setManageFocusExtId(undefined)
+                    setShowManageMiniAppsModal(true)
+                  }}
+                  style={{
+                    height: 28, padding: '0 10px', borderRadius: 8,
+                    border: `1px solid ${theme.borderSoft}`, background: theme.layer1, color: theme.text,
+                    display: 'inline-flex', alignItems: 'center', gap: 5,
+                    font: 'inherit', fontSize: 12, fontWeight: 550, cursor: 'pointer',
+                  }}
+                >
+                  <GearSix size={13} color={tokens.accentHex} aria-hidden />
+                  {tr('管理小程序')}
+                </button>
+              )}
               {teamMiniAppCreationEnabled && (
                 <>
                   <button
@@ -696,6 +720,24 @@ export function TeamSpacePanel({
                         <PushPin size={11} weight={pinned ? 'fill' : 'regular'} aria-hidden />
                         {pinned ? tr('已钉') : tr('钉选')}
                       </button>
+                      {canManage && (
+                        <button
+                          type="button"
+                          data-team-miniapp-card-manage={app.extension_id}
+                          onClick={() => {
+                            setManageFocusExtId(app.extension_id)
+                            setShowManageMiniAppsModal(true)
+                          }}
+                          style={{
+                            height: 26, padding: '0 8px', borderRadius: 7,
+                            border: `1px solid ${theme.borderSoft}`, background: 'transparent', color: theme.text,
+                            display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11, cursor: 'pointer',
+                          }}
+                        >
+                          <GearSix size={11} aria-hidden />
+                          {tr('管理')}
+                        </button>
+                      )}
                     </div>
                   </article>
                 )
@@ -776,6 +818,24 @@ export function TeamSpacePanel({
           teamJotmoId={team.jotmoId}
           onPublished={() => { void loadSpace() }}
           onClose={() => setShowPublishExistingModal(false)}
+        />
+      )}
+      {showManageMiniAppsModal && (
+        <TeamMiniAppManageModal
+          accountKey={accountKey}
+          teamRef={team.teamRef}
+          teamName={team.name}
+          accentColor={tokens.accentHex}
+          {...(manageFocusExtId ? { initialExtensionId: manageFocusExtId } : {})}
+          onOpenMiniApp={extId => {
+            setShowManageMiniAppsModal(false)
+            openTeamMiniApp(extId, undefined, 'team_space_manage')
+          }}
+          onChanged={() => { void loadSpace() }}
+          onClose={() => {
+            setShowManageMiniAppsModal(false)
+            setManageFocusExtId(undefined)
+          }}
         />
       )}
     </section>

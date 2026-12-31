@@ -386,6 +386,19 @@ export type {
 	ArkmeSharedExtensionDetail,
 	ArkmeExtensionSource,
 	ArkmeExtensionPublisherRole,
+  ArkmeMiniAppCapabilityFlags,
+  ArkmeMiniAppDetailView,
+  ArkmeMiniAppIconRegenerateResult,
+  ArkmeMiniAppPublishPublicResult,
+  ArkmeMiniAppPublishTeamResult,
+  ArkmeMiniAppPurgeResult,
+  ArkmeMiniAppRestoreResult,
+  ArkmeMiniAppTrashListResult,
+  ArkmeMiniAppTrashResult,
+  ArkmeMiniAppUnpublishResult,
+  ArkmeTeamManagedMiniAppItemView,
+  ArkmeTeamManagedMiniAppsListResult,
+  ArkmeTeamMiniAppStateFilter,
 } from '../extensions/types.js'
 export { ARKME_EXTENSION_RUNTIME_UNAVAILABLE_MESSAGE } from '../extensions/types.js'
 export { ARKME_PROVIDER_CONTRACT_VERSION } from '../types.js'

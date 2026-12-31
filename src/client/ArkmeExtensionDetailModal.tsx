@@ -15,6 +15,7 @@ import type {
   ArkmeExtensionInstallTaskSnapshot,
   ArkmeExtensionUpdateResolution,
   ArkmeInstalledExtensionView,
+  ArkmeMiniAppDetailView,
   MiniAppPlatformCapability,
 } from '../extensions/types.js'
 import {
@@ -987,6 +988,16 @@ export interface ArkmeExtensionDetailModalViewProps {
   canDeleteDetail: boolean
   deleteOwnedBlockedReason?: string | undefined
   canUpgradeWithArko: boolean
+  miniAppDetail?: ArkmeMiniAppDetailView | undefined
+  miniAppManageBusy?: boolean | undefined
+  miniAppManageNotice?: string | undefined
+  miniAppManageError?: string | undefined
+  onMiniAppSaveMetadata?: ((input: { extensionId: string; name: string; description: string }) => void) | undefined
+  onMiniAppRegenerateIcon?: ((extensionId: string) => void) | undefined
+  onMiniAppPublishPublic?: ((extensionId: string, options?: { useDraft?: boolean }) => void) | undefined
+  onMiniAppUnpublish?: ((extensionId: string) => void) | undefined
+  onMiniAppTrash?: ((extensionId: string) => void) | undefined
+  onMiniAppRestore?: ((extensionId: string) => void) | undefined
   currentUserId?: number | undefined
   currentUserAvatarRef?: string | undefined
   onClose: () => void
@@ -1021,8 +1032,18 @@ export function ArkmeExtensionDetailModalView(props: ArkmeExtensionDetailModalVi
     authorCardOpen, authorActionBusy, authorActionError,
     uninstallConfirmExtensionId, deleteConfirmExtensionId,
     isMineTab, canDeleteDetail, deleteOwnedBlockedReason, canUpgradeWithArko,
+    miniAppDetail, miniAppManageBusy, miniAppManageNotice, miniAppManageError,
     currentUserId, currentUserAvatarRef,
   } = props
+  const [miniAppEditOpen, setMiniAppEditOpen] = useState(false)
+  const [miniAppEditName, setMiniAppEditName] = useState('')
+  const [miniAppEditDesc, setMiniAppEditDesc] = useState('')
+  const [miniAppConfirmKind, setMiniAppConfirmKind] = useState<'unpublish' | 'trash' | undefined>(undefined)
+
+  useEffect(() => {
+    setMiniAppEditOpen(false)
+    setMiniAppConfirmKind(undefined)
+  }, [detail?.extension_id])
 
   const detailInstallAction = detail === undefined
     ? { label: '安装' as const, disabled: true }
@@ -1246,6 +1267,159 @@ export function ArkmeExtensionDetailModalView(props: ArkmeExtensionDetailModalVi
                   <div style={extensionDetailStyles.detailLabel}>{tr('来源')}</div>
                   <div style={extensionDetailStyles.detailValue}><ArkmeExtensionSourceLink source={detail.source} /></div>
                 </section>}
+                {(() => {
+                  const activeMiniAppDetail = isMiniAppArtifact(detail)
+                    && miniAppDetail !== undefined
+                    && miniAppDetail.extension_id === detail.extension_id
+                    ? miniAppDetail
+                    : undefined
+                  if (activeMiniAppDetail === undefined) return null
+                  if (!(
+                    activeMiniAppDetail.can_edit_metadata
+                    || activeMiniAppDetail.can_manage_media
+                    || activeMiniAppDetail.can_publish_public
+                    || activeMiniAppDetail.can_unpublish
+                    || activeMiniAppDetail.can_trash
+                    || activeMiniAppDetail.can_restore
+                  )) return null
+                  const hasDraft = Boolean(
+                    activeMiniAppDetail.latest_draft_version
+                    && activeMiniAppDetail.latest_draft_version !== activeMiniAppDetail.latest_version,
+                  )
+                  return (
+                  <section
+                    style={{ ...extensionDetailStyles.detailSection, paddingTop: 10, borderTop: `1px solid ${colors.border}` }}
+                    data-miniapp-admin-actions="true"
+                  >
+                    <div style={extensionDetailStyles.detailLabel}>
+                      {activeMiniAppDetail.ownership_type === 'team' ? tr('团队小程序管理') : tr('小程序管理')}
+                    </div>
+                    {miniAppManageError && <div role="alert" style={{ fontSize: 12, color: colors.danger, marginTop: 4 }}>{miniAppManageError}</div>}
+                    {miniAppManageNotice && <div role="status" style={{ fontSize: 12, color: colors.accent, marginTop: 4 }}>{miniAppManageNotice}</div>}
+                    {miniAppEditOpen && (
+                      <div style={{ display: 'grid', gap: 6, marginTop: 8 }}>
+                        <input
+                          value={miniAppEditName}
+                          maxLength={120}
+                          disabled={miniAppManageBusy}
+                          placeholder={tr('小程序名称')}
+                          onChange={e => setMiniAppEditName(e.target.value)}
+                          style={{ height: 30, padding: '0 8px', borderRadius: 7, border: `1px solid ${colors.border}`, background: 'transparent', color: 'inherit', font: 'inherit', fontSize: 12 }}
+                        />
+                        <textarea
+                          value={miniAppEditDesc}
+                          maxLength={2000}
+                          disabled={miniAppManageBusy}
+                          placeholder={tr('小程序简介')}
+                          onChange={e => setMiniAppEditDesc(e.target.value)}
+                          style={{ minHeight: 54, padding: '6px 8px', borderRadius: 7, border: `1px solid ${colors.border}`, background: 'transparent', color: 'inherit', font: 'inherit', fontSize: 12, resize: 'vertical' }}
+                        />
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button type="button" style={extensionDetailStyles.restartLater} disabled={miniAppManageBusy} onClick={() => setMiniAppEditOpen(false)}>{tr('取消')}</button>
+                          <button
+                            type="button"
+                            style={extensionDetailStyles.primaryButton}
+                            disabled={miniAppManageBusy || miniAppEditName.trim() === ''}
+                            onClick={() => {
+                              props.onMiniAppSaveMetadata?.({
+                                extensionId: detail.extension_id,
+                                name: miniAppEditName.trim(),
+                                description: miniAppEditDesc.trim(),
+                              })
+                              setMiniAppEditOpen(false)
+                            }}
+                          >{miniAppManageBusy ? tr('保存中…') : tr('保存')}</button>
+                        </div>
+                      </div>
+                    )}
+                    {miniAppConfirmKind !== undefined && (
+                      <div style={{ ...extensionDetailStyles.detailConfirm, marginTop: 8 }} role="alert">
+                        {miniAppConfirmKind === 'unpublish'
+                          ? (activeMiniAppDetail.ownership_type === 'team'
+                            ? tr('确认下架该团队小程序？下架后仍归属团队，仅团队创建者与管理员可见并可重新上架。')
+                            : tr('确认下架该小程序？下架后仅你自己可见。'))
+                          : tr('确认将该小程序移入回收站？30 天内可恢复。')}
+                        <div style={extensionDetailStyles.detailConfirmActions}>
+                          <button type="button" style={extensionDetailStyles.restartLater} disabled={miniAppManageBusy} onClick={() => setMiniAppConfirmKind(undefined)}>{tr('取消')}</button>
+                          <button
+                            type="button"
+                            style={{ ...extensionDetailStyles.detailDanger, marginTop: 0 }}
+                            disabled={miniAppManageBusy}
+                            onClick={() => {
+                              const kind = miniAppConfirmKind
+                              setMiniAppConfirmKind(undefined)
+                              if (kind === 'unpublish') props.onMiniAppUnpublish?.(detail.extension_id)
+                              else props.onMiniAppTrash?.(detail.extension_id)
+                            }}
+                          >{tr('确认')}</button>
+                        </div>
+                      </div>
+                    )}
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+                      {activeMiniAppDetail.can_edit_metadata && (
+                        <button
+                          type="button"
+                          style={extensionDetailStyles.restartLater}
+                          disabled={miniAppManageBusy}
+                          onClick={() => {
+                            setMiniAppEditName(detail.name)
+                            setMiniAppEditDesc(detail.description || '')
+                            setMiniAppEditOpen(v => !v)
+                          }}
+                        >{tr('编辑信息')}</button>
+                      )}
+                      {activeMiniAppDetail.can_manage_media && (
+                        <button
+                          type="button"
+                          style={extensionDetailStyles.restartLater}
+                          disabled={miniAppManageBusy}
+                          onClick={() => { props.onMiniAppRegenerateIcon?.(detail.extension_id) }}
+                        >{tr('AI 换图标')}</button>
+                      )}
+                      {activeMiniAppDetail.can_publish_public && activeMiniAppDetail.visibility !== 'public' && (
+                        <button
+                          type="button"
+                          style={extensionDetailStyles.primaryButton}
+                          disabled={miniAppManageBusy}
+                          onClick={() => { props.onMiniAppPublishPublic?.(detail.extension_id, { useDraft: false }) }}
+                        >{tr('公开上架')}</button>
+                      )}
+                      {activeMiniAppDetail.can_publish_public && hasDraft && (
+                        <button
+                          type="button"
+                          style={extensionDetailStyles.primaryButton}
+                          disabled={miniAppManageBusy}
+                          onClick={() => { props.onMiniAppPublishPublic?.(detail.extension_id, { useDraft: true }) }}
+                        >{tr('公开草稿 v{v0}', { v0: activeMiniAppDetail.latest_draft_version! })}</button>
+                      )}
+                      {activeMiniAppDetail.can_unpublish && (
+                        <button
+                          type="button"
+                          style={extensionDetailStyles.restartLater}
+                          disabled={miniAppManageBusy}
+                          onClick={() => setMiniAppConfirmKind('unpublish')}
+                        >{tr('下架')}</button>
+                      )}
+                      {activeMiniAppDetail.can_trash && (
+                        <button
+                          type="button"
+                          style={{ ...extensionDetailStyles.detailDanger, marginTop: 0 }}
+                          disabled={miniAppManageBusy}
+                          onClick={() => setMiniAppConfirmKind('trash')}
+                        >{tr('移入回收站')}</button>
+                      )}
+                      {activeMiniAppDetail.can_restore && (
+                        <button
+                          type="button"
+                          style={extensionDetailStyles.primaryButton}
+                          disabled={miniAppManageBusy}
+                          onClick={() => { props.onMiniAppRestore?.(detail.extension_id) }}
+                        >{tr('从回收站恢复')}</button>
+                      )}
+                    </div>
+                  </section>
+                  )
+                })()}
                 {(detailInstalled !== undefined || canDeleteDetail || (isMineTab && Boolean(deleteOwnedBlockedReason))) && <div style={extensionDetailStyles.detailDangerZone} aria-label={tr('扩展危险操作')}>
                   {detailInstalled !== undefined && (uninstallConfirmExtensionId === detail.extension_id
                     ? <div style={extensionDetailStyles.detailConfirm} role="alert">{tr('卸载只删除当前设备中的扩展制品和 Profile 依赖；如果只是暂时不使用，请关闭上方开关。')}<div style={extensionDetailStyles.detailConfirmActions}>
@@ -1366,6 +1540,19 @@ export function useExtensionDetailController({
   const [authorActionError, setAuthorActionError] = useState('')
   const [miniAppPlayer, setMiniAppPlayer] = useState<{ session: DesktopMiniAppSessionSummary; shareUrl?: string }>()
   const [miniAppOpeningId, setMiniAppOpeningId] = useState<string>()
+  const [miniAppDetail, setMiniAppDetail] = useState<ArkmeMiniAppDetailView>()
+  const [miniAppManageBusy, setMiniAppManageBusy] = useState(false)
+  const [miniAppManageNotice, setMiniAppManageNotice] = useState('')
+  const [miniAppManageError, setMiniAppManageError] = useState('')
+  const miniAppDetailSeqRef = useRef(0)
+  const miniAppManageOpSeqRef = useRef(0)
+  const detailExtensionIdRef = useRef<string | undefined>(undefined)
+  detailExtensionIdRef.current = detail?.extension_id
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const dialogRef = useRef<HTMLElement>(null)
   const detailReturnFocus = useRef<HTMLElement>()
   const openedInitialIdRef = useRef<string>()
@@ -1383,6 +1570,12 @@ export function useExtensionDetailController({
     setDeleteConfirmExtensionId(undefined)
     setShareNotice('')
     setAuthorCardOpen(false)
+    miniAppDetailSeqRef.current += 1
+    miniAppManageOpSeqRef.current += 1
+    setMiniAppDetail(undefined)
+    setMiniAppManageBusy(false)
+    setMiniAppManageNotice('')
+    setMiniAppManageError('')
     setAuthorActionError('')
     const target = detailReturnFocus.current
     detailReturnFocus.current = undefined
@@ -1394,9 +1587,16 @@ export function useExtensionDetailController({
   const resetDetailSelection = (clearInstallState = false) => {
     setDetail(undefined)
     setDetailRequestedExtensionId(undefined)
+    setDetailBusy(false)
     setDetailError('')
     setAuditResult(undefined)
     setAuditError('')
+    miniAppDetailSeqRef.current += 1
+    miniAppManageOpSeqRef.current += 1
+    setMiniAppDetail(undefined)
+    setMiniAppManageBusy(false)
+    setMiniAppManageNotice('')
+    setMiniAppManageError('')
     if (clearInstallState) {
       setInstallError('')
       setInstallTask(undefined)
@@ -1409,6 +1609,13 @@ export function useExtensionDetailController({
     if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
       detailReturnFocus.current = document.activeElement
     }
+    miniAppDetailSeqRef.current += 1
+    miniAppManageOpSeqRef.current += 1
+    setMiniAppDetail(undefined)
+    setMiniAppManageBusy(false)
+    setMiniAppManageNotice('')
+    setMiniAppManageError('')
+    setDetailBusy(false)
     setDetailRequestedExtensionId(requestedId)
     setDetailError('')
     setShareNotice('')
@@ -1463,12 +1670,29 @@ export function useExtensionDetailController({
     setShareNotice('')
     setAuditResult(undefined)
     setAuditError('')
+    const detailSeq = ++miniAppDetailSeqRef.current
+    miniAppManageOpSeqRef.current += 1
+    setMiniAppDetail(undefined)
+    setMiniAppManageBusy(false)
+    setMiniAppManageNotice('')
+    setMiniAppManageError('')
+    if (targetExtensionId.startsWith('mp-')) {
+      void callArkme<ArkmeMiniAppDetailView>('miniapps.detail', { extensionId: targetExtensionId })
+        .then(res => {
+          if (mountedRef.current && miniAppDetailSeqRef.current === detailSeq && res?.extension_id === targetExtensionId) {
+            setMiniAppDetail(res)
+          }
+        })
+        .catch(() => { /* Best-effort Stage 3 capability lookup for mp-* apps. */ })
+    }
+    const isInspectActive = () => mountedRef.current && miniAppDetailSeqRef.current === detailSeq
     try {
       let listed = getListedItem?.(targetExtensionId)
       const ownedListed = getOwnedListedItem?.(targetExtensionId)
       const local = installed.find(item => item.extensionId === targetExtensionId)
       if (isDiscoverTab && ownedListed?.visibility === 'private') {
         const preview = await callArkme<ArkmeExtensionInstallPreview>('extensions.install.preview', { extensionId: targetExtensionId })
+        if (!isInspectActive()) return
         setDetail({
           ...ownedListed,
           version: preview.version,
@@ -1478,6 +1702,7 @@ export function useExtensionDetailController({
         return
       }
       if (isOwned && listed !== undefined && listed.latest_stable_version === undefined && listed.version === undefined) {
+        if (!isInspectActive()) return
         setDetail(listed)
         return
       }
@@ -1490,6 +1715,7 @@ export function useExtensionDetailController({
               ? callArkme<ArkmeExtensionCatalogPage>('extensions.my-list').catch(() => undefined)
               : Promise.resolve(undefined),
           ])
+          if (!isInspectActive()) return
           const base = preloadedBase ?? ownedPage?.items.find(item => item.extension_id === targetExtensionId)
           setDetail({
             ...(base ?? {}),
@@ -1502,12 +1728,16 @@ export function useExtensionDetailController({
             manifest: preview.manifest,
           })
         } catch (previewError) {
+          if (!isInspectActive()) return
           // Without DSH Harness running, extensions.install.preview is unavailable; fall back to cloud catalog detail / my-list
           try {
             const remote = await callArkme<ArkmeExtensionCatalogItem>('extensions.catalog.detail', { extensionId: targetExtensionId })
+            if (!isInspectActive()) return
             setDetail({ ...remote, ...mergeFreshCapabilityCompat(remote, listed) })
           } catch {
+            if (!isInspectActive()) return
             const owned = await callArkme<ArkmeExtensionCatalogPage>('extensions.my-list').catch(() => undefined)
+            if (!isInspectActive()) return
             const matchedOwned = owned?.items.find(item => item.extension_id === targetExtensionId)
             if (matchedOwned !== undefined) {
               setDetail({ ...matchedOwned, ...mergeFreshCapabilityCompat(matchedOwned, listed) })
@@ -1521,6 +1751,7 @@ export function useExtensionDetailController({
       } else {
         try {
           const remote = await callArkme<ArkmeExtensionCatalogItem>('extensions.catalog.detail', { extensionId: targetExtensionId })
+          if (!isInspectActive()) return
           const enrichedRemote: ArkmeExtensionCatalogItem = {
             ...remote,
             ...mergeFreshCapabilityCompat(remote, listed),
@@ -1531,9 +1762,11 @@ export function useExtensionDetailController({
             manifest: enrichedRemote.manifest ?? local.manifest,
           })
         } catch (caught) {
+          if (!isInspectActive()) return
           if (local === undefined) throw caught
           if (listed === undefined) {
             const owned = await callArkme<ArkmeExtensionCatalogPage>('extensions.my-list').catch(() => undefined)
+            if (!isInspectActive()) return
             if (owned !== undefined) {
               onPublishedListLoaded?.(owned.items)
               listed = owned.items.find(item => item.extension_id === targetExtensionId)
@@ -1543,9 +1776,10 @@ export function useExtensionDetailController({
         }
       }
     } catch (caught) {
+      if (!isInspectActive()) return
       setDetailError(caught instanceof Error ? caught.message : String(caught))
     } finally {
-      setDetailBusy(false)
+      if (isInspectActive()) setDetailBusy(false)
     }
   }
 
@@ -1894,6 +2128,201 @@ export function useExtensionDetailController({
     }
   }
 
+  const matchedMiniAppDetail = detail !== undefined && miniAppDetail?.extension_id === detail.extension_id
+    ? miniAppDetail
+    : undefined
+
+  const isMiniAppManageScopeActive = (detailSeq: number, targetExtensionId: string): boolean => (
+    mountedRef.current
+    && miniAppDetailSeqRef.current === detailSeq
+    && detailExtensionIdRef.current === targetExtensionId
+  )
+
+  const saveMiniAppMetadata = async (input: { extensionId: string; name: string; description: string }) => {
+    if (miniAppManageBusy) return
+    const detailSeq = miniAppDetailSeqRef.current
+    const opSeq = ++miniAppManageOpSeqRef.current
+    setMiniAppManageBusy(true)
+    setMiniAppManageError('')
+    setMiniAppManageNotice('')
+    try {
+      const currentVis = (miniAppDetail?.extension_id === input.extensionId ? miniAppDetail.visibility : undefined)
+        ?? (detail?.extension_id === input.extensionId ? detail.visibility : undefined)
+      await callArkme('miniapps.metadata.update', {
+        extensionId: input.extensionId,
+        name: input.name,
+        description: input.description,
+        ...(currentVis === 'private' || currentVis === 'team' || currentVis === 'public' ? { visibility: currentVis } : {}),
+        clientMutationId: crypto.randomUUID(),
+      })
+      if (!isMiniAppManageScopeActive(detailSeq, input.extensionId)) return
+      setDetail(prev => prev && prev.extension_id === input.extensionId
+        ? { ...prev, name: input.name, description: input.description }
+        : prev)
+      setMiniAppDetail(prev => prev && prev.extension_id === input.extensionId
+        ? { ...prev, name: input.name, description: input.description }
+        : prev)
+      setMiniAppManageNotice(tr('已保存修改'))
+    } catch (err) {
+      if (!isMiniAppManageScopeActive(detailSeq, input.extensionId)) return
+      setMiniAppManageError(err instanceof Error ? err.message : tr('保存失败'))
+    } finally {
+      if (mountedRef.current && miniAppManageOpSeqRef.current === opSeq) {
+        setMiniAppManageBusy(false)
+      }
+    }
+  }
+
+  const regenerateMiniAppIcon = async (targetExtensionId: string) => {
+    if (miniAppManageBusy) return
+    const detailSeq = miniAppDetailSeqRef.current
+    const opSeq = ++miniAppManageOpSeqRef.current
+    setMiniAppManageBusy(true)
+    setMiniAppManageError('')
+    setMiniAppManageNotice('')
+    try {
+      await callArkme('miniapps.icon.regenerate', { extensionId: targetExtensionId })
+      if (!isMiniAppManageScopeActive(detailSeq, targetExtensionId)) return
+      setMiniAppManageNotice(tr('已提交 AI 重新生成图标，稍后将自动更新'))
+    } catch (err) {
+      if (!isMiniAppManageScopeActive(detailSeq, targetExtensionId)) return
+      setMiniAppManageError(err instanceof Error ? err.message : tr('重新生成图标失败'))
+    } finally {
+      if (mountedRef.current && miniAppManageOpSeqRef.current === opSeq) {
+        setMiniAppManageBusy(false)
+      }
+    }
+  }
+
+  const publishMiniAppPublicFromDetail = async (targetExtensionId: string, options?: { useDraft?: boolean }) => {
+    if (miniAppManageBusy) return
+    const detailSeq = miniAppDetailSeqRef.current
+    const opSeq = ++miniAppManageOpSeqRef.current
+    const scopedMiniApp = miniAppDetail?.extension_id === targetExtensionId ? miniAppDetail : undefined
+    const scopedDetail = detail?.extension_id === targetExtensionId ? detail : undefined
+    setMiniAppManageBusy(true)
+    setMiniAppManageError('')
+    setMiniAppManageNotice('')
+    try {
+      const targetVersion = (
+        options?.useDraft
+          ? (scopedMiniApp?.latest_draft_version || scopedMiniApp?.latest_version || scopedDetail?.version || scopedDetail?.latest_stable_version || '')
+          : (scopedMiniApp?.latest_version || scopedDetail?.version || scopedDetail?.latest_stable_version || scopedMiniApp?.latest_draft_version || '')
+      ).trim()
+      const res = await callArkme<{ published?: boolean; audit_status?: string; audit_reason?: string }>('miniapps.visibility.publish', {
+        extensionId: targetExtensionId,
+        ...(targetVersion !== '' ? { version: targetVersion } : {}),
+      })
+      if (!isMiniAppManageScopeActive(detailSeq, targetExtensionId)) return
+      if (res?.audit_status === 'rejected') {
+        setMiniAppManageError(res.audit_reason || tr('安全审核未通过'))
+        return
+      }
+      setMiniAppManageNotice(res?.published ? tr('已公开上架') : tr('已提交公开审核'))
+      const refreshed = await callArkme<ArkmeMiniAppDetailView>('miniapps.detail', { extensionId: targetExtensionId }).catch(() => undefined)
+      if (refreshed && refreshed.extension_id === targetExtensionId && isMiniAppManageScopeActive(detailSeq, targetExtensionId)) {
+        setMiniAppDetail(refreshed)
+        setDetail(prev => prev && prev.extension_id === targetExtensionId
+          ? {
+            ...prev,
+            ...(refreshed.visibility !== 'system' ? { visibility: refreshed.visibility } : {}),
+            ...(refreshed.status ? { status: refreshed.status as NonNullable<ArkmeExtensionCatalogItem['status']> } : {}),
+          }
+          : prev)
+      }
+    } catch (err) {
+      if (!isMiniAppManageScopeActive(detailSeq, targetExtensionId)) return
+      setMiniAppManageError(err instanceof Error ? err.message : tr('公开上架失败'))
+    } finally {
+      if (mountedRef.current && miniAppManageOpSeqRef.current === opSeq) {
+        setMiniAppManageBusy(false)
+      }
+    }
+  }
+
+  const unpublishMiniAppFromDetail = async (targetExtensionId: string) => {
+    if (miniAppManageBusy) return
+    const detailSeq = miniAppDetailSeqRef.current
+    const opSeq = ++miniAppManageOpSeqRef.current
+    const scopedMiniApp = miniAppDetail?.extension_id === targetExtensionId ? miniAppDetail : undefined
+    setMiniAppManageBusy(true)
+    setMiniAppManageError('')
+    setMiniAppManageNotice('')
+    try {
+      await callArkme('miniapps.visibility.unpublish', { extensionId: targetExtensionId })
+      if (!isMiniAppManageScopeActive(detailSeq, targetExtensionId)) return
+      setMiniAppManageNotice(scopedMiniApp?.ownership_type === 'team' ? tr('已下架并保留团队归属') : tr('已下架为仅自己可见'))
+      const refreshed = await callArkme<ArkmeMiniAppDetailView>('miniapps.detail', { extensionId: targetExtensionId }).catch(() => undefined)
+      if (refreshed && refreshed.extension_id === targetExtensionId && isMiniAppManageScopeActive(detailSeq, targetExtensionId)) {
+        setMiniAppDetail(refreshed)
+        setDetail(prev => prev && prev.extension_id === targetExtensionId
+          ? {
+            ...prev,
+            ...(refreshed.visibility !== 'system' ? { visibility: refreshed.visibility } : {}),
+            ...(refreshed.status ? { status: refreshed.status as NonNullable<ArkmeExtensionCatalogItem['status']> } : {}),
+          }
+          : prev)
+      }
+    } catch (err) {
+      if (!isMiniAppManageScopeActive(detailSeq, targetExtensionId)) return
+      setMiniAppManageError(err instanceof Error ? err.message : tr('下架失败'))
+    } finally {
+      if (mountedRef.current && miniAppManageOpSeqRef.current === opSeq) {
+        setMiniAppManageBusy(false)
+      }
+    }
+  }
+
+  const trashMiniAppFromDetail = async (targetExtensionId: string) => {
+    if (miniAppManageBusy) return
+    const detailSeq = miniAppDetailSeqRef.current
+    const opSeq = ++miniAppManageOpSeqRef.current
+    setMiniAppManageBusy(true)
+    setMiniAppManageError('')
+    setMiniAppManageNotice('')
+    try {
+      await callArkme('miniapps.trash', { extensionId: targetExtensionId })
+      if (!isMiniAppManageScopeActive(detailSeq, targetExtensionId)) return
+      setMiniAppManageNotice(tr('已移入回收站（30 天内可恢复）'))
+      const refreshed = await callArkme<ArkmeMiniAppDetailView>('miniapps.detail', { extensionId: targetExtensionId }).catch(() => undefined)
+      if (refreshed && refreshed.extension_id === targetExtensionId && isMiniAppManageScopeActive(detailSeq, targetExtensionId)) {
+        setMiniAppDetail(refreshed)
+      }
+    } catch (err) {
+      if (!isMiniAppManageScopeActive(detailSeq, targetExtensionId)) return
+      setMiniAppManageError(err instanceof Error ? err.message : tr('移入回收站失败'))
+    } finally {
+      if (mountedRef.current && miniAppManageOpSeqRef.current === opSeq) {
+        setMiniAppManageBusy(false)
+      }
+    }
+  }
+
+  const restoreMiniAppFromDetail = async (targetExtensionId: string) => {
+    if (miniAppManageBusy) return
+    const detailSeq = miniAppDetailSeqRef.current
+    const opSeq = ++miniAppManageOpSeqRef.current
+    setMiniAppManageBusy(true)
+    setMiniAppManageError('')
+    setMiniAppManageNotice('')
+    try {
+      await callArkme('miniapps.trash.restore', { extensionId: targetExtensionId })
+      if (!isMiniAppManageScopeActive(detailSeq, targetExtensionId)) return
+      setMiniAppManageNotice(tr('已从回收站恢复'))
+      const refreshed = await callArkme<ArkmeMiniAppDetailView>('miniapps.detail', { extensionId: targetExtensionId }).catch(() => undefined)
+      if (refreshed && refreshed.extension_id === targetExtensionId && isMiniAppManageScopeActive(detailSeq, targetExtensionId)) {
+        setMiniAppDetail(refreshed)
+      }
+    } catch (err) {
+      if (!isMiniAppManageScopeActive(detailSeq, targetExtensionId)) return
+      setMiniAppManageError(err instanceof Error ? err.message : tr('恢复失败'))
+    } finally {
+      if (mountedRef.current && miniAppManageOpSeqRef.current === opSeq) {
+        setMiniAppManageBusy(false)
+      }
+    }
+  }
+
   const detailInstalled = detail === undefined ? undefined : installed.find(item => item.extensionId === detail.extension_id)
   const detailUpdate = detail === undefined ? undefined : updates.find(item => item.extension_id === detail.extension_id)
   const detailTask = installTask?.extensionId === detail?.extension_id ? installTask : undefined
@@ -1903,8 +2332,19 @@ export function useExtensionDetailController({
     && (detail.owner_user_id === undefined || currentUserId === undefined || detail.owner_user_id === currentUserId)
   const ownedByList = detail !== undefined && isExtensionOwned?.(detail.extension_id) === true
   const canDeleteDetail = detail !== undefined && isOwned && (ownedByList || matchesCallerOwnedDetail)
+  const isTeamOwnedMiniApp = detail !== undefined && isMiniAppArtifact(detail) && (
+    matchedMiniAppDetail?.ownership_type === 'team'
+    || matchedMiniAppDetail?.publisher_type === 'team'
+    || detail.publisher_type === 'team'
+  )
   const canUpgradeWithArko = detail !== undefined && (
-    isOwned || ownedByList || (currentUserId !== undefined && detail.owner_user_id === currentUserId)
+    isMiniAppArtifact(detail)
+      ? (isTeamOwnedMiniApp
+        ? Boolean(matchedMiniAppDetail && (matchedMiniAppDetail.can_push_draft || matchedMiniAppDetail.can_customize || matchedMiniAppDetail.can_manage_team))
+        : (matchedMiniAppDetail !== undefined
+          ? Boolean(matchedMiniAppDetail.can_push_draft || matchedMiniAppDetail.can_customize || matchedMiniAppDetail.is_owner)
+          : (isOwned || ownedByList || (currentUserId !== undefined && detail.owner_user_id === currentUserId))))
+      : (isOwned || ownedByList || (currentUserId !== undefined && detail.owner_user_id === currentUserId))
   )
 
   const modalViewProps: ArkmeExtensionDetailModalViewProps = {
@@ -1913,6 +2353,16 @@ export function useExtensionDetailController({
     detailRequestedExtensionId,
     detailBusy,
     detailError,
+    miniAppDetail: matchedMiniAppDetail,
+    miniAppManageBusy,
+    miniAppManageNotice,
+    miniAppManageError,
+    onMiniAppSaveMetadata: input => { void saveMiniAppMetadata(input) },
+    onMiniAppRegenerateIcon: targetId => { void regenerateMiniAppIcon(targetId) },
+    onMiniAppPublishPublic: (targetId, options) => { void publishMiniAppPublicFromDetail(targetId, options) },
+    onMiniAppUnpublish: targetId => { void unpublishMiniAppFromDetail(targetId) },
+    onMiniAppTrash: targetId => { void trashMiniAppFromDetail(targetId) },
+    onMiniAppRestore: targetId => { void restoreMiniAppFromDetail(targetId) },
     detailInstalled,
     detailUpdate,
     detailTask,

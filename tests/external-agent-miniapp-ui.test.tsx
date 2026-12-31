@@ -372,8 +372,8 @@ describe('External Agent & Team MiniApp Desktop UI', () => {
         onSubmit={onSubmit}
       />,
     )
-    expect(el.textContent).toContain('当前已发布为团队内部小程序')
-    expect(el.querySelector('input[value="public_market"]')).toBeNull()
+    expect(el.querySelector('input[value="team_internal"]')).not.toBeNull()
+    expect(el.querySelector('input[value="public_market"]')).not.toBeNull()
     const form = el.querySelector('form')!
     act(() => { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
     expect(onSubmit).toHaveBeenCalledTimes(1)
@@ -470,6 +470,7 @@ describe('External Agent & Team MiniApp Desktop UI', () => {
         pendingUpgrades={[]}
         opening={false}
         unpublishing={false}
+        canUnpublish={true}
         onOpen={() => undefined}
         onOpenDetail={() => undefined}
         onPublish={() => undefined}
