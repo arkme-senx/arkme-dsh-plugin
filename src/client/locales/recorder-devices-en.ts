@@ -309,6 +309,7 @@ export const recorderDevicesEnglish: Record<string, string> = {
   '校准设备时间': 'Sync Device Clock',
   '正在校准…': 'Syncing Clock…',
   '释放吊坠空间': 'Free Pendant Space',
+  '暂停释放': 'Pause Reclaim',
   '刷新吊坠状态': 'Refresh Pendant Status',
   '确认释放吊坠存储空间': 'Confirm Freeing Pendant Space',
   '确认释放空间': 'Confirm Free Space',

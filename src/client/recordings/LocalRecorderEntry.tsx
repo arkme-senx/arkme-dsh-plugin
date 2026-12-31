@@ -907,7 +907,7 @@ export function LocalRecorderPanel({
 
   const reclaimDirectUsbPendantSpace = (recorderId: string) => {
     void runTargetAction(`pendant:${recorderId}`, 'pendant-reclaim', async () => {
-      const res = await callArkme<{ acceptedBlocks: number; reclaimedBlocks: number; snapshot: LocalRecorderSnapshot }>(
+      const res = await callArkme<{ acceptedBlocks: number; reclaimedBlocks: number; started?: boolean; snapshot: LocalRecorderSnapshot }>(
         'recorders.local.pendant.reclaim',
         { recorderId, ...(effectiveAccountKey ? { expectedAccountKey: effectiveAccountKey } : {}) },
         lifetime.current?.signal,
@@ -917,7 +917,9 @@ export function LocalRecorderPanel({
       if (cloudModeEnabled) await refreshCloudOverview(false).catch(() => undefined)
       setNotice({
         kind: 'info',
-        text: `已安全释放 ${res.acceptedBlocks} 个已入云录音区块（吊坠回收 ${res.reclaimedBlocks} 块）`,
+        text: res.started
+          ? '已开始安全释放吊坠空间，请保持 USB 连接直至完成'
+          : `已安全释放 ${res.acceptedBlocks} 个已入云录音区块（吊坠回收 ${res.reclaimedBlocks} 块）`,
       })
     })
   }

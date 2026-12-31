@@ -1098,14 +1098,16 @@ export class LocalRecorderOwner {
   }
 
   /**
-   * Reclaims ONLY server-confirmed uploaded blocks on a bound USB-connected pendant
-   * via 0x13 ACCEPT_HANDOFF (server-gated) + 0x15 MAINTAIN, then refreshes 0x04 STORAGE.
+   * Starts background reclamation of ONLY server-confirmed uploaded blocks on a bound
+   * USB-connected pendant (0x11+0x10 -> verified 0x13 ACCEPT_HANDOFF -> batched 0x15 MAINTAIN),
+   * checkpointing manifest + disk per accepted batch and refreshing 0x0A STORAGE on completion.
    */
   async reclaimBoundPendantSpace(
     recorderId: string,
     options: { allowDeleted?: boolean },
     signal: AbortSignal,
-  ): Promise<{ acceptedBlocks: number; reclaimedBlocks: number; snapshot: LocalRecorderSnapshot }> {
+  ): Promise<{ acceptedBlocks: number; reclaimedBlocks: number; started: boolean; snapshot: LocalRecorderSnapshot }> {
+    signal.throwIfAborted()
     const serial = normalizePendantSerial(recorderId)
     if (!VALID_PENDANT_SERIAL.test(serial)) throw fail('吊坠序列号无效', 400)
     const rpc = this.assertDeviceRpc()
@@ -1114,34 +1116,37 @@ export class LocalRecorderOwner {
     if (this.pendantJobs.has(key)) throw fail('吊坠正在执行同步或维护任务，请等待完成后再释放空间')
 
     const mirrorDir = this.pendantMirrorDirectory(account, serial)
+    const manifest = await loadMirrorManifest(mirrorDir)
+    signal.throwIfAborted()
+    if (!manifest) throw fail('尚未完成本机镜像与云端确认，暂不可释放吊坠空间')
+    const eligible = computeReclaimableBlocks(manifest, { allowDeleted: options.allowDeleted })
+    if (eligible.length === 0) throw fail('当前没有已完成云端确认对账的可释放录音块')
+    if (this.pendantJobs.has(key)) throw fail('吊坠正在执行同步或维护任务，请等待完成后再释放空间')
+
     const controller = new AbortController()
-    const onAbort = () => controller.abort(signal.reason)
-    if (signal.aborted) controller.abort(signal.reason)
-    else signal.addEventListener('abort', onAbort, { once: true })
     const jobSignal = controller.signal
+    const baseSync = this.pendantStates.get(key)?.sync ?? this.summarizeManifest(serial, manifest, this.pendantStates.get(key)?.lastClockSyncAtMs ?? null)
+    this.updatePendantLiveCache(account, serial, {
+      sync: {
+        ...baseSync,
+        state: 'reclaiming',
+        phase: 'reclaiming',
+        detail: `正在安全释放 ${eligible.length} 个已入云区块…`,
+        reclaimableBlocks: eligible.length,
+        reclaimableBytes: eligible.length * BLOCK_SIZE,
+        updatedAtMs: Date.now(),
+      },
+    })
 
-    let acceptedBlocks = 0
-    let reclaimedBlocks = 0
-    // Register synchronously BEFORE any await (loadMirrorManifest) to eliminate concurrent-reclaim race windows.
+    const job = { scope: account.scope, controller, promise: Promise.resolve() as Promise<void> }
+    this.pendantJobs.set(key, job)
+
     const run = (async () => {
-      const manifest = await loadMirrorManifest(mirrorDir)
-      if (!manifest) throw fail('尚未完成本机镜像与云端确认，暂不可释放吊坠空间')
-      const eligible = computeReclaimableBlocks(manifest, { allowDeleted: options.allowDeleted })
-      if (eligible.length === 0) throw fail('当前没有已完成云端确认对账的可释放录音块')
-
-      const prevSync = this.pendantStates.get(key)?.sync
-      this.updatePendantLiveCache(account, serial, {
-        sync: {
-          ...(prevSync ?? this.summarizeManifest(serial, manifest, this.pendantStates.get(key)?.lastClockSyncAtMs ?? null)),
-          state: 'reclaiming',
-          phase: 'reclaiming',
-          detail: `正在安全释放 ${eligible.length} 个已入云区块…`,
-          updatedAtMs: Date.now(),
-        },
-      })
-
-      const opened = await this.openBoundPendantConnection(account, serial, jobSignal, `pendant-reclaim:${serial}`)
+      let acceptedSoFar = 0
+      const blocksDir = join(mirrorDir, 'blocks')
+      let opened: Awaited<ReturnType<LocalRecorderOwner['openBoundPendantConnection']>> | null = null
       try {
+        opened = await this.openBoundPendantConnection(account, serial, jobSignal, `pendant-reclaim:${serial}`)
         const result = await reclaimConfirmedBlocksViaUsbBridge({
           transport: opened.transport,
           rpc,
@@ -1150,37 +1155,88 @@ export class LocalRecorderOwner {
           signal: jobSignal,
           allowDeleted: options.allowDeleted,
           checkGuard: () => this.guard(account),
+          onProgress: p => {
+            const cur = this.pendantStates.get(key)?.sync ?? baseSync
+            const remainingBlocks = Math.max(0, p.totalBlocks - p.acceptedBlocks)
+            this.updatePendantLiveCache(account, serial, {
+              sync: {
+                ...cur,
+                state: 'reclaiming',
+                phase: 'reclaiming',
+                detail: p.detail,
+                mirroredBlocks: manifest.blocks.length,
+                totalBlocks: manifest.totalBlocks,
+                mirroredBytes: manifest.blocks.length * BLOCK_SIZE,
+                totalBytes: manifest.totalBlocks * BLOCK_SIZE,
+                reclaimableBlocks: remainingBlocks,
+                reclaimableBytes: remainingBlocks * BLOCK_SIZE,
+                updatedAtMs: Date.now(),
+              },
+            })
+          },
+          onBatchAccepted: async batch => {
+            const acceptedKeys = new Set(batch.map(b => `${b.blockSequence}:${b.physicalBlock}`))
+            const filesToRemove = manifest.blocks
+              .filter(b => acceptedKeys.has(`${b.blockSequence}:${b.physicalBlock}`) && /^blk_\d+_\d+\.bin$/.test(b.fileName))
+              .map(b => b.fileName)
+            const nextBlocks = manifest.blocks.filter(b => !acceptedKeys.has(`${b.blockSequence}:${b.physicalBlock}`))
+            const nextCoverage = manifest.blockCoverage
+              ? manifest.blockCoverage.filter(b => !acceptedKeys.has(`${b.blockSequence}:${b.physicalBlock}`))
+              : undefined
+            const nextTotalBlocks = Math.max(0, manifest.totalBlocks - batch.length)
+            const nextUpdatedAtMs = Date.now()
+            const nextManifest: PendantMirrorManifest = {
+              ...manifest,
+              blocks: nextBlocks,
+              ...(nextCoverage !== undefined ? { blockCoverage: nextCoverage } : {}),
+              totalBlocks: nextTotalBlocks,
+              updatedAtMs: nextUpdatedAtMs,
+            }
+            // Persist updated manifest BEFORE mutating in-memory state or unlinking local block files so
+            // disk-full/IO failures keep memory and disk strictly consistent.
+            await saveMirrorManifest(mirrorDir, nextManifest)
+            manifest.blocks = nextBlocks
+            if (nextCoverage !== undefined) manifest.blockCoverage = nextCoverage
+            manifest.totalBlocks = nextTotalBlocks
+            manifest.updatedAtMs = nextUpdatedAtMs
+            for (const fileName of filesToRemove) {
+              await unlink(join(blocksDir, fileName)).catch(() => undefined)
+            }
+            acceptedSoFar += batch.length
+            const remainingReclaimable = computeReclaimableBlocks(manifest, { allowDeleted: options.allowDeleted })
+            const cur = this.pendantStates.get(key)?.sync ?? baseSync
+            this.updatePendantLiveCache(account, serial, {
+              sync: {
+                ...cur,
+                state: 'reclaiming',
+                phase: 'reclaiming',
+                mirroredBlocks: manifest.blocks.length,
+                totalBlocks: manifest.totalBlocks,
+                mirroredBytes: manifest.blocks.length * BLOCK_SIZE,
+                totalBytes: manifest.totalBlocks * BLOCK_SIZE,
+                reclaimableBlocks: remainingReclaimable.length,
+                reclaimableBytes: remainingReclaimable.length * BLOCK_SIZE,
+                updatedAtMs: Date.now(),
+              },
+            })
+          },
         })
-        acceptedBlocks = result.acceptedBlocks
-        reclaimedBlocks = result.reclaimedBlocks
-        const acceptedSeqSet = new Set(result.acceptedBlockSequences)
-        const filesToRemove = manifest.blocks
-          .filter(b => acceptedSeqSet.has(b.blockSequence) && /^blk_\d+_\d+\.bin$/.test(b.fileName))
-          .map(b => b.fileName)
-        manifest.blocks = manifest.blocks.filter(b => !acceptedSeqSet.has(b.blockSequence))
-        if (manifest.blockCoverage) {
-          manifest.blockCoverage = manifest.blockCoverage.filter(b => !acceptedSeqSet.has(b.blockSequence))
-        }
-        manifest.totalBlocks = Math.max(0, manifest.totalBlocks - result.acceptedBlocks)
-        manifest.updatedAtMs = Date.now()
-        // Persist updated manifest BEFORE unlinking local block files so a crash never leaves dangling manifest entries.
-        await saveMirrorManifest(mirrorDir, manifest)
-        const blocksDir = join(mirrorDir, 'blocks')
-        for (const fileName of filesToRemove) {
-          await unlink(join(blocksDir, fileName)).catch(() => undefined)
-        }
 
         let storage: LocalRecorderStorage | null = null
         try { storage = await opened.protocol.storage(AbortSignal.any([jobSignal, AbortSignal.timeout(5000)])) } catch { /* best-effort */ }
         await this.guard(account)
         const remainingReclaimable = computeReclaimableBlocks(manifest, { allowDeleted: options.allowDeleted })
+        const cur = this.pendantStates.get(key)?.sync ?? baseSync
+        const doneDetail = result.drained
+          ? `已安全释放 ${result.acceptedBlocks} 个区块（吊坠回收 ${result.reclaimedBlocks} 块）`
+          : `已安全释放 ${result.acceptedBlocks} 个区块（已回收 ${result.reclaimedBlocks} 块，吊坠将在空闲时完成剩余擦除）`
         this.updatePendantLiveCache(account, serial, {
           ...(storage ? { storage } : {}),
           sync: {
-            ...(prevSync ?? this.summarizeManifest(serial, manifest, this.pendantStates.get(key)?.lastClockSyncAtMs ?? null)),
+            ...cur,
             state: 'completed',
             phase: 'completed',
-            detail: `已安全释放 ${result.acceptedBlocks} 个区块（吊坠回收 ${result.reclaimedBlocks} 块）`,
+            detail: doneDetail,
             mirroredBlocks: manifest.blocks.length,
             totalBlocks: manifest.totalBlocks,
             mirroredBytes: manifest.blocks.length * BLOCK_SIZE,
@@ -1191,37 +1247,48 @@ export class LocalRecorderOwner {
           },
         })
       } catch (error) {
-        const cur = this.pendantStates.get(key)?.sync
-        if (cur) {
-          this.updatePendantLiveCache(account, serial, {
-            sync: {
-              ...cur,
-              state: jobSignal.aborted ? 'stopped' : 'failed',
-              detail: error instanceof Error && error.message ? error.message : '释放吊坠空间未完成，请重试',
-              updatedAtMs: Date.now(),
-            },
-          })
+        let storage: LocalRecorderStorage | null = null
+        if (opened && !jobSignal.aborted && acceptedSoFar > 0) {
+          try { storage = await opened.protocol.storage(AbortSignal.timeout(3000)) } catch { /* best-effort */ }
         }
-        throw error
+        const remainingReclaimable = computeReclaimableBlocks(manifest, { allowDeleted: options.allowDeleted })
+        const cur = this.pendantStates.get(key)?.sync ?? baseSync
+        const errMsg = error instanceof Error && error.message ? error.message : '释放吊坠空间未完成，请重试'
+        const detail = jobSignal.aborted
+          ? (acceptedSoFar > 0 ? `已暂停释放，已安全释放 ${acceptedSoFar} 个区块，剩余可随时继续` : '已暂停释放吊坠空间')
+          : (acceptedSoFar > 0 ? `已安全释放 ${acceptedSoFar} 个区块，后续中断：${errMsg}` : errMsg)
+        this.updatePendantLiveCache(account, serial, {
+          ...(storage ? { storage } : {}),
+          sync: {
+            ...cur,
+            state: jobSignal.aborted ? 'stopped' : 'failed',
+            detail,
+            mirroredBlocks: manifest.blocks.length,
+            totalBlocks: manifest.totalBlocks,
+            mirroredBytes: manifest.blocks.length * BLOCK_SIZE,
+            totalBytes: manifest.totalBlocks * BLOCK_SIZE,
+            reclaimableBlocks: remainingReclaimable.length,
+            reclaimableBytes: remainingReclaimable.length * BLOCK_SIZE,
+            updatedAtMs: Date.now(),
+          },
+        })
       } finally {
-        await opened.transport.close().catch(() => undefined)
-        opened.lease.release()
+        if (opened) {
+          await opened.transport.close().catch(() => undefined)
+          opened.lease.release()
+        }
+        if (this.pendantJobs.get(key)?.controller === controller) {
+          this.pendantJobs.delete(key)
+        }
       }
     })()
 
-    this.pendantJobs.set(key, { scope: account.scope, controller, promise: run.catch(() => undefined) })
-    try {
-      await run
-      return {
-        acceptedBlocks,
-        reclaimedBlocks,
-        snapshot: await this.snapshot(),
-      }
-    } finally {
-      signal.removeEventListener('abort', onAbort)
-      if (this.pendantJobs.get(key)?.controller === controller) {
-        this.pendantJobs.delete(key)
-      }
+    job.promise = run.catch(() => undefined)
+    return {
+      acceptedBlocks: 0,
+      reclaimedBlocks: 0,
+      started: true,
+      snapshot: await this.snapshot(),
     }
   }
 

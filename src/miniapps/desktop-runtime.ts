@@ -246,6 +246,7 @@ export class ArkmeDesktopMiniAppRuntime {
   private readonly persistedPublicSocialAckUserIds = new Set<number>()
   private readonly localTeamCollections = new Map<string, LocalTeamCollectionBucket>()
   private readonly grantRevisions = new Map<string, number>()
+  private readonly systemCloudGrantWriteSeq = new Map<string, number>()
   private readonly grantMutationQueue = new Map<string, Promise<void>>()
   private persistedGrantsLoaded = false
   private persistedGrantsMtimeMs = -1
@@ -326,6 +327,10 @@ export class ArkmeDesktopMiniAppRuntime {
       sessionBaseUrl: (session) => this.sessionBaseUrl(session),
       pruneExpiredConfirmations: () => this.pruneExpiredConfirmations(),
       hasBoundConversationChatRead: (session) => this.hasBoundConversationChatRead(session),
+      getSystemCloudGrantWriteSeq: (installationId, version, webSha256) =>
+        this.getSystemCloudGrantWriteSeq(installationId, version, webSha256),
+      resyncVerifiedSystemCloudGrants: (session, writeSeqBefore, signal) =>
+        this.resyncVerifiedSystemCloudGrants(session, writeSeqBefore, signal),
       getCachedBoundConversationStatsForSession: async (session) => {
         if (!this.options.readCachedBoundConversationStats) return undefined
         if (session.privacyTier === 'strict_isolated' || !this.hasBoundConversationChatRead(session)) return undefined
@@ -1771,6 +1776,348 @@ export class ArkmeDesktopMiniAppRuntime {
     }
   }
 
+  private static systemCloudGrantWriteSeqKey(installationId: string, version: string, webSha256: string): string {
+    return `${installationId}\0${version.trim()}\0${webSha256.trim().toLowerCase()}`
+  }
+
+  private getSystemCloudGrantWriteSeq(installationId: string, version: string, webSha256: string): number {
+    return this.systemCloudGrantWriteSeq.get(
+      ArkmeDesktopMiniAppRuntime.systemCloudGrantWriteSeqKey(installationId, version, webSha256),
+    ) ?? 0
+  }
+
+  /**
+   * Ensures a cryptographically verified `trust_tier="system"` cloud MiniApp (such as `mail` or `contacts`,
+   * whose `mp.data.*` calls are authorized by `jotmo-extension-publish` `RuntimeAuthorize` against the
+   * cloud installation grant table) has an active, artifact-matching cloud grant record before invoking
+   * `runtimeInvoke`. Preserves user opt-outs of optional scopes (e.g. `activity:write`) while guaranteeing
+   * required system scopes are always granted with `range="all"`. Never overwrites a newer or divergent
+   * non-forward cloud artifact revision.
+   */
+  private async syncVerifiedSystemCloudGrants(input: {
+    installationId: string
+    extensionId: string
+    version: string
+    webSha256: string
+    normalizedPermissions: DesktopMiniAppSessionSummary['permissions']
+    privacyTier?: MiniAppPrivacyTier
+    shareRef?: string
+    fallbackGrants?: readonly DesktopMiniAppGrantInput[]
+    signal?: AbortSignal
+  }): Promise<{
+    grantedPermissions: DesktopMiniAppGrantInput[]
+    cloudGrantRevision: number
+    cumulativeDeclaredScopes: string[]
+    stillIncomplete: boolean
+    wroteCloudGrant: boolean
+    localStateChanged: boolean
+  }> {
+    return await this.withInstallationGrantLock(input.installationId, async () =>
+      await this.syncVerifiedSystemCloudGrantsUnlocked(input),
+    )
+  }
+
+  private async syncVerifiedSystemCloudGrantsUnlocked(input: {
+    installationId: string
+    extensionId: string
+    version: string
+    webSha256: string
+    normalizedPermissions: DesktopMiniAppSessionSummary['permissions']
+    privacyTier?: MiniAppPrivacyTier
+    shareRef?: string
+    fallbackGrants?: readonly DesktopMiniAppGrantInput[]
+    signal?: AbortSignal
+  }): Promise<{
+    grantedPermissions: DesktopMiniAppGrantInput[]
+    cloudGrantRevision: number
+    cumulativeDeclaredScopes: string[]
+    stillIncomplete: boolean
+    wroteCloudGrant: boolean
+    localStateChanged: boolean
+  }> {
+    this.ensurePersistedGrantsLoaded()
+    const currentRevision = this.currentGrantRevision(input.installationId)
+    const rawLocalPrior = this.persistedGrants.get(input.installationId)
+    const localPriorSaved = rawLocalPrior?.extensionId === input.extensionId ? rawLocalPrior : undefined
+    const declaredRequiredScopes = input.normalizedPermissions.filter((p) => p.required).map((p) => p.scope)
+    const writeSeqKey = ArkmeDesktopMiniAppRuntime.systemCloudGrantWriteSeqKey(
+      input.installationId,
+      input.version,
+      input.webSha256,
+    )
+    const computeDesiredSystemGrants = (
+      priorGrants?: readonly DesktopMiniAppGrantInput[],
+    ): DesktopMiniAppGrantInput[] => {
+      if (priorGrants && priorGrants.length > 0) {
+        const retained = priorGrants
+          .filter((g) => input.normalizedPermissions.some((p) => p.scope === g.scope))
+          .map((g): DesktopMiniAppGrantInput => (
+            isDesktopAllOnlyGrantScope(g.scope)
+              ? { scope: g.scope, range: 'all' }
+              : cloneWireGrant(g)
+          ))
+        const grantedScopes = new Set(retained.map((g) => g.scope))
+        const missingRequired = input.normalizedPermissions
+          .filter((p) => p.required && !grantedScopes.has(p.scope))
+          .map((p): DesktopMiniAppGrantInput => ({
+            scope: p.scope,
+            range: p.default_range === 'all' || isDesktopAllOnlyGrantScope(p.scope)
+              ? 'all'
+              : (p.default_range as DesktopMiniAppGrantInput['range']),
+          }))
+        return [...retained, ...missingRequired]
+      }
+      return input.normalizedPermissions.map((p): DesktopMiniAppGrantInput => ({
+        scope: p.scope,
+        range: p.default_range === 'all' || isDesktopAllOnlyGrantScope(p.scope)
+          ? 'all'
+          : (p.default_range as DesktopMiniAppGrantInput['range']),
+      }))
+    }
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const cloudState = await this.fetchCloudGrantState(
+        input.installationId,
+        input.extensionId,
+        localPriorSaved,
+        input.signal,
+      )
+      if (!cloudState.ok) {
+        throw new Error('无法读取云端系统组件权限状态，请稍后重试')
+      }
+      if (cloudState.revoked) {
+        throw new Error('系统组件云端授权已被撤销，请重新登录后重试')
+      }
+
+      let desiredGrants: DesktopMiniAppGrantInput[]
+      let expectedGrantRevision: number
+      let localOptedOutActivity = false
+      if (cloudState.exists && cloudState.authoritativePrior) {
+        const projected = this.projectCloudGrantsForDesktop(
+          cloudState.authoritativePrior.grants,
+          localPriorSaved,
+          input.normalizedPermissions,
+          input.installationId,
+          input.extensionId,
+        )
+        localOptedOutActivity = projected.localOptedOutActivity
+        const artifactMatches = ArkmeDesktopMiniAppRuntime.doesCloudGrantMatchSessionArtifact(
+          cloudState.authoritativePrior,
+          { version: input.version, webSha256: input.webSha256 },
+        )
+        const allRequiredGranted = input.normalizedPermissions.every(
+          (p) => !p.required || projected.forSession.some(
+            (g) => g.scope === p.scope && (!isDesktopAllOnlyGrantScope(p.scope) || g.range === 'all'),
+          ),
+        )
+        if (artifactMatches && allRequiredGranted) {
+          const cumulativeDeclaredScopes = Array.from(
+            new Set([
+              ...(cloudState.recoveredPriorDeclared ?? []),
+              ...(localOptedOutActivity ? ['activity:write'] : []),
+              ...input.normalizedPermissions.map((p) => p.scope),
+            ]),
+          )
+          const healedByConcurrentWrite = attempt > 0
+          if (healedByConcurrentWrite) {
+            this.systemCloudGrantWriteSeq.set(
+              writeSeqKey,
+              (this.systemCloudGrantWriteSeq.get(writeSeqKey) ?? 0) + 1,
+            )
+          }
+          const localAlreadyMatches = Boolean(
+            !healedByConcurrentWrite &&
+            localPriorSaved &&
+            localPriorSaved.version === input.version &&
+            localPriorSaved.webSha256.toLowerCase() === input.webSha256.toLowerCase() &&
+            ArkmeDesktopMiniAppRuntime.canonicalGrantsKey(localPriorSaved.grants) ===
+              ArkmeDesktopMiniAppRuntime.canonicalGrantsKey(projected.forSession) &&
+            Boolean(localPriorSaved.declaredScopesIncomplete) === Boolean(cloudState.priorUnknown),
+          )
+          if (!localAlreadyMatches) {
+            this.grantRevisions.set(input.installationId, currentRevision + 1)
+            this.savePersistedGrant({
+              installationId: input.installationId,
+              extensionId: input.extensionId,
+              version: input.version,
+              webSha256: input.webSha256.toLowerCase(),
+              grants: projected.forSession.map((g) => cloneWireGrant(g)),
+              declaredScopes: cumulativeDeclaredScopes,
+              declaredRequiredScopes,
+              ...(cloudState.priorUnknown ? { declaredScopesIncomplete: true } : {}),
+              updatedAt: Date.now(),
+            })
+            this.syncSiblingSessionGrants(
+              '',
+              input.installationId,
+              input.extensionId,
+              input.version,
+              input.webSha256,
+              projected.forSession,
+              cumulativeDeclaredScopes,
+              cloudState.priorUnknown,
+              input.normalizedPermissions,
+              cloudState.grantRevision,
+            )
+          }
+          return {
+            grantedPermissions: projected.forSession,
+            cloudGrantRevision: cloudState.grantRevision,
+            cumulativeDeclaredScopes,
+            stillIncomplete: cloudState.priorUnknown,
+            wroteCloudGrant: healedByConcurrentWrite,
+            localStateChanged: !localAlreadyMatches,
+          }
+        }
+        // Fail closed against downgrading or overwriting a newer/divergent cloud artifact
+        // (same forward-upgrade guard as `tryAutoGrantWithCloudCas`, preventing cross-window
+        // CAS ping-pong between stale and upgraded sessions).
+        if (
+          !ArkmeDesktopMiniAppRuntime.canSessionWriteOverCloudArtifact(
+            cloudState.authoritativePrior,
+            { version: input.version, webSha256: input.webSha256 },
+            true,
+          )
+        ) {
+          throw new Error('云端系统组件授权已升级至新版本，请重新打开系统小程序以加载最新版本')
+        }
+        desiredGrants = computeDesiredSystemGrants(projected.all)
+        expectedGrantRevision = cloudState.grantRevision
+      } else {
+        desiredGrants = computeDesiredSystemGrants(localPriorSaved?.grants ?? input.fallbackGrants)
+        expectedGrantRevision = -1
+      }
+
+      const grantMode = computeDesktopEffectiveGrantMode(
+        desiredGrants,
+        input.normalizedPermissions,
+        input.privacyTier,
+      )
+      let writeRes: unknown
+      try {
+        writeRes = await this.options.extensionPost(
+          '/api/v1/miniapps/grants/upsert-conditional',
+          {
+            installation_id: input.installationId,
+            extension_id: input.extensionId,
+            version: input.version,
+            web_sha256: input.webSha256.toLowerCase(),
+            grants: desiredGrants,
+            expected_grant_revision: expectedGrantRevision,
+            ...(grantMode ? { grant_mode: grantMode } : {}),
+            ...(input.shareRef ? { share_ref: input.shareRef } : {}),
+          },
+          input.signal,
+        )
+      } catch (err) {
+        if (ArkmeDesktopMiniAppRuntime.isGrantConflictError(err)) {
+          if (attempt === 0) continue
+          throw new Error('同步系统组件云端授权冲突，请稍后重试')
+        }
+        throw err
+      }
+
+      const nextCloudRev = ArkmeDesktopMiniAppRuntime.extractNextCloudGrantRevision(
+        writeRes,
+        expectedGrantRevision,
+      )
+      const cumulativeDeclaredScopes = Array.from(
+        new Set([
+          ...(cloudState.recoveredPriorDeclared ?? []),
+          ...(localOptedOutActivity ? ['activity:write'] : []),
+          ...input.normalizedPermissions.map((p) => p.scope),
+        ]),
+      )
+      const stillIncomplete = cloudState.priorUnknown
+      this.grantRevisions.set(input.installationId, currentRevision + 1)
+      this.systemCloudGrantWriteSeq.set(
+        writeSeqKey,
+        (this.systemCloudGrantWriteSeq.get(writeSeqKey) ?? 0) + 1,
+      )
+      this.savePersistedGrant({
+        installationId: input.installationId,
+        extensionId: input.extensionId,
+        version: input.version,
+        webSha256: input.webSha256.toLowerCase(),
+        grants: desiredGrants.map((g) => cloneWireGrant(g)),
+        declaredScopes: cumulativeDeclaredScopes,
+        declaredRequiredScopes,
+        ...(stillIncomplete ? { declaredScopesIncomplete: true } : {}),
+        updatedAt: Date.now(),
+      })
+      this.syncSiblingSessionGrants(
+        '',
+        input.installationId,
+        input.extensionId,
+        input.version,
+        input.webSha256,
+        desiredGrants,
+        cumulativeDeclaredScopes,
+        stillIncomplete,
+        input.normalizedPermissions,
+        nextCloudRev,
+      )
+      return {
+        grantedPermissions: desiredGrants,
+        cloudGrantRevision: nextCloudRev,
+        cumulativeDeclaredScopes,
+        stillIncomplete,
+        wroteCloudGrant: true,
+        localStateChanged: true,
+      }
+    }
+    throw new Error('同步系统组件云端授权冲突，请稍后重试')
+  }
+
+  async resyncVerifiedSystemCloudGrants(
+    session: DesktopMiniAppSessionInternal,
+    writeSeqBefore?: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (
+      session.destroyed ||
+      signal?.aborted ||
+      session.trustTier !== 'system' ||
+      (session.systemSlug !== 'mail' && session.systemSlug !== 'contacts') ||
+      !MINIAPP_ID_RE.test(session.extensionId)
+    ) {
+      return false
+    }
+    return await this.withInstallationGrantLock(session.installationId, async () => {
+      if (session.destroyed || signal?.aborted) {
+        return false
+      }
+      if (
+        typeof writeSeqBefore === 'number' &&
+        this.getSystemCloudGrantWriteSeq(session.installationId, session.version, session.webSha256) > writeSeqBefore
+      ) {
+        return true
+      }
+      const synced = await this.syncVerifiedSystemCloudGrantsUnlocked({
+        installationId: session.installationId,
+        extensionId: session.extensionId,
+        version: session.version,
+        webSha256: session.webSha256,
+        normalizedPermissions: session.permissions,
+        fallbackGrants: session.grantedPermissions,
+        ...(session.privacyTier ? { privacyTier: session.privacyTier } : {}),
+        ...(session.shareRef ? { shareRef: session.shareRef } : {}),
+        ...(signal ? { signal } : {}),
+      })
+      if (session.destroyed || signal?.aborted) {
+        return false
+      }
+      if (synced.wroteCloudGrant || synced.localStateChanged) {
+        session.grantedPermissions = synced.grantedPermissions.map((g) => cloneWireGrant(g))
+        session.grantsConfirmed = true
+        session.cloudGrantRevision = synced.cloudGrantRevision
+        session.previouslyDeclaredScopes = [...synced.cumulativeDeclaredScopes]
+        session.priorDeclaredScopesUnknown = synced.stillIncomplete
+      }
+      return synced.wroteCloudGrant
+    })
+  }
+
   private async handleIsolatedAssetRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     await handleIsolatedAssetRequest(this.createBridgeHost(), req, res)
   }
@@ -2827,20 +3174,47 @@ export class ArkmeDesktopMiniAppRuntime {
     // (parity with iOS prepareDirectOpen), while preserving persisted opt-outs for optional scopes.
     let finalGrantsConfirmed = restored.grantsConfirmed
     let finalGrantedPermissions = restored.grantedPermissions
+    let autoCloudGrantRevision: number | undefined
     if (verifiedIdentity.trustTier === 'system') {
-      if (restored.grantsConfirmed) {
-        const grantedScopes = new Set(restored.grantedPermissions.map((g) => g.scope))
-        const missingRequired = normalizedPermissions
-          .filter((p) => p.required && !grantedScopes.has(p.scope))
-          .map((p): DesktopMiniAppGrantInput => ({ scope: p.scope, range: 'all' }))
-        finalGrantedPermissions = [...restored.grantedPermissions, ...missingRequired]
+      const grantedScopes = new Set(restored.grantedPermissions.map((g) => g.scope))
+      const missingRequired = normalizedPermissions
+        .filter((p) => p.required && !grantedScopes.has(p.scope))
+        .map((p): DesktopMiniAppGrantInput => ({ scope: p.scope, range: 'all' }))
+      const requiresAuthoritativeCloudGrant =
+        MINIAPP_ID_RE.test(extensionId) &&
+        (verifiedIdentity.systemSlug === 'mail' || verifiedIdentity.systemSlug === 'contacts')
+      if (requiresAuthoritativeCloudGrant && (!restored.grantsConfirmed || missingRequired.length > 0)) {
+        const shareRef = input.shareRef?.trim() || undefined
+        const synced = await this.syncVerifiedSystemCloudGrants({
+          installationId,
+          extensionId,
+          version,
+          webSha256,
+          normalizedPermissions,
+          ...(manifestPrivacyTier ? { privacyTier: manifestPrivacyTier } : {}),
+          ...(shareRef ? { shareRef } : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
+        })
+        restored = {
+          grantedPermissions: synced.grantedPermissions,
+          grantsConfirmed: true,
+          previouslyDeclaredScopes: synced.cumulativeDeclaredScopes,
+          ...(synced.stillIncomplete ? { priorDeclaredScopesUnknown: true } : {}),
+        }
+        finalGrantedPermissions = synced.grantedPermissions
+        finalGrantsConfirmed = true
+        autoCloudGrantRevision = synced.cloudGrantRevision
       } else {
-        finalGrantedPermissions = normalizedPermissions.map((p): DesktopMiniAppGrantInput => ({
-          scope: p.scope,
-          range: p.default_range === 'all' || isDesktopAllOnlyGrantScope(p.scope) ? 'all' : (p.default_range as DesktopMiniAppGrantInput['range']),
-        }))
+        if (restored.grantsConfirmed) {
+          finalGrantedPermissions = [...restored.grantedPermissions, ...missingRequired]
+        } else {
+          finalGrantedPermissions = normalizedPermissions.map((p): DesktopMiniAppGrantInput => ({
+            scope: p.scope,
+            range: p.default_range === 'all' || isDesktopAllOnlyGrantScope(p.scope) ? 'all' : (p.default_range as DesktopMiniAppGrantInput['range']),
+          }))
+        }
+        finalGrantsConfirmed = true
       }
-      finalGrantsConfirmed = true
     }
 
     // Official first-party / redline-safe Open Policy v2 adjudication (with legacy fallback).
@@ -2854,7 +3228,6 @@ export class ArkmeDesktopMiniAppRuntime {
     const rawLaunchTeamId = launchParams?.team_id ? Number(launchParams.team_id) : NaN
     const parsedLaunchTeamId = Number.isSafeInteger(rawLaunchTeamId) && rawLaunchTeamId > 0 ? rawLaunchTeamId : undefined
     let evaluatedOpenPlan: VerifiedDesktopOpenPolicyPlan | undefined
-    let autoCloudGrantRevision: number | undefined
 
     // Zero-permission public community MiniApps still trigger the one-time account-level public social notice before first open.
     if (
