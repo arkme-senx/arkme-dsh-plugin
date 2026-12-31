@@ -5,7 +5,7 @@ import type { ArkmeTeamAvatar } from './team-profile-contract.js'
 
 /** Built-in App transport. SDK and Tools expose the typed TeamMessagePort. */
 export type TeamAppOperation = `team.app.${
-  'external.list' | 'external.mine' | 'external.share' | 'external.unshare' | 'external.page' | 'directory' | 'teams' | 'members' | 'member.remove' | 'member.set-role' | 'leave' | 'create' | 'create.check' | 'join'
+  'external.list' | 'external.mine' | 'external.share' | 'external.unshare' | 'external.page' | 'directory' | 'teams' | 'members' | 'member.remove' | 'member.set-role' | 'member.self-nickname.set' | 'leave' | 'create' | 'create.check' | 'join'
   | 'source' | 'channel' | 'channel.configure' | 'official' | 'open' | 'conversations' | 'timeline'
   | 'snapshot.capabilities' | 'snapshot.seal' | 'snapshot.read' | 'snapshot.receipt'
   | 'history' | 'history.chunk' | 'extensions' | 'copy-link' | 'report' | 'preflight' | 'locate' | 'send.enqueue' | 'send.tasks' | 'send.retry-task' | 'send.cancel-task' | 'send' | 'send.status' | 'edit' | 'delete' | 'recall' | 'cancel' | 'home.visibility' | 'read' | 'receipts' | 'receipt-summaries' | 'receipt-summaries.local-cache' | 'read-states' | 'block'
@@ -158,6 +158,17 @@ export interface TeamReceipts {
   senderExcluded?: boolean
   members: TeamReceiptMember[]
 }
+export const TEAM_MEMBER_NICKNAME_MAX_RUNES = 20
+
+export interface TeamMemberNicknameUpdateResult {
+  teamRef: string
+  userRef?: string
+  teamNickname: string
+  arkmeNickname: string
+  displayName: string
+  updatedAtMillis: number
+}
+
 export interface TeamMembers {
   /** Present only for an authorized Team-side conversation-scoped read. */
   visitor?: TeamIdentity

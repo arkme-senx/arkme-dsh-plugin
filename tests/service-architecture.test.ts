@@ -61,7 +61,7 @@ const expectedPublicMethods = [
   'externalChats',
   'listTeamEntryPreferences', 'queryTeamEntryPreferences', 'changeTeamEntryPreferences',
   'listTeamNotificationConversations', 'getTeamNotificationPolicy', 'setTeamNotificationPolicy',
-  'teamMemberManagement', 'setTeamMemberRole', 'transferGroupOwner', 'listInternalGroupCandidates', 'bindInternalGroup', 'unbindInternalGroup',
+  'teamMemberManagement', 'setTeamMemberRole', 'setMyTeamNickname', 'transferGroupOwner', 'listInternalGroupCandidates', 'bindInternalGroup', 'unbindInternalGroup',
   'getTeamProfile','updateTeamProfile','uploadTeamAvatar','uploadTeamAvatarFile','abortTeamAvatar',
   'readWorldRecord', 'readWorldRecordPreviews',
   'listOfficialNotifications', 'offlineContext', 'officialNotificationSummary', 'officialNotificationDetail', 'readOfficialNotifications',

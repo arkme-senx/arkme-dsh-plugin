@@ -3858,6 +3858,14 @@ recordingAnalysisV1: true,
     return { status: 'ok' }
   }
 
+  async setMyTeamNickname(
+    teamRef: string,
+    nickname: string,
+    signal?: AbortSignal,
+  ): Promise<import('./team-app-contract.js').TeamMemberNicknameUpdateResult> {
+    return await this.teamApp.execute('team.app.member.self-nickname.set', { teamRef, nickname }, signal) as import('./team-app-contract.js').TeamMemberNicknameUpdateResult
+  }
+
   async queryPublicGroups(input: PublicGroupQuery, signal?: AbortSignal) { return await this.publicSocial.queryGroups(input, signal) }
   async readPublicGroup(uid: string, scope: string, signal?: AbortSignal) { return await this.publicSocial.readGroup(uid, scope, signal) }
   async queryPublicPeople(input: PublicPeopleQuery, signal?: AbortSignal) { return await this.publicSocial.queryPeople(input, signal) }

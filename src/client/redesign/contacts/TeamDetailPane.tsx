@@ -5,6 +5,12 @@ import { WorldSubscriptionManager } from '../../WorldSubscriptions.js'
 import {ArkmeTeamAvatar} from '../../ArkmeTeamAvatar.js'
 import {TeamProfileEditor} from './TeamProfileEditor.js'
 import {TeamFeatureLinks} from './TeamFeatureLinks.js'
+import {
+  ArkmeTeamSelfNicknameDialog,
+  formatTeamMemberSubtitle,
+  resolveTeamMemberDisplay,
+  resolveTeamSelfNicknameBarState,
+} from './ArkmeTeamSelfNicknameDialog.js'
 import type {ArkmeTeamProfile} from '../../../team-profile-contract.js'
 import { ChatCircle } from '@phosphor-icons/react/dist/icons/ChatCircle'
 import { FileText } from '@phosphor-icons/react/dist/icons/FileText'
@@ -15,7 +21,7 @@ import { TeamAddMembersDialog } from '../../TeamAddMembersDialog.js'
 import { PencilSimple } from '@phosphor-icons/react/dist/icons/PencilSimple'
 import { arkmeContactsTab } from './contacts-tab-store.js'
 import { discardTeamDirectory, readTeamDirectory } from '../../team-conversation-directory.js'
-import type { TeamMembers } from '../../../team-app-contract.js'
+import type { TeamMemberNicknameUpdateResult, TeamMembers } from '../../../team-app-contract.js'
 import { TeamMessageChannelDialog } from './TeamMessageChannelDialog.js'
 import { TeamMemoryDialog } from './TeamMemoryDialog.js'
 import { invalidateTeamMessages, subscribeTeamMessageChanges } from '../../team-messaging-events.js'
@@ -72,6 +78,8 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   const [state, setState] = useState<TeamDetailState>({ status: 'loading' })
   const [editing,setEditing]=useState<ArkmeTeamProfile>()
   const [profileBusy,setProfileBusy]=useState(false)
+  const [selfNicknameOpen, setSelfNicknameOpen] = useState(false)
+  const [savedSelfNickname, setSavedSelfNickname] = useState<TeamMemberNicknameUpdateResult>()
   const [messageChannelOpen, setMessageChannelOpen] = useState(false)
   const [teamMemoryOpen, setTeamMemoryOpen] = useState(false)
   const [internalGroupOpen, setInternalGroupOpen] = useState(false)
@@ -157,6 +165,9 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
       }, controller.signal)
       if (controller.signal.aborted || generationRef.current !== generation) return
       page.team.teamRef = appRef
+      if (pageCursor === undefined && page.items.some(member => member.isMe === true && member.teamNickname !== undefined)) {
+        setSavedSelfNickname(undefined)
+      }
       setState(current => {
         // A refresh with pending decoration must not erase already visible photos.
         if (page.avatarState === 'pending' || page.avatarState === 'unavailable') {
@@ -370,6 +381,33 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
     { priority: 3, debounceMs: 0 },
   )
 
+  const handleSelfNicknameSaved = useCallback((result: TeamMemberNicknameUpdateResult) => {
+    // Invalidate any older snapshot read so it cannot overwrite the server-confirmed nickname.
+    generationRef.current += 1
+    controllerRef.current?.abort()
+    setSavedSelfNickname(result)
+    setState(current => {
+      if (!current.page) return current
+      return {
+        ...current,
+        page: {
+          ...current.page,
+          items: current.page.items.map(member => {
+            if (member.isMe !== true) return member
+            return {
+              ...member,
+              teamNickname: result.teamNickname,
+              ...(result.arkmeNickname !== '' ? { arkmeNickname: result.arkmeNickname } : {}),
+              ...(result.displayName !== '' ? { displayName: result.displayName } : {}),
+            }
+          }),
+        },
+      }
+    })
+    arkmeContactsTab.invalidateDirectoryCache()
+    invalidateTeamMessages(accountKey, false, { kind: 'team.member.nickname.changed' })
+  }, [accountKey])
+
   if (state.status === 'loading') {
     return <div className="arkme-team-detail-status" role="status">{tr("正在加载团队成员…")}</div>
   }
@@ -381,6 +419,12 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   }
 
   const { page } = state
+  const selfMember = page.items.find(member => member.isMe === true)
+  const selfNicknameBar = resolveTeamSelfNicknameBarState({
+    loading: state.loadingMore === true && selfMember === undefined,
+    ...(selfMember === undefined ? {} : { selfMember }),
+    ...(savedSelfNickname === undefined ? {} : { savedSelf: savedSelfNickname }),
+  })
   return <section className="arkme-team-detail" data-team-ref={page.team.teamRef}>
     <header className="arkme-team-detail-header">
       <div className="arkme-team-detail-header-main">
@@ -405,6 +449,37 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
         </span>
       </div>
     </header>
+    <div className="arkme-team-self-nickname-section">
+      <div className="arkme-team-self-nickname-container">
+        <button
+          type="button"
+          className="arkme-team-self-nickname-bar"
+          data-team-self-nickname-entry="true"
+          data-team-self-nickname-state={selfNicknameBar.kind}
+          aria-haspopup="dialog"
+          aria-expanded={selfNicknameOpen}
+          onClick={() => setSelfNicknameOpen(true)}
+        >
+          <span className="arkme-team-self-nickname-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="2" y="4" width="20" height="16" rx="2" />
+              <circle cx="9" cy="11" r="2.2" />
+              <path d="M5.5 17a3.5 3.5 0 0 1 7 0" />
+              <path d="M15 9h4M15 13h4" />
+            </svg>
+          </span>
+          <span className="arkme-team-self-nickname-copy">
+            <strong>{tr('我在本团队的名称')}</strong>
+            <span className={selfNicknameBar.kind === 'set' ? 'arkme-team-self-nickname-value is-set' : 'arkme-team-self-nickname-value'}>
+              {selfNicknameBar.kind === 'set' ? selfNicknameBar.text : tr(selfNicknameBar.text)}
+            </span>
+          </span>
+          <span className="arkme-team-self-nickname-action">
+            {tr('修改')} <span aria-hidden="true">›</span>
+          </span>
+        </button>
+      </div>
+    </div>
     {externalChatsOpen && <TeamExternalChats teamRef={page.team.teamRef} teamKey={page.team.key} teamName={page.team.name} onClose={()=>setExternalChatsOpen(false)}/>}
     {teamFollowingOpen && <WorldSubscriptionManager account={accountKey} initialTeam={page.team.jotmoId} initialTab="team-following" onClose={()=>setTeamFollowingOpen(false)}/>}
     <section className="arkme-team-features" aria-label={tr('团队功能')}>
@@ -516,14 +591,17 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
         <div className="arkme-team-member-list" role="list">
           {confirmRemoval && <div className="team-confirm" role="alert"><p>{tr('确认移除 {v0}？移出后，该成员将立即退出本团队所有内部群（重新加入团队也不会自动恢复原群）。', { v0: confirmRemoval.name })}</p>
             <button disabled={!!removing} onClick={() => { void removeMember() }}>{tr('确认')}</button><button disabled={!!removing} onClick={() => { setConfirmRemoval(undefined) }}>{tr('取消')}</button></div>}
-          {page.items.map(member => <div className="arkme-team-member-row" role="listitem" key={member.key}>
+          {page.items.map(member => {
+            const display = resolveTeamMemberDisplay(member)
+            const subtitle = formatTeamMemberSubtitle(member, memberIdentity(member))
+            return <div className="arkme-team-member-row" role="listitem" key={member.key}>
             <span className="arkme-team-member-avatar-wrap">
               <span className="arkme-team-member-avatar">
                 <ArkmeUserAvatar
                   {...(member.avatarRef === undefined ? {} : { avatarRef: member.avatarRef })}
                   {...(member.avatarFallback === undefined ? {} : { fallback: member.avatarFallback })}
                   size={40}
-                  label={tr("{v0}的头像", { v0: member.displayName })}
+                  label={tr("{v0}的头像", { v0: display.title })}
                 />
               </span>
               {!member.isMe && member.personKey && <ArkmeTeamMemberPresenceDot
@@ -536,15 +614,29 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
               />}
             </span>
             <span className="arkme-team-member-copy">
-              <strong>{member.displayName}</strong>
-              <small>{memberIdentity(member)}</small>
+              <strong>{display.title}</strong>
+              <small>{subtitle}</small>
             </span>
-            <span className="arkme-team-member-actions"><span className="arkme-team-member-role" data-team-member-role={member.role}>
+            <span className="arkme-team-member-actions">
+            {member.isMe === true && <button
+              type="button"
+              className="arkme-team-action arkme-team-member-nickname-btn"
+              data-team-self-nickname-row-entry="true"
+              aria-haspopup="dialog"
+              aria-expanded={selfNicknameOpen}
+              title={tr('修改我在本团队的名称')}
+              onClick={() => setSelfNicknameOpen(true)}
+            >
+              <PencilSimple size={12} aria-hidden />
+              <span>{tr('改昵称')}</span>
+            </button>}
+            <span className="arkme-team-member-role" data-team-member-role={member.role}>
               {ROLE_LABELS[member.role]}
             </span>
             {(member.canSetRole === true || (page.team.currentUserRole === 'owner' && member.role !== 'owner')) && <button type="button" className="arkme-team-action" disabled={!!removing} onClick={() => { void setMemberRole(member, member.role === 'admin' ? 'member' : 'admin') }}>{tr(member.role === 'admin' ? '取消管理员' : '设为管理员')}</button>}
-            {member.canRemove && <button type="button" className="arkme-team-action" disabled={!!removing} onClick={() => { setConfirmRemoval({ userRef: member.userRef, name: member.displayName }) }}>{tr('移除')}</button>}</span>
-          </div>)}
+            {member.canRemove && <button type="button" className="arkme-team-action" disabled={!!removing} onClick={() => { setConfirmRemoval({ userRef: member.userRef, name: display.title }) }}>{tr('移除')}</button>}</span>
+          </div>
+          })}
           {state.message !== undefined && <div className="arkme-team-member-more-error" role="alert">{state.message}</div>}
           {page.hasMore && page.nextPageCursor !== undefined && <button
             type="button"
@@ -555,6 +647,16 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
         </div>
       </div>
     </section>
+    {selfNicknameOpen && <ArkmeTeamSelfNicknameDialog
+      key={`${accountKey}:${page.team.teamRef}`}
+      accountKey={accountKey}
+      teamRef={page.team.teamRef}
+      teamName={page.team.name}
+      currentTeamNickname={selfNicknameBar.teamNickname}
+      globalNickname={selfNicknameBar.arkmeNickname}
+      onClose={() => setSelfNicknameOpen(false)}
+      onSaved={handleSelfNicknameSaved}
+    />}
     {editing&&<TeamProfileEditor profile={editing} onClose={()=>setEditing(undefined)} onUpdated={profile=>{
       setEditing(undefined);if(profile)setState(current=>current.page?{...current,page:{...current.page,team:{...current.page.team,name:profile.name,profileRevision:profile.profileRevision,canEditProfile:profile.canEditProfile,avatar:profile.avatar}}}:current)
       arkmeContactsTab.invalidateDirectoryCache();invalidateTeamMessages(accountKey, false, {kind:'team.profile.changed'})

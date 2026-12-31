@@ -50,6 +50,15 @@ export interface ArkmeTeamResolution {
 export interface ArkmeTeamMember {
   userRef: string
   displayName: string
+  /**
+   * Tri-state team-scoped nickname:
+   * - non-empty string: explicitly set in this team
+   * - empty string "": explicitly cleared/unset (falls back to global Arkme nickname)
+   * - undefined: omitted by backend / unknown
+   */
+  teamNickname?: string
+  /** Global Arkme nickname when supplied by the backend snapshot. */
+  arkmeNickname?: string
   jotmoId?: string
   /** Browser-safe profile image reference resolved by the host presentation layer. */
   avatarRef?: string

@@ -449,6 +449,7 @@ export const ARKME_SDK_PUBLIC_METHODS = [
   'addContact',
   'openPrivateChatFromContact',
   'setTeamMemberRole',
+  'setMyTeamNickname',
   'groupIdentityContext',
   'teamGroups',
   'teamWorkspace',
