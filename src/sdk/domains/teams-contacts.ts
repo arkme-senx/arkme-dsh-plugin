@@ -240,6 +240,138 @@ export class ArkmeSdkTeamsContacts extends ArkmeSdkRecords {
     )
   }
 
+  /** Read the team's canonical external invitation link (/team/join?invite=...) and usage status. */
+  async getTeamExternalInvite(
+    teamRef: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../team-app-contract.js').TeamExternalInviteResponse> {
+    const normalizedTeamRef = teamRef.trim()
+    if (normalizedTeamRef === '') throw new TypeError('Arkme teamRef must not be empty')
+    return await this.call<import('../../team-app-contract.js').TeamExternalInviteResponse>(
+      'team.app.invite.get',
+      { teamRef: normalizedTeamRef },
+      signal,
+    )
+  }
+
+  /** Create, rotate, enable, disable, or adjust limits for a team's canonical external invite link (admin only). */
+  async manageTeamExternalInvite(
+    input: {
+      teamRef: string
+      action: 'create' | 'rotate' | 'enable' | 'disable' | 'update'
+      maxUses?: number
+      expiresDays?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<import('../../team-app-contract.js').TeamExternalInviteResponse> {
+    const normalizedTeamRef = input.teamRef.trim()
+    if (normalizedTeamRef === '') throw new TypeError('Arkme teamRef must not be empty')
+    if (input.expiresDays !== undefined && (!Number.isSafeInteger(input.expiresDays) || input.expiresDays < 1 || input.expiresDays > 30)) {
+      throw new RangeError('Arkme invite expiresDays must be an integer between 1 and 30')
+    }
+    if (input.maxUses !== undefined && (!Number.isSafeInteger(input.maxUses) || input.maxUses < 1 || input.maxUses > 1000)) {
+      throw new RangeError('Arkme invite maxUses must be an integer between 1 and 1000')
+    }
+    return await this.call<import('../../team-app-contract.js').TeamExternalInviteResponse>(
+      'team.app.invite.manage',
+      { ...input, teamRef: normalizedTeamRef },
+      signal,
+    )
+  }
+
+  /** Read the signed-in member's face-enrollment status and door-open access across team hardware terminals. */
+  async getTeamHardwareAccessStatus(
+    teamRef: string,
+    signal?: AbortSignal,
+  ): Promise<import('../../team-app-contract.js').TeamHardwareSelfStatusResult> {
+    const normalizedTeamRef = teamRef.trim()
+    if (normalizedTeamRef === '') throw new TypeError('Arkme teamRef must not be empty')
+    return await this.call<import('../../team-app-contract.js').TeamHardwareSelfStatusResult>(
+      'team.app.hardware.self-status',
+      { teamRef: normalizedTeamRef },
+      signal,
+    )
+  }
+
+  /** Send a single non-idempotent remote door.open command to an authorized team hardware terminal. */
+  async openTeamHardwareDoor(
+    input: {
+      teamRef: string
+      deviceId: string
+      idempotencyKey: string
+      expectedCapabilitiesVersion: string
+      doorNo?: number
+      timeoutMs?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<{ job: import('../../team-app-contract.js').TeamHardwareJobView }> {
+    const normalizedTeamRef = input.teamRef.trim()
+    const normalizedDeviceId = input.deviceId.trim()
+    const normalizedIdem = input.idempotencyKey.trim()
+    const normalizedCapVersion = input.expectedCapabilitiesVersion.trim()
+    if (normalizedTeamRef === '') throw new TypeError('Arkme teamRef must not be empty')
+    if (normalizedDeviceId === '') throw new TypeError('Arkme hardware deviceId must not be empty')
+    if (normalizedIdem === '') throw new TypeError('Arkme hardware idempotencyKey must not be empty')
+    if (normalizedCapVersion === '') throw new TypeError('Arkme hardware expectedCapabilitiesVersion must not be empty')
+    if (input.doorNo !== undefined && (!Number.isSafeInteger(input.doorNo) || input.doorNo < 1 || input.doorNo > 64)) {
+      throw new RangeError('Arkme hardware doorNo must be an integer between 1 and 64')
+    }
+    if (input.timeoutMs !== undefined && (!Number.isSafeInteger(input.timeoutMs) || input.timeoutMs < 1_000 || input.timeoutMs > 60_000)) {
+      throw new RangeError('Arkme hardware timeoutMs must be an integer between 1000 and 60000')
+    }
+    return await this.call<{ job: import('../../team-app-contract.js').TeamHardwareJobView }>(
+      'team.app.hardware.door-open',
+      {
+        ...input,
+        teamRef: normalizedTeamRef,
+        deviceId: normalizedDeviceId,
+        idempotencyKey: normalizedIdem,
+        expectedCapabilitiesVersion: normalizedCapVersion,
+      },
+      signal,
+    )
+  }
+
+  /** Poll an already-dispatched remote door.open job without re-triggering the physical door lock. */
+  async getTeamHardwareDoorJob(
+    teamRef: string,
+    jobId: string,
+    signal?: AbortSignal,
+  ): Promise<{ job: import('../../team-app-contract.js').TeamHardwareJobView }> {
+    const normalizedTeamRef = teamRef.trim()
+    const normalizedJobId = jobId.trim()
+    if (normalizedTeamRef === '') throw new TypeError('Arkme teamRef must not be empty')
+    if (normalizedJobId === '') throw new TypeError('Arkme hardware jobId must not be empty')
+    return await this.call<{ job: import('../../team-app-contract.js').TeamHardwareJobView }>(
+      'team.app.hardware.door-job',
+      { teamRef: normalizedTeamRef, jobId: normalizedJobId },
+      signal,
+    )
+  }
+
+  /** Update a hardware device's remote door.open policy (admin only, CAS-checked by bindingEpoch & capabilitiesVersion). */
+  async setTeamHardwareDoorPolicy(
+    input: {
+      teamRef: string
+      deviceId: string
+      expectedBindingEpoch: number
+      expectedCapabilitiesVersion: string
+      policy: import('../../team-app-contract.js').TeamHardwareDoorOpenPolicy
+      allowedUserIds?: number[]
+    },
+    signal?: AbortSignal,
+  ): Promise<{ deviceId: string; doorOpenPolicy: string; doorOpenAllowedUserIds?: number[] }> {
+    const normalizedTeamRef = input.teamRef.trim()
+    const normalizedDeviceId = input.deviceId.trim()
+    if (normalizedTeamRef === '') throw new TypeError('Arkme teamRef must not be empty')
+    if (normalizedDeviceId === '') throw new TypeError('Arkme hardware deviceId must not be empty')
+    return await this.call<{ deviceId: string; doorOpenPolicy: string; doorOpenAllowedUserIds?: number[] }>(
+      'team.app.hardware.door-policy',
+      { ...input, teamRef: normalizedTeamRef, deviceId: normalizedDeviceId },
+      signal,
+    )
+  }
+
   async groupIdentityContext(sourceRef:string,signal?:AbortSignal):Promise<import('../../team-group-contract.js').TeamGroupContext>{
     if((await this.capabilities(signal)).features.teamGroupRepresentation!==1)throw new Error('当前 Provider 不支持群内团队身份')
     return await this.call('team.app.group.context',{sourceRef},signal)
