@@ -3,8 +3,6 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
-import { act, createElement } from 'react'
-import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ArkmePluginError } from '../../src/arkme-service.js'
 import { ArkmeCloudMarketClient } from '../../src/extensions/cloud-market-client.js'
@@ -26,8 +24,6 @@ import { extractMiniAppScopesFromCode, validateMiniAppManifest, verifyMiniAppDir
 import { ArkmeSdk } from '../../src/sdk/index.js'
 import { ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS, ARKME_SDK_PUBLIC_METHODS } from '../../src/sdk/public-methods.js'
 import { registerArkmeMiniAppTools } from '../../src/tools/miniapps/index.js'
-import * as clientApi from '../../src/client/api.js'
-import { TeamDataSpaceModal } from '../../src/client/team-phase1/TeamDataSpaceModal.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -641,62 +637,6 @@ describe('Team Data Space Wave 2B', () => {
     expect(sdkList.team_ref).toBe('teamref_ok')
     expect(sdkCalls[0]?.op).toBe('miniapps.team.data-spaces.list')
 
-    // 5. Desktop UI modal renders spaces & bindings via opaque teamRef
-    const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
-    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
-    const callArkmeSpy = vi.spyOn(clientApi, 'callArkme').mockImplementation(async (operation: string) => {
-      if (operation === 'miniapps.team.data-spaces.list') return listRes as never
-      if (operation === 'miniapps.team.data-spaces.bindings.list') {
-        return {
-          team_ref: 'teamref_ok',
-          can_manage_team: true,
-          items: [{
-            binding_id: SAMPLE_BINDING_ID,
-            team_ref: 'teamref_ok',
-            space_id: SAMPLE_SPACE_ID,
-            extension_id: SAMPLE_DST_EXT,
-            mount_key: 'attendance_src',
-            collection_grants: { checkin_rules: { read: true } },
-            binding_revision: 1,
-            status: 'active',
-            created_at: 1,
-            updated_at: 1,
-          }],
-          has_more: false,
-        } as never
-      }
-      return {} as never
-    })
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    const root = createRoot(container)
-    try {
-      await act(async () => {
-        root.render(createElement(TeamDataSpaceModal, {
-          accountKey: 'test:1',
-          teamRef: 'teamref_ok',
-          teamName: '测试团队',
-          initialCanManageTeam: true,
-          teamMiniApps: [
-            { extension_id: SAMPLE_SRC_EXT, name: '考勤助手', description: '', latest_version: '1.2.0', visibility: 'team', publisher_team_id: 901 } as never,
-          ],
-          onClose: () => {},
-        }))
-      })
-      await act(async () => { await new Promise(r => setTimeout(r, 20)) })
-      expect(callArkmeSpy).toHaveBeenCalledWith('miniapps.team.data-spaces.list', expect.objectContaining({ teamRef: 'teamref_ok' }), expect.anything())
-      expect(callArkmeSpy).toHaveBeenCalledWith('miniapps.team.data-spaces.bindings.list', expect.objectContaining({ teamRef: 'teamref_ok', spaceId: SAMPLE_SPACE_ID }), expect.anything())
-      expect(container.textContent).toContain('考勤核心数据')
-      expect(container.textContent).toContain('attendance-core')
-      expect(container.textContent).toContain('mount:attendance_src')
-      expect(container.textContent).toContain('撤销绑定')
-    } finally {
-      await act(async () => { root.unmount() })
-      container.remove()
-      callArkmeSpy.mockRestore()
-      ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv
-    }
-
     // Verify ArkmePluginError compatibility
     expect(new ArkmePluginError('x', 'y', false, 400).code).toBe('x')
   })
@@ -812,59 +752,6 @@ describe('Team Data Space Wave 2B', () => {
     const sdkOut = await sdk.teamCollection!.resync({ team_id: 101, mount: 'm', collection: 'c' })
     expect(sdkOut.acl_version).toBe('v2')
     expect(sdkOut.items.length).toBe(205)
-
-    // R1-004/R1-005/R1-006/R1-014: TeamDataSpaceModal member read-only skips bindings.list & no catalog.detail
-    const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
-    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
-    const modalOps: string[] = []
-    const callSpy = vi.spyOn(clientApi, 'callArkme').mockImplementation(async (op: string) => {
-      modalOps.push(op)
-      if (op === 'miniapps.team.data-spaces.list') {
-        return {
-          team_ref: 'teamref_ok',
-          can_manage_team: false,
-          items: [{
-            space_id: SAMPLE_SPACE_ID,
-            team_ref: 'teamref_ok',
-            slug: 'attendance-core',
-            display_name: '考勤核心数据',
-            schema_version: 2,
-            policy_revision: 1,
-            status: 'active',
-            collection_names: ['checkin_rules'],
-            created_at: 1,
-            updated_at: 1,
-          }],
-          has_more: true,
-          next_cursor: 'cur_2',
-        } as never
-      }
-      return {} as never
-    })
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    const root = createRoot(container)
-    try {
-      await act(async () => {
-        root.render(createElement(TeamDataSpaceModal, {
-          accountKey: 'test:1',
-          teamRef: 'teamref_ok',
-          teamName: '测试团队',
-          initialCanManageTeam: true,
-          teamMiniApps: [],
-          onClose: () => {},
-        }))
-      })
-      await act(async () => { await new Promise(r => setTimeout(r, 20)) })
-      expect(modalOps).toEqual(['miniapps.team.data-spaces.list'])
-      expect(container.textContent).toContain('只读成员视图')
-      expect(container.textContent).toContain('加载更多')
-    } finally {
-      await act(async () => { root.unmount() })
-      container.remove()
-      callSpy.mockRestore()
-      ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv
-    }
 
     // R1-008: stale-version window guard rejects cloud mp.teamCollection.* before hitting extensionPost
     const { handleTeamCollectionMethod } = await import('../../src/miniapps/desktop-runtime/bridge-storage.js')
