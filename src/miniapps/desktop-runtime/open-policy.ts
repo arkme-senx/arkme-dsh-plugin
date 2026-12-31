@@ -825,6 +825,7 @@ export function evaluateDesktopMiniAppOpenPolicy(input: {
     extensionId: string
     grants: DesktopMiniAppGrantInput[]
     declaredScopes?: string[]
+    declaredRequiredScopes?: string[]
   }
   extensionId: string
 }): VerifiedDesktopOpenPolicyPlan {
@@ -871,11 +872,18 @@ export function evaluateDesktopMiniAppOpenPolicy(input: {
   const mergeWithPriorOptOuts = (candidateAuto: DesktopMiniAppGrantInput[]): DesktopMiniAppGrantInput[] | null => {
     if (!priorSaved || priorSaved.extensionId !== extensionId) return candidateAuto
     const prevDeclared = new Set(priorSaved.declaredScopes ?? [])
+    const prevRequiredKnown = Array.isArray(priorSaved.declaredRequiredScopes)
+    const prevRequired = new Set(priorSaved.declaredRequiredScopes ?? [])
     const prevByScope = new Map(priorSaved.grants.map((g) => [g.scope, cloneWireGrant(g)]))
-    const candByScope = new Map(candidateAuto.map((g) => [g.scope, cloneWireGrant(g)]))
     const merged: DesktopMiniAppGrantInput[] = []
     for (const p of normalizedPermissions) {
       if (isStrictIsolated && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(p.scope)) continue
+      if (
+        p.required &&
+        (prevRequiredKnown ? !prevRequired.has(p.scope) : (!effectiveOfficial && !effectiveOwnerPrivate))
+      ) {
+        return null
+      }
       if (prevDeclared.size === 0) {
         // Cloud-only or incomplete scope history: preserve granted ranges without widening,
         // require explicit consent for ungranted required scopes, and leave ungranted optional
@@ -896,8 +904,8 @@ export function evaluateDesktopMiniAppOpenPolicy(input: {
           return null
         }
       } else {
-        const cand = candByScope.get(p.scope)
-        if (cand) merged.push(cand)
+        if (!p.required) continue
+        return null
       }
     }
     if (hasDesktopCrossBoundaryCoexistenceConflict(merged.map((g) => g.scope))) return null
@@ -1049,11 +1057,11 @@ export function evaluateDesktopMiniAppOpenPolicy(input: {
         let allL1OrL2Read = !hasAnyAI
         for (const p of normalizedPermissions) {
           if (isStrictIsolated && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(p.scope)) continue
-          if (p.scope === 'notification:send') continue
           if (p.scope === 'pipeline:run') {
             valid = false
             break
           }
+          if (!p.required && !seen.has(p.scope)) continue
           if (DESKTOP_AI_SCOPES.has(p.scope)) {
             hasAnyAI = true
             allL1OrL2Read = false

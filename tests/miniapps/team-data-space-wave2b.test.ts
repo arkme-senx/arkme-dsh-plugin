@@ -784,6 +784,10 @@ describe('Team Data Space Wave 2B', () => {
     expect(validateMiniAppManifest(locManifest).errors).toEqual([])
     expect(validateMiniAppManifest({
       ...locManifest,
+      min_bridge_version: '2.11.0',
+    }).errors.some((e) => e.code === 'manifest_location_attest_min_bridge_too_low')).toBe(true)
+    expect(validateMiniAppManifest({
+      ...locManifest,
       permissions: [{ scope: 'location:attest', required: true, default_range: 'all', reason: 'forced' }],
     }).errors.some(e => e.code === 'manifest_location_attest_must_be_optional')).toBe(true)
 
@@ -2050,6 +2054,90 @@ describe('Team Data Space Wave 2B', () => {
       expect(loaded?.webSha256).toBe(extHash)
     } finally {
       rtCheck.close()
+    }
+
+    // R4-002: device B keeps exact per-artifact declaredRequiredScopes even when declaredScopesIncomplete=true
+    const r4002Cloud = makeCloudGrantStore()
+    const r4002DevADir = makeTempDir('tds-r4002-devA-')
+    const r4002DevBDir = makeTempDir('tds-r4002-devB-')
+    const r4002V1Manifest = makeValidManifest({
+      version: '1.0.0',
+      team_data_mounts: undefined,
+      permissions: [
+        { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '私有存储' },
+        { scope: 'record:read', required: false, default_range: 'all', reason: '可选读取' },
+      ],
+    })
+    const r4002V2Manifest = makeValidManifest({
+      version: '2.0.0',
+      team_data_mounts: undefined,
+      permissions: [
+        { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '私有存储' },
+        { scope: 'record:read', required: false, default_range: 'all', reason: '可选读取' },
+      ],
+    })
+    const r4002V3PromotedManifest = makeValidManifest({
+      version: '3.0.0',
+      team_data_mounts: undefined,
+      permissions: [
+        { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '私有存储' },
+        { scope: 'record:read', required: true, default_range: 'all', reason: '升级为必填读取' },
+      ],
+    })
+    const r4002OfficialPolicy = {
+      policy_version: 'v2' as const,
+      mode: 'direct_auto' as const,
+      redline_safe: true,
+      first_party_official: true,
+      auto_grants: [
+        { scope: 'storage:private', range: 'created_by_app' as const },
+        { scope: 'record:read', range: 'all' as const },
+      ],
+    }
+
+    const r4002DevA = await openWithBundle(r4002DevADir, {
+      version: '1.0.0',
+      manifest: r4002V1Manifest,
+      appJs: 'console.log("r4002-a-v1")',
+      cloudStore: r4002Cloud,
+    })
+    let r4002DevB1: Awaited<ReturnType<typeof openWithBundle>> | undefined
+    let r4002DevB2: Awaited<ReturnType<typeof openWithBundle>> | undefined
+    try {
+      await r4002DevA.rt.confirmGrants({
+        sessionId: r4002DevA.sessionId,
+        grants: [
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'record:read', range: 'all' },
+        ],
+      })
+      r4002DevB1 = await openWithBundle(r4002DevBDir, {
+        version: '2.0.0',
+        manifest: r4002V2Manifest,
+        appJs: 'console.log("r4002-b-v2")',
+        firstPartyOfficial: true,
+        openPolicy: r4002OfficialPolicy,
+        cloudStore: r4002Cloud,
+      })
+      expect(r4002DevB1.summary.grantsConfirmed).toBe(true)
+      r4002DevB1.rt.close()
+      r4002DevB1 = undefined
+
+      r4002Cloud.calls.length = 0
+      r4002DevB2 = await openWithBundle(r4002DevBDir, {
+        version: '3.0.0',
+        manifest: r4002V3PromotedManifest,
+        appJs: 'console.log("r4002-b-v3")',
+        firstPartyOfficial: true,
+        openPolicy: r4002OfficialPolicy,
+        cloudStore: r4002Cloud,
+      })
+      expect(r4002DevB2.summary.grantsConfirmed).toBe(false)
+      expect(r4002Cloud.calls.some((c) => c.path === '/api/v1/miniapps/grants/upsert-conditional')).toBe(false)
+    } finally {
+      r4002DevA.rt.close()
+      r4002DevB1?.rt.close()
+      r4002DevB2?.rt.close()
     }
   })
 })

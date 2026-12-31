@@ -774,6 +774,7 @@ export interface PersistedDesktopGrantRecord {
   webSha256: string
   grants: DesktopMiniAppGrantInput[]
   declaredScopes?: string[]
+  declaredRequiredScopes?: string[]
   declaredScopesIncomplete?: boolean
   updatedAt: number
 }
