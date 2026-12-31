@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ArkmeClientError } from '../src/sdk/core.js'
 import { TeamMessageContent, teamAttachmentNavigationEntries } from '../src/client/TeamMessageContent.js'
 import { TeamExternalChats } from '../src/client/TeamExternalChatBrowser.js'
 import { ArkmeMessageContent } from '../src/client/ArkmeRichContent.js'
@@ -221,18 +222,22 @@ describe('TeamWorldImages focus non-blanking and thumbnail mode', () => {
     expect(host.querySelector('img')).toBeNull()
   })
 
-  it('evicts cached thumbnail and clears card + lightbox immediately when full preview returns 403/revoked', async () => {
+  it.each([
+    ['team-world-not-accessible', false],
+    ['media-fetch-failed', false],
+  ] as const)('evicts cached thumbnail and clears card + lightbox immediately when full preview throws real ArkmeClientError (%s)', async (code, retryable) => {
     call.mockImplementation(async (_op: string, params: { thumbnail?: boolean }) => {
       if (params.thumbnail === true) return { mediaType: 'image/png', bytes: 67, dataBase64: TINY_PNG_B64 }
-      throw Object.assign(new Error('forbidden'), { status: 403, body: { code: 'team-world-not-accessible' } })
+      throw new ArkmeClientError({ code, message: '无权限访问', retryable })
     })
-    await act(async () => root.render(<TeamWorldImages imageRefs={['team-world-image.revoked']} />))
+    const ref = `team-world-image.revoked-${code}`
+    await act(async () => root.render(<TeamWorldImages imageRefs={[ref]} />))
     await vi.waitFor(() => expect(host.querySelector('img')?.getAttribute('src')).toMatch(/^blob:/))
-    expect(mediaPresentationStore.current('test:11', 'team-world:team-world-image.revoked')).toBeDefined()
+    expect(mediaPresentationStore.current('test:11', `team-world:${ref}`)).toBeDefined()
 
-    // Open full preview lightbox -> 403 revokes both lightbox and card thumbnail immediately.
+    // Open full preview lightbox -> real ArkmeClientError (no top-level status) revokes both lightbox and card immediately.
     await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="预览图片 1"]')!.click() })
-    await vi.waitFor(() => expect(mediaPresentationStore.current('test:11', 'team-world:team-world-image.revoked')).toBeUndefined())
+    await vi.waitFor(() => expect(mediaPresentationStore.current('test:11', `team-world:${ref}`)).toBeUndefined())
     expect(host.querySelector('img')).toBeNull()
     expect(host.textContent).toContain('图片暂不可访问')
   })

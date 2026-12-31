@@ -150,6 +150,13 @@ export class AvatarAndExternalMedia {
     }
   }
 
+  evictImage(cacheKey: string): void {
+    const previous = this.imageCache.get(cacheKey)
+    if (previous === undefined) return
+    this.imageCache.delete(cacheKey)
+    this.imageCacheBytes = Math.max(0, this.imageCacheBytes - previous.value.bytes)
+  }
+
   private cacheDingTalkImage(cacheKey: string, entry: { bytes: Uint8Array; mimeType: string }): void {
     if (entry.bytes.byteLength > DINGTALK_IMAGE_CACHE_MAX_BYTES) return
     const existing = this.dingtalkImageCache.get(cacheKey)

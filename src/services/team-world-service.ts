@@ -42,6 +42,12 @@ export class TeamWorldService {
       if (error instanceof ArkmeUpstreamResponseError && error.message === 'team_world_content_conflict') {
         throw new ArkmePluginError('team-world-content-conflict', '团队内容已变化或请求内容不一致，请刷新后重新操作。', false, 409, { cause: error })
       }
+      if (error instanceof ArkmePluginError && error.code === 'media-fetch-failed') {
+        const deniedStatus = error.upstreamStatus ?? error.httpStatus
+        if (deniedStatus === 401 || deniedStatus === 403 || deniedStatus === 404 || deniedStatus === 409) {
+          throw new ArkmePluginError('team-world-not-accessible', '当前没有管理这份团队内容或查看内部反馈的权限，请刷新团队身份。', false, deniedStatus, { cause: error })
+        }
+      }
       throw error
     }
   }

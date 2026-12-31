@@ -727,4 +727,226 @@ describe('Host R1 security, concurrency, and delegation persistence regressions'
 
     db.close()
   })
+
+  it('R2: maps TeamWorldService media-fetch-failed 401/403/404/409 to team-world-not-accessible, enforces delegation 304 revocation fence, aborts stale cold v1 derivation on v2 timeline, re-verifies mid-batch revocation, revokes external share on original 403, and rejects mid-flight oversized fallback with HTTP 403', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-r2-guards-'))
+    tempDirs.push(dir)
+    const stateStore = new ArkmeStateStore(dir)
+    const db = new ArkmeLocalDatabase(dir, stateStore)
+    const session = { userId: 11, accessToken: 'tok', refreshToken: 'ref', expiresAtMillis: Date.now() + 3600_000 }
+
+    // R2-F1: TeamWorldService.readImage maps media-fetch-failed 401/403/404/409 -> team-world-not-accessible
+    for (const status of [401, 403, 404, 409] as const) {
+      const tw = new TeamWorldService(
+        {
+          config: { environment: 'test' as const },
+          stateStore: db,
+          requireSession: vi.fn(async () => session),
+          authenticatedRecordImage: vi.fn(async () => {
+            throw new ArkmePluginError('media-fetch-failed', '媒体当前不可用', false, status, { upstreamStatus: status })
+          }),
+        } as never,
+        { recordRef: vi.fn(async () => 'rec-ref') } as never,
+      )
+      const twRef = await (tw as unknown as {
+        seal: (k: string, a: number, v: Record<string, unknown>) => Promise<string>
+      }).seal('image', 11, {
+        team: 100, uid: 'c1', revision: 1,
+        asset: { file_asset_uid: 'a1', owner_user_id: 11, upload_uid: 'u1' },
+      })
+      await expect(tw.readImage(twRef)).rejects.toMatchObject({
+        code: 'team-world-not-accessible',
+        retryable: false,
+        httpStatus: status,
+      })
+    }
+
+    // R2-F2: Delegation chatSource concurrent 304 vs 403 revocation fence
+    let resolveDelayed304!: (v: { data?: Uint8Array; etag: string }) => void
+    let delegCall = 0
+    const delegRuntime = {
+      config: { environment: 'test' as const },
+      stateStore: db,
+      requireSession: vi.fn(async () => session),
+      authenticatedRecordSourceThumbnail: vi.fn(async () => {
+        delegCall += 1
+        if (delegCall === 1) return { data: TINY_PNG, etag: '"e-r2"' }
+        if (delegCall === 2) return await new Promise<{ data?: Uint8Array; etag: string }>(resolve => { resolveDelayed304 = resolve })
+        throw new ArkmePluginError('media-fetch-failed', '无权访问', false, 403, { upstreamStatus: 403 })
+      }),
+      authenticatedRecordSourceStream: vi.fn(async () => new Response(Buffer.from(TINY_PNG), { status: 200 })),
+    }
+    const ms1 = new MediaService(delegRuntime as never, {} as never, {} as never, {} as never)
+    const issueDeleg = (svc: MediaService) => (svc as unknown as {
+      refBroker: { issue: (u: number, d: Record<string, unknown>, k?: string) => string }
+    }).refBroker.issue(11, {
+      chatSource: { chat_session_uid: 'deleg-r2', record_uid: 'rec-r2', version: 1, attachment: 'att-r2' },
+      sourceBound: true, purpose: 'thumbnail', mimeType: 'image/png', fileName: 'd.png', size: TINY_PNG.byteLength,
+    }, 'deleg-r2-key')
+    const dRef1 = issueDeleg(ms1)
+    await ms1.fetchMedia(dRef1)
+    await vi.waitFor(async () => {
+      const sk = (ms1 as unknown as { refBroker: { get: (r: string) => { stableKey?: string } | undefined } }).refBroker.get(dRef1)?.stableKey
+      expect(await db.mediaThumbnails.read('test', 11, `chat_source_thumb:${sk!}`)).toBeDefined()
+    })
+    // Fresh MediaService so persisted disk thumbnail is read before 304
+    const ms2 = new MediaService(delegRuntime as never, {} as never, {} as never, {} as never)
+    const dRef2 = issueDeleg(ms2)
+    const p304 = ms2.fetchMedia(dRef2)
+    await vi.waitFor(() => expect(resolveDelayed304).toBeDefined())
+    // Concurrent request hits 403 -> invalidates delegation scope before p304 settles
+    await expect(ms2.fetchMedia(dRef2)).rejects.toMatchObject({ httpStatus: 403 })
+    resolveDelayed304({ data: undefined, etag: '"e-r2"' })
+    await expect(p304).rejects.toMatchObject({ code: 'media-ref-invalid', httpStatus: 403 })
+
+    // R2-F3, F4, F5, F6 + Route HTTP 403
+    const makeRawMsg = (uid: string, seq: number, version: number, assetUid: string) => ({
+      message_uid: uid, seq, revision: version, side: 'team', actor_user_id: 11, own: true, state: 'published', created_at: 1_700_000_000_000 + seq,
+      record: {
+        status: 'available', version, text_content: uid, template_kind: 1,
+        media: [{ file_asset_uid: assetUid, file_name: `${uid}.png`, mime_type: 'image/png', size: TINY_PNG.byteLength, file_kind: 1 }],
+      },
+    })
+    const rawConv = {
+      conversation_uid: 'conv-r2', side: 'team', last_seq: 2, my_read_seq: 2, unread: 0, revision: 1, updated_at: 1_700_000_000_000,
+      channel: { team_id: 100, name: 'Test Team', jotmo_id: 'team1', enabled: true, revision: 1, can_manage: true },
+    }
+    let tlMsgs = [makeRawMsg('msg-a', 1, 1, 'asset-a'), makeRawMsg('msg-b', 2, 1, 'asset-b')]
+    let extDenied = false
+    let fetchHandler: ((url: string, init?: RequestInit) => Promise<Response>) | undefined
+    const teamRuntime = {
+      config: { environment: 'test' as const, routePath: '/arkme-self/api', teamBaseUrl: 'https://team.test' },
+      stateStore: db,
+      fetchImpl: vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (fetchHandler) return await fetchHandler(url, init)
+        return new Response(Buffer.from(TINY_PNG), { status: 200, headers: { 'Content-Type': 'image/png', 'Content-Length': String(TINY_PNG.byteLength) } })
+      }),
+      requireSession: vi.fn(async () => session),
+      accountScopedSession: vi.fn(async () => session),
+      refreshAccessToken: vi.fn(async () => session),
+      authenticatedTeamPost: vi.fn(async (path: string) => {
+        if (path.includes('conversations/timeline/page')) {
+          return { conversation: rawConv, messages: tlMsgs, has_more: false, before_seq: 0 }
+        }
+        if (path.includes('external-chats/page')) {
+          if (extDenied) throw new ArkmePluginError('team-not_accessible', '分享已取消', false, 403)
+          return {
+            has_more: false, next_before_seq: 0,
+            items: [{
+              relation: { rel_uid: 'rel-1', seq: 1, sender_user_id: 11, attach_at: 1000, display_name_snapshot: 'Alice' },
+              record: {
+                status: 1,
+                payload: {
+                  version: 1, title: '', text_content: '', template_kind: 1, display_kind: 0,
+                  media_display_items: [{
+                    file_asset_uid: 'ext-asset-1', file_uid: 'ext-file-1', file_name: 'ext.png', mime_type: 'image/png', size: TINY_PNG.byteLength, file_kind: 1,
+                    preview_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/ext.png',
+                    download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/ext.png',
+                  }],
+                },
+              },
+            }],
+          }
+        }
+        return {}
+      }),
+    }
+
+    const svcA = new TeamAppService(teamRuntime as never, { listMembers: vi.fn(async () => ({ items: [] })) } as never)
+    const convRef = await (svcA as unknown as { ref: (k: string, v: Record<string, unknown>, a: number) => Promise<string> })
+      .ref('conversation', { conversation_uid: 'conv-r2', side: 'team' }, 11)
+    const tlInit = await svcA.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' }) as {
+      messages: Array<{ media: Array<{ ref: string }> }>
+    }
+    const msgAv1Ref = tlInit.messages[0]!.media[0]!.ref
+    const msgBv1Ref = tlInit.messages[1]!.media[0]!.ref
+
+    // R2-F3: Fresh cold service (empty onlineVerifiedAssets): cold v1 derivation in flight when timeline delivers v2 -> aborts v1 with 403!
+    const svcCold = new TeamAppService(teamRuntime as never, { listMembers: vi.fn(async () => ({ items: [] })) } as never)
+    let resolveColdV1!: (res: Response) => void
+    fetchHandler = () => new Promise<Response>(resolve => { resolveColdV1 = resolve })
+    const coldV1Promise = svcCold.fetchMedia(msgAv1Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    await vi.waitFor(() => expect(resolveColdV1).toBeDefined())
+    tlMsgs = [makeRawMsg('msg-a', 1, 2, 'asset-a'), makeRawMsg('msg-b', 2, 1, 'asset-b')]
+    const tlV2 = await svcCold.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' }) as {
+      messages: Array<{ media: Array<{ ref: string }> }>
+    }
+    const msgAv2Ref = tlV2.messages[0]!.media[0]!.ref
+    resolveColdV1(new Response(Buffer.from(TINY_PNG), { status: 200, headers: { 'Content-Type': 'image/png', 'Content-Length': String(TINY_PNG.byteLength) } }))
+    await expect(coldV1Promise).rejects.toMatchObject({ code: 'team-not_accessible', httpStatus: 403 })
+    expect(await svcCold.execute('team.app.media-thumb.batch', { mediaRefs: [msgAv1Ref] })).toEqual([null])
+
+    // R2-F4: Mid-batch revocation while reading item 2 nulls out earlier hit 1!
+    fetchHandler = undefined
+    await svcCold.fetchMedia(msgAv2Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    await svcCold.fetchMedia(msgBv1Ref, undefined, new AbortController().signal, { variant: 'thumb' })
+    const origRead = db.mediaThumbnails.read.bind(db.mediaThumbnails)
+    let readIdx = 0
+    vi.spyOn(db.mediaThumbnails, 'read').mockImplementation(async (env, uid, key) => {
+      readIdx += 1
+      if (readIdx === 2) {
+        await svcCold.changeHint({ kind: 'team.message.changed', conversationUid: 'conv-r2', messageUid: 'msg-a' }, 11)
+      }
+      return await origRead(env, uid, key)
+    })
+    const midRevokedBatch = await svcCold.execute('team.app.media-thumb.batch', { mediaRefs: [msgAv2Ref, msgBv1Ref] }) as Array<unknown>
+    expect(midRevokedBatch[0]).toBeNull()
+    expect(midRevokedBatch[1]).not.toBeNull()
+    vi.restoreAllMocks()
+
+    // R2-F5: External share original fetchMedia 403 revokes whole team_ext:<shareUid> scope
+    const shareRef = await (svcCold as unknown as { ref: (k: string, v: Record<string, unknown>, a: number) => Promise<string> })
+      .ref('external-share', { share_uid: 'share-r2', sharer_id: 11, sharer_name: 'Alice', peer_name: 'Bob' }, 11)
+    const extPage = await svcCold.execute('team.app.external.page', { shareRef, beforeSeq: 0 }) as {
+      items: Array<{ contentBlocks: Array<{ mediaRef: string }> }>
+    }
+    const extMediaRef = extPage.items[0]!.contentBlocks[0]!.mediaRef
+    await svcCold.fetchMedia(extMediaRef, undefined, new AbortController().signal, { variant: 'thumb' })
+    expect((await svcCold.execute('team.app.media-thumb.batch', { mediaRefs: [extMediaRef] }) as Array<unknown>)[0]).not.toBeNull()
+    extDenied = true
+    await expect(svcCold.fetchMedia(extMediaRef, undefined, new AbortController().signal)).rejects.toMatchObject({ code: 'team-not_accessible', httpStatus: 403 })
+    expect(await svcCold.execute('team.app.media-thumb.batch', { mediaRefs: [extMediaRef] })).toEqual([null])
+
+    // R2-F6 + Residual Risk: Oversized fallback revoked mid-flight rejects with exact HTTP 403 via route handler!
+    await svcCold.execute('team.app.timeline', { conversationRef: convRef, beforeSeq: 0, expectedAccountKey: 'test:11' })
+    let fallbackStep = 0
+    let resolveFallback2!: (res: Response) => void
+    fetchHandler = async () => {
+      fallbackStep += 1
+      if (fallbackStep === 1) {
+        return new Response(Buffer.from(TINY_PNG), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'Content-Length': String(25 * 1024 * 1024) },
+        })
+      }
+      return await new Promise<Response>(resolve => { resolveFallback2 = resolve })
+    }
+    const routeHandler = createArkmeTeamMediaHandler(
+      { fetchTeamMedia: (r: string, rng: string | undefined, s: AbortSignal, o?: { variant?: 'original' | 'thumb' }) => svcCold.fetchMedia(r, rng, s, o) } as never,
+      { expectedPort: 4173, requestTimeoutMs: 5000 },
+    )
+    let routeStatus = 0
+    let routeBody = ''
+    const mockRes = {
+      headersSent: false, once: vi.fn(), off: vi.fn(),
+      writeHead(code: number) { routeStatus = code; this.headersSent = true },
+      end(chunk?: string | Buffer) { if (chunk) routeBody += String(chunk) },
+      write: vi.fn(() => true), on: vi.fn(), emit: vi.fn(), removeListener: vi.fn(),
+    } as unknown as ServerResponse
+    const routePromise = routeHandler({
+      method: 'GET',
+      url: `/team/media?ref=${encodeURIComponent(msgAv2Ref)}&variant=thumb`,
+      headers: { host: '127.0.0.1:4173' },
+      socket: { remoteAddress: '127.0.0.1' },
+    } as unknown as IncomingMessage, mockRes)
+    await vi.waitFor(() => expect(resolveFallback2).toBeDefined())
+    await svcCold.changeHint({ kind: 'team.message.changed', conversationUid: 'conv-r2', messageUid: 'msg-a' }, 11)
+    resolveFallback2(new Response(Buffer.from(TINY_PNG), { status: 200, headers: { 'Content-Type': 'image/png', 'Content-Length': String(TINY_PNG.byteLength) } }))
+    await routePromise
+    expect(routeStatus).toBe(403)
+    expect(routeBody).toContain('team-not_accessible')
+
+    db.close()
+  })
 })

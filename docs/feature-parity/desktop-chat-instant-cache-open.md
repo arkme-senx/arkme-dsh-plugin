@@ -1,6 +1,6 @@
-# 桌面端对话秒开本地缓存、图片瞬时呈现、未读非阻塞定位与受控空闲预热契约 v6
+# 桌面端对话秒开本地缓存、图片瞬时呈现、未读非阻塞定位与受控空闲预热契约 v7
 
-> 最新编辑时间：2026-12-31 15:28 (UTC+08:00)
+> 最新编辑时间：2026-12-31 16:10 (UTC+08:00)
 
 本契约沉淀桌面端（`arkme-dsh-plugin`）彻底消除「打开已有本地缓存对话仍白屏骨架等待数秒」的端到端架构边界、产品拍板与实测避坑项，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
@@ -68,7 +68,8 @@
 - **对外私聊（`TeamExternalChatBrowser`）`fileAssetUid` 非全局唯一**：`team-external-chat-presentation.ts` 按每条消息从 `media-0` 起合成占位 UID，浏览器 `imageIdentity` 必须包含 `share.key + item.itemUid + item.version + block.sortOrder + fileAssetUid`，绝不可仅用 `fileAssetUid` 作缓存键。
 - **`TeamWorldImages` 撤权回调禁发二次请求 & 全图 403 同步清卡**：收到 `invalidateWorldImages` 时必须切至独立 `revoked` 状态，禁止仅清 L1 触发 `useEffect` 再次调用 `image.read`；灯箱大图遇到 401/403/404/409/`team-world-not-accessible` 时必须主动 `invalidateWorldImages([imageRef])` 同步清空卡片与灯箱。
 - **长缓存键截断碰撞 & `scopeGenerations` 压缩围栏回绕**：L2 缓存键 `>128` 字符必须做 SHA-256 哈希防截断撞键；L1/L2 清理 `scopeGenerations` 上限时必须先递增全局/账号级代次，且 L1 账号桶代次必须全局单调递增（防止 A → B → A 切号复用到旧代次 1）。
-- **`deriveGalleryThumbnail` 回退与大流兜底**：编码器不可用时严禁把未验证超尺寸 PNG 或 GIF 原样当作缩略图回退；无 `Content-Length` 超 20 MiB 流抛出 `team-media-too-large` 须与 `team-thumb-oversized` 一同走原图流回退；单飞派生最后一位取消（`joiners === 0`）必须同步移出 `inFlightThumbDerivations` 防止后继请求误搭已中止航班。
+- **`deriveGalleryThumbnail` 回退与大流兜底**：编码器不可用时严禁把未验证超尺寸 PNG 或 GIF 原样当作缩略图回退；无 `Content-Length` 超 20 MiB 流抛出 `team-media-too-large` 须与 `team-thumb-oversized` 一同走受 `activeScopeControllers` 撤权围栏托管的原图流回退（中途撤权必须以 403 `team-not_accessible` 中止并取消响应体）；单飞派生最后一位取消（`joiners === 0`）必须同步移出 `inFlightThumbDerivations` 防止后继请求误搭已中止航班。
+- **跨请求撤权与批量水合终态复验**：`team.app.media-thumb.batch` 必须在最终异步账号校验完成后同步复验全部命中项的围栏与在线验证态，防止读后续条目时早先条目被撤权泄露；`TeamAppService` 须通过 `latestObservedVersions` 与 `inFlightThumbDerivations` 联合检测版本变更，中止冷启动中尚未入验证表的旧版本派生；`MediaService` 委派群 `chatSource` 缩略图须在读盘/发请求前捕获 `delegationScope` 围栏并在 200/304 写回前复验；`TeamWorldService.readImage` 须将 `media-fetch-failed`（401/403/404/409）统一映射为 `team-world-not-accessible`，且前端须按 `ArkmeClientError.body.code`/`retryable === false` 判定撤权（`ArkmeClientError` 不含顶层 `status`）。
 
 ## 4. 跨端验收检查项
 

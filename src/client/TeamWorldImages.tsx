@@ -39,10 +39,12 @@ function teamWorldAccountScope(): string | undefined {
   return auth?.status === 'authenticated' ? `${auth.environment}:${String(auth.userId)}` : undefined
 }
 function isTeamWorldAccessDenied(error: unknown): boolean {
+  const body = (error as { body?: { code?: string; retryable?: boolean } })?.body
   const status = (error as { status?: unknown; httpStatus?: unknown })?.status ?? (error as { httpStatus?: unknown })?.httpStatus
-  const code = String((error as { body?: { code?: string }; code?: string })?.body?.code ?? (error as { code?: string })?.code ?? '')
+  const code = String(body?.code ?? (error as { code?: string })?.code ?? '')
   return status === 401 || status === 403 || status === 404 || status === 409
-    || /^(team-world-not-accessible|team-world-invalid|team-not_accessible|login-)/.test(code)
+    || /^(team-world-not-accessible|team-world-invalid|team-world-content-conflict|team-not_accessible|auth-http-401|auth-http-403|login-)/.test(code)
+    || (code === 'media-fetch-failed' && body?.retryable === false)
 }
 function Image({ imageRef, large = false, zoomed = false, thumbnailSize = 120 }: { imageRef: string; large?: boolean; zoomed?: boolean; thumbnailSize?: number }) {
   const node = useRef<HTMLSpanElement>(null)
