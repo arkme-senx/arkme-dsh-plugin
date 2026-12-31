@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/member-join-display-name.md@v1; docs/feature-parity/desktop-proxy-im-latency.md@v3 (跨端对齐必读：群聊入群提示、全局代理连接池传输与发送结果待确认单主权草稿恢复)
+// PARITY_SPEC: docs/feature-parity/member-join-display-name.md@v1; docs/feature-parity/desktop-proxy-im-latency.md@v3; docs/feature-parity/chat-display-order-inversion.md@v1 (跨端对齐必读：群聊入群提示、全局代理连接池传输、发送结果待确认单主权草稿恢复与展示时间倒挂未读熔断)
 import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
 import { arkmeTimelineConversationPreview, combineMediaPreviewPrefix, formatContentBlocksMediaMarker, normalizePreviewDisplayText } from '../message-preview.js'
 import { findConversationRecord, matchesConversationRecord, type ConversationRecordTarget } from '../timeline-record-target.js'
@@ -43,6 +43,14 @@ import {useArkmeRecordInputPolicy} from './use-record-input-policy.js'
 import {TeamRepresentationBadge, TeamRepresentationAvatar} from './TeamRepresentationBadge.js'
 import type {TeamGroupIdentity,TeamRepresentationSelection} from '../team-group-contract.js'
 import { isGroupAiPolishMembershipRequired } from '../group-ai-polish-access.js'
+import {
+  canAbsorbExhaustedTailReadSequence,
+  isNewerTailExhaustedForSequence,
+  resolveNextNewerTailExhaustedState,
+  type AroundOriginProtectState,
+  type NewerTailCatchupMark,
+  type NewerTailExhaustedState,
+} from './chat-tail-exhaustion.js'
 import { ArkmeComposerTargetAttachments } from './ArkmeComposerTargetAttachments.js'
 import { ArkmeExtensionParentPreview } from './ArkmeExtensionParentPreview.js'
 import { ArkmeDictationButton } from './ArkmeDictationButton.js'
@@ -2025,6 +2033,10 @@ export function ArkmeSurface({
   useLayoutEffect(() => {
     renderedTimelineSourceKeyRef.current = timelineStateKey
   }, [timelineStateKey])
+  const timelineWindowRevisionRef = useRef(0)
+  const [newerTailExhausted, setNewerTailExhausted] = useState<NewerTailExhaustedState | undefined>(undefined)
+  const newerTailExhaustedRef = useRef<NewerTailExhaustedState | undefined>(undefined)
+  const aroundOriginProtectRef = useRef<AroundOriginProtectState | undefined>(undefined)
   const knownLatestSequence = Math.max(
     source?.latestSequence ?? 0,
     conversationReadSource?.latestSequence ?? 0,
@@ -2035,8 +2047,15 @@ export function ArkmeSurface({
   const hasUnifiedTailAnchor = windowMessageSequence > 0
     || rawUnifiedWindow !== undefined && (timelineMode === 'around' || rawUnifiedWindow.windowTokens.length === 0)
       && (rawUnifiedWindow.events.length > 0 || rawUnifiedWindow.windowTokens.length > 0)
+  const tailExhaustedForKnownLatest = isNewerTailExhaustedForSequence(
+    newerTailExhausted,
+    conversationKey,
+    timelineWindowRevisionRef.current,
+    knownLatestSequence,
+  )
   const newerTailMissing = sourceIsChat && timelineStateKey === conversationKey
     && hasUnifiedTailAnchor && knownLatestSequence > windowMessageSequence
+    && !tailExhaustedForKnownLatest
   const canRefreshMissingNewerTail = newerCursor === undefined && rawUnifiedWindow?.windowTokens.length === 0
   // Reaching the end is a snapshot fact, not a promise that no later message can arrive.
   const newerHasMore = snapshotNewerHasMore || newerTailMissing
@@ -2290,7 +2309,7 @@ export function ArkmeSurface({
   const newerPreloadRef = useRef(new ConversationHistoryPreload())
   const newerContinuationReadyRef = useRef<{ generation: number; windowRevision: number }>()
   const newerLoadTokenRef = useRef(0)
-  const newerTailCatchupRef = useRef<{ sourceKey: string; sequence: number }>()
+  const newerTailCatchupRef = useRef<NewerTailCatchupMark>()
   const timelineCommitRevisionRef = useRef(0)
   const pendingNewerAfterRefreshRef = useRef<{ generation: number; windowRevision: number; manual: boolean }>()
   const pendingManualNewerRef = useRef<{ generation: number; windowRevision: number }>()
@@ -2861,7 +2880,6 @@ export function ArkmeSurface({
     })
   }, [active, authenticatedAccountKey, conversationKey, selfProfile?.avatarRef])
   const timelineGenerationRef = useRef(0)
-  const timelineWindowRevisionRef = useRef(0)
   const timelineWatermarksRef = useRef(new ConversationTimelineWatermarkTracker())
   const accountKeyRef = useRef(authenticatedAccountKey)
   accountKeyRef.current = authenticatedAccountKey
@@ -3024,6 +3042,9 @@ export function ArkmeSurface({
     olderLoadRef.current = { preload: new ConversationHistoryPreload(), error: '' }
     newerPreloadRef.current = new ConversationHistoryPreload()
     newerTailCatchupRef.current = undefined
+    newerTailExhaustedRef.current = undefined
+    aroundOriginProtectRef.current = undefined
+    setNewerTailExhausted(undefined)
     pendingNewerAfterRefreshRef.current = undefined
     pendingManualNewerRef.current = undefined
     setLoadingOlder(false)
@@ -3536,7 +3557,16 @@ export function ArkmeSurface({
         .map(item => item.sequence)
         .filter((seq): seq is number => typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0)
       const contiguousMax = maxContiguousUnreadSequence(seqs, effectiveThrough)
-      if (readSequence > contiguousMax) {
+      const maxLoadedSeq = seqs.length > 0 ? Math.max(...seqs) : 0
+      const allowsExhaustedTailRead = maxLoadedSeq <= contiguousMax
+        && isNewerTailExhaustedForSequence(
+          newerTailExhaustedRef.current,
+          conversationKey,
+          timelineWindowRevisionRef.current,
+          readSequence,
+        )
+        && newerTailExhaustedRef.current?.sequence === readSequence
+      if (readSequence > contiguousMax && !allowsExhaustedTailRead) {
         return
       }
     }
@@ -3762,6 +3792,9 @@ export function ArkmeSurface({
       olderLoadRef.current = { preload: new ConversationHistoryPreload(), error: '' }
       newerPreloadRef.current = new ConversationHistoryPreload()
       newerTailCatchupRef.current = undefined
+      newerTailExhaustedRef.current = undefined
+      aroundOriginProtectRef.current = undefined
+      setNewerTailExhausted(undefined)
       pendingNewerAfterRefreshRef.current = undefined
       pendingManualNewerRef.current = undefined
       setLoadingOlder(false)
@@ -4620,6 +4653,9 @@ export function ArkmeSurface({
         localSliceCommitViewport = commitDecision.viewport
       }
       timelineCommitRevisionRef.current += 1
+      const priorWindowRevision = windowRevision
+      const priorNewerTailCatchup = newerTailCatchupRef.current
+      const previousMessageSequence = cached?.unified ? unifiedTimelineMessageSequence(cached.unified) : 0
       if (replacedWindowGeneration) {
         // Whole-window replacements mint a new server generation; advance the window revision and
         // discard any in-flight older/newer pagination issued against the previous generation.
@@ -4642,10 +4678,48 @@ export function ArkmeSurface({
           recentRecall.current = { ...recentRecall.current, windowRevision }
         }
       }
-      conversationCacheRef.current.storeTimeline(sourceKey, snapshot)
       const tailOnlyHistoricalWindow = mode === 'around' && unified.newerHasMore
       const authoritativeRead = unified.complete && !keepingLocalTail && !cachedHistory
         && !fellBackToDeferredLocal && page.cache?.stale !== true
+      const tailExhaustionDecision = resolveNextNewerTailExhaustedState({
+        sourceIsChat,
+        sourceKey,
+        windowRevision,
+        previousWindowRevision: priorWindowRevision,
+        mode,
+        previousMode: cached?.mode,
+        direction,
+        intent,
+        hasNewerCursor: Boolean(unified.newerCursor),
+        authoritativeRead,
+        unifiedComplete: unified.complete,
+        messagesStatus: unified.sources.find(status => status.source === 'messages')?.status,
+        newerHasMore: unified.newerHasMore,
+        latestAfterRead,
+        unifiedMessageSequence,
+        previousMessageSequence,
+        priorCatchup: priorNewerTailCatchup,
+        currentExhausted: newerTailExhaustedRef.current,
+        currentAroundOriginProtect: aroundOriginProtectRef.current,
+      })
+      const snapshotToStore: ArkmeConversationTimelineSnapshot = tailExhaustionDecision.exhausted
+        ? { ...snapshot, exhaustedLatestSequence: tailExhaustionDecision.exhausted.sequence }
+        : snapshot
+      conversationCacheRef.current.storeTimeline(sourceKey, snapshotToStore)
+      if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current) {
+        aroundOriginProtectRef.current = tailExhaustionDecision.nextAroundOriginProtect
+        if (latestAfterRead <= unifiedMessageSequence) {
+          newerTailCatchupRef.current = undefined
+        }
+        newerTailExhaustedRef.current = tailExhaustionDecision.exhausted
+        setNewerTailExhausted(current =>
+          current?.sourceKey === tailExhaustionDecision.exhausted?.sourceKey
+          && current?.windowRevision === tailExhaustionDecision.exhausted?.windowRevision
+          && current?.sequence === tailExhaustionDecision.exhausted?.sequence
+            ? current
+            : tailExhaustionDecision.exhausted,
+        )
+      }
       timelineWatermarksRef.current.commitUnifiedRead(scopeKey, {
         direction,
         tailOnly: tailOnlyHistoricalWindow,
@@ -4710,10 +4784,12 @@ export function ArkmeSurface({
       if (intent === 'return-to-latest') setHighlightedTargetUid('')
       let scheduledNewerTailCatchup = false
       if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
-        && direction === 'newer' && (intent !== 'newer-refresh' || mode === 'latest' && !unified.newerCursor) && !unified.newerHasMore && unified.complete
-        && latestAfterRead > unifiedMessageSequence
-        && (newerTailCatchupRef.current?.sourceKey !== sourceKey || newerTailCatchupRef.current.sequence < latestAfterRead)) {
-        newerTailCatchupRef.current = { sourceKey, sequence: latestAfterRead }
+        && tailExhaustionDecision.shouldScheduleCatchup) {
+        newerTailCatchupRef.current = {
+          sourceKey,
+          windowRevision,
+          sequence: latestAfterRead,
+        }
         timelineRefreshScheduler.request(250)
         scheduledNewerTailCatchup = true
       }
@@ -5545,6 +5621,9 @@ export function ArkmeSurface({
         olderLoadRef.current = { preload: new ConversationHistoryPreload(), error: '' }
         newerPreloadRef.current = new ConversationHistoryPreload()
         newerTailCatchupRef.current = undefined
+        newerTailExhaustedRef.current = undefined
+        aroundOriginProtectRef.current = undefined
+        setNewerTailExhausted(undefined)
         pendingNewerAfterRefreshRef.current = undefined
         pendingManualNewerRef.current = undefined
         setLoadingOlder(false)
@@ -5725,6 +5804,9 @@ export function ArkmeSurface({
     timelineWindowRevisionRef.current += 1
     newerPreloadRef.current = new ConversationHistoryPreload()
     newerTailCatchupRef.current = undefined
+    newerTailExhaustedRef.current = undefined
+    aroundOriginProtectRef.current = undefined
+    setNewerTailExhausted(undefined)
     pendingNewerAfterRefreshRef.current = undefined
     pendingManualNewerRef.current = undefined
     olderLoadRef.current = { preload: new ConversationHistoryPreload(), error: '' }
@@ -6285,7 +6367,14 @@ export function ArkmeSurface({
     }
     const cachedWindow = cachedTimeline?.unified
     const sequenceGap = cachedWindow ? authoritativeLatestSequence - unifiedTimelineMessageSequence(cachedWindow) : 0
+    const tailAlreadyExhausted = isNewerTailExhaustedForSequence(
+      newerTailExhaustedRef.current,
+      conversationKey,
+      timelineWindowRevisionRef.current,
+      authoritativeLatestSequence,
+    ) || (cachedTimeline?.exhaustedLatestSequence ?? 0) >= authoritativeLatestSequence
     if (sourceIsChat && !explicitlyRetried && !invalidated && !cachedTimeline?.cache?.stale && cachedWindow?.complete
+      && !tailAlreadyExhausted
       && cachedWindow.newerCursor && sequenceGap > 0 && sequenceGap <= 40 && timelineRequestsRef.current.size === 0
       && conversationCacheRef.current.getViewport(conversationKey)?.stickToBottom !== false && !arkmeUi.getSnapshot().conversationTarget) {
       void loadTimeline({ unified: { mode: 'newer', cursor: cachedWindow.newerCursor } }, true, 40, 'tail').catch(caught => {
@@ -6321,8 +6410,9 @@ export function ArkmeSurface({
       ...(nextCursor === undefined ? {} : { nextCursor }),
       ...(newerCursor === undefined ? {} : { newerCursor }),
       newerHasMore,
+      ...(tailExhaustedForKnownLatest && newerTailExhausted ? { exhaustedLatestSequence: newerTailExhausted.sequence } : {}),
     })
-  }, [timelineCache, unifiedWindow, aiPolishNotices, aiPolishSettings, aroundSequenceRange, authenticated, conversationKey, hasMore, hideSyncWindow, items, newerCursor, newerHasMore, nextCursor, source, timelineMode, timelineStateKey])
+  }, [timelineCache, unifiedWindow, aiPolishNotices, aiPolishSettings, aroundSequenceRange, authenticated, conversationKey, hasMore, hideSyncWindow, items, newerCursor, newerHasMore, nextCursor, source, timelineMode, timelineStateKey, tailExhaustedForKnownLatest, newerTailExhausted])
   useEffect(() => {
     if (!activeConversation || !authenticated || (!sourceIsChat && !isArkmeSelfWorkspaceSource(source)) || hideSyncWindow) return
     const refresh = () => {
@@ -6586,7 +6676,11 @@ export function ArkmeSurface({
     }
     pendingNewerAfterRefreshRef.current = undefined
     pendingManualNewerRef.current = undefined
-    if (manual) newerPreloadRef.current.leaveThreshold()
+    if (manual) {
+      newerPreloadRef.current.leaveThreshold()
+      newerTailExhaustedRef.current = undefined
+      setNewerTailExhausted(undefined)
+    }
     setNewerAutoPaused(undefined)
     const current = () => generation === timelineGenerationRef.current
       && windowRevision === timelineWindowRevisionRef.current
@@ -6596,7 +6690,17 @@ export function ArkmeSurface({
       if (newerCursor !== undefined) await loadTimeline(newerCursor, true, 40, 'history')
       else await loadTimeline(undefined, true, 40, 'newer-refresh')
       if (current()) {
-        newerContinuationReadyRef.current = { generation, windowRevision }
+        const catchupPending = newerTailCatchupRef.current?.sourceKey === conversationKey
+          && newerTailCatchupRef.current.windowRevision === windowRevision
+        const exhaustedNow = isNewerTailExhaustedForSequence(
+          newerTailExhaustedRef.current,
+          conversationKey,
+          windowRevision,
+          knownLatestSequence,
+        )
+        if (!catchupPending && !exhaustedNow) {
+          newerContinuationReadyRef.current = { generation, windowRevision }
+        }
         setNewerLoadFailure(undefined)
       }
     } catch {
@@ -10038,9 +10142,23 @@ export function ArkmeSurface({
     coveredThrough), through: confirmedReadSequence }
   }, [visibleReadScope, displayRows, unifiedWindow, confirmedReadSequence, marker])
 
-  const loadedTailReadSequence = useMemo(() => !readLoadedTail ? 0 : displayRows.reduce((sequence, row) =>
-    row.kind === 'message' && isIncomingForRead(row.item) && 'readSequence' in row && typeof row.readSequence === 'number' && Number.isSafeInteger(row.readSequence)
-      ? Math.max(sequence, row.readSequence) : sequence, 0), [displayRows, readLoadedTail])
+  const exhaustedTailReadSequence = canAbsorbExhaustedTailReadSequence({
+    readLoadedTail,
+    timelineMode,
+    tailExhaustedForKnownLatest,
+    exhaustedSequence: newerTailExhausted?.sequence,
+    unreadFallbackHasGap,
+    confirmedReadSequence,
+    olderHasMore: hasMore,
+    loadedMessageSequences,
+  })
+  const loadedTailReadSequence = useMemo(() => {
+    if (!readLoadedTail) return 0
+    const visibleMax = displayRows.reduce((sequence, row) =>
+      row.kind === 'message' && isIncomingForRead(row.item) && 'readSequence' in row && typeof row.readSequence === 'number' && Number.isSafeInteger(row.readSequence)
+        ? Math.max(sequence, row.readSequence) : sequence, 0)
+    return Math.max(visibleMax, exhaustedTailReadSequence)
+  }, [displayRows, readLoadedTail, exhaustedTailReadSequence])
   const measureVisibleRead = useVisibleMessageRead(visibleReadScope, bodyRef, recordsRef, displayRows,
     sequence => acknowledgeRead(sequence, unreadCoverage), loadedTailReadSequence)
   useEffect(() => { if (visibleReadScope) measureVisibleRead() },
@@ -10108,6 +10226,9 @@ export function ArkmeSurface({
       olderLoadRef.current = { preload: new ConversationHistoryPreload(), error: '' }
       newerPreloadRef.current = new ConversationHistoryPreload()
       newerTailCatchupRef.current = undefined
+      newerTailExhaustedRef.current = undefined
+      aroundOriginProtectRef.current = undefined
+      setNewerTailExhausted(undefined)
       pendingNewerAfterRefreshRef.current = undefined
       pendingManualNewerRef.current = undefined
       setLoadingOlder(false)

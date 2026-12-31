@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v144
+# 跨端功能契约与避坑索引 v145
 
-> 最新编辑时间：2026-12-31 16:58 (UTC+08:00)
+> 最新编辑时间：2026-12-31 03:12 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **聊天展示时间倒挂防护（桌面端 `mode="newer"` 轮询风暴有界熔断、缓存 `exhaustedLatestSequence` 持久记忆与最新窗口底部锁定快照未读消退）** | 🧪 三仓联动开发单测与交叉评审验证中（`fix/c20261231-chat-send-at-order-inversion`） | v1 | [chat-display-order-inversion.md](./chat-display-order-inversion.md) | `src/client/{chat-tail-exhaustion,conversation-memory-cache}.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-31 03:12 |
 | **团队归属小程序全生命周期管理（创建者/管理员四面覆盖：`TeamMiniAppManageModal` 4 状态管理台、详情页服务端 `can_*` 治理栏、`teamMiniAppAdminV1` 11 项 SDK、DSH Tools 与 CLI、零裸 `team_id` 泄露）** | 🟢 3 轮跨模型交叉评审收敛 + 双 `tsc`/`build`/全量测试门禁通过，合入 `dev` → `master` 发布（`codex/c20261231-team-miniapp-admin`） | v1 | [team-miniapp-admin.md](./team-miniapp-admin.md) | `src/extensions/team-miniapp-admin.ts`, `src/host-routes/extensions-miniapps-remote.ts`, `src/sdk/domains/extensions-remote.ts`, `src/tools/miniapps/index.ts`, `src/miniapps/{publisher,openapi-client,cli}.ts`, `src/client/{team-phase1/TeamMiniAppManageModal,team-phase1/TeamSpacePanel,ArkmeExtensionDetailModal,ArkmeExtensionPublishDialog,ArkmeUnifiedMarketPage}.tsx` | 2026-12-31 15:58 |
 | **团队通用外部邀请链接二维码分享 & 成员自助门禁人脸与策略受控远程开门（Host/SDK/DSH Tools/UI 全覆盖、E2EE 密钥隔离、多门 `doorNo` 严检、跨弹窗未知结果锁定与显式确认钩子）** | 🔵 开发验证与多模型交叉评审收敛中（`feat/c20261231-team-invite-face`） | v1 | [team-invite-and-face-enroll.md](./team-invite-and-face-enroll.md) | `src/services/team-app-service.ts`, `src/sdk/domains/teams-contacts.ts`, `src/tools/business/contacts/team-members.ts`, `src/client/redesign/contacts/{TeamDetailPane,TeamInviteShareDialog,TeamHardwareAccessDialog}.tsx` | 2026-12-31 13:22 |
 | **跨端统一转发目标目录与个人 Bot 可达性（4→1 收口至 `UnifiedForwardDialog` + `useUnifiedForwardDirectory`、合并 Chat-owned 个人 Bot、搜索穿透隐藏/分页与 `openBotChat` 延迟解析、免社交手机门禁误拦）** | 🟢 3 轮交叉评审收敛 + 16 套件单测/双 `tsc`/`build`/`.tgz` 验证通过，合入 `dev` → `master` 发布（`codex/c20261230-unified-forward-directory`） | v4 | [unified-forward-target-directory.md](./unified-forward-target-directory.md) | `src/client/{unified-forward-targets,unified-forward-directory}.ts`, `src/client/{UnifiedForwardDialog,TeamForwardDialog,ArkmeSidebar,ArkmeMessageActions,recordings/RecordingTranscriptForward}.tsx`, `src/services/bot-service.ts` | 2026-12-31 00:16 |
