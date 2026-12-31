@@ -25,6 +25,8 @@ export type TeamAppOperation = `team.app.${
   | 'internal-group-policy.get'
   | 'internal-group-policy.update'
   | 'public-card' | 'member-candidates' | 'members.add' | 'members.add-recover' | 'members.add-retry' | 'members.add-ack'
+  | 'invite.get' | 'invite.manage'
+  | 'hardware.self-status' | 'hardware.door-open' | 'hardware.door-job' | 'hardware.door-policy'
   | 'world.view'
   | 'presence'
   | 'local-mark.capabilities' | 'local-mark.list' | 'local-mark.change'
@@ -257,4 +259,63 @@ export interface TeamMessageChangeHint {
   messageKey?: string
   messageKeys?: readonly string[]
   conversationKeys?: string[]
+}
+
+export interface TeamExternalInviteView {
+  inviteId: string
+  code: string
+  shareUrl: string
+  status: string
+  effectiveStatus: string
+  inviterName: string
+  expiresAt: number
+  maxUses: number
+  usedCount: number
+  createdAt: number
+  updatedAt: number
+}
+
+export interface TeamExternalInviteResponse {
+  invite: TeamExternalInviteView | null
+}
+
+export type TeamHardwareDoorOpenPolicy = 'admin_only' | 'whitelist' | 'all_members'
+
+export interface TeamHardwareSelfDeviceStatus {
+  deviceId: string
+  name: string
+  location: string
+  online: boolean
+  bindingEpoch: number
+  capabilitiesVersion: string
+  supportsSelfEnroll: boolean
+  supportsSelfDelete: boolean
+  supportsDoorOpen: boolean
+  doorOpenRequiresDoorNo: boolean
+  canOpenDoor: boolean
+  doorOpenPolicy: TeamHardwareDoorOpenPolicy | string
+  doorOpenAllowedUserIds?: number[]
+  faceStatus: 'not_enrolled' | 'pending' | 'deleting' | 'active' | 'uncertain' | string
+  displayName: string
+  enrolledAt: number
+  lastErrorCode: string
+  lastErrorMessage: string
+}
+
+export interface TeamHardwareSelfStatusResult {
+  isAdmin: boolean
+  webFaceEnrollUrl: string
+  devices: TeamHardwareSelfDeviceStatus[]
+}
+
+export interface TeamHardwareJobView {
+  jobId: string
+  deviceId: string
+  action: string
+  status: string
+  errorCode: string
+  errorMessage: string
+  deadlineAt: number
+  createdAt: number
+  updatedAt: number
 }
