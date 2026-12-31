@@ -1777,5 +1777,18 @@ it('sanitizes arkme_team_self_nickname_set confirmation prompts and blocks contr
   })
   expect(JSON.stringify(nelPrep.value)).toContain('清空')
 
+  const bomEvents = sessionEvents()
+  const bomAgent = { id: SessionId('nick-bom'), session: { events: bomEvents } } as unknown as Agent
+  const bomPrep = await ctx.tools.execute({
+    callId: CallId('nick-bom-1'),
+    name: 'arkme_team_self_nickname_set',
+    arguments: { team_ref: 'team-1', nickname: '\ufeff' },
+    agent: bomAgent,
+    signal: new AbortController().signal,
+  })
+  const bomText = JSON.stringify(bomPrep.value)
+  expect(bomText).toContain('修改为“⟨BOM⟩”')
+  expect(bomText).not.toContain('清空')
+
   await mounted.dispose()
 })

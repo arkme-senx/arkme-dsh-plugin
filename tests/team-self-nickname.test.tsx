@@ -93,12 +93,13 @@ describe('team self nickname helpers', () => {
     expect(sanitizeTeamMemberNickname('a\tb\nc\rd')).toBe('a b c d')
     expect(sanitizeTeamMemberNickname('😀\u0000\u007f\ud800研发')).toBe('😀研发')
     expect(sanitizeTeamMemberNickname('\u0000\u007f')).toBe('')
-    // Go unicode.IsSpace parity: U+0085 is trimmed, U+FEFF is preserved.
+    // Go unicode.IsSpace parity: U+0085, U+2028, U+2029 are trimmed; U+FEFF is preserved.
     expect(isBlankTeamNicknameInput('\u0085')).toBe(true)
-    expect(sanitizeTeamMemberNickname('\u0085研发\u0085')).toBe('研发')
+    expect(isBlankTeamNicknameInput('\u2028\u2029')).toBe(true)
+    expect(sanitizeTeamMemberNickname('\u0085\u2028研发\u2029\u0085')).toBe('研发')
     expect(isBlankTeamNicknameInput('\ufeff')).toBe(false)
     expect(sanitizeTeamMemberNickname('\ufeff研发')).toBe('\ufeff研发')
-    expect(countTeamNicknameRunes('\u0085' + '😀'.repeat(20) + '\u0085')).toBe(20)
+    expect(countTeamNicknameRunes('\u2028' + '😀'.repeat(20) + '\u2029')).toBe(20)
     expect(countTeamNicknameRunes('\ufeff' + '😀'.repeat(20))).toBe(21)
     expect(countTeamNicknameRunes('  你好世界  ')).toBe(4)
     expect(countTeamNicknameRunes('😀'.repeat(20) + '\u0000\u007f')).toBe(20)
@@ -154,6 +155,13 @@ describe('team self nickname helpers', () => {
     expect(formatTeamMemberSubtitle({ displayName: '何宏顺', teamNickname: undefined }, '@hehs')).toBe('@hehs')
     // When teamNickname is set without arkmeNickname, do not echo teamNickname as global nickname.
     expect(formatTeamMemberSubtitle({ displayName: 'Tison', teamNickname: 'Tison' }, '@tison')).toBe('@tison')
+    // Member display uses the same Go whitespace rule as top bar/SDK/Host.
+    expect(resolveTeamMemberDisplay({ displayName: '何宏顺', teamNickname: '\u0085\u2028' })).toEqual({
+      title: '何宏顺', hasTeamNickname: false,
+    })
+    expect(resolveTeamMemberDisplay({ displayName: '何宏顺', teamNickname: '\ufeff' })).toEqual({
+      title: '\ufeff', hasTeamNickname: true,
+    })
   })
 
   it('resolves tri-state primary entry bar labels without collapsing undefined into empty string', () => {
@@ -166,7 +174,20 @@ describe('team self nickname helpers', () => {
     expect(resolveTeamSelfNicknameBarState({
       loading: false,
       selfMember: { displayName: '何宏顺', teamNickname: '' },
-    })).toMatchObject({ kind: 'unset', text: '未设置（默认显示即我昵称）', teamNickname: '', arkmeNickname: '何宏顺' })
+    })).toMatchObject({ kind: 'unset', text: '未设置（默认显示即我昵称）', teamNickname: '' })
+    expect(resolveTeamSelfNicknameBarState({
+      loading: false,
+      selfMember: { displayName: '何宏顺', teamNickname: '' },
+    }).arkmeNickname).toBeUndefined()
+    expect(resolveTeamSelfNicknameBarState({
+      loading: false,
+      selfMember: { displayName: '团队成员', teamNickname: '新名' },
+      savedSelf: { teamNickname: '', arkmeNickname: '团队成员', displayName: '团队成员', updatedAtMillis: 12 },
+    }).arkmeNickname).toBeUndefined()
+    expect(resolveTeamSelfNicknameBarState({
+      loading: false,
+      selfMember: { displayName: '团队成员', teamNickname: '', arkmeNickname: '团队成员' },
+    }).arkmeNickname).toBeUndefined()
     expect(resolveTeamSelfNicknameBarState({
       loading: false,
       selfMember: { displayName: '何宏顺', teamNickname: '何宏顺·研发', arkmeNickname: '何宏顺' },
@@ -659,6 +680,41 @@ describe('ArkmeTeamSelfNicknameDialog and TeamDetailPane integration', () => {
     expect(loadCount).toBe(loadsBeforeOther + 1)
     expect(primaryEntry().textContent).toContain('SDK新名')
 
+    // R3-001 interleaving: hang a pre-event refresh, let SDK hint refresh finish first, then release stale response.
+    const hangingPreEvent = deferred<TeamMembers>()
+    const prevImpl = mocks.callArkme.getMockImplementation()!
+    let nextHang = true
+    mocks.callArkme.mockImplementation(async (operation, params, signal?: AbortSignal) => {
+      if (operation === 'team.app.members' && nextHang) {
+        nextHang = false
+        return await hangingPreEvent.promise
+      }
+      return await prevImpl(operation, params, signal)
+    })
+    await act(async () => {
+      invalidateTeamMessages('prod:11', false, { kind: 'team.directory.changed' })
+      await tick()
+    })
+    savedNick = 'SDK并发终值'
+    await act(async () => {
+      notifyTeamMemberNicknameChanged({ accountKey: 'prod:11', teamKey: 'team-key-a' })
+      await tick()
+    })
+    expect(primaryEntry().textContent).toContain('SDK并发终值')
+    await act(async () => {
+      hangingPreEvent.resolve({
+        team: { key: 'team-key-a', teamRef: 'team-app-a', name: '森果云', jotmoId: 'senguo', currentUserRole: 'owner', createdAtMillis: 1, updatedAtMillis: 2 },
+        items: [{
+          key: 'me', userRef: 'u-me', isMe: true, displayName: '何宏顺',
+          teamNickname: '过期旧值', arkmeNickname: '何宏顺', jotmoId: 'hehs',
+          identityState: 'ready', role: 'owner', joinedAtMillis: 1, canRemove: false,
+        }],
+        membershipRevision: 1, canAddMembers: false, totalCount: 1, hasMore: false,
+      })
+      await tick()
+    })
+    expect(primaryEntry().textContent).toContain('SDK并发终值')
+
     unsubscribeBroadcast()
     await act(async () => { root.unmount(); await tick() })
   })
@@ -721,6 +777,16 @@ describe('ArkmeTeamSelfNicknameDialog and TeamDetailPane integration', () => {
     )
     expect(primaryEntry().getAttribute('data-team-self-nickname-state')).toBe('unset')
 
+    // Delayed hint arriving while only page 1 is loaded (no isMe) must NOT clear confirmed savedSelf or reuse stale cursors.
+    const cursorCallsBeforeHint = mocks.callArkme.mock.calls.filter(c => c[0] === 'team.app.members' && c[1]?.pageCursor !== undefined).length
+    await act(async () => {
+      notifyTeamMemberNicknameChanged({ accountKey: 'prod:11', teamKey: 'team-key-big' })
+      await tick()
+    })
+    const cursorCallsAfterHint = mocks.callArkme.mock.calls.filter(c => c[0] === 'team.app.members' && c[1]?.pageCursor !== undefined).length
+    expect(cursorCallsAfterHint).toBe(cursorCallsBeforeHint)
+    expect(primaryEntry().getAttribute('data-team-self-nickname-state')).toBe('unset')
+
     // Now simulate authoritative server change and load page 2; savedSelf must yield to page 2 value and keep page 1 rows.
     selfOnPage2 = '服务端新名'
     const loadMoreBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === '加载更多成员')!
@@ -728,6 +794,16 @@ describe('ArkmeTeamSelfNicknameDialog and TeamDetailPane integration', () => {
     expect(container.textContent).toContain('所有者')
     expect(container.textContent).toContain('服务端新名')
     expect(primaryEntry().textContent).toContain('服务端新名')
+
+    // After page 2 is loaded, a subsequent scoped nickname hint rebuilds from page 1 (never reusing a stale cursor).
+    const cursorCallsAfterPage2 = mocks.callArkme.mock.calls.filter(c => c[0] === 'team.app.members' && c[1]?.pageCursor !== undefined).length
+    await act(async () => {
+      notifyTeamMemberNicknameChanged({ accountKey: 'prod:11', teamKey: 'team-key-big' })
+      await tick()
+    })
+    const cursorCallsAfterRebuild = mocks.callArkme.mock.calls.filter(c => c[0] === 'team.app.members' && c[1]?.pageCursor !== undefined).length
+    expect(cursorCallsAfterRebuild).toBe(cursorCallsAfterPage2)
+    expect(primaryEntry().getAttribute('data-team-self-nickname-state')).toBe('unknown')
 
     await act(async () => { root.unmount(); await tick() })
   })

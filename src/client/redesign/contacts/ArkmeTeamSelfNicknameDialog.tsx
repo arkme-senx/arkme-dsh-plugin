@@ -25,7 +25,7 @@ export interface TeamMemberDisplayResolution {
 export function resolveTeamMemberDisplay(
   member: Pick<ArkmeTeamMember, 'displayName' | 'teamNickname' | 'arkmeNickname'>,
 ): TeamMemberDisplayResolution {
-  const teamNick = typeof member.teamNickname === 'string' ? member.teamNickname.trim() : ''
+  const teamNick = typeof member.teamNickname === 'string' ? sanitizeTeamMemberNickname(member.teamNickname) : ''
   const arkmeNick = typeof member.arkmeNickname === 'string' ? member.arkmeNickname.trim() : ''
   const hasTeamNickname = teamNick !== ''
   const title = hasTeamNickname ? teamNick : member.displayName
@@ -55,6 +55,12 @@ export interface TeamSelfNicknameBarState {
   arkmeNickname?: string
 }
 
+export function normalizeTeamGlobalNickname(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  return trimmed !== '' && trimmed !== '用户' && trimmed !== '团队成员' ? trimmed : undefined
+}
+
 export function resolveTeamSelfNicknameBarState(input: {
   loading: boolean
   selfMember?: Pick<ArkmeTeamMember, 'teamNickname' | 'arkmeNickname' | 'displayName'>
@@ -62,19 +68,19 @@ export function resolveTeamSelfNicknameBarState(input: {
 }): TeamSelfNicknameBarState {
   if (input.savedSelf !== undefined) {
     const trimmed = sanitizeTeamMemberNickname(input.savedSelf.teamNickname)
-    const arkme = input.savedSelf.arkmeNickname.trim() || input.selfMember?.arkmeNickname?.trim() || ''
+    const arkme = normalizeTeamGlobalNickname(input.savedSelf.arkmeNickname) ?? normalizeTeamGlobalNickname(input.selfMember?.arkmeNickname)
     return {
       kind: trimmed !== '' ? 'set' : 'unset',
       text: trimmed !== '' ? trimmed : '未设置（默认显示即我昵称）',
       teamNickname: trimmed,
-      ...(arkme !== '' ? { arkmeNickname: arkme } : {}),
+      ...(arkme === undefined ? {} : { arkmeNickname: arkme }),
     }
   }
   if (input.loading) {
     return { kind: 'loading', text: '加载中…', teamNickname: undefined }
   }
   if (input.selfMember === undefined || input.selfMember.teamNickname === undefined) {
-    const arkme = input.selfMember?.arkmeNickname?.trim() || undefined
+    const arkme = normalizeTeamGlobalNickname(input.selfMember?.arkmeNickname)
     return {
       kind: 'unknown',
       text: '点击设置我在本团队的名称',
@@ -84,7 +90,7 @@ export function resolveTeamSelfNicknameBarState(input: {
   }
   const trimmed = sanitizeTeamMemberNickname(input.selfMember.teamNickname)
   if (trimmed === '') {
-    const arkme = input.selfMember.arkmeNickname?.trim() || input.selfMember.displayName.trim() || undefined
+    const arkme = normalizeTeamGlobalNickname(input.selfMember.arkmeNickname)
     return {
       kind: 'unset',
       text: '未设置（默认显示即我昵称）',
@@ -92,7 +98,7 @@ export function resolveTeamSelfNicknameBarState(input: {
       ...(arkme === undefined ? {} : { arkmeNickname: arkme }),
     }
   }
-  const arkme = input.selfMember.arkmeNickname?.trim() || undefined
+  const arkme = normalizeTeamGlobalNickname(input.selfMember.arkmeNickname)
   return {
     kind: 'set',
     text: trimmed,

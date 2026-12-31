@@ -188,10 +188,11 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
     if (!isBlankTeamNicknameInput(rawNick) && sanitized === '') {
       return '输入的团队名称仅包含无效控制字符，无法保存，是否取消？'
     }
-    const nick = cleanArgument(sanitized, 64)
-    return nick === ''
-      ? '是否确认清空我在本团队的名称，恢复使用即我全局昵称？'
-      : `是否确认将我在本团队的名称修改为“${nick}”？仅在当前团队内展示，不影响即我全局昵称。`
+    if (sanitized === '') return '是否确认清空我在本团队的名称，恢复使用即我全局昵称？'
+    const readable = sanitized.replace(/\ufeff/g, '⟨BOM⟩')
+    const runes = Array.from(readable)
+    const nick = runes.length > 64 ? `${runes.slice(0, 64).join('')}…` : readable
+    return `是否确认将我在本团队的名称修改为“${nick}”？仅在当前团队内展示，不影响即我全局昵称。`
   }
   if (name === 'arkme_group_owner_transfer') {
     if (args.target_owner_kind === 'team') {

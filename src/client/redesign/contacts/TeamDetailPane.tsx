@@ -8,6 +8,7 @@ import {TeamFeatureLinks} from './TeamFeatureLinks.js'
 import {
   ArkmeTeamSelfNicknameDialog,
   formatTeamMemberSubtitle,
+  normalizeTeamGlobalNickname,
   resolveTeamMemberDisplay,
   resolveTeamSelfNicknameBarState,
 } from './ArkmeTeamSelfNicknameDialog.js'
@@ -80,10 +81,8 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   const [profileBusy,setProfileBusy]=useState(false)
   const [selfNicknameOpen, setSelfNicknameOpen] = useState(false)
   const [savedSelfNickname, setSavedSelfNickname] = useState<TeamMemberNicknameUpdate>()
-  const savedSelfNicknameRef = useRef<TeamMemberNicknameUpdate>()
-  const nicknameRevisionRef = useRef(0)
-  const selfMemberPageCursorRef = useRef<string>()
-  const nicknameRefreshRef = useRef<AbortController>()
+  const savedSelfRef = useRef<TeamMemberNicknameUpdate>()
+  const nickEpochRef = useRef(0)
   const [messageChannelOpen, setMessageChannelOpen] = useState(false)
   const [teamMemoryOpen, setTeamMemoryOpen] = useState(false)
   const [internalGroupOpen, setInternalGroupOpen] = useState(false)
@@ -152,7 +151,7 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
     const controller = new AbortController()
     controllerRef.current = controller
     const generation = ++generationRef.current
-    const nickRev = nicknameRevisionRef.current
+    const startEpoch = nickEpochRef.current
     setState(current => {
       if (pageCursor === undefined) {
         if (preserveView && current.status === 'ready') return current
@@ -171,20 +170,17 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
       }, controller.signal)
       if (controller.signal.aborted || generationRef.current !== generation) return
       page.team.teamRef = appRef
-      if (page.items.some(member => member.isMe === true)) {
-        selfMemberPageCursorRef.current = pageCursor
-      }
-      const savedOverride = nicknameRevisionRef.current !== nickRev ? savedSelfNicknameRef.current : undefined
-      if (savedOverride !== undefined) {
-        const nextArkme = savedOverride.arkmeNickname.trim()
-        const validArkme = nextArkme !== '' && nextArkme !== '团队成员' ? nextArkme : ''
+      const freshSelf = page.items.some(member => member.isMe === true && member.teamNickname !== undefined)
+      const pendingSaved = savedSelfRef.current
+      if (pendingSaved !== undefined && (nickEpochRef.current !== startEpoch || !freshSelf)) {
+        const validArkme = normalizeTeamGlobalNickname(pendingSaved.arkmeNickname)
         page.items = page.items.map(member => member.isMe !== true ? member : {
           ...member,
-          teamNickname: savedOverride.teamNickname,
-          ...(validArkme !== '' ? { arkmeNickname: validArkme, displayName: validArkme } : {}),
+          teamNickname: pendingSaved.teamNickname,
+          ...(validArkme !== undefined ? { arkmeNickname: validArkme, displayName: validArkme } : {}),
         })
-      } else if (page.items.some(member => member.isMe === true && member.teamNickname !== undefined)) {
-        savedSelfNicknameRef.current = undefined
+      } else if (freshSelf) {
+        savedSelfRef.current = undefined
         setSavedSelfNickname(undefined)
       }
       setState(current => {
@@ -225,8 +221,6 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
       controllerRef.current?.abort()
       actionController.abort()
       actionControllerRef.current = undefined
-      nicknameRefreshRef.current?.abort()
-      nicknameRefreshRef.current = undefined
       for (const request of avatarRequests.current.values()) request.abort()
       avatarRequests.current.clear()
     }
@@ -407,11 +401,10 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   )
 
   const handleSelfNicknameSaved = useCallback((result: TeamMemberNicknameUpdateResult) => {
-    nicknameRevisionRef.current += 1
-    savedSelfNicknameRef.current = result
+    nickEpochRef.current += 1
+    savedSelfRef.current = result
     setSavedSelfNickname(result)
-    const nextArkme = result.arkmeNickname.trim()
-    const validArkme = nextArkme !== '' && nextArkme !== '团队成员' ? nextArkme : ''
+    const validArkme = normalizeTeamGlobalNickname(result.arkmeNickname)
     setState(current => {
       if (!current.page) return current
       return {
@@ -423,7 +416,7 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
             return {
               ...member,
               teamNickname: result.teamNickname,
-              ...(validArkme !== '' ? { arkmeNickname: validArkme, displayName: validArkme } : {}),
+              ...(validArkme !== undefined ? { arkmeNickname: validArkme, displayName: validArkme } : {}),
             }
           }),
         },
@@ -432,53 +425,15 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   }, [])
 
   const currentTeamKey = state.page?.team.key
-  const currentTeamAppRef = state.page?.team.teamRef
   useEffect(() => {
-    if (!currentTeamKey || !currentTeamAppRef) return
+    if (!currentTeamKey) return
     return subscribeTeamMemberNicknameChanges(event => {
       if (event.accountKey !== accountKey || event.teamKey !== currentTeamKey) return
-      nicknameRefreshRef.current?.abort()
-      const controller = new AbortController()
-      nicknameRefreshRef.current = controller
-      const nickRev = nicknameRevisionRef.current
-      const cursor = selfMemberPageCursorRef.current
-      void callArkme<TeamMembers>('team.app.members', {
-        teamRef: currentTeamAppRef,
-        limit: 50,
-        avatarMode: 'deferred',
-        ...(cursor === undefined ? {} : { pageCursor: cursor }),
-      }, controller.signal).then(page => {
-        if (controller.signal.aborted || nicknameRevisionRef.current !== nickRev) return
-        const freshSelf = page.items.find(member => member.isMe === true)
-        if (!freshSelf || freshSelf.teamNickname !== undefined) {
-          savedSelfNicknameRef.current = undefined
-          setSavedSelfNickname(undefined)
-        }
-        setState(current => {
-          if (!current.page) return current
-          return {
-            ...current,
-            page: {
-              ...current.page,
-              items: current.page.items.map(member => {
-                if (member.isMe !== true) return member
-                if (!freshSelf) {
-                  const { teamNickname: _stale, ...rest } = member
-                  return rest
-                }
-                if (freshSelf.teamNickname === undefined) return member
-                return {
-                  ...member,
-                  teamNickname: freshSelf.teamNickname,
-                  ...(freshSelf.arkmeNickname === undefined ? {} : { arkmeNickname: freshSelf.arkmeNickname, displayName: freshSelf.arkmeNickname }),
-                }
-              }),
-            },
-          }
-        })
-      }).catch(() => undefined)
+      // Invalidate any older in-flight snapshot and rebuild through the single read owner.
+      nickEpochRef.current += 1
+      void load(undefined, true)
     })
-  }, [accountKey, currentTeamKey, currentTeamAppRef])
+  }, [accountKey, currentTeamKey, load])
 
   if (state.status === 'loading') {
     return <div className="arkme-team-detail-status" role="status">{tr("正在加载团队成员…")}</div>

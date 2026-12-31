@@ -161,9 +161,9 @@ export interface TeamReceipts {
 export const TEAM_MEMBER_NICKNAME_MAX_RUNES = 20
 
 // Matches Go unicode.IsSpace (used by strings.TrimSpace in jotmo-team SanitizeRunes):
-// U+0085 is trimmed while U+FEFF is preserved, unlike JS String.prototype.trim().
-const GO_SPACE_PREFIX = /^[\t\n\v\f\r \u0085\u00a0\p{Zs}]+/u
-const GO_SPACE_SUFFIX = /[\t\n\v\f\r \u0085\u00a0\p{Zs}]+$/u
+// U+0085, U+2028, U+2029 are trimmed while U+FEFF is preserved, unlike JS String.prototype.trim().
+const GO_SPACE_PREFIX = /^\p{White_Space}+/u
+const GO_SPACE_SUFFIX = /\p{White_Space}+$/u
 
 function trimGoSpace(raw: string): string {
   return raw.replace(GO_SPACE_PREFIX, '').replace(GO_SPACE_SUFFIX, '')
