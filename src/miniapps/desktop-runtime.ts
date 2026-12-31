@@ -807,6 +807,15 @@ export class ArkmeDesktopMiniAppRuntime {
               ),
             )
           : undefined
+        const declaredRequiredScopes = Array.isArray(rec.declaredRequiredScopes)
+          ? Array.from(
+              new Set(
+                rec.declaredRequiredScopes
+                  .filter((s): s is string => typeof s === 'string' && s.trim() !== '')
+                  .map((s) => s.trim()),
+              ),
+            )
+          : undefined
         this.persistedGrants.set(installationId, {
           installationId,
           extensionId,
@@ -814,6 +823,7 @@ export class ArkmeDesktopMiniAppRuntime {
           webSha256,
           grants,
           ...(declaredScopes !== undefined ? { declaredScopes } : {}),
+          ...(declaredRequiredScopes !== undefined ? { declaredRequiredScopes } : {}),
           ...(rec.declaredScopesIncomplete === true ? { declaredScopesIncomplete: true } : {}),
           updatedAt: typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0,
         })
@@ -864,7 +874,9 @@ export class ArkmeDesktopMiniAppRuntime {
     }
   }
 
-  private recoverLegacyDeclaredScopes(saved: PersistedDesktopGrantRecord): string[] | undefined {
+  private recoverLegacyManifestScopes(
+    saved: PersistedDesktopGrantRecord,
+  ): { declaredScopes: string[]; declaredRequiredScopes: string[] } | undefined {
     if (!this.persistGrantsToDisk) return undefined
     const shaPrefix = saved.webSha256.slice(0, 12)
     if (!shaPrefix || !MINIAPP_ID_RE.test(saved.extensionId) || !/^[0-9A-Za-z._-]+$/.test(saved.version)) {
@@ -886,17 +898,27 @@ export class ArkmeDesktopMiniAppRuntime {
     }
     try {
       const parsed = JSON.parse(readFileSync(cachedManifestPath, 'utf8')) as { permissions?: unknown }
-      if (!Array.isArray(parsed.permissions)) return []
-      return Array.from(
-        new Set(
-          parsed.permissions
-            .map((p) => (p && typeof p === 'object' && !Array.isArray(p) ? String((p as { scope?: unknown }).scope ?? '').trim() : ''))
-            .filter((s) => s !== ''),
-        ),
-      )
+      if (!Array.isArray(parsed.permissions)) return { declaredScopes: [], declaredRequiredScopes: [] }
+      const declared = new Set<string>()
+      const required = new Set<string>()
+      for (const p of parsed.permissions) {
+        if (!p || typeof p !== 'object' || Array.isArray(p)) continue
+        const scope = String((p as { scope?: unknown }).scope ?? '').trim()
+        if (!scope) continue
+        declared.add(scope)
+        if ((p as { required?: unknown }).required === true) required.add(scope)
+      }
+      return {
+        declaredScopes: Array.from(declared),
+        declaredRequiredScopes: Array.from(required),
+      }
     } catch {
       return undefined
     }
+  }
+
+  private recoverLegacyDeclaredScopes(saved: PersistedDesktopGrantRecord): string[] | undefined {
+    return this.recoverLegacyManifestScopes(saved)?.declaredScopes
   }
 
   private restorePersistedGrants(
@@ -1029,15 +1051,22 @@ export class ArkmeDesktopMiniAppRuntime {
     )
     const exactPackageMatch = saved.version === version && saved.webSha256 === webSha256.toLowerCase()
     let resolvedPrevDeclared = saved.declaredScopes
-    if (resolvedPrevDeclared === undefined) {
+    let resolvedPrevRequired = saved.declaredRequiredScopes
+    if (resolvedPrevDeclared === undefined || resolvedPrevRequired === undefined) {
       if (exactPackageMatch) {
-        resolvedPrevDeclared = Array.from(declaredScopes)
+        const nextDeclared = resolvedPrevDeclared ?? Array.from(declaredScopes)
+        const nextRequired = resolvedPrevRequired ?? normalizedPermissions.filter((p) => p.required).map((p) => p.scope)
+        resolvedPrevDeclared = nextDeclared
+        resolvedPrevRequired = nextRequired
         this.savePersistedGrant({
           ...saved,
-          declaredScopes: resolvedPrevDeclared,
+          declaredScopes: nextDeclared,
+          declaredRequiredScopes: nextRequired,
         })
       } else {
-        resolvedPrevDeclared = this.recoverLegacyDeclaredScopes(saved)
+        const recovered = this.recoverLegacyManifestScopes(saved)
+        if (resolvedPrevDeclared === undefined) resolvedPrevDeclared = recovered?.declaredScopes
+        if (resolvedPrevRequired === undefined) resolvedPrevRequired = recovered?.declaredRequiredScopes
       }
     }
     const historyIncomplete = resolvedPrevDeclared === undefined || saved.declaredScopesIncomplete === true
@@ -1185,6 +1214,11 @@ export class ArkmeDesktopMiniAppRuntime {
   private resolveLocalDeclaredScopes(saved: PersistedDesktopGrantRecord | undefined): string[] | undefined {
     if (!saved) return undefined
     return saved.declaredScopes ?? this.recoverLegacyDeclaredScopes(saved)
+  }
+
+  private resolveLocalDeclaredRequiredScopes(saved: PersistedDesktopGrantRecord | undefined): string[] | undefined {
+    if (!saved) return undefined
+    return saved.declaredRequiredScopes ?? this.recoverLegacyManifestScopes(saved)?.declaredRequiredScopes
   }
 
   private projectCloudGrantsForDesktop(
@@ -1337,7 +1371,7 @@ export class ArkmeDesktopMiniAppRuntime {
     latest:
       | { ok: true; exists: false; revoked: false; grantRevision: -1; authoritativePrior: undefined; recoveredPriorDeclared: undefined; priorUnknown: false }
       | { ok: true; exists: true; revoked: true; grantRevision: number; authoritativePrior: undefined; recoveredPriorDeclared: undefined; priorUnknown: true }
-      | { ok: true; exists: true; revoked: false; grantRevision: number; authoritativePrior: PersistedDesktopGrantRecord; recoveredPriorDeclared?: string[]; priorUnknown: boolean }
+      | { ok: true; exists: true; revoked: false; grantRevision: number; authoritativePrior: PersistedDesktopGrantRecord; recoveredPriorDeclared?: string[]; recoveredPriorRequiredDeclared?: string[]; priorUnknown: boolean }
       | { ok: false },
   ): never {
     this.grantRevisions.set(session.installationId, currentRevision + 1)
@@ -1408,6 +1442,7 @@ export class ArkmeDesktopMiniAppRuntime {
           webSha256: cloudAuth.webSha256 || session.webSha256.toLowerCase(),
           grants: projected.all,
           ...(preservedDeclared.length > 0 ? { declaredScopes: preservedDeclared } : {}),
+          ...(latest.recoveredPriorRequiredDeclared !== undefined ? { declaredRequiredScopes: latest.recoveredPriorRequiredDeclared } : {}),
           ...(latest.priorUnknown ? { declaredScopesIncomplete: true } : {}),
           updatedAt: Date.now(),
         })
@@ -1468,6 +1503,7 @@ export class ArkmeDesktopMiniAppRuntime {
         grantRevision: number
         authoritativePrior: PersistedDesktopGrantRecord
         recoveredPriorDeclared?: string[]
+        recoveredPriorRequiredDeclared?: string[]
         priorUnknown: boolean
       }
     | { ok: false }
@@ -1534,10 +1570,16 @@ export class ArkmeDesktopMiniAppRuntime {
         && localPriorSaved.webSha256.toLowerCase() === cloudWebSha256,
       )
       const localDeclared = localMatchesCloudArtifact && localPriorSaved
-        ? (localPriorSaved.declaredScopes ?? this.recoverLegacyDeclaredScopes(localPriorSaved))
+        ? this.resolveLocalDeclaredScopes(localPriorSaved)
+        : undefined
+      const localRequiredDeclared = localMatchesCloudArtifact && localPriorSaved
+        ? this.resolveLocalDeclaredRequiredScopes(localPriorSaved)
         : undefined
       const hasLocalDeclared = Array.isArray(localDeclared) && localDeclared.length > 0
       const recoveredPriorDeclared = hasLocalDeclared ? localDeclared : undefined
+      const recoveredPriorRequiredDeclared = hasLocalDeclared && Array.isArray(localRequiredDeclared)
+        ? localRequiredDeclared
+        : undefined
       const priorUnknown = !hasLocalDeclared
       const authoritativePrior: PersistedDesktopGrantRecord = {
         installationId,
@@ -1546,6 +1588,7 @@ export class ArkmeDesktopMiniAppRuntime {
         webSha256: cloudWebSha256,
         grants: cloudGrants,
         ...(recoveredPriorDeclared ? { declaredScopes: recoveredPriorDeclared } : {}),
+        ...(recoveredPriorRequiredDeclared !== undefined ? { declaredRequiredScopes: recoveredPriorRequiredDeclared } : {}),
         ...(priorUnknown ? { declaredScopesIncomplete: true } : {}),
         updatedAt: Date.now(),
       }
@@ -1556,6 +1599,7 @@ export class ArkmeDesktopMiniAppRuntime {
         grantRevision,
         authoritativePrior,
         ...(recoveredPriorDeclared ? { recoveredPriorDeclared } : {}),
+        ...(recoveredPriorRequiredDeclared !== undefined ? { recoveredPriorRequiredDeclared } : {}),
         priorUnknown,
       }
     } catch (error) {
@@ -1590,6 +1634,7 @@ export class ArkmeDesktopMiniAppRuntime {
     resolveAutoGrants: (ctx: {
       authoritativePrior?: PersistedDesktopGrantRecord
       recoveredPriorDeclared?: string[]
+      recoveredPriorRequiredDeclared?: string[]
       priorUnknown: boolean
     }) => {
       autoGrants: DesktopMiniAppGrantInput[]
@@ -1631,6 +1676,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const expectedGrantRevision = cloudState.grantRevision
     let authoritativePrior = cloudState.authoritativePrior
     const recoveredPriorDeclared = cloudState.recoveredPriorDeclared
+    const recoveredPriorRequiredDeclared = cloudState.exists ? cloudState.recoveredPriorRequiredDeclared : undefined
     const priorUnknown = cloudState.priorUnknown
     let localOptedOutActivity = false
     if (authoritativePrior) {
@@ -1651,6 +1697,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const decision = input.resolveAutoGrants({
       ...(authoritativePrior ? { authoritativePrior } : {}),
       ...(recoveredPriorDeclared ? { recoveredPriorDeclared } : {}),
+      ...(recoveredPriorRequiredDeclared !== undefined ? { recoveredPriorRequiredDeclared } : {}),
       priorUnknown,
     })
     if (decision.autoGrants === null) {
@@ -1695,6 +1742,7 @@ export class ArkmeDesktopMiniAppRuntime {
       webSha256: input.webSha256.toLowerCase(),
       grants: decision.autoGrants.map((g) => cloneWireGrant(g)),
       declaredScopes: cumulativeDeclaredScopes,
+      declaredRequiredScopes: input.normalizedPermissions.filter((p) => p.required).map((p) => p.scope),
       ...(stillIncomplete ? { declaredScopesIncomplete: true } : {}),
       updatedAt: Date.now(),
     })
@@ -2841,9 +2889,13 @@ export class ArkmeDesktopMiniAppRuntime {
         const recoveredPriorDeclared = priorSaved && priorSaved.extensionId === extensionId && priorSaved.declaredScopesIncomplete !== true
           ? this.resolveLocalDeclaredScopes(priorSaved)
           : undefined
+        const recoveredPriorRequiredDeclared = priorSaved && priorSaved.extensionId === extensionId && priorSaved.declaredScopesIncomplete !== true
+          ? this.resolveLocalDeclaredRequiredScopes(priorSaved)
+          : undefined
         const evalPolicy = (
           prior: PersistedDesktopGrantRecord | undefined,
           priorDeclared: string[] | undefined,
+          priorRequiredDeclared: string[] | undefined,
         ) => evaluateDesktopMiniAppOpenPolicy({
           appName: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : extensionId,
           trustTier: verifiedIdentity.trustTier,
@@ -2858,13 +2910,17 @@ export class ArkmeDesktopMiniAppRuntime {
           ...(parsedLaunchTeamId !== undefined ? { launchTeamId: parsedLaunchTeamId } : {}),
           ...(prior ? {
             priorSaved: (() => {
-              const { declaredScopes: _ignoredDeclared, ...priorRest } = prior
-              return { ...priorRest, ...(priorDeclared ? { declaredScopes: priorDeclared } : {}) }
+              const { declaredScopes: _ignoredDeclared, declaredRequiredScopes: _ignoredRequired, ...priorRest } = prior
+              return {
+                ...priorRest,
+                ...(priorDeclared ? { declaredScopes: priorDeclared } : {}),
+                ...(priorRequiredDeclared !== undefined ? { declaredRequiredScopes: priorRequiredDeclared } : {}),
+              }
             })(),
           } : {}),
           extensionId,
         })
-        const plan = evalPolicy(priorSaved, recoveredPriorDeclared)
+        const plan = evalPolicy(priorSaved, recoveredPriorDeclared, recoveredPriorRequiredDeclared)
         evaluatedOpenPlan = plan
         if (plan.planMode !== 'direct_open' || !plan.autoGrants) return
         const shareRef = input.shareRef?.trim() || undefined
@@ -2876,8 +2932,8 @@ export class ArkmeDesktopMiniAppRuntime {
           normalizedPermissions,
           ...(shareRef ? { shareRef } : {}),
           ...(input.signal === undefined ? {} : { signal: input.signal }),
-          resolveAutoGrants: ({ authoritativePrior, recoveredPriorDeclared: cloudDeclared }) => {
-            const reEvaluated = evalPolicy(authoritativePrior, cloudDeclared)
+          resolveAutoGrants: ({ authoritativePrior, recoveredPriorDeclared: cloudDeclared, recoveredPriorRequiredDeclared: cloudRequiredDeclared }) => {
+            const reEvaluated = evalPolicy(authoritativePrior, cloudDeclared, cloudRequiredDeclared)
             if (reEvaluated.planMode !== 'direct_open' || !reEvaluated.autoGrants) {
               return { autoGrants: null, fallbackPlan: reEvaluated }
             }
@@ -4309,6 +4365,7 @@ export class ArkmeDesktopMiniAppRuntime {
           webSha256: session.webSha256.toLowerCase(),
           grants: sanitized.map((g) => cloneWireGrant(g)),
           declaredScopes: cumulativeDeclaredScopes,
+          declaredRequiredScopes: session.permissions.filter((p) => p.required).map((p) => p.scope),
           ...(stillIncomplete ? { declaredScopesIncomplete: true } : {}),
           updatedAt: Date.now(),
         })

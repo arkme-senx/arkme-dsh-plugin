@@ -183,6 +183,7 @@ describe('Desktop MiniApp Open Policy v2 (1B redline-safe direct open & single-c
         extensionId: 'mp-6677889900aabbccddeeff1122334455',
         grants: [{ scope: 'team_intake:read', range: 'all' }],
         declaredScopes: ['team_intake:read'],
+        declaredRequiredScopes: ['team_intake:read'],
       },
       extensionId: 'mp-6677889900aabbccddeeff1122334455',
     })
@@ -667,6 +668,7 @@ describe('ArkmeMiniAppPlayerModal one-time social & single-card consent UI', () 
         extensionId: 'mp-e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5',
         grants: [{ scope: 'team_intake:read', range: 'selected_teams', allowed_team_ids: [1] }],
         declaredScopes: ['team_intake:read'],
+        declaredRequiredScopes: ['team_intake:read'],
       },
     })
     expect(postMergeOptional.planMode).toBe('direct_open')
@@ -700,6 +702,7 @@ describe('ArkmeMiniAppPlayerModal one-time social & single-card consent UI', () 
         extensionId: 'mp-e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5',
         grants: [{ scope: 'team_intake:read', range: 'selected_teams', allowed_team_ids: [1] }],
         declaredScopes: ['team_intake:read'],
+        declaredRequiredScopes: ['team_intake:read'],
       },
     })
     expect(postMergeRequired.planMode).toBe('legacy')
@@ -717,6 +720,7 @@ describe('ArkmeMiniAppPlayerModal one-time social & single-card consent UI', () 
         extensionId: 'mp-f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6',
         grants: [{ scope: 'storage:private', range: 'created_by_app' as const }],
         declaredScopes: ['storage:private'],
+        declaredRequiredScopes: ['storage:private'],
       },
     }
     const optionalReadPerms = [
@@ -761,5 +765,60 @@ describe('ArkmeMiniAppPlayerModal one-time social & single-card consent UI', () 
       normalizedPermissions: requiredReadPerms,
     })
     expect(requiredPlan.planMode).toBe('legacy')
+  })
+
+  it('fails closed to legacy when historical required status is unknown or record:read is promoted optional->required (R3-003)', () => {
+    const promotedPerms = [
+      { scope: 'storage:private', default_range: 'created_by_app', reason: '保存', required: true },
+      { scope: 'record:read', default_range: 'all', reason: '读取', required: true },
+      { scope: 'location:attest', default_range: 'all', reason: '定位', required: false },
+    ]
+    const commonArgs = {
+      appName: '社区读取工具',
+      trustTier: 'community' as const,
+      firstPartyOfficial: false,
+      isPublic: true,
+      hasAcknowledgedPublicSocial: true,
+      extensionId: 'mp-f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f7',
+      openPolicy: {
+        policy_version: 'v2' as const,
+        mode: 'direct_auto' as const,
+        redline_safe: true,
+        auto_grants: [
+          { scope: 'storage:private', range: 'created_by_app' as const },
+          { scope: 'record:read', range: 'all' as const },
+        ],
+      },
+      manifest: { name: '社区读取工具', permissions: promotedPerms },
+      normalizedPermissions: promotedPerms,
+    }
+
+    // Cloud-only history without declaredRequiredScopes must fail closed to legacy.
+    const unknownHistoryPlan = evaluateDesktopMiniAppOpenPolicy({
+      ...commonArgs,
+      priorSaved: {
+        extensionId: 'mp-f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f7',
+        grants: [
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'record:read', range: 'all' },
+        ],
+      },
+    })
+    expect(unknownHistoryPlan.planMode).toBe('legacy')
+
+    // Local history proves record:read was optional (not in declaredRequiredScopes) -> fail closed to legacy.
+    const promotedFromOptionalPlan = evaluateDesktopMiniAppOpenPolicy({
+      ...commonArgs,
+      priorSaved: {
+        extensionId: 'mp-f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f7',
+        grants: [
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'record:read', range: 'all' },
+        ],
+        declaredScopes: ['storage:private', 'record:read'],
+        declaredRequiredScopes: ['storage:private'],
+      },
+    })
+    expect(promotedFromOptionalPlan.planMode).toBe('legacy')
   })
 })
