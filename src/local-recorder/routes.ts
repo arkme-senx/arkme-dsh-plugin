@@ -151,6 +151,7 @@ export async function callLocalRecorder(
         return {
           acceptedBlocks: res.acceptedBlocks,
           reclaimedBlocks: res.reclaimedBlocks,
+          started: res.started,
           snapshot: mergeCaseSnapshot(res.snapshot, caseSnap),
         }
       }

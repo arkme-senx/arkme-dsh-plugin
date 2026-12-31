@@ -15,11 +15,17 @@ import {
 
 const HANDOFF_BATCH_SIZE = 16
 const RECLAIM_BATCH_MAX = 16
+const MAINTAIN_BURST_SIZE = 16
+const VERIFY_RECLAIM_CONCURRENCY = 4
 const AKRH_TRAILER_BYTES = 48
 const JSC1_HEADER_BYTES = 16
 const JSC1_OVERHEAD_BYTES = 32
+const JSC1_SUCCESS_0X13_PAYLOAD_LEN = 60 // AKRS(28) + SHA256(32)
+const JSC1_SUCCESS_0X15_PAYLOAD_LEN = 36 // AKRS(28) + version(4) + more(4)
 const JSC1_SUCCESS_0X17_PAYLOAD_LEN = 36 // AKRS(28) + block_sequence(8)
 const SESSION_RENEW_MARGIN_MS = 180_000
+/** JW_Recoder v2.5.6 closes usb_channel after 60s without a JSC1 frame; renew proactively at 40s. */
+const DEVICE_CHANNEL_IDLE_RENEW_MS = 40_000
 const SAFE_BLOCK_FILE_RE = /^blk_\d+_\d+\.bin$/
 
 export interface PendantUsbDeviceRpcPort {
@@ -206,12 +212,28 @@ export function verifyAkrhTrailer(rawBlock: Buffer, trailer: Buffer): { status: 
   return { status: 0, digestHex }
 }
 
+export interface PendantUsbReclaimProgress {
+  phase: 'preparing' | 'verifying' | 'reclaiming' | 'maintaining'
+  detail: string
+  verifiedBlocks: number
+  acceptedBlocks: number
+  reclaimedBlocks: number
+  totalBlocks: number
+}
+
 interface ActiveBridgeSession {
   sessionToken: string
   expiresAtMs: number
+  lastDeviceFrameAtMs: number
   caseId: string
   accessGeneration: string
   appliedGeneration: string
+}
+
+function needsChannelRenewal(session: ActiveBridgeSession): boolean {
+  const now = Date.now()
+  return now + SESSION_RENEW_MARGIN_MS >= session.expiresAtMs ||
+    now - session.lastDeviceFrameAtMs >= DEVICE_CHANNEL_IDLE_RENEW_MS
 }
 
 /** Runs the 2-step zero-key-leak LINK_HELLO / LINK_FINISH handshake via jotmo-device usb-bridge. */
@@ -222,7 +244,8 @@ export async function openUsbBridgeChannel(
   signal: AbortSignal,
 ): Promise<ActiveBridgeSession> {
   const env = bridgeEnvironment(rpc.environment())
-  const begin = await rpc.postDevice<UsbBridgeBeginResponse>(
+  const begin = await postDeviceWithRateRetry<UsbBridgeBeginResponse>(
+    rpc,
     '/api/v1/device/recorder/usb-bridge/begin',
     { environment: env, recorder_id: recorderId },
     signal,
@@ -239,7 +262,8 @@ export async function openUsbBridgeChannel(
   const challengeDoc = JSON.parse(challengeLine.slice('LINK_CHALLENGE:'.length).trim()) as { answer?: string }
   if (!challengeDoc.answer) throw new Error('吊坠握手响应缺少 challenge answer')
 
-  const finish = await rpc.postDevice<UsbBridgeFinishResponse>(
+  const finish = await postDeviceWithRateRetry<UsbBridgeFinishResponse>(
+    rpc,
     '/api/v1/device/recorder/usb-bridge/finish',
     { pending_token: begin.pending_token, answer_hex: challengeDoc.answer },
     signal,
@@ -256,6 +280,7 @@ export async function openUsbBridgeChannel(
   return {
     sessionToken: finish.session_token,
     expiresAtMs: finish.expires_at_ms,
+    lastDeviceFrameAtMs: Date.now(),
     caseId: begin.case_id,
     accessGeneration: begin.access_generation,
     appliedGeneration: begin.applied_generation,
@@ -399,8 +424,209 @@ async function postDeviceWithRateRetry<T>(
   }
 }
 
+/** Retries ONLY structured HTTP 429 for binary endpoints (e.g. /verify-reclaim-block). */
+async function postDeviceBinaryWithRateRetry<T>(
+  rpc: PendantUsbDeviceRpcPort,
+  path: string,
+  body: Buffer,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted()
+    try {
+      return await rpc.postDeviceBinary<T>(path, body, headers, signal)
+    } catch (err) {
+      const waitMs = attempt < 4 ? rateLimitDelayMs(err, attempt) : null
+      if (waitMs === null) throw err
+      await delay(waitMs, undefined, { signal })
+    }
+  }
+}
+
 function packLogicalBlockKey(sequence: number, physical: number): bigint {
   return (BigInt(sequence >>> 0) << 32n) | BigInt(physical >>> 0)
+}
+
+/**
+ * Prepares the JW_Recoder v2.5.6 export/retention view (0x11 PREPARE_RETENTION -> 0x10 PREPARE_EXPORT)
+ * required before 0x14 LIST_BLOCKS, 0x17 READ_HANDOFF_RAW, and 0x13 ACCEPT_HANDOFF.
+ */
+async function prepareUsbBridgeExportView(params: {
+  transport: RecorderTransport
+  rpc: PendantUsbDeviceRpcPort
+  recorderId: string
+  session: ActiveBridgeSession
+  signal: AbortSignal
+  requireRetention: boolean
+  checkGuard?: (() => Promise<void>) | undefined
+  onStatus?: ((detail: string) => void) | undefined
+}): Promise<{ session: ActiveBridgeSession; volumeId: string; generation: number }> {
+  const { transport, rpc, recorderId, signal, requireRetention, checkGuard, onStatus } = params
+  let session = params.session
+  let volumeId = ''
+  let generation = 0
+
+  const renewIfNeeded = async () => {
+    if (needsChannelRenewal(session)) {
+      session = await openUsbBridgeChannel(transport, rpc, recorderId, signal)
+    }
+  }
+
+  // Step 1: 0x11 PREPARE_RETENTION
+  onStatus?.('正在准备吊坠存储视图…')
+  {
+    await renewIfNeeded()
+    const step = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+      rpc,
+      '/api/v1/device/recorder/usb-bridge/read-step',
+      { session_token: session.sessionToken, op: 'prepare_retention' },
+      signal,
+    )
+    session.sessionToken = step.session_token
+    session.expiresAtMs = step.expires_at_ms
+    let frame = step.next_frames?.[0]
+    if (!frame) throw new Error('桥接未返回 prepare_retention 指令帧')
+
+    let retentionDone = false
+    for (let attempt = 0; attempt < 64; attempt++) {
+      signal.throwIfAborted()
+      await checkGuard?.()
+      await transport.write(Buffer.from(frame.frame_b64, 'base64'))
+      const reply = await readExactJsc1Frame(transport, signal)
+      session.lastDeviceFrameAtMs = Date.now()
+      const willRenew = needsChannelRenewal(session)
+      const nextStep = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+        rpc,
+        '/api/v1/device/recorder/usb-bridge/read-step',
+        {
+          session_token: session.sessionToken,
+          op: willRenew ? 'unseal_only' : 'prepare_retention_continue',
+          previous_replies: [{ kind: frame.kind, frames: [reply.frame.toString('base64')] }],
+        },
+        signal,
+      )
+      session.sessionToken = nextStep.session_token
+      session.expiresAtMs = nextStep.expires_at_ms
+      const decoded = nextStep.decoded_replies?.[0]
+      if (!decoded) throw new Error('桥接未返回 prepare_retention 解密结果')
+      if (decoded.status === 0) {
+        if (decoded.volume_id) volumeId = decoded.volume_id
+        if (decoded.generation) generation = decoded.generation
+        retentionDone = true
+        break
+      }
+      if (decoded.status === 4) {
+        if (requireRetention) {
+          throw new Error('吊坠保留区元数据异常，暂不支持释放空间（请放回充电盒或通过蓝牙格式化处理）')
+        }
+        // Read-only mirror path proceeds cleanly even if retention metadata is damaged (matches JW_Station).
+        retentionDone = true
+        break
+      }
+      if (decoded.status === 5) {
+        await delay(20, undefined, { signal })
+        if (willRenew) {
+          session = await openUsbBridgeChannel(transport, rpc, recorderId, signal)
+          const restarted = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+            rpc,
+            '/api/v1/device/recorder/usb-bridge/read-step',
+            { session_token: session.sessionToken, op: 'prepare_retention' },
+            signal,
+          )
+          session.sessionToken = restarted.session_token
+          session.expiresAtMs = restarted.expires_at_ms
+          frame = restarted.next_frames?.[0]
+        } else {
+          frame = nextStep.next_frames?.[0]
+        }
+        if (!frame) throw new Error('桥接未返回 prepare_retention 续步指令帧')
+        continue
+      }
+      throw new Error(`准备吊坠存储视图失败（状态 ${decoded.status}）`)
+    }
+    if (!retentionDone) {
+      throw new Error('吊坠存储视图长时间未就绪，请稍后重试')
+    }
+  }
+
+  // Step 2: 0x10 PREPARE_EXPORT (bounded single-trip continuation loop up to 600 steps for full 512 MB flash)
+  onStatus?.('正在准备吊坠录音索引…')
+  {
+    await renewIfNeeded()
+    const step = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+      rpc,
+      '/api/v1/device/recorder/usb-bridge/read-step',
+      { session_token: session.sessionToken, op: 'prepare_export' },
+      signal,
+    )
+    session.sessionToken = step.session_token
+    session.expiresAtMs = step.expires_at_ms
+    let frame = step.next_frames?.[0]
+    if (!frame) throw new Error('桥接未返回 prepare_export 指令帧')
+
+    let exportPrepared = false
+    let prevCompleted = 0
+    for (let attempt = 0; attempt < 600; attempt++) {
+      signal.throwIfAborted()
+      await checkGuard?.()
+      await transport.write(Buffer.from(frame.frame_b64, 'base64'))
+      const reply = await readExactJsc1Frame(transport, signal)
+      session.lastDeviceFrameAtMs = Date.now()
+      const willRenew = needsChannelRenewal(session)
+      const nextStep = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+        rpc,
+        '/api/v1/device/recorder/usb-bridge/read-step',
+        {
+          session_token: session.sessionToken,
+          op: willRenew ? 'unseal_only' : 'prepare_export_continue',
+          previous_replies: [{ kind: frame.kind, frames: [reply.frame.toString('base64')] }],
+        },
+        signal,
+      )
+      session.sessionToken = nextStep.session_token
+      session.expiresAtMs = nextStep.expires_at_ms
+      const decoded = nextStep.decoded_replies?.[0]
+      if (!decoded) throw new Error('桥接未返回 prepare_export 解密结果')
+      if (decoded.status === 0) {
+        exportPrepared = true
+        break
+      }
+      if (decoded.status === 5) {
+        const completed = decoded.completed ?? 0
+        const total = decoded.total ?? 0
+        if (total > 0) {
+          const pct = Math.min(99, Math.round((completed / total) * 100))
+          onStatus?.(`正在准备吊坠录音索引 (${pct}%)…`)
+        }
+        const advanced = completed > prevCompleted
+        if (advanced) prevCompleted = completed
+        else await delay(20, undefined, { signal })
+        if (willRenew) {
+          session = await openUsbBridgeChannel(transport, rpc, recorderId, signal)
+          const restarted = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+            rpc,
+            '/api/v1/device/recorder/usb-bridge/read-step',
+            { session_token: session.sessionToken, op: 'prepare_export' },
+            signal,
+          )
+          session.sessionToken = restarted.session_token
+          session.expiresAtMs = restarted.expires_at_ms
+          frame = restarted.next_frames?.[0]
+        } else {
+          frame = nextStep.next_frames?.[0]
+        }
+        if (!frame) throw new Error('桥接未返回 prepare_export 续步指令帧')
+        continue
+      }
+      throw new Error(`准备录音索引失败（状态 ${decoded.status}）`)
+    }
+    if (!exportPrepared) {
+      throw new Error('吊坠录音索引长时间未就绪，请稍后重试')
+    }
+  }
+
+  return { session, volumeId, generation }
 }
 
 /**
@@ -442,158 +668,28 @@ export async function mirrorBoundPendantViaUsbBridge(params: {
   let session = await openUsbBridgeChannel(transport, rpc, recorderId, signal)
 
   const renewIfNeeded = async () => {
-    if (Date.now() + SESSION_RENEW_MARGIN_MS >= session.expiresAtMs) {
+    if (needsChannelRenewal(session)) {
       session = await openUsbBridgeChannel(transport, rpc, recorderId, signal)
     }
   }
 
-  // Step 1: 0x11 PREPARE_RETENTION (matches JW_Station: initializes retention.ready and seals
-  // any open partial tail block cleanly via metadata checkpoint so 0x17 can read the latest recording,
-  // without altering or erasing any historical audio data).
-  report({ phase: 'connecting', detail: '正在准备吊坠存储视图…' })
-  {
-    let step = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
-      rpc,
-      '/api/v1/device/recorder/usb-bridge/read-step',
-      { session_token: session.sessionToken, op: 'prepare_retention' },
-      signal,
-    )
-    session.sessionToken = step.session_token
-    session.expiresAtMs = step.expires_at_ms
-    let frame = step.next_frames?.[0]
-    if (!frame) throw new Error('桥接未返回 prepare_retention 指令帧')
-
-    let retentionDone = false
-    for (let attempt = 0; attempt < 64; attempt++) {
-      signal.throwIfAborted()
-      await checkGuard?.()
-      await transport.write(Buffer.from(frame.frame_b64, 'base64'))
-      const reply = await readExactJsc1Frame(transport, signal)
-      const needsRenew = Date.now() + SESSION_RENEW_MARGIN_MS >= session.expiresAtMs
-      const nextStep = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
-        rpc,
-        '/api/v1/device/recorder/usb-bridge/read-step',
-        {
-          session_token: session.sessionToken,
-          op: needsRenew ? 'unseal_only' : 'prepare_retention_continue',
-          previous_replies: [{ kind: frame.kind, frames: [reply.frame.toString('base64')] }],
-        },
-        signal,
-      )
-      session.sessionToken = nextStep.session_token
-      session.expiresAtMs = nextStep.expires_at_ms
-      const decoded = nextStep.decoded_replies?.[0]
-      if (!decoded) throw new Error('桥接未返回 prepare_retention 解密结果')
-      if (decoded.status === 0 || decoded.status === 4) {
-        // status=4 (STORAGE_IO_ERROR): retention metadata damaged; proceed read-only just like JW_Station.
-        retentionDone = true
-        break
-      }
-      if (decoded.status === 5) {
-        await delay(20, undefined, { signal })
-        if (needsRenew) {
-          session = await openUsbBridgeChannel(transport, rpc, recorderId, signal)
-          const restarted = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
-            rpc,
-            '/api/v1/device/recorder/usb-bridge/read-step',
-            { session_token: session.sessionToken, op: 'prepare_retention' },
-            signal,
-          )
-          session.sessionToken = restarted.session_token
-          session.expiresAtMs = restarted.expires_at_ms
-          frame = restarted.next_frames?.[0]
-        } else {
-          frame = nextStep.next_frames?.[0]
-        }
-        if (!frame) throw new Error('桥接未返回 prepare_retention 续步指令帧')
-        continue
-      }
-      throw new Error(`准备吊坠存储视图失败（状态 ${decoded.status}）`)
-    }
-    if (!retentionDone) {
-      throw new Error('吊坠存储视图长时间未就绪，请稍后重试')
-    }
-  }
-
-  // Step 2: 0x10 PREPARE_EXPORT (bounded single-trip continuation loop up to 600 steps for full 512 MB flash)
-  report({ phase: 'connecting', detail: '正在准备吊坠录音索引…' })
-  {
-    await renewIfNeeded()
-    let step = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
-      rpc,
-      '/api/v1/device/recorder/usb-bridge/read-step',
-      { session_token: session.sessionToken, op: 'prepare_export' },
-      signal,
-    )
-    session.sessionToken = step.session_token
-    session.expiresAtMs = step.expires_at_ms
-    let frame = step.next_frames?.[0]
-    if (!frame) throw new Error('桥接未返回 prepare_export 指令帧')
-
-    let exportPrepared = false
-    let prevCompleted = 0
-    for (let attempt = 0; attempt < 600; attempt++) {
-      signal.throwIfAborted()
-      await checkGuard?.()
-      await transport.write(Buffer.from(frame.frame_b64, 'base64'))
-      const reply = await readExactJsc1Frame(transport, signal)
-      const needsRenew = Date.now() + SESSION_RENEW_MARGIN_MS >= session.expiresAtMs
-      const nextStep = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
-        rpc,
-        '/api/v1/device/recorder/usb-bridge/read-step',
-        {
-          session_token: session.sessionToken,
-          op: needsRenew ? 'unseal_only' : 'prepare_export_continue',
-          previous_replies: [{ kind: frame.kind, frames: [reply.frame.toString('base64')] }],
-        },
-        signal,
-      )
-      session.sessionToken = nextStep.session_token
-      session.expiresAtMs = nextStep.expires_at_ms
-      const decoded = nextStep.decoded_replies?.[0]
-      if (!decoded) throw new Error('桥接未返回 prepare_export 解密结果')
-      if (decoded.status === 0) {
-        exportPrepared = true
-        break
-      }
-      if (decoded.status === 5) {
-        const completed = decoded.completed ?? 0
-        const total = decoded.total ?? 0
-        if (total > 0) {
-          const pct = Math.min(99, Math.round((completed / total) * 100))
-          report({ phase: 'connecting', detail: `正在准备吊坠录音索引 (${pct}%)…` })
-        }
-        const advanced = completed > prevCompleted
-        if (advanced) prevCompleted = completed
-        else await delay(20, undefined, { signal })
-        if (needsRenew) {
-          session = await openUsbBridgeChannel(transport, rpc, recorderId, signal)
-          const restarted = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
-            rpc,
-            '/api/v1/device/recorder/usb-bridge/read-step',
-            { session_token: session.sessionToken, op: 'prepare_export' },
-            signal,
-          )
-          session.sessionToken = restarted.session_token
-          session.expiresAtMs = restarted.expires_at_ms
-          frame = restarted.next_frames?.[0]
-        } else {
-          frame = nextStep.next_frames?.[0]
-        }
-        if (!frame) throw new Error('桥接未返回 prepare_export 续步指令帧')
-        continue
-      }
-      throw new Error(`准备录音索引失败（状态 ${decoded.status}）`)
-    }
-    if (!exportPrepared) {
-      throw new Error('吊坠录音索引长时间未就绪，请稍后重试')
-    }
-  }
+  // Step 1 & 2: 0x11 PREPARE_RETENTION -> 0x10 PREPARE_EXPORT (matches JW_Station)
+  const prepared = await prepareUsbBridgeExportView({
+    transport,
+    rpc,
+    recorderId,
+    session,
+    signal,
+    requireRetention: false,
+    checkGuard,
+    onStatus: detail => report({ phase: 'connecting', detail }),
+  })
+  session = prepared.session
 
   // Step 3: Paginate 0x14 LIST_BLOCKS using 64-bit composite key ((sequence << 32) | physical)
   // via single-trip list_blocks_continue (8 blocks per firmware page, up to 2048 blocks = 256 pages).
-  let generation = 0
-  let volumeId = ''
+  let generation = prepared.generation
+  let volumeId = prepared.volumeId
   const inventoryByPhysical = new Map<number, { sequence: number; physical: number }>()
   let lastKey = 0n
   let lastSequence = 0
@@ -617,7 +713,8 @@ export async function mirrorBoundPendantViaUsbBridge(params: {
       await checkGuard?.()
       await transport.write(Buffer.from(frame.frame_b64, 'base64'))
       const reply = await readExactJsc1Frame(transport, signal)
-      const needsRenew = Date.now() + SESSION_RENEW_MARGIN_MS >= session.expiresAtMs
+      session.lastDeviceFrameAtMs = Date.now()
+      const needsRenew = needsChannelRenewal(session)
       const nextStep = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
         rpc,
         '/api/v1/device/recorder/usb-bridge/read-step',
@@ -829,6 +926,7 @@ export async function mirrorBoundPendantViaUsbBridge(params: {
       if (!sealed) throw new Error('桥接未返回单块重试指令帧')
       await transport.write(Buffer.from(sealed.frame_b64, 'base64'))
       const jsc1 = await readExactJsc1Frame(transport, signal)
+      session.lastDeviceFrameAtMs = Date.now()
       let rawBlock: Buffer | null = null
       let verified: { status: number; digestHex: string } | null = null
       if (jsc1.payloadLen === JSC1_SUCCESS_0X17_PAYLOAD_LEN) {
@@ -880,7 +978,7 @@ export async function mirrorBoundPendantViaUsbBridge(params: {
     signal.throwIfAborted()
     await checkGuard?.()
 
-    if (Date.now() + SESSION_RENEW_MARGIN_MS >= session.expiresAtMs) {
+    if (needsChannelRenewal(session)) {
       if (pendingReplies.length > 0) {
         const flush = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
           rpc,
@@ -930,6 +1028,7 @@ export async function mirrorBoundPendantViaUsbBridge(params: {
       const sealed = frames[i]!
       await transport.write(Buffer.from(sealed.frame_b64, 'base64'))
       const jsc1 = await readExactJsc1Frame(transport, signal)
+      session.lastDeviceFrameAtMs = Date.now()
       pendingReplies.push({ kind: 'read_handoff_raw', frames: [jsc1.frame.toString('base64')] })
 
       if (jsc1.payloadLen !== JSC1_SUCCESS_0X17_PAYLOAD_LEN) {
@@ -1478,7 +1577,8 @@ export async function syncBoundPendantClockViaUsbBridge(params: {
 }): Promise<{ serverTimeMs: number }> {
   const { transport, rpc, recorderId, signal } = params
   const session = await openUsbBridgeChannel(transport, rpc, recorderId, signal)
-  const step1 = await rpc.postDevice<UsbBridgeStepResponse>(
+  const step1 = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+    rpc,
     '/api/v1/device/recorder/usb-bridge/control-step',
     { session_token: session.sessionToken, op: 'sync_time' },
     signal,
@@ -1487,7 +1587,8 @@ export async function syncBoundPendantClockViaUsbBridge(params: {
   if (!frame) throw new Error('桥接未返回校时指令帧')
   await transport.write(Buffer.from(frame.frame_b64, 'base64'))
   const reply = await readExactJsc1Frame(transport, signal)
-  const step2 = await rpc.postDevice<UsbBridgeStepResponse>(
+  const step2 = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+    rpc,
     '/api/v1/device/recorder/usb-bridge/control-step',
     {
       session_token: step1.session_token,
@@ -1506,7 +1607,11 @@ export async function syncBoundPendantClockViaUsbBridge(params: {
 /**
  * Reclaims ONLY blocks whose raw 256 KiB NAND content has been independently parsed and
  * verified against jotmo-audio by jotmo-device (/verify-reclaim-block -> reclaim_tickets),
- * before signing 0x13 ACCEPT_HANDOFF followed by 0x15 MAINTAIN drain.
+ * following JW_Recoder v2.5.6's exact protocol:
+ * 1) 0x11 PREPARE_RETENTION + 0x10 PREPARE_EXPORT (required so export_view.scan.ready is true)
+ * 2) Batched 0x13 ACCEPT_HANDOFF with single-trip reclaim_handoff_continue for cold-cache
+ *    16-page cooperative hashing slices & retention journal commits (up to 512 BUSY retries/batch)
+ * 3) Per-batch checkpoint + batched 0x15 MAINTAIN drain (more=1/BUSY continues, more=0 stops)
  */
 export async function reclaimConfirmedBlocksViaUsbBridge(params: {
   transport: RecorderTransport
@@ -1516,8 +1621,10 @@ export async function reclaimConfirmedBlocksViaUsbBridge(params: {
   signal: AbortSignal
   allowDeleted?: boolean | undefined
   checkGuard?: () => Promise<void>
-}): Promise<{ acceptedBlocks: number; reclaimedBlocks: number; acceptedBlockSequences: number[] }> {
-  const { transport, rpc, manifest, mirrorDir, signal, allowDeleted, checkGuard } = params
+  onProgress?: (p: PendantUsbReclaimProgress) => void
+  onBatchAccepted?: (batch: Array<{ blockSequence: number; physicalBlock: number }>) => Promise<void>
+}): Promise<{ acceptedBlocks: number; reclaimedBlocks: number; acceptedBlockSequences: number[]; drained: boolean }> {
+  const { transport, rpc, manifest, mirrorDir, signal, allowDeleted, checkGuard, onProgress, onBatchAccepted } = params
   const eligible = computeReclaimableBlocks(manifest, { allowDeleted })
   if (eligible.length === 0) {
     throw new Error('当前没有已完成云端确认对账的可释放区块')
@@ -1530,57 +1637,225 @@ export async function reclaimConfirmedBlocksViaUsbBridge(params: {
   }
   const blocksDir = join(mirrorDir, 'blocks')
 
-  await checkGuard?.()
-  let session = await openUsbBridgeChannel(transport, rpc, manifest.recorderId, signal)
+  let verifiedBlocks = 0
   let acceptedBlocks = 0
+  let reclaimedBlocks = 0
   const acceptedBlockSequences: number[] = []
+  const emitProgress = (phase: PendantUsbReclaimProgress['phase'], detail: string) => {
+    onProgress?.({
+      phase,
+      detail,
+      verifiedBlocks,
+      acceptedBlocks,
+      reclaimedBlocks,
+      totalBlocks: eligible.length,
+    })
+  }
+
+  await checkGuard?.()
+  emitProgress('preparing', '正在建立吊坠安全通道…')
+  let session = await openUsbBridgeChannel(transport, rpc, manifest.recorderId, signal)
+
+  // Step 0: JW_Recoder v2.5.6 accept_handoff_batch_locked() returns -EBUSY (status 5)
+  // unless 0x11 PREPARE_RETENTION + 0x10 PREPARE_EXPORT have initialized export_view.scan.ready.
+  const prepared = await prepareUsbBridgeExportView({
+    transport,
+    rpc,
+    recorderId: manifest.recorderId,
+    session,
+    signal,
+    requireRetention: true,
+    checkGuard,
+    onStatus: detail => emitProgress('preparing', detail),
+  })
+  session = prepared.session
+  if (!manifest.volumeId || !prepared.volumeId || prepared.volumeId.toLowerCase() !== manifest.volumeId.toLowerCase()) {
+    throw new Error('吊坠卷标识已变更或不可验证（可能已格式化），已取消释放以保护数据')
+  }
+  if (manifest.generation > 0 && prepared.generation > 0 && prepared.generation !== manifest.generation) {
+    throw new Error('吊坠卷代次已变更（可能已格式化），已取消释放以保护数据')
+  }
+
+  const renewIfNeeded = async () => {
+    if (needsChannelRenewal(session)) {
+      session = await openUsbBridgeChannel(transport, rpc, manifest.recorderId, signal)
+    }
+  }
+
+  const drainMaintain = async (burstSize: number, maxBursts: number): Promise<boolean> => {
+    const count = Math.min(MAINTAIN_BURST_SIZE, Math.max(1, burstSize))
+    await renewIfNeeded()
+    const first = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+      rpc,
+      '/api/v1/device/recorder/usb-bridge/control-step',
+      { session_token: session.sessionToken, op: 'maintain_batch', maintain_count: count },
+      signal,
+    )
+    session.sessionToken = first.session_token
+    session.expiresAtMs = first.expires_at_ms
+    let frames = first.next_frames ?? []
+    if (frames.length === 0) return false
+
+    let consecutiveAllBusy = 0
+    for (let burst = 0; burst < maxBursts; burst++) {
+      signal.throwIfAborted()
+      await checkGuard?.()
+      const replyGroups: Array<{ kind: string; frames: string[] }> = []
+      for (const sealed of frames) {
+        signal.throwIfAborted()
+        await transport.write(Buffer.from(sealed.frame_b64, 'base64'))
+        const reply = await readExactJsc1Frame(transport, signal)
+        session.lastDeviceFrameAtMs = Date.now()
+        replyGroups.push({ kind: 'maintain', frames: [reply.frame.toString('base64')] })
+        if (reply.payloadLen !== JSC1_SUCCESS_0X15_PAYLOAD_LEN) {
+          // status=5 BUSY (28B): settle 10ms like JW_Station before next maintain step.
+          await delay(10, undefined, { signal })
+        }
+      }
+
+      const isLastBurst = burst + 1 >= maxBursts
+      const willRenew = needsChannelRenewal(session)
+      const op = willRenew || isLastBurst ? 'unseal_only' : 'maintain_batch_continue'
+      const nextStep = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+        rpc,
+        '/api/v1/device/recorder/usb-bridge/control-step',
+        {
+          session_token: session.sessionToken,
+          op,
+          previous_replies: replyGroups,
+          ...(op === 'maintain_batch_continue' ? { maintain_count: count } : {}),
+        },
+        signal,
+      )
+      session.sessionToken = nextStep.session_token
+      session.expiresAtMs = nextStep.expires_at_ms
+      const decodedReplies = nextStep.decoded_replies ?? []
+      if (decodedReplies.length !== replyGroups.length) return false
+
+      let sawDrained = false
+      let sawError = false
+      let allBusy = true
+      for (const r of decodedReplies) {
+        if (r.status === 0) {
+          allBusy = false
+          if ((r.reclaimed ?? 0) === 0) {
+            sawDrained = true
+            break
+          }
+          continue
+        }
+        if (r.status === 5) continue
+        allBusy = false
+        sawError = true
+        break
+      }
+      if (sawDrained) return true
+      if (sawError || isLastBurst) return false
+      if (allBusy) {
+        consecutiveAllBusy++
+        if (consecutiveAllBusy >= 8) return false
+        await delay(50, undefined, { signal })
+      } else {
+        consecutiveAllBusy = 0
+      }
+
+      if (willRenew) {
+        session = await openUsbBridgeChannel(transport, rpc, manifest.recorderId, signal)
+        const restarted = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+          rpc,
+          '/api/v1/device/recorder/usb-bridge/control-step',
+          { session_token: session.sessionToken, op: 'maintain_batch', maintain_count: count },
+          signal,
+        )
+        session.sessionToken = restarted.session_token
+        session.expiresAtMs = restarted.expires_at_ms
+        frames = restarted.next_frames ?? []
+      } else {
+        frames = nextStep.next_frames ?? []
+      }
+      if (frames.length === 0) return false
+    }
+    return false
+  }
 
   for (let i = 0; i < eligible.length; i += RECLAIM_BATCH_MAX) {
     signal.throwIfAborted()
     await checkGuard?.()
-    if (Date.now() + SESSION_RENEW_MARGIN_MS >= session.expiresAtMs) {
-      session = await openUsbBridgeChannel(transport, rpc, manifest.recorderId, signal)
-    }
     const batch = eligible.slice(i, i + RECLAIM_BATCH_MAX)
-    const reclaimTickets: string[] = []
-    for (const blk of batch) {
-      signal.throwIfAborted()
-      const rec = blockRecordByKey.get(`${blk.blockSequence}:${blk.physicalBlock}`)
-      if (!rec) {
-        throw new Error(`本机镜像缺少区块 #${blk.physicalBlock} 文件，已取消释放以保护原录音`)
-      }
-      const rawBlock = await readFile(join(blocksDir, rec.fileName))
-      if (rawBlock.length !== BLOCK_SIZE) {
-        throw new Error(`本机镜像区块 #${blk.physicalBlock} 大小异常，已取消释放`)
-      }
-      const startMap: Record<string, number> = {}
-      for (const cid of blk.captureIds) {
-        const startAt = manifest.receipts[cid]?.startAtMs
-        if (typeof startAt === 'number' && Number.isFinite(startAt) && startAt > 0) {
-          startMap[cid] = Math.trunc(startAt)
+
+    // Phase A: Server-authoritative block verification with bounded concurrency (4)
+    const reclaimTickets = new Array<string>(batch.length)
+    const batchAbort = new AbortController()
+    const onParentAbort = () => batchAbort.abort(signal.reason)
+    if (signal.aborted) batchAbort.abort(signal.reason)
+    else signal.addEventListener('abort', onParentAbort, { once: true })
+    try {
+      let nextIdx = 0
+      const workerCount = Math.min(VERIFY_RECLAIM_CONCURRENCY, batch.length)
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const idx = nextIdx++
+          if (idx >= batch.length) return
+          batchAbort.signal.throwIfAborted()
+          const blk = batch[idx]!
+          const rec = blockRecordByKey.get(`${blk.blockSequence}:${blk.physicalBlock}`)
+          if (!rec) {
+            throw new Error(`本机镜像缺少区块 #${blk.physicalBlock} 文件，已取消释放以保护原录音`)
+          }
+          const rawBlock = await readFile(join(blocksDir, rec.fileName))
+          if (rawBlock.length !== BLOCK_SIZE) {
+            throw new Error(`本机镜像区块 #${blk.physicalBlock} 大小异常，已取消释放`)
+          }
+          const startMap: Record<string, number> = {}
+          for (const cid of blk.captureIds) {
+            const startAt = manifest.receipts[cid]?.startAtMs
+            if (typeof startAt === 'number' && Number.isFinite(startAt) && startAt > 0) {
+              startMap[cid] = Math.trunc(startAt)
+            }
+          }
+          const verifyHeaders: Record<string, string> = {
+            'X-USB-Bridge-Recorder-ID': manifest.recorderId,
+            'X-USB-Bridge-Volume-ID': manifest.volumeId,
+            'X-USB-Bridge-Block-Sequence': String(blk.blockSequence),
+            'X-USB-Bridge-Physical-Block': String(blk.physicalBlock),
+            ...(allowDeleted ? { 'X-USB-Bridge-Allow-Deleted': 'true' } : {}),
+            ...(Object.keys(startMap).length > 0 ? { 'X-USB-Bridge-Capture-Start-Map': JSON.stringify(startMap) } : {}),
+          }
+          const verified = await postDeviceBinaryWithRateRetry<UsbBridgeVerifyReclaimBlockResponse>(
+            rpc,
+            '/api/v1/device/recorder/usb-bridge/verify-reclaim-block',
+            rawBlock,
+            verifyHeaders,
+            batchAbort.signal,
+          )
+          if (!verified?.reclaim_ticket) {
+            throw new Error(`服务端未签发区块 #${blk.physicalBlock} 的释放凭据`)
+          }
+          if (batchAbort.signal.aborted) return
+          reclaimTickets[idx] = verified.reclaim_ticket
+          verifiedBlocks++
+          emitProgress('verifying', `正在向云端核验待释放区块 (${verifiedBlocks}/${eligible.length} 块)…`)
         }
-      }
-      const verifyHeaders: Record<string, string> = {
-        'X-USB-Bridge-Recorder-ID': manifest.recorderId,
-        'X-USB-Bridge-Volume-ID': manifest.volumeId,
-        'X-USB-Bridge-Block-Sequence': String(blk.blockSequence),
-        'X-USB-Bridge-Physical-Block': String(blk.physicalBlock),
-        ...(allowDeleted ? { 'X-USB-Bridge-Allow-Deleted': 'true' } : {}),
-        ...(Object.keys(startMap).length > 0 ? { 'X-USB-Bridge-Capture-Start-Map': JSON.stringify(startMap) } : {}),
-      }
-      const verified = await rpc.postDeviceBinary<UsbBridgeVerifyReclaimBlockResponse>(
-        '/api/v1/device/recorder/usb-bridge/verify-reclaim-block',
-        rawBlock,
-        verifyHeaders,
-        signal,
+      })
+      await Promise.all(
+        workers.map(p =>
+          p.catch(err => {
+            if (!batchAbort.signal.aborted) batchAbort.abort(err)
+            throw err
+          }),
+        ),
       )
-      if (!verified?.reclaim_ticket) {
-        throw new Error(`服务端未签发区块 #${blk.physicalBlock} 的释放凭据`)
-      }
-      reclaimTickets.push(verified.reclaim_ticket)
+    } finally {
+      signal.removeEventListener('abort', onParentAbort)
     }
 
-    const step1 = await rpc.postDevice<UsbBridgeStepResponse>(
+    // Phase B: Renew USB channel if TTL margin or firmware 60s idle deadline approaches
+    await renewIfNeeded()
+
+    // Phase C: 0x13 ACCEPT_HANDOFF with cooperative BUSY(5) continuation (up to 512 attempts/batch)
+    emitProgress('reclaiming', `正在向吊坠签收释放 (${acceptedBlocks}/${eligible.length} 块，已回收 ${reclaimedBlocks} 块)…`)
+    const initStep = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+      rpc,
       '/api/v1/device/recorder/usb-bridge/control-step',
       {
         session_token: session.sessionToken,
@@ -1590,59 +1865,110 @@ export async function reclaimConfirmedBlocksViaUsbBridge(params: {
       },
       signal,
     )
-    const frame = step1.next_frames?.[0]
+    session.sessionToken = initStep.session_token
+    session.expiresAtMs = initStep.expires_at_ms
+    let frame = initStep.next_frames?.[0]
     if (!frame) throw new Error('桥接未返回签收释放指令帧')
-    await transport.write(Buffer.from(frame.frame_b64, 'base64'))
-    const reply = await readExactJsc1Frame(transport, signal)
-    const step2 = await rpc.postDevice<UsbBridgeStepResponse>(
-      '/api/v1/device/recorder/usb-bridge/control-step',
-      {
-        session_token: step1.session_token,
-        op: 'unseal_only',
-        previous_replies: [{ kind: 'reclaim_handoff', frames: [reply.frame.toString('base64')] }],
-      },
-      signal,
-    )
-    session.sessionToken = step2.session_token
-    session.expiresAtMs = step2.expires_at_ms
-    const decoded = step2.decoded_replies?.[0]
-    if (!decoded || decoded.status !== 0) {
-      throw new Error(`吊坠签收释放失败（设备状态 ${decoded?.status ?? '未知'}）`)
+
+    let batchAccepted = false
+    for (let attempt = 0; attempt < 512; attempt++) {
+      signal.throwIfAborted()
+      await checkGuard?.()
+      const stepStarted = Date.now()
+      await transport.write(Buffer.from(frame.frame_b64, 'base64'))
+      const reply = await readExactJsc1Frame(transport, signal)
+      session.lastDeviceFrameAtMs = Date.now()
+
+      const isLastAttempt = attempt + 1 >= 512
+      const willRenew = needsChannelRenewal(session)
+      const likelyOk = reply.payloadLen === JSC1_SUCCESS_0X13_PAYLOAD_LEN
+      const op = willRenew || likelyOk || isLastAttempt ? 'unseal_only' : 'reclaim_handoff_continue'
+      const nextStep = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+        rpc,
+        '/api/v1/device/recorder/usb-bridge/control-step',
+        {
+          session_token: session.sessionToken,
+          op,
+          previous_replies: [{ kind: 'reclaim_handoff', frames: [reply.frame.toString('base64')] }],
+          ...(op === 'reclaim_handoff_continue'
+            ? { volume_id: manifest.volumeId, reclaim_tickets: reclaimTickets }
+            : {}),
+        },
+        signal,
+      )
+      session.sessionToken = nextStep.session_token
+      session.expiresAtMs = nextStep.expires_at_ms
+      const decoded = nextStep.decoded_replies?.[0]
+      if (!decoded) {
+        throw new Error('桥接未返回签收释放解密结果')
+      }
+      if (decoded.status === 0) {
+        batchAccepted = true
+        break
+      }
+      if (decoded.status === 5) {
+        if (isLastAttempt) break
+        if (Date.now() - stepStarted < 10) {
+          await delay(10, undefined, { signal })
+        }
+        if (op === 'reclaim_handoff_continue') {
+          frame = nextStep.next_frames?.[0]
+        } else {
+          if (willRenew) {
+            session = await openUsbBridgeChannel(transport, rpc, manifest.recorderId, signal)
+          }
+          const restarted = await postDeviceWithRateRetry<UsbBridgeStepResponse>(
+            rpc,
+            '/api/v1/device/recorder/usb-bridge/control-step',
+            {
+              session_token: session.sessionToken,
+              op: 'reclaim_handoff',
+              volume_id: manifest.volumeId,
+              reclaim_tickets: reclaimTickets,
+            },
+            signal,
+          )
+          session.sessionToken = restarted.session_token
+          session.expiresAtMs = restarted.expires_at_ms
+          frame = restarted.next_frames?.[0]
+        }
+        if (!frame) throw new Error('桥接未返回签收释放续步指令帧')
+        continue
+      }
+      throw new Error(`吊坠签收释放失败（设备状态 ${decoded.status}）`)
     }
+    if (!batchAccepted) {
+      throw new Error('吊坠签收释放超时（设备持续忙碌），已完成的释放进度已保留，请重试')
+    }
+
+    // Phase D: Checkpoint accepted batch immediately before NAND erase drain
     acceptedBlocks += batch.length
     for (const item of batch) acceptedBlockSequences.push(item.blockSequence)
+    await onBatchAccepted?.(batch.map(b => ({ blockSequence: b.blockSequence, physicalBlock: b.physicalBlock })))
+
+    // Phase E: Drain erased & blank-verified space for this batch via batched 0x15 MAINTAIN
+    emitProgress('maintaining', `正在擦除并回收吊坠空间 (${acceptedBlocks}/${eligible.length} 块，已回收 ${reclaimedBlocks} 块)…`)
+    const pendingToDrain = Math.max(1, acceptedBlocks - reclaimedBlocks)
+    const burstSize = Math.min(MAINTAIN_BURST_SIZE, Math.max(4, pendingToDrain * 6))
+    const batchDrained = await drainMaintain(burstSize, 32)
+    if (batchDrained) {
+      reclaimedBlocks = acceptedBlocks
+    }
+    emitProgress('maintaining', `已签收释放 ${acceptedBlocks}/${eligible.length} 块（吊坠已回收 ${reclaimedBlocks} 块）`)
   }
 
-  // Drain reclaimed blocks via 0x15 MAINTAIN (bounded iterations)
-  let reclaimedBlocks = 0
-  for (let round = 0; round < 256; round++) {
-    signal.throwIfAborted()
-    if (Date.now() + SESSION_RENEW_MARGIN_MS >= session.expiresAtMs) {
-      session = await openUsbBridgeChannel(transport, rpc, manifest.recorderId, signal)
+  // Final drain pass if any earlier batch stopped early
+  if (reclaimedBlocks < acceptedBlocks) {
+    emitProgress('maintaining', `正在完成吊坠剩余空间回收 (${acceptedBlocks}/${eligible.length} 块)…`)
+    if (await drainMaintain(MAINTAIN_BURST_SIZE, 64)) {
+      reclaimedBlocks = acceptedBlocks
     }
-    const step1 = await rpc.postDevice<UsbBridgeStepResponse>(
-      '/api/v1/device/recorder/usb-bridge/control-step',
-      { session_token: session.sessionToken, op: 'maintain' },
-      signal,
-    )
-    const frame = step1.next_frames?.[0]
-    if (!frame) break
-    await transport.write(Buffer.from(frame.frame_b64, 'base64'))
-    const reply = await readExactJsc1Frame(transport, signal)
-    const step2 = await rpc.postDevice<UsbBridgeStepResponse>(
-      '/api/v1/device/recorder/usb-bridge/control-step',
-      {
-        session_token: step1.session_token,
-        op: 'unseal_only',
-        previous_replies: [{ kind: 'maintain', frames: [reply.frame.toString('base64')] }],
-      },
-      signal,
-    )
-    session.sessionToken = step2.session_token
-    session.expiresAtMs = step2.expires_at_ms
-    const decoded = step2.decoded_replies?.[0]
-    if (!decoded || decoded.status !== 0 || !decoded.reclaimed) break
-    reclaimedBlocks += decoded.reclaimed
   }
-  return { acceptedBlocks, reclaimedBlocks, acceptedBlockSequences }
+
+  return {
+    acceptedBlocks,
+    reclaimedBlocks,
+    acceptedBlockSequences,
+    drained: reclaimedBlocks >= acceptedBlocks,
+  }
 }
