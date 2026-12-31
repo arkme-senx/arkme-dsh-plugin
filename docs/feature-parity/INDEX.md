@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v148
+# 跨端功能契约与避坑索引 v150
 
-> 最新编辑时间：2026-12-31 20:36 (UTC+08:00)
+> 最新编辑时间：2026-12-31 23:58 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **电脑端默认托管模型自愈（未配 Key 自动切 `arkme-managed` + 缺 Key 报错中文化）与云端 Arko 文件附件 Phase 1（`添加文件`/拖放/历史 `input_attachment` 按需预览卡片，#TWUW）** | 🧪 R1/R2 评审全修、单测与全量门禁验证中（`codex/c20261231-twuw-default-model-arko-files`） | v2 | [dsh-default-model-and-arko-file-attachment.md](./dsh-default-model-and-arko-file-attachment.md) | `src/account-model-adapter.ts`, `src/dsh-remote/presentation.ts`, `src/client/{attachment-preparation,ArkoImageAttachments,arko/arko-surface-helpers,ArkmeArkoSurface}.ts(x)`, `src/services/arko-service/conversations-and-history.ts` | 2026-12-31 23:58 |
 | **统一联系人备注、团队通道备注与 Arko 工具（`remarks/set` + `batch-get` 墓碑防复活、40 扩展字素簇、SSE `t=25` `contact_remark` 实时失效、私聊/团队/名片全入口与 `arkme_contact_remark_update` 工具，Wave 1 PROD 前停 `dev`）** | 🔵 开发完成待全量验证与交叉评审（`feat/u7gg-contact-remark-tool-ui`，禁合 `master`） | v1 | [contact-remark-unified.md](./contact-remark-unified.md) | `src/contact-remark.ts`, `src/services/{source-service,contact-directory-service,team-app-service,chat-realtime-service}.ts`, `src/tools/business/contacts/remark.ts`, `src/client/{contact-remark-events,ContactRemarkTargetDialog,use-team-person-names,TeamConversationTools,TeamVisitorActions,ArkmePersonProfileDialog,ArkmeMemberProfileCard,ArkmeSidebar,TeamMessagingPanel}.ts(x)`, `src/client/redesign/contacts/ContactRemarkDialog.tsx` | 2026-12-31 20:36 |
 | **聊天展示时间倒挂防护（桌面端 `mode="newer"` 轮询风暴有界熔断、缓存 `exhaustedLatestSequence` 持久记忆与最新窗口底部锁定快照未读消退）** | 🟢 101/101 单测 + `preflight` + `pnpm build` + R1/R2 外部交叉评审全修与独立自审通过，合入 `dev` → `master` 发布（`fix/c20261231-chat-send-at-order-inversion`） | v2 | [chat-display-order-inversion.md](./chat-display-order-inversion.md) | `src/client/{chat-tail-exhaustion,conversation-memory-cache}.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-31 04:18 |
 | **Host 边界异常归一化、脱敏白名单诊断日志、Arko 纯读分道、本地恢复类型化、来源独立错误队列与模型目录 1024 护栏** | 🟢 跨模型交叉评审收敛 + 双 `tsc`/`build`/全量测试门禁验证后合入 `dev` → `master` 发布（`codex/c20261231-host-error-and-model-catalog-cap`） | v2 | [host-error-and-arko-model-catalog.md](./host-error-and-arko-model-catalog.md) | `src/host-api.ts`, `src/services/service-error.ts`, `src/services/arko-service/{shared,conversations-and-history,turn-execution}.ts`, `src/client/{arko/arko-surface-helpers,ArkmeArkoSurface}.ts(x)` | 2026-12-31 20:07 |

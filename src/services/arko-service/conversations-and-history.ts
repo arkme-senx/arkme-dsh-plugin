@@ -492,12 +492,20 @@ export function historyFacts(
         item.messageType = numberValue(wire.type)
         item.orderAtMillis = numberValue(wire.order_at_ms)
       }
-      const attachments = listValue(objectValue(raw).attachments).map(objectValue).filter(attachment =>
+      const rawObj = objectValue(raw)
+      const attachments = listValue(rawObj.attachments).map(objectValue).filter(attachment =>
         stringValue(attachment.file_asset_uid) !== ''
         && ARKO_IMAGE_MIME_TYPES.some(mime => mime === attachment.mime_type))
-      if (attachments.length === 0) return item
-      const blocks = host.images?.project({ media_display_items: attachments.map(attachment => ({ ...attachment, file_kind: 1 })) }, session.userId) ?? []
-      const contentBlocks = attachments.map((attachment, sortOrder): ArkmeContentBlock => {
+      const inputAttachment = objectValue(rawObj.input_attachment)
+      const hasInputFile = stringValue(inputAttachment.type) === 'file'
+        && stringValue(inputAttachment.file_asset_uid) !== ''
+      if (attachments.length === 0 && !hasInputFile) return item
+      const mediaItems = [
+        ...attachments.map(attachment => ({ ...attachment, file_kind: 1 })),
+        ...(hasInputFile ? [{ ...inputAttachment, file_kind: 4 }] : []),
+      ]
+      const blocks = host.images?.project({ media_display_items: mediaItems }, session.userId) ?? []
+      const contentBlocks: ArkmeContentBlock[] = attachments.map((attachment, sortOrder): ArkmeContentBlock => {
         const block = attachment.availability === 'unavailable' ? undefined : blocks.find(candidate => candidate.fileAssetUid === attachment.file_asset_uid)
         return block ? { ...block, sortOrder } : {
           kind: 'image', mediaRef: '', fileAssetUid: stringValue(attachment.file_asset_uid),
@@ -505,6 +513,23 @@ export function historyFacts(
           size: numberValue(attachment.size), sortOrder,
         }
       })
+      if (hasInputFile) {
+        const sortOrder = contentBlocks.length
+        const uid = stringValue(inputAttachment.file_asset_uid)
+        const unavailable = stringValue(inputAttachment.availability) === 'unavailable'
+        const block = unavailable ? undefined : blocks.find(candidate => candidate.fileAssetUid === uid)
+        contentBlocks.push(block ? { ...block, kind: 'file', sortOrder } : {
+          kind: 'file',
+          mediaRef: '',
+          // Keep fileAssetUid when available so UI resolves a fresh account-scoped signed preview on demand via files.asset.resolve;
+          // clear fileAssetUid when wire marks availability='unavailable'.
+          fileAssetUid: unavailable ? '' : uid,
+          fileName: stringValue(inputAttachment.file_name) || '文件',
+          mimeType: stringValue(inputAttachment.mime_type) || 'application/octet-stream',
+          size: numberValue(inputAttachment.size),
+          sortOrder,
+        })
+      }
       return { ...item, contentBlocks }
     })
     .filter((item): item is ArkmeArkoHistoryItem => item !== undefined)
