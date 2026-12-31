@@ -1,6 +1,8 @@
+// PARITY_SPEC: docs/feature-parity/contact-remark-unified.md (跨端对齐必读：统一联系人备注、墓碑防复活与隐私隔离)
 import { useEffect, useRef, useState } from 'react'
 import type { TeamConversation, TeamIdentity } from '../team-app-contract.js'
 import { callArkme } from './api.js'
+import { subscribeContactRemarksInvalidated } from './contact-remark-events.js'
 
 /** Remarks are viewer-owned, optional enrichment; never delay the timeline on them. */
 export function useTeamPersonNames(conversation: TeamConversation, accountKey: string, people: readonly TeamIdentity[]) {
@@ -12,8 +14,23 @@ export function useTeamPersonNames(conversation: TeamConversation, accountKey: s
   useEffect(() => {
     const update = () => setRefresh(v => v + 1)
     window.addEventListener('focus', update)
-    return () => window.removeEventListener('focus', update)
-  }, [])
+    const unsubscribe = subscribeContactRemarksInvalidated(event => {
+      if (event.accountScope !== undefined && event.accountScope !== accountKey) return
+      if (event.origin === 'local' && event.personKey && event.remark !== undefined) {
+        setState(old => ({
+          scope,
+          names: { ...(old.scope === scope ? old.names : {}), [event.personKey!]: event.remark!.trim() },
+        }))
+      } else {
+        setState(old => (old.scope === scope ? { scope, names: {} } : old))
+      }
+      setRefresh(v => v + 1)
+    })
+    return () => {
+      window.removeEventListener('focus', update)
+      unsubscribe()
+    }
+  }, [accountKey, scope])
   useEffect(() => {
     if (conversation.side !== 'team' || !keys) return
     const abort = new AbortController()
@@ -31,8 +48,24 @@ export function useTeamPersonNames(conversation: TeamConversation, accountKey: s
     return () => abort.abort()
   }, [scope, keys, refresh, conversation.side])
   return <T extends TeamIdentity>(identity: T): T => {
-    const remark = state.scope === scope && identity.personKey ? state.names[identity.personKey] : undefined
-    const name = remark || identity.publicNickname || identity.nickname
-    return name === identity.nickname ? identity : { ...identity, publicNickname: identity.publicNickname ?? identity.nickname, nickname: name }
+    // Privacy red line: never overlay or emit personal remarks on side === 'external'.
+    if (conversation.side !== 'team') {
+      if (identity.remark === undefined) return identity
+      const { remark: _stripped, ...rest } = identity
+      return rest as T
+    }
+    const hasResolved = state.scope === scope && identity.personKey !== undefined
+      && Object.prototype.hasOwnProperty.call(state.names, identity.personKey)
+    const remark = hasResolved ? state.names[identity.personKey!]! : (identity.remark?.trim() ?? '')
+    const baseNickname = identity.publicNickname ?? identity.nickname
+    const name = remark || baseNickname
+    const nextRemark = remark
+    if (name === identity.nickname && (identity.remark ?? '') === nextRemark) return identity
+    return {
+      ...identity,
+      publicNickname: baseNickname,
+      nickname: name,
+      ...(nextRemark === '' ? { remark: undefined } : { remark: nextRemark }),
+    }
   }
 }

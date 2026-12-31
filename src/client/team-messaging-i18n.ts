@@ -1,6 +1,17 @@
 import { getArkmeLocale, tr } from './locale.js'
 const english: Record<string,string> = {
   '未开通同步': 'Sync not enabled',
+  '设置备注': 'Set remark',
+  '修改备注': 'Edit remark',
+  '设置个人备注': 'Set personal remark',
+  '修改个人备注': 'Edit personal remark',
+  '个人备注': 'Personal remark',
+  '仅自己可见': 'Only visible to you',
+  '仅自己可见，留空保存可清除备注': 'Only visible to you. Leave blank and save to clear.',
+  '输入备注名（留空保存可清除）': 'Enter remark (leave blank to clear)',
+  '清除备注': 'Clear remark',
+  '原昵称：': 'Nickname: ',
+  '备注已被其他设备更新，请刷新后重试': 'Remark was updated on another device. Refresh and retry.',
   '已开通·暂无对话': 'Sync enabled · No conversations yet',
   '已暂停同步': 'Sync paused',
   '已关闭同步': 'Sync disabled',

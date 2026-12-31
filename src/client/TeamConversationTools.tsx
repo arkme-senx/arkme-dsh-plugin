@@ -9,6 +9,8 @@ import { MagnifyingGlass } from '@phosphor-icons/react/dist/icons/MagnifyingGlas
 import { ChartBar } from '@phosphor-icons/react/dist/icons/ChartBar'
 import { BellSlash } from '@phosphor-icons/react/dist/icons/BellSlash'
 import { GlobeHemisphereEast } from '@phosphor-icons/react/dist/icons/GlobeHemisphereEast'
+import { PencilSimple } from '@phosphor-icons/react/dist/icons/PencilSimple'
+import { ContactRemarkTargetDialog } from './ContactRemarkTargetDialog.js'
 import type { TeamConversation, TeamIdentity, TeamMessage } from '../team-app-contract.js'
 import type { ArkmeOpenPrivateChatResult } from '../types.js'
 import { callArkme } from './api.js'
@@ -43,6 +45,7 @@ export function TeamConversationTools({ conversation, accountKey, host, onOpenPa
   resolveIdentity(identity: TeamIdentity): TeamIdentity; getReadingDate(): string | undefined
 }) {
   const [open, setOpen] = useState<Panel>()
+  const [remarkOpen, setRemarkOpen] = useState(false)
   const recognitionAction = useConversationRecognitionAction(accountKey, conversation.ref, 'team', open === 'menu')
   const input = useRef<HTMLInputElement>(null)
   const calendar = useRef<HTMLButtonElement>(null), search = useRef<HTMLButtonElement>(null), analysis = useRef<HTMLButtonElement>(null), menu = useRef<HTMLButtonElement>(null)
@@ -137,7 +140,14 @@ export function TeamConversationTools({ conversation, accountKey, host, onOpenPa
     } catch (e) { if (!lifetime.current.signal.aborted) setNotice(errorText(e)) }
     finally { privateLock.current = false; if (!lifetime.current.signal.aborted) setPrivateBusy(false) }
   }
-  const title = conversation.side === 'team' ? conversation.visitor?.nickname ?? tr('外部用户') : conversation.channel.name
+  const title = conversation.side === 'team'
+    ? (conversation.visitor?.remark?.trim() || conversation.visitor?.publicNickname || conversation.visitor?.nickname || tr('外部用户'))
+    : conversation.channel.name
+  const canEditVisitorRemark = conversation.side === 'team'
+    && conversation.channelKind !== 'team_subscription'
+    && conversation.isExternalEmail !== true
+    && Boolean(conversation.visitor?.personRef)
+    && conversation.visitor?.isMe !== true
   const exportHistory = async () => {
     if(exportLock.current)return
     exportLock.current=true;setExporting(true);setNotice('')
@@ -161,6 +171,12 @@ export function TeamConversationTools({ conversation, accountKey, host, onOpenPa
     <ArkmeConversationHeaderIconButton label={tr('对话分析')} buttonRef={analysis} hasPopup="dialog" expanded={open === 'analysis'} onClick={() => toggle('analysis')}><ChartBar size={22}/></ArkmeConversationHeaderIconButton>
     <ArkmePrivateCallMenu displayName={title} personalIdentity busy={privateBusy} onStart={mediaType => void openPrivate(mediaType)}/>
     <ConversationActionsMenu anchor={menu} label={tr('更多团队对话操作')} trigger={{ open: open === 'menu', onOpenChange: value => value ? toggle('menu') : setOpen(undefined) }} onClose={() => setOpen(undefined)} items={[
+      ...(canEditVisitorRemark ? [{
+        id: 'edit-personal-remark',
+        label: tr(conversation.visitor?.remark?.trim() ? '修改个人备注' : '设置个人备注'),
+        icon: <PencilSimple size={20} aria-hidden />,
+        invoke: () => { setOpen(undefined); setRemarkOpen(true) },
+      }] : []),
       ...(onOpenWorld ? [{
         id: 'open-world', label: worldLabel ?? tr('进入 TA 的世界'), icon: <GlobeHemisphereEast size={20} aria-hidden />,
         invoke: () => { setOpen(undefined); onOpenWorld() },
@@ -187,5 +203,15 @@ export function TeamConversationTools({ conversation, accountKey, host, onOpenPa
       {exporting ? [progress,notice].filter(Boolean).join(' · ') : privateBusy ? tr('正在打开个人会话…') : notice}
       {exporting ? <button style={button} onClick={()=>void cancel()}>{tr('取消')}</button> : !privateBusy && <button style={button} onClick={() => setNotice('')}>{tr('关闭')}</button>}
     </div>, host.current)}
+    {remarkOpen && canEditVisitorRemark && <ContactRemarkTargetDialog
+      accountScope={accountKey}
+      target={{ kind: 'team-person', conversationRef: conversation.ref }}
+      initialNickname={conversation.visitor?.publicNickname ?? conversation.visitor?.nickname ?? tr('外部用户')}
+      initialRemark={conversation.visitor?.remark ?? ''}
+      title={tr(conversation.visitor?.remark?.trim() ? '修改个人备注' : '设置个人备注')}
+      teamConversationKey={conversation.key}
+      {...(conversation.visitor?.personKey ? { personKey: conversation.visitor.personKey } : {})}
+      onClose={() => setRemarkOpen(false)}
+    />}
   </div>
 }

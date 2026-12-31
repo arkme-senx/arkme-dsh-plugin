@@ -1,5 +1,7 @@
 // PARITY_SPEC: docs/feature-parity/chat-world-update-card.md
 // PARITY_SPEC: docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：桌面端团队通道私聊双层秒开、防闪骨架屏与撤权失效契约)
+// PARITY_SPEC: docs/feature-parity/contact-remark-unified.md (跨端对齐必读：统一联系人备注、个人备注叠加与隐私隔离)
+import { subscribeContactRemarksInvalidated } from './contact-remark-events.js'
 import { GlobeHemisphereEast } from '@phosphor-icons/react/dist/icons/GlobeHemisphereEast'
 import { EnvelopeSimple } from '@phosphor-icons/react/dist/icons/EnvelopeSimple'
 import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
@@ -238,8 +240,24 @@ export function TeamConversationRow({ conversation: c, accountKey, selected = fa
   conversation: TeamConversation; accountKey?: string; selected?: boolean; showTeamName?: boolean; role?: 'treeitem'; onClick(): void
 }) {
   const actions = useTeamConversationEntryActions(accountKey, { kind: 'conversation', conversation: c })
+  const [remarkOverride, setRemarkOverride] = useState<{ key: string; remark: string }>()
+  useEffect(() => {
+    if (c.side !== 'team' || c.channelKind === 'team_subscription' || c.isExternalEmail) return
+    return subscribeContactRemarksInvalidated(event => {
+      if (accountKey !== undefined && event.accountScope !== undefined && event.accountScope !== accountKey) return
+      if (event.origin === 'local' && event.teamConversationKey === c.key && event.remark !== undefined) {
+        setRemarkOverride({ key: c.key, remark: event.remark.trim() })
+      } else if (event.origin === 'realtime') {
+        setRemarkOverride(undefined)
+      }
+    })
+  }, [accountKey, c.key, c.side, c.channelKind, c.isExternalEmail])
   const previewResult = formatTeamConversationPreview(c)
   const preview = previewResult.text ? tr(previewResult.text) : ''
+  const effectiveRemark = c.side === 'team' && c.channelKind !== 'team_subscription' && !c.isExternalEmail
+    ? (remarkOverride?.key === c.key ? remarkOverride.remark : (c.visitor?.remark?.trim() ?? ''))
+    : ''
+  const visitorDisplayName = effectiveRemark || c.visitor?.publicNickname || c.visitor?.nickname || tr('用户')
   return <><button className="team-conversation-row" data-team-conversation-key={c.key} data-arkme-removal-phase={actions.phase} aria-disabled={!!actions.phase} tabIndex={actions.phase ? -1 : undefined} data-team-side={c.side} type="button" role={role}
     {...(role === 'treeitem' ? { 'aria-selected': selected } : {})} data-arkme-feedback="neutral"
     style={{ ...directoryStyles.chatRow, ...(selected ? { background: arkmeTheme.active } : {}), ...actions.rowStyle }} onContextMenu={actions.onContextMenu} onClick={() => actions.open(onClick)}>
@@ -256,7 +274,7 @@ export function TeamConversationRow({ conversation: c, accountKey, selected = fa
     </span>
     <span data-arkme-conversation-content style={directoryStyles.chatContent}>
       <span style={directoryStyles.chatTop}>
-        <span style={directoryStyles.entryName}>{c.side === 'team' ? (c.channelKind === 'team_subscription' ? c.peerTeam?.name ?? c.visitor?.nickname ?? tr('即我团队') : c.isExternalEmail ? (c.visitor?.nickname || c.externalName || c.externalEmail || tr('外部邮箱')) : c.visitor?.nickname ?? tr('用户')) : c.channel.name}</span>
+        <span style={directoryStyles.entryName}>{c.side === 'team' ? (c.channelKind === 'team_subscription' ? c.peerTeam?.name ?? c.visitor?.nickname ?? tr('即我团队') : c.isExternalEmail ? (c.visitor?.nickname || c.externalName || c.externalEmail || tr('外部邮箱')) : visitorDisplayName) : c.channel.name}</span>
         {c.channelKind !== 'team_subscription' && !c.isExternalEmail && <TeamVisitorMembership conversation={c} />}
         <ArkmeTopicTagBadge label={c.side === 'team' ? `${showTeamName ? `${c.channel.name} · ` : ''}${tr(c.channelKind === 'team_subscription' ? '订阅团队' : c.isExternalEmail ? '外部邮箱' : '外部用户')}` : c.channel.name} selected={selected} truncate />
         <span style={{ ...directoryStyles.chatTime, marginLeft: 'auto' }}>{conversationTimeLabel(c.updatedAt)}</span>

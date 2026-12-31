@@ -115,7 +115,7 @@ const expectedPublicMethods = [
   'hiddenTopicSource',
   'resolveLinkMetadata', 'resolveSharePreview',
   'searchContact', 'addContact', 'joinContactTeam',
-  'listDirectory', 'directoryContactProfile', 'updateDirectoryContactRemark', 'directoryContactWorld', 'openDirectoryContactChat', 'openDirectoryGroupChat',
+  'listDirectory', 'directoryContactProfile', 'updateDirectoryContactRemark', 'batchGetContactRemarks', 'previewContactRemarkTarget', 'setContactRemark', 'updateContactRemark', 'directoryContactWorld', 'openDirectoryContactChat', 'openDirectoryGroupChat',
   'unmarkedSpeakerOptions', 'retryUnmarkedSpeakerInference', 'unmarkedSpeakerSegments', 'markUnmarkedSpeaker',
   'createExtensionReview', 'recordingCalendar', 'recordingTotalsIndex', 'recordingTotalsBucket', 'recordingTotalsDay', 'recordingTranscript', 'recordingTranscriptContext', 'recordingProjection',
   'recordingStrategies', 'recordingComparison', 'startRecordingComparison', 'startRecordingEntities', 'recordingForwardCapabilities', 'forwardRecording', 'copyRecordingLink',

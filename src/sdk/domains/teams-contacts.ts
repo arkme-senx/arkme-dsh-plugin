@@ -397,6 +397,36 @@ export class ArkmeSdkTeamsContacts extends ArkmeSdkRecords {
     return await this.call('team.app.public-card',{jotmoId},signal)
   }
 
+  /** Read unified viewer-only personal remarks for 1..200 registered user IDs (tombstone-authoritative). */
+  async batchGetContactRemarks(
+    userIds: readonly number[],
+    signal?: AbortSignal,
+  ): Promise<{ items: import('../../contracts/teams.js').ArkmeContactRemarkBatchItem[] }> {
+    return await this.call('contacts.remarks.batch-get', { userIds: [...userIds] }, signal)
+  }
+
+  /** Read the current viewer-only personal remark and nickname for an opaque or user target. */
+  async getContactRemark(
+    target: import('../../contracts/teams.js').ArkmeContactRemarkTarget,
+    signal?: AbortSignal,
+  ): Promise<import('../../contracts/teams.js').ArkmeContactRemarkPreview> {
+    return await this.call('contacts.remark.get', { target }, signal)
+  }
+
+  /** Set or clear a viewer-only personal remark (<= 40 extended grapheme clusters, no control chars). */
+  async setContactRemark(
+    input: {
+      target: import('../../contracts/teams.js').ArkmeContactRemarkTarget
+      action: import('../../contact-remark.js').ContactRemarkAction
+      remark: string
+      expectedRevision?: number | null
+      requestId?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<import('../../contracts/teams.js').ArkmeContactRemarkSetResult> {
+    return await this.call('contacts.remark.set', input, signal)
+  }
+
   async deleteTeamMessage(conversationRef: string, messageRef: string, signal?: AbortSignal) {
     if ((await this.capabilities(signal)).features.personalMessageActionsV2 !== true) {
       throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持本人删除或发送者撤回，请升级', retryable: false })

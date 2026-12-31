@@ -402,6 +402,7 @@ const DIRECTORY_SOURCE_SCALAR_FIELDS: Record<DirectorySourceScalarField, true> =
   accessKind:true,
   teamWorkspace:true,
   privateNickname: true,
+  remark: true,
   directMessageAdmissionApplicable: true,
   externalMailFolded: true,
   counterpartEmail: true,

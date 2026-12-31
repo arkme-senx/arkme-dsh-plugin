@@ -1,4 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/group-unread-mention.md (跨端对齐必读：群聊未读提及优先级与旧接口兼容)
+// PARITY_SPEC: docs/feature-parity/contact-remark-unified.md (跨端对齐必读：统一联系人备注、墓碑防复活与隐私隔离)
+import { CONTACT_REMARK_MAX_BATCH_IDS } from '../contact-remark.js'
 import {recordOwnerId, type RecordOwnerId} from '../record-owner-id.js'
 import { EncryptedReferenceCodec } from '../encrypted-reference.js'
 import {
@@ -910,85 +912,95 @@ export class SourceService {
   }
 
   /**
-   * Resolve only viewer-owned contact remarks for the supplied people.
-   * This deliberately does not fall back to a private nickname or snapshot:
-   * callers must keep those identities in their own domain-specific order.
+   * Read unified viewer-owned personal remarks from jotmo-chat batch-get.
+   * Empty/cleared targets are omitted by the backend (tombstone-authoritative:
+   * callers must never fall back to chat_private_supplement.remark).
    */
-  async privateRemarksByUserIds<T extends RecordOwnerId>(
-    userIds: readonly T[],
-    options: { signal?: AbortSignal } = {},
-  ): Promise<Map<T, string>> {
+  async batchGetContactRemarks(
+    userIds: readonly RecordOwnerId[],
+    options: { signal?: AbortSignal; bypassCache?: boolean } = {},
+  ): Promise<Map<RecordOwnerId, { remark: string; revision: number }>> {
     const session = await this.runtime.requireSession()
-    const remaining = new Set(userIds.filter(userId => !!recordOwnerId(userId) && String(userId) !== String(session.userId)))
-    const remarks = new Map<T, string>()
-    let offset = 0
-
-    for (let page = 0; page < PRIVATE_REMARK_MAX_PAGES && remaining.size > 0; page += 1) {
-      const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
-        '/api/v1/chats/contacts/list',
-        { limit: PRIVATE_REMARK_PAGE_LIMIT, offset },
-        session,
-        options.signal,
-        {
-          lane: 'background-read',
-          key: `private-remarks:${String(offset)}`,
-          failureCooldownMs: 2_000,
-        },
-      )
-      const rawItems = listValue(data.items)
-      for (const value of rawItems) {
-        const raw = objectValue(value)
-        const targetUserId = recordOwnerId(raw.user_id) as T
-        if (!remaining.has(targetUserId)) continue
-        const remark = stringValue(raw.remark).trim()
-        if (remark !== '') {
-          remarks.set(targetUserId, remark)
-          remaining.delete(targetUserId)
-        }
-      }
-      if (data.has_more !== true) break
-      if (rawItems.length === 0) {
-        throw new ArkmePluginError(
-          'private-remark-pagination-invalid', '联系人备注分页响应不完整', true, 502,
-        )
-      }
-      offset += rawItems.length
+    const uniqueIds: number[] = []
+    const seen = new Set<number>()
+    for (const rawId of userIds) {
+      const id = recordOwnerId(rawId)
+      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || id === session.userId || seen.has(id)) continue
+      seen.add(id)
+      uniqueIds.push(id)
     }
-
-    let pageCursor: Record<string, unknown> | undefined
-    for (let page = 0; page < PRIVATE_REMARK_MAX_PAGES && remaining.size > 0; page += 1) {
+    const remarks = new Map<RecordOwnerId, { remark: string; revision: number }>()
+    for (let i = 0; i < uniqueIds.length; i += CONTACT_REMARK_MAX_BATCH_IDS) {
+      options.signal?.throwIfAborted()
+      const chunk = uniqueIds.slice(i, i + CONTACT_REMARK_MAX_BATCH_IDS)
       const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
-        '/api/v1/chats/list',
-        {
-          limit: PRIVATE_REMARK_PAGE_LIMIT,
-          privacy_state: 1,
-          ...(pageCursor === undefined ? {} : { page_cursor: pageCursor }),
-        },
+        '/api/v1/chats/contacts/remarks/batch-get',
+        { user_ids: chunk },
         session,
         options.signal,
         {
           lane: 'background-read',
-          key: `private-remarks:direct:${pageCursor === undefined ? 'first' : String(page)}`,
+          key: `contact-remarks:batch:${chunk.slice().sort((a, b) => a - b).join(',')}`,
           failureCooldownMs: 2_000,
+          bypassCache: options.bypassCache === true,
         },
       )
       for (const value of listValue(data.items)) {
-        const bundle = objectValue(value)
-        const chatSession = objectValue(bundle.session)
-        const sessionKind = numberValue(chatSession.session_kind)
-        if (sessionKind !== 1 && sessionKind !== 3) continue
-        const targetUserId = recordOwnerId(objectValue(bundle.private_counterpart).user_id) as T
-        if (!remaining.has(targetUserId)) continue
-        const remark = stringValue(objectValue(bundle.private_supplement).remark).trim()
-        if (remark !== '') remarks.set(targetUserId, remark)
-        remaining.delete(targetUserId)
+        const raw = objectValue(value)
+        const targetUserId = recordOwnerId(raw.user_id)
+        if (typeof targetUserId !== 'number' || !seen.has(targetUserId)) continue
+        const remark = stringValue(raw.remark).trim()
+        if (remark === '') continue
+        const revisionRaw = Number(raw.revision)
+        const revision = Number.isSafeInteger(revisionRaw) && revisionRaw >= 0 ? revisionRaw : 0
+        remarks.set(targetUserId, { remark, revision })
       }
-      if (data.has_more !== true) break
-      const next = objectValue(data.next_page_cursor)
-      if (Object.keys(next).length === 0) break
-      pageCursor = next
     }
     return remarks
+  }
+
+  /**
+   * Resolve only viewer-owned contact remarks for the supplied people.
+   * Uses unified batch-get (tombstone-safe) and deliberately never falls back
+   * to private nicknames, snapshots, or chat_private_supplement.remark.
+   */
+  async privateRemarksByUserIds<T extends RecordOwnerId>(
+    userIds: readonly T[],
+    options: { signal?: AbortSignal; bypassCache?: boolean } = {},
+  ): Promise<Map<T, string>> {
+    const entries = await this.batchGetContactRemarks(userIds, options)
+    const remarks = new Map<T, string>()
+    for (const [id, entry] of entries) {
+      if (entry.remark !== '') remarks.set(id as T, entry.remark)
+    }
+    return remarks
+  }
+
+  invalidateContactRemarkCache(userId: number): void {
+    const scope = this.runtime.requestScope?.(userId)
+    if (scope !== undefined) {
+      this.runtime.invalidateKey?.(scope, 'contact-remarks:')
+      this.runtime.invalidateKey?.(scope, 'directory:contacts:')
+      const chatBaseUrl = this.runtime.config?.chatBaseUrl?.replace(/\/+$/, '')
+      if (chatBaseUrl) {
+        this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/contacts/remarks/batch-get`)
+        this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/contacts/list`)
+      }
+    }
+    this.invalidateSourceListCache(userId, 'root', { preservePrivacyEpoch: true })
+  }
+
+  applyContactRemarkUpdate(userId: number, targetUserId: number, remark: string): void {
+    const prefix = `${String(userId)}:`
+    const trimmed = remark.trim()
+    for (const [key, cached] of this.chatSourceCache) {
+      if (!key.startsWith(prefix) || cached.kind !== 'private_chat' || cached.peerUserId !== targetUserId) continue
+      const nextDisplayName = trimmed || cached.privateNickname || cached.displayName || '未命名会话'
+      const next: ArkmeSourceItem = { ...cached, displayName: nextDisplayName }
+      if (trimmed === '') delete next.remark
+      else next.remark = trimmed
+      this.chatSourceCache.set(key, next)
+    }
   }
 
   invalidateGroupAvatar(userId: number, chatSessionUid: string): void {
@@ -2528,6 +2540,7 @@ export class SourceService {
         ...groupOwnerProjection(kind, bundle, session.userId),
         displayName,
         ...(kind === 'private_chat' && privateNickname !== '' ? { privateNickname } : {}),
+        ...(kind === 'private_chat' && stringValue(supplement.remark).trim() !== '' ? { remark: stringValue(supplement.remark).trim() } : {}),
         ...(kind === 'private_chat' && cached?.avatarRef !== undefined
           ? { avatarRef: cached.avatarRef }
           : {}),
@@ -3217,6 +3230,7 @@ export class SourceService {
       ...groupOwnerProjection(kind, bundle, session.userId),
       displayName,
       ...(kind === 'private_chat' && privateNickname !== '' ? { privateNickname } : {}),
+      ...(kind === 'private_chat' && stringValue(supplement.remark).trim() !== '' ? { remark: stringValue(supplement.remark).trim() } : {}),
       ...(kind === 'private_chat' && Number.isSafeInteger(peerUserId) && peerUserId > 0 ? { peerUserId } : {}),
       ...(kind === 'private_chat' && Number.isSafeInteger(peerUserId) && peerUserId > 0
         ? { peerMemberType: arkmePeerMemberType(counterpart.member_type) } : {}),

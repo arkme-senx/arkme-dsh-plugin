@@ -25,10 +25,19 @@ function fixture(options: FixtureOptions = {}) {
     invalidateKey: vi.fn(),
     stateStore: { async uniqueCode() { return 'directory-test-secret' } },
     requireSession: vi.fn(async () => currentSession),
-    authenticatedChatPost: vi.fn(async (path: string) => {
+    authenticatedChatPost: vi.fn(async (path: string, body?: Record<string, unknown>) => {
       if (path === '/api/v1/chats/list') return options.groups ?? { items: [], has_more: false }
       if (path === '/api/v1/chats/group-avatar-snapshots') return options.groupAvatars ?? { items: [] }
       if (path === '/api/v1/chats/contacts/list') return options.contacts ?? { items: [], total: 0, has_more: false }
+      if (path === '/api/v1/chats/contacts/remarks/batch-get') {
+        const ids = new Set(Array.isArray(body?.user_ids) ? body.user_ids.map(Number) : [])
+        const items = Array.isArray(options.contacts?.items)
+          ? (options.contacts.items as Array<Record<string, unknown>>)
+            .filter(item => ids.has(Number(item.user_id)) && typeof item.remark === 'string' && item.remark.trim() !== '')
+            .map(item => ({ user_id: Number(item.user_id), remark: item.remark, revision: 1 }))
+          : []
+        return { items }
+      }
       throw new Error(`unexpected chat path: ${path}`)
     }),
     authenticatedBotPost: vi.fn(async () => options.bots ?? { bots: [] }),
@@ -89,7 +98,7 @@ describe('ContactDirectoryService', () => {
     expect(result.items[0]).toMatchObject({ userId: 88, displayName: '同事备注', nickname: '小林', avatarRef: 'avatar-ref-88' })
     expect(result.hasMore).toBe(false)
     expect(f.chat.openPrivateChatFromUser).not.toHaveBeenCalled()
-    expect(f.runtime.authenticatedChatPost.mock.calls.every(([path]) => ['/api/v1/chats/contacts/list', '/api/v1/chats/list'].includes(path))).toBe(true)
+    expect(f.runtime.authenticatedChatPost.mock.calls.every(([path]) => ['/api/v1/chats/contacts/list', '/api/v1/chats/list', '/api/v1/chats/contacts/remarks/batch-get'].includes(path))).toBe(true)
   })
 
   it('preserves generated avatars through list, detail, remark saves and temporary profile outages', async () => {
@@ -101,7 +110,7 @@ describe('ContactDirectoryService', () => {
     if (contact.kind !== 'contact') throw Error('expected contact')
     expect(contact.avatarFallback).toEqual(avatarFallback)
     expect((await f.service.contactProfile(contact.contactRef)).avatarFallback).toEqual(avatarFallback)
-    f.runtime.authenticatedChatPost.mockResolvedValueOnce({ contact: { user_id: 88, chat_session_uid: 'chat-88', remark: '同事' } })
+    f.runtime.authenticatedChatPost.mockResolvedValueOnce({ outcome: 'updated', item: { target_user_id: 88, remark: '同事', cleared: false, revision: 1, updated_at: 100 } })
     expect((await f.service.updateContactRemark(contact.contactRef, '同事')).avatarFallback).toEqual(avatarFallback)
     f.profile.publicProfileSummariesByUserIds.mockRejectedValueOnce(new ArkmePluginError('arkme-timeout', '繁忙', true, 502, { recovery: { owner: 'host', attempts: 3, exhausted: true } }))
     expect((await f.service.list('contacts')).items[0]).toMatchObject({ avatarFallback })
@@ -148,7 +157,7 @@ describe('ContactDirectoryService', () => {
     const { service, runtime, profile } = fixture({ contacts: { items: [{ user_id: 88 }], has_more: false } })
     await service.list('contacts', { countOnly: true })
     await service.list('contacts', { countOnly: true, refresh: true })
-    expect(runtime.authenticatedChatPost).toHaveBeenCalledTimes(4)
+    expect(runtime.authenticatedChatPost).toHaveBeenCalledTimes(6)
     profile.publicProfileSummariesByUserIds.mockRejectedValueOnce(new ArkmePluginError('arkme-code-1002', '繁忙', true, 502, { recovery: { owner: 'host', attempts: 3, exhausted: true } }))
     await expect(service.list('contacts')).resolves.toMatchObject({ total: 1, coverage: 'complete', projectionState: 'stale' })
   })
@@ -158,10 +167,10 @@ describe('ContactDirectoryService', () => {
     await service.list('contacts', { countOnly: true })
     const first = await service.list('contacts', { limit: 1 })
     await service.list('contacts', { limit: 1, cursor: first.nextCursor })
-    expect(runtime.authenticatedChatPost).toHaveBeenCalledTimes(2)
+    expect(runtime.authenticatedChatPost).toHaveBeenCalledTimes(3)
     expect(profile.publicProfileSummariesByUserIds.mock.calls.map(call => call[0])).toEqual([[88], [89]])
     await service.listRecordingSpeakerUsers(session)
-    expect(runtime.authenticatedChatPost).toHaveBeenCalledTimes(2)
+    expect(runtime.authenticatedChatPost).toHaveBeenCalledTimes(3)
   })
 
   it.each(['contacts', 'bots'] as const)('binds %s pagination to its snapshot, expires cleanly, and rejects another account', async section => {
@@ -602,7 +611,7 @@ describe('ContactDirectoryService', () => {
 
     setSession(session)
     await expect(service.contactProfile(contactRef)).resolves.toEqual({
-      contactRef, worldUserId: 88, displayName: '同事', nickname: '林林', remark: '同事', accountName: 'lin-lin', avatarRef: 'avatar-ref-88',
+      contactRef, worldUserId: 88, displayName: '同事', nickname: '林林', remark: '同事', revision: 1, accountName: 'lin-lin', avatarRef: 'avatar-ref-88',
     })
     await service.contactWorld(contactRef, { limit: 10, offset: 5 })
     expect(world.listUserWorldFeed).toHaveBeenCalledWith(88, { limit: 10, offset: 5 })
@@ -620,36 +629,41 @@ describe('ContactDirectoryService', () => {
 
 describe('directory contact remark mutation', () => {
   async function setup() {
-    const f = fixture({ contacts: { items: [{ user_id: 88, chat_session_uid: 'private-88', remark: '' }] }, profiles: new Map([[88, { nickname: '小满', accountName: 'xiaoman' }]]) })
+    const contacts = { items: [{ user_id: 88, chat_session_uid: 'private-88', remark: '' }] }
+    const f = fixture({ contacts, profiles: new Map([[88, { nickname: '小满', accountName: 'xiaoman' }]]) })
     const first = (await f.service.list('contacts')).items[0]!
     const second = (await f.service.list('contacts')).items[0]!
     if (first.kind !== 'contact' || second.kind !== 'contact') throw new Error('missing contact')
-    return { ...f, contactRef: first.contactRef, secondRef: second.contactRef }
+    return { ...f, contacts, contactRef: first.contactRef, secondRef: second.contactRef }
   }
   it('writes an account-bound session remark, updates every issued ref, and supports clearing', async () => {
-    const { service, runtime, chat, contactRef, secondRef } = await setup()
-    runtime.authenticatedChatPost.mockResolvedValueOnce({ contact: { chat_session_uid: 'private-88', user_id: 88, remark: '同事' } })
+    const { service, runtime, chat, contacts, contactRef, secondRef } = await setup()
+    runtime.authenticatedChatPost.mockResolvedValueOnce({ outcome: 'updated', item: { target_user_id: 88, remark: '同事', cleared: false, revision: 1, updated_at: 100 } })
     const signal = new AbortController().signal
-    await expect(service.updateContactRemark(contactRef, '  同事  ', signal)).resolves.toMatchObject({ contactRef, remark: '同事', displayName: '同事', nickname: '小满' })
-    expect(runtime.authenticatedChatPost).toHaveBeenLastCalledWith('/api/v1/chats/contacts/update-remark', { chat_session_uid: 'private-88', remark: '同事', update_at: expect.any(Number) }, session, signal)
+    await expect(service.updateContactRemark(contactRef, '  同事  ', signal)).resolves.toMatchObject({ contactRef, remark: '同事', displayName: '同事', nickname: '小满', revision: 1 })
+    contacts.items[0]!.remark = '同事'
+    expect(runtime.authenticatedChatPost).toHaveBeenLastCalledWith('/api/v1/chats/contacts/remarks/set', { target_user_id: 88, action: 'set', remark: '同事', source_kind: 'contact', source_ref: 'private-88' }, session, signal)
     await expect(service.contactProfile(secondRef)).resolves.toMatchObject({ remark: '同事', displayName: '同事' })
-    runtime.authenticatedChatPost.mockResolvedValueOnce({ contact: { chat_session_uid: 'private-88', user_id: 88 } })
-    await expect(service.updateContactRemark(contactRef, '')).resolves.toMatchObject({ remark: '', displayName: '小满' })
+    runtime.authenticatedChatPost.mockResolvedValueOnce({ outcome: 'updated', item: { target_user_id: 88, remark: '', cleared: true, revision: 2, updated_at: 200 } })
+    await expect(service.updateContactRemark(contactRef, '')).resolves.toMatchObject({ remark: '', displayName: '小满', revision: 2 })
+    contacts.items[0]!.remark = ''
+    expect(runtime.authenticatedChatPost).toHaveBeenLastCalledWith('/api/v1/chats/contacts/remarks/set', { target_user_id: 88, action: 'clear', remark: '', source_kind: 'contact', source_ref: 'private-88' }, session, undefined)
     expect(chat.openPrivateChatFromUser).not.toHaveBeenCalled()
     expect(runtime.invalidateKey).toHaveBeenCalledWith('user:7', 'directory:contacts:')
     expect(runtime.invalidateScope).not.toHaveBeenCalled()
   })
-  it('rejects wrong-account, malformed, overlong, and aborted writes without changing a remark', async () => {
+  it('rejects wrong-account, malformed, overlong, control-char, and aborted writes without changing a remark', async () => {
     const { service, runtime, setSession, contactRef } = await setup()
     const before = runtime.authenticatedChatPost.mock.calls.length
     setSession({ ...session, userId: 99 })
     await expect(service.updateContactRemark(contactRef, '错误账号')).rejects.toMatchObject({ code: 'directory-contact-ref-account-mismatch' })
     setSession(session)
-    await expect(service.updateContactRemark(contactRef, '字'.repeat(101))).rejects.toThrow()
+    await expect(service.updateContactRemark(contactRef, '字'.repeat(41))).rejects.toThrow()
+    await expect(service.updateContactRemark(contactRef, '张总\n备注')).rejects.toThrow()
     const controller = new AbortController(); controller.abort()
     await expect(service.updateContactRemark(contactRef, '已取消', controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
     expect(runtime.authenticatedChatPost.mock.calls.length).toBe(before)
-    runtime.authenticatedChatPost.mockResolvedValueOnce({ contact: { chat_session_uid: 'other', user_id: 88, remark: '错误' } })
+    runtime.authenticatedChatPost.mockResolvedValueOnce({ outcome: 'updated', item: { target_user_id: 999, remark: '错误', cleared: false, revision: 1, updated_at: 100 } })
     await expect(service.updateContactRemark(contactRef, '同事')).rejects.toThrow()
     await expect(service.contactProfile(contactRef)).resolves.toMatchObject({ remark: '' })
   })
@@ -672,7 +686,7 @@ it('preserves a saved remark when an older profile or partially projected direct
   f.profile.sealProfileImageRef.mockImplementation(async (_viewer, target) => { if (target === 89) { paused = true; await listWait }; return `avatar-${target}` })
   const oldList = f.service.list('contacts')
   await vi.waitFor(() => { expect(paused).toBe(true) })
-  f.runtime.authenticatedChatPost.mockResolvedValueOnce({ contact: { chat_session_uid: 'private-88', user_id: 88, remark: '设计同事' } })
+  f.runtime.authenticatedChatPost.mockResolvedValueOnce({ outcome: 'updated', item: { target_user_id: 88, remark: '设计同事', cleared: false, revision: 1, updated_at: 100 } })
   await f.service.updateContactRemark(first.contactRef, '设计同事')
   finishProfile(); finishList()
   await expect(oldProfile).resolves.toMatchObject({ remark: '设计同事' })
@@ -691,7 +705,7 @@ it('keeps the selected contact reference across add refreshes and subsequent rem
   expect(refreshed.items[0]).toMatchObject({ contactRef: first.contactRef })
   expect(refreshed.total).toBe(2)
   contacts.items[0]!.remark = '设计同事'
-  f.runtime.authenticatedChatPost.mockResolvedValueOnce({ contact: { chat_session_uid: 'private-88', user_id: 88, remark: '设计同事' } })
+  f.runtime.authenticatedChatPost.mockResolvedValueOnce({ outcome: 'updated', item: { target_user_id: 88, remark: '设计同事', cleared: false, revision: 1, updated_at: 100 } })
   await f.service.updateContactRemark(first.contactRef, '设计同事')
   const afterSave = await f.service.list('contacts', { refresh: true })
   expect(afterSave.items[0]).toMatchObject({ contactRef: first.contactRef, displayName: '设计同事', remark: '设计同事', letter: 'S' })

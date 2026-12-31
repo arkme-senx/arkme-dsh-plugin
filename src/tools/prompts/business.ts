@@ -54,6 +54,7 @@ const BUSINESS_PROMPT_PREFIX =
   + 'an explicit current request and final confirmation. Never guess a contact, add self, or treat search results as write authorization.'
   + ' To open a private chat for an exact registered Arkme ID without adding it as a contact, use the unchanged contact_ref with '
   + 'arkme_contact_private_chat_open only after explicit current human authorization and final confirmation.'
+  + ' To set or clear a viewer-only personal remark for a registered user (shared across private chat, group, team channel side=team, and contacts without creating empty chats), use arkme_contact_remark_update only after explicit current human authorization and final confirmation. Explicitly pass action="clear" with empty remark to clear; new remarks must be <= 40 extended grapheme clusters without control characters.'
   + ' Use arkme_group_create only after the human explicitly asks to create a group with an exact title and gives final confirmation. '
   + 'Creation initially produces an owner-only group; never claim members were added, and never retry automatically when the outcome is unknown.'
   + ' Use arkme_group_rename only after the human explicitly asks to rename one exact group and gives final confirmation. Use an unchanged '
