@@ -1,6 +1,6 @@
 import type { ArkmeSourceSendResult } from '../types.js'
 import type { TeamGroupIdentity } from '../team-group-contract.js'
-import type { ForwardTarget } from './unified-forward-targets.js'
+import type { ResolvedForwardTarget } from './unified-forward-targets.js'
 import { forwardTargetKey } from './unified-forward-targets.js'
 
 export interface SourceForwardCommand {
@@ -21,7 +21,8 @@ export class SourceForwardAttempt {
   }
   get commentText() { return this.frozenComment }
   hasAttempt(key: string) { return this.deliveries.has(key) }
-  async send(target: ForwardTarget, comment: string, signal: AbortSignal, representation?: TeamGroupIdentity, speakAsPersonal?: boolean) {
+  hasSent(key: string) { return this.deliveries.get(key)?.receipt !== undefined }
+  async send(target: ResolvedForwardTarget, comment: string, signal: AbortSignal, representation?: TeamGroupIdentity, speakAsPersonal?: boolean) {
     signal.throwIfAborted()
     this.frozenComment ??= comment.trim()
     const key = forwardTargetKey(target)

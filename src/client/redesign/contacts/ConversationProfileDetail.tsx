@@ -76,7 +76,7 @@ export function ConversationProfileDetail({ item, onSourceActivated, onBotActiva
         </span>
         <div className="arkme-contact-profile-identity">
           <h1 className="arkme-contact-profile-name">{name}</h1>
-          {item.kind === 'bot' && <span className="arkme-contact-profile-section-title">{item.bot.provider === 'openclaw' ? 'OpenClaw Bot' : 'Webhook Bot'}</span>}
+          {item.kind === 'bot' && <span className="arkme-contact-profile-section-title">{item.bot.provider === 'openclaw' ? 'OpenClaw Bot' : item.bot.provider === 'persona' ? '性格 Bot' : 'Webhook Bot'}</span>}
         </div>
       </header>
       <section className="arkme-contact-profile-section">

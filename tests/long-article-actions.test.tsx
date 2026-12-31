@@ -60,13 +60,16 @@ it('Escape closes the menu first without closing the enclosing reader', async ()
   expect(dismissRef.current!()).toBe(false)
 })
 it('forwards through the personal/chat source operation with a stable record identity', async () => {
-  mocks.call.mockImplementation(async operation => operation === 'sources.list'
-    ? { items: [{ sourceRef: 'destination', displayName: '目标对话', kind: 'send_to_self', activeAtMillis: 1, unreadCount: 0 }], hasMore: false }
-    : { itemUid: 'forwarded', localState: 'synced', status: 1 })
+  const selfDestination = { sourceRef: 'destination', displayName: '目标对话', kind: 'send_to_self', activeAtMillis: 1, unreadCount: 0 }
+  mocks.call.mockImplementation(async operation => operation === 'sources.self-target'
+    ? selfDestination
+    : operation === 'sources.list'
+      ? { items: [selfDestination], hasMore: false }
+      : { itemUid: 'forwarded', localState: 'synced', status: 1 })
   await mount(); await act(async () => button('转发').click())
-  const picker = document.querySelector('[aria-label="选择转发对象"]')!
-  await act(async () => [...picker.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.includes('目标对话'))!.click())
-  await act(async () => button('转发').click())
+  const picker = document.querySelector('[role="dialog"]')!
+  await act(async () => [...picker.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')].find(node => node.textContent?.includes('目标对话'))!.click())
+  await act(async () => button('发送转发').click())
   expect(mocks.call).toHaveBeenCalledWith('source.forward-messages', expect.objectContaining({ sourceRef: 'self-one', targetSourceRef: 'destination', actionRefs: ['action-one'], expectedUserId: 42,
     recordUid: expect.any(String), relationUid: expect.any(String) }), expect.any(AbortSignal))
   expect(mocks.call.mock.calls.some(([operation]) => operation === 'message-actions.forward')).toBe(false)
