@@ -348,11 +348,11 @@ export function PendantDetailView({
                 <button
                   type="button"
                   className="arkme-rec-button arkme-case-tool-btn"
-                  disabled={Boolean(busyAction) || directSync?.state === 'reclaiming' || !onStopDirectUsbSync}
+                  disabled={Boolean(busyAction) || !onStopDirectUsbSync}
                   onClick={onStopDirectUsbSync}
                 >
                   <Pause size={14} aria-hidden="true" />
-                  <span>{tr('暂停同步')}</span>
+                  <span>{tr(directSync?.state === 'reclaiming' ? '暂停释放' : '暂停同步')}</span>
                 </button>
               ) : (
                 <button

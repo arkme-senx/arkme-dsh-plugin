@@ -15,6 +15,8 @@ import {
   type PendantUsbDeviceRpcPort,
 } from '../src/local-recorder/pendant-usb-bridge.js'
 import { LocalRecorderOwner } from '../src/local-recorder/owner.js'
+import { LocalUsbPortLease } from '../src/local-device/port-lease.js'
+import { digest } from '../src/local-recorder/volume.js'
 import type { RecorderPort, RecorderSerialProvider } from '../src/local-recorder/serial.js'
 import { V4_HEADER_SIZE, V4_PAGE_SIZE } from '../src/local-recorder/v4-packager.js'
 
@@ -217,6 +219,10 @@ describe('Bound pendant USB bridge end-to-end flow', () => {
           push(buildMockJsc1Reply(36)) // success 0x17 AKRS len = 36
           push(rawBlock)
           push(trailer)
+        } else if (tag === 'RECL') {
+          push(buildMockJsc1Reply(60)) // success 0x13 AKRS len = 60 (28B + 32B SHA256)
+        } else if (tag === 'MAIN') {
+          push(buildMockJsc1Reply(36)) // success 0x15 AKRS len = 36 (28B + ver + more)
         } else {
           push(buildMockJsc1Reply(28))
         }
@@ -385,13 +391,34 @@ describe('Bound pendant USB bridge end-to-end flow', () => {
               next_frames: [{ kind: 'reclaim_handoff', address: 0, akrq_seq: 2, frame_b64: Buffer.from('RECL').toString('base64') }],
             } as T
           }
-          if (op === 'maintain') {
+          if (op === 'maintain' || op === 'maintain_batch') {
+            const count = op === 'maintain_batch' ? Number(body.maintain_count ?? 1) : 1
             maintainCalls++
             return {
               session_token: 'sess-1',
               expires_at_ms: Date.now() + 900_000,
               server_time_ms: Date.now(),
-              next_frames: [{ kind: 'maintain', address: 0, akrq_seq: 3, frame_b64: Buffer.from('MAIN').toString('base64') }],
+              next_frames: Array.from({ length: count }, (_, idx) => ({
+                kind: 'maintain',
+                address: 0,
+                akrq_seq: 3 + idx,
+                frame_b64: Buffer.from('MAIN').toString('base64'),
+              })),
+            } as T
+          }
+          if (op === 'maintain_batch_continue') {
+            const prev = (body.previous_replies as Array<{ kind: string }>) ?? []
+            return {
+              session_token: 'sess-1',
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              decoded_replies: prev.map((p, idx) => ({
+                kind: p.kind,
+                status: 0,
+                seq: 3 + idx,
+                address: 0,
+                reclaimed: idx + 1 < prev.length ? 1 : 0,
+              })),
             } as T
           }
           if (op === 'unseal_only') {
@@ -405,7 +432,7 @@ describe('Bound pendant USB bridge end-to-end flow', () => {
                 status: 0,
                 seq: 1,
                 address: 0,
-                ...(p.kind === 'maintain' ? { reclaimed: maintainCalls === 1 ? 1 : 0 } : {}),
+                ...(p.kind === 'maintain' ? { reclaimed: 0 } : {}),
               })),
             } as T
           }
@@ -510,7 +537,7 @@ describe('Bound pendant USB bridge end-to-end flow', () => {
     })
     expect(clockRes.serverTimeMs).toBe(1_767_140_000_000)
 
-    // 6. Reclaim confirmed blocks via /verify-reclaim-block -> reclaim_tickets
+    // 6. Reclaim confirmed blocks via 0x11+0x10 -> /verify-reclaim-block -> 0x13 -> batched 0x15
     const reclaimRes = await reclaimConfirmedBlocksViaUsbBridge({
       transport: makeTransport(),
       rpc,
@@ -521,6 +548,7 @@ describe('Bound pendant USB bridge end-to-end flow', () => {
     expect(verifyBlockCalls).toHaveLength(1)
     expect(reclaimRes.acceptedBlocks).toBe(1)
     expect(reclaimRes.reclaimedBlocks).toBe(1)
+    expect(reclaimRes.drained).toBe(true)
     expect(reclaimRes.acceptedBlockSequences).toEqual([1])
 
     const persisted = await loadMirrorManifest(mirrorDir)
@@ -1027,5 +1055,571 @@ describe('Bound pendant USB bridge end-to-end flow', () => {
     expect(manifest.blocks.map(b => b.physicalBlock)).not.toContain(8)
     expect(manifest.blocks.map(b => b.physicalBlock)).toContain(5)
     expect(manifest.blocks.map(b => b.physicalBlock)).toContain(21)
+  })
+
+  it('reclaim prepares 0x11+0x10, retries cold-cache 0x13 BUSY(5) via reclaim_handoff_continue with session renewal, drains via maintain_batch_continue, retries 429, and checkpoints per batch', async () => {
+    const dir = await makeTmpDir()
+    const mirrorDir = join(dir, 'mirror-reclaim')
+    const blocksDir = join(mirrorDir, 'blocks')
+    const { mkdir } = await import('node:fs/promises')
+    await mkdir(blocksDir, { recursive: true })
+
+    const rawBlock = buildValidV4RawBlock(recorderId, captureId, 1_767_139_200_000n)
+    const rawSha256Hex = createHash('sha256').update(rawBlock).digest('hex')
+    // 18 blocks -> 2 batches (16 + 2)
+    const blocks = Array.from({ length: 18 }, (_, idx) => {
+      const physicalBlock = idx + 4
+      const blockSequence = idx + 1
+      return {
+        physicalBlock,
+        blockSequence,
+        digestHex: 'aa'.repeat(32),
+        rawSha256Hex,
+        fileName: `blk_${physicalBlock}_${blockSequence}.bin`,
+        bytes: BLOCK_SIZE,
+      }
+    })
+    for (const b of blocks) {
+      await writeFile(join(blocksDir, b.fileName), rawBlock)
+    }
+
+    const opLog: string[] = []
+    let verifyRateLimitOnce = true
+    let handoffBatchIndex = 0
+    let handoffSliceInBatch = 0
+    let handoffRenewTriggered = false
+    let maintainBurstInBatch = 0
+    let handshakes = 0
+    const checkpointedBatches: number[] = []
+    const progressPhases = new Set<string>()
+
+    const transport = createScriptedTransport((data, push) => {
+      const text = data.toString('ascii')
+      if (text.startsWith('LINK_HELLO ')) {
+        handshakes++
+        push(Buffer.from('LINK_CHALLENGE:{"answer":"deadbeef"}\r\n', 'ascii'))
+        return
+      }
+      if (text.startsWith('LINK_FINISH ')) {
+        push(Buffer.from('LINK_READY:{"ack":"aabbccdd"}\r\n', 'ascii'))
+        return
+      }
+      if (text.startsWith('RECL:')) {
+        // Batch 1: 3 BUSY slices (28B) -> slice 4 returns OK (60B)
+        // Batch 2: 1 BUSY slice (28B) -> slice 2 returns OK (60B)
+        handoffSliceInBatch++
+        const slicesNeeded = handoffBatchIndex === 0 ? 4 : 2
+        push(buildMockJsc1Reply(handoffSliceInBatch < slicesNeeded ? 28 : 60))
+        return
+      }
+      if (text.startsWith('MAIN:')) {
+        // Simulate 1st frame of burst 1 returning BUSY (28B), rest returning OK (36B)
+        const idx = Number(text.slice(5))
+        push(buildMockJsc1Reply(maintainBurstInBatch === 0 && idx === 0 ? 28 : 36))
+        return
+      }
+      push(buildMockJsc1Reply(28))
+    })
+
+    const rpc: PendantUsbDeviceRpcPort = {
+      environment: () => 'production',
+      async postDeviceBinary<T>(path: string, _body: Buffer, headers: Record<string, string>): Promise<T> {
+        expect(path).toBe('/api/v1/device/recorder/usb-bridge/verify-reclaim-block')
+        if (verifyRateLimitOnce) {
+          verifyRateLimitOnce = false
+          throw Object.assign(new Error('rate limited'), { upstreamStatus: 429, retryAfterMillis: 200 })
+        }
+        const seq = Number(headers['X-USB-Bridge-Block-Sequence'])
+        const phys = Number(headers['X-USB-Bridge-Physical-Block'])
+        return {
+          reclaim_ticket: `ticket-${seq}-${phys}`,
+          block_sequence: seq,
+          physical_block: phys,
+          digest_hex: 'aa'.repeat(32),
+          capture_ids: [captureId],
+          expires_at_ms: Date.now() + 600_000,
+        } as T
+      },
+      async postDevice<T>(path: string, body: Record<string, unknown>): Promise<T> {
+        if (path === '/api/v1/device/recorder/usb-bridge/begin') {
+          return {
+            environment: 'production',
+            recorder_id: recorderId,
+            case_id: 'case_1234567890ab',
+            access_generation: '2',
+            applied_generation: '2',
+            hello_hex: '010203',
+            pending_token: 'pend-reclaim',
+          } as T
+        }
+        if (path === '/api/v1/device/recorder/usb-bridge/finish') {
+          return {
+            recorder_id: recorderId,
+            finish_hex: '040506',
+            expected_ack_hex: 'aabbccdd',
+            session_token: `sess-reclaim-${handshakes}`,
+            expires_at_ms: Date.now() + 900_000,
+          } as T
+        }
+        if (path === '/api/v1/device/recorder/usb-bridge/read-step') {
+          const op = String(body.op)
+          opLog.push(`read:${op}`)
+          if (op === 'prepare_retention') {
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              next_frames: [{ kind: 'prepare_retention', address: 0, akrq_seq: 1, frame_b64: Buffer.from('RETN').toString('base64') }],
+            } as T
+          }
+          if (op === 'prepare_retention_continue') {
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              decoded_replies: [{ kind: 'prepare_retention', status: 0, seq: 1, address: 0, generation: 2, volume_id: 'abcdef0123456789abcdef0123456789' }],
+            } as T
+          }
+          if (op === 'prepare_export') {
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              next_frames: [{ kind: 'prepare_export', address: 0, akrq_seq: 2, frame_b64: Buffer.from('PREP').toString('base64') }],
+            } as T
+          }
+          if (op === 'prepare_export_continue') {
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              decoded_replies: [{ kind: 'prepare_export', status: 0, seq: 2, address: 0, completed: 18, total: 18 }],
+            } as T
+          }
+        }
+        if (path === '/api/v1/device/recorder/usb-bridge/control-step') {
+          const op = String(body.op)
+          opLog.push(`ctrl:${op}`)
+          if (op === 'reclaim_handoff') {
+            if (!handoffRenewTriggered && handoffBatchIndex === 0 && handoffSliceInBatch === 0) {
+              // On slice 1 of batch 1, keep valid; force renewal on slice 2 via reclaim_handoff_continue
+            }
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              next_frames: [{ kind: 'reclaim_handoff', address: 0, akrq_seq: 10, frame_b64: Buffer.from(`RECL:${handoffBatchIndex}`).toString('base64') }],
+            } as T
+          }
+          if (op === 'reclaim_handoff_continue') {
+            const slicesNeeded = handoffBatchIndex === 0 ? 4 : 2
+            const done = handoffSliceInBatch >= slicesNeeded
+            // Force a session renewal right after slice 2 of batch 1!
+            const triggerRenew = handoffBatchIndex === 0 && handoffSliceInBatch === 1 && !handoffRenewTriggered
+            if (triggerRenew) handoffRenewTriggered = true
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: triggerRenew ? Date.now() + 60_000 : Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              decoded_replies: [{ kind: 'reclaim_handoff', status: done ? 0 : 5, seq: 10, address: 0 }],
+              ...(!done ? {
+                next_frames: [{ kind: 'reclaim_handoff', address: 0, akrq_seq: 11, frame_b64: Buffer.from(`RECL:${handoffBatchIndex}`).toString('base64') }],
+              } : {}),
+            } as T
+          }
+          if (op === 'maintain_batch') {
+            const count = Number(body.maintain_count ?? 16)
+            maintainBurstInBatch = 0
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              next_frames: Array.from({ length: count }, (_, idx) => ({
+                kind: 'maintain',
+                address: 0,
+                akrq_seq: 20 + idx,
+                frame_b64: Buffer.from(`MAIN:${idx}`).toString('base64'),
+              })),
+            } as T
+          }
+          if (op === 'maintain_batch_continue') {
+            const prev = (body.previous_replies as Array<{ kind: string }>) ?? []
+            const count = Number(body.maintain_count ?? 16)
+            maintainBurstInBatch++
+            // Burst 1: frame 0 BUSY(5), rest more=1 -> continue to burst 2; Burst 2: last frame more=0 -> drained!
+            const drained = maintainBurstInBatch >= 2
+            return {
+              session_token: String(body.session_token),
+              expires_at_ms: Date.now() + 900_000,
+              server_time_ms: Date.now(),
+              decoded_replies: prev.map((p, idx) => ({
+                kind: p.kind,
+                status: !drained && idx === 0 ? 5 : 0,
+                seq: 20 + idx,
+                address: 0,
+                reclaimed: drained && idx === prev.length - 1 ? 0 : 1,
+              })),
+              ...(!drained ? {
+                next_frames: Array.from({ length: count }, (_, idx) => ({
+                  kind: 'maintain',
+                  address: 0,
+                  akrq_seq: 40 + idx,
+                  frame_b64: Buffer.from(`MAIN:${idx}`).toString('base64'),
+                })),
+              } : {}),
+            } as T
+          }
+          if (op === 'unseal_only') {
+            const prev = (body.previous_replies as Array<{ kind: string }>) ?? []
+            const kind = prev[0]?.kind
+            if (kind === 'reclaim_handoff') {
+              const slicesNeeded = handoffBatchIndex === 0 ? 4 : 2
+              const done = handoffSliceInBatch >= slicesNeeded
+              if (done) {
+                handoffBatchIndex++
+                handoffSliceInBatch = 0
+              }
+              return {
+                session_token: String(body.session_token),
+                expires_at_ms: Date.now() + 900_000,
+                server_time_ms: Date.now(),
+                decoded_replies: [{ kind: 'reclaim_handoff', status: done ? 0 : 5, seq: 10, address: 0 }],
+              } as T
+            }
+          }
+        }
+        throw new Error(`unexpected RPC path: ${path} op=${String(body.op)}`)
+      },
+    }
+
+    const res = await reclaimConfirmedBlocksViaUsbBridge({
+      transport,
+      rpc,
+      manifest: {
+        version: 1,
+        recorderId,
+        generation: 2,
+        volumeId: 'abcdef0123456789abcdef0123456789',
+        totalBlocks: 18,
+        blocks,
+        receipts: {
+          [captureId]: { captureId, sessionId: 'sess-1', state: 'complete', startAtMs: 1_767_139_200_000, confirmedAtMs: Date.now() },
+        },
+        blockCoverage: blocks.map(b => ({
+          physicalBlock: b.physicalBlock,
+          blockSequence: b.blockSequence,
+          digestHex: b.digestHex,
+          captureIds: [captureId],
+          hasUnpackagedOrUnknown: false,
+        })),
+        updatedAtMs: Date.now(),
+      },
+      mirrorDir,
+      signal: new AbortController().signal,
+      onProgress: p => { progressPhases.add(p.phase) },
+      onBatchAccepted: async batch => { checkpointedBatches.push(batch.length) },
+    })
+
+    // Pre-flight 0x11 + 0x10 MUST happen BEFORE first 0x13!
+    expect(opLog.indexOf('read:prepare_retention')).toBeGreaterThanOrEqual(0)
+    expect(opLog.indexOf('read:prepare_export')).toBeGreaterThan(opLog.indexOf('read:prepare_retention'))
+    expect(opLog.indexOf('ctrl:reclaim_handoff')).toBeGreaterThan(opLog.indexOf('read:prepare_export'))
+    expect(opLog).toContain('ctrl:reclaim_handoff_continue')
+    expect(opLog).toContain('ctrl:maintain_batch')
+    expect(opLog).toContain('ctrl:maintain_batch_continue')
+    // Session renewed cleanly mid-0x13 batch!
+    expect(handshakes).toBe(2)
+    expect(checkpointedBatches).toEqual([16, 2])
+    expect([...progressPhases]).toEqual(expect.arrayContaining(['preparing', 'verifying', 'reclaiming', 'maintaining']))
+    expect(res.acceptedBlocks).toBe(18)
+    expect(res.reclaimedBlocks).toBe(18)
+    expect(res.drained).toBe(true)
+    expect(res.acceptedBlockSequences).toHaveLength(18)
+  })
+
+  it('reclaim fails closed on volumeId mismatch (formatted pendant) or damaged retention metadata (0x11 status=4) before sending any 0x13', async () => {
+    const dir = await makeTmpDir()
+    const mirrorDir = join(dir, 'mirror-guard')
+    const blocksDir = join(mirrorDir, 'blocks')
+    const { mkdir } = await import('node:fs/promises')
+    await mkdir(blocksDir, { recursive: true })
+    const rawBlock = buildValidV4RawBlock(recorderId, captureId, 1_767_139_200_000n)
+    await writeFile(join(blocksDir, 'blk_7_1.bin'), rawBlock)
+
+    const makeManifest = () => ({
+      version: 1 as const,
+      recorderId,
+      generation: 2,
+      volumeId: 'abcdef0123456789abcdef0123456789',
+      totalBlocks: 1,
+      blocks: [{ physicalBlock: 7, blockSequence: 1, digestHex: 'aa'.repeat(32), fileName: 'blk_7_1.bin', bytes: BLOCK_SIZE }],
+      receipts: { [captureId]: { captureId, sessionId: 's', state: 'complete' as const, confirmedAtMs: Date.now() } },
+      blockCoverage: [{ physicalBlock: 7, blockSequence: 1, digestHex: 'aa'.repeat(32), captureIds: [captureId], hasUnpackagedOrUnknown: false }],
+      updatedAtMs: Date.now(),
+    })
+
+    const runWithRetentionReply = async (retReply: Record<string, unknown>) => {
+      let sentControl = false
+      const transport = createScriptedTransport((data, push) => {
+        const text = data.toString('ascii')
+        if (text.startsWith('LINK_HELLO ')) push(Buffer.from('LINK_CHALLENGE:{"answer":"deadbeef"}\r\n', 'ascii'))
+        else if (text.startsWith('LINK_FINISH ')) push(Buffer.from('LINK_READY:{"ack":"aabbccdd"}\r\n', 'ascii'))
+        else push(buildMockJsc1Reply(28))
+      })
+      const rpc: PendantUsbDeviceRpcPort = {
+        environment: () => 'production',
+        async postDeviceBinary<T>(): Promise<T> { sentControl = true; throw new Error('must not verify') },
+        async postDevice<T>(path: string, body: Record<string, unknown>): Promise<T> {
+          if (path.endsWith('/begin')) {
+            return { environment: 'production', recorder_id: recorderId, case_id: 'case_1', access_generation: '2', applied_generation: '2', hello_hex: '01', pending_token: 'p' } as T
+          }
+          if (path.endsWith('/finish')) {
+            return { recorder_id: recorderId, finish_hex: '02', expected_ack_hex: 'aabbccdd', session_token: 's', expires_at_ms: Date.now() + 900_000 } as T
+          }
+          if (path.endsWith('/read-step')) {
+            const op = String(body.op)
+            if (op === 'prepare_retention') {
+              return { session_token: 's', expires_at_ms: Date.now() + 900_000, server_time_ms: Date.now(), next_frames: [{ kind: 'prepare_retention', address: 0, akrq_seq: 1, frame_b64: Buffer.from('RETN').toString('base64') }] } as T
+            }
+            if (op === 'prepare_retention_continue') {
+              return { session_token: 's', expires_at_ms: Date.now() + 900_000, server_time_ms: Date.now(), decoded_replies: [retReply] } as T
+            }
+            if (op === 'prepare_export') {
+              return { session_token: 's', expires_at_ms: Date.now() + 900_000, server_time_ms: Date.now(), next_frames: [{ kind: 'prepare_export', address: 0, akrq_seq: 2, frame_b64: Buffer.from('PREP').toString('base64') }] } as T
+            }
+            if (op === 'prepare_export_continue') {
+              return { session_token: 's', expires_at_ms: Date.now() + 900_000, server_time_ms: Date.now(), decoded_replies: [{ kind: 'prepare_export', status: 0, seq: 2, address: 0, completed: 1, total: 1 }] } as T
+            }
+          }
+          sentControl = true
+          throw new Error(`unexpected call ${path}`)
+        },
+      }
+      try {
+        await reclaimConfirmedBlocksViaUsbBridge({
+          transport,
+          rpc,
+          manifest: makeManifest(),
+          mirrorDir,
+          signal: new AbortController().signal,
+        })
+      } finally {
+        expect(sentControl).toBe(false)
+      }
+    }
+
+    await expect(runWithRetentionReply({ kind: 'prepare_retention', status: 4, seq: 1, address: 0 }))
+      .rejects.toThrow(/保留区元数据异常/)
+    await expect(runWithRetentionReply({ kind: 'prepare_retention', status: 0, seq: 1, address: 0, generation: 3, volume_id: '99999999999999999999999999999999' }))
+      .rejects.toThrow(/卷标识已变更/)
+  })
+
+  it('LocalRecorderOwner.reclaimBoundPendantSpace cleans up job state on open failure and persists partial batch checkpoints on mid-reclaim failure', async () => {
+    const dir = await makeTmpDir()
+    const port: RecorderPort = {
+      path: '/dev/cu.usbmodem1301',
+      serialNumber: recorderId,
+      vendorId: '2fe3',
+      productId: '0002',
+      manufacturer: 'Arkme Recorder V2.1',
+    }
+    const { mkdir, readdir } = await import('node:fs/promises')
+    const mirrorDir = join(dir, digest('test:11'), 'pendant-usb', recorderId, 'v4-mirror')
+    const blocksDir = join(mirrorDir, 'blocks')
+    await mkdir(blocksDir, { recursive: true })
+    const rawBlock = buildValidV4RawBlock(recorderId, captureId, 1_767_139_200_000n)
+    const rawSha256Hex = createHash('sha256').update(rawBlock).digest('hex')
+    // 17 blocks -> batch 1 (16 blocks) succeeds & checkpoints, batch 2 (1 block) fails!
+    const blocks = Array.from({ length: 17 }, (_, idx) => {
+      const physicalBlock = idx + 4
+      const blockSequence = idx + 1
+      return {
+        physicalBlock,
+        blockSequence,
+        digestHex: 'aa'.repeat(32),
+        rawSha256Hex,
+        fileName: `blk_${physicalBlock}_${blockSequence}.bin`,
+        bytes: BLOCK_SIZE,
+      }
+    })
+    for (const b of blocks) {
+      await writeFile(join(blocksDir, b.fileName), rawBlock)
+    }
+    await writeFile(join(mirrorDir, 'mirror-manifest.json'), JSON.stringify({
+      version: 1,
+      recorderId,
+      generation: 2,
+      volumeId: 'abcdef0123456789abcdef0123456789',
+      totalBlocks: 17,
+      blocks,
+      receipts: { [captureId]: { captureId, sessionId: 's1', state: 'complete', startAtMs: 1_767_139_200_000, confirmedAtMs: Date.now() } },
+      blockCoverage: blocks.map(b => ({
+        physicalBlock: b.physicalBlock,
+        blockSequence: b.blockSequence,
+        digestHex: b.digestHex,
+        captureIds: [captureId],
+        hasUnpackagedOrUnknown: false,
+      })),
+      updatedAtMs: Date.now(),
+    }))
+
+    let failOpen = true
+    let batchNum = 0
+    const serial: RecorderSerialProvider = {
+      list: async () => [port],
+      open: async () => {
+        if (failOpen) throw new Error('USB port busy')
+        return createScriptedTransport((data, push) => {
+          const text = data.toString('ascii')
+          if (text.startsWith('AKRQ')) {
+            const cmd = data[5]!
+            const seq = data.readUInt16LE(6)
+            if (cmd === 2) {
+              const payload = Buffer.alloc(24, 0)
+              payload[2] = 1
+              payload[3] = 0x3f
+              payload.writeUInt32LE(PAGE_SIZE, 4)
+              payload.writeUInt32LE(PAGES_PER_BLOCK, 8)
+              payload.writeUInt32LE(BLOCK_COUNT, 12)
+              payload.writeBigUInt64LE(BigInt(BLOCK_SIZE * BLOCK_COUNT), 16)
+              push(buildAkrsFrame(seq, 0, 0n, payload))
+              return
+            }
+            if (cmd === 10) {
+              const payload = Buffer.alloc(32, 0)
+              payload[0] = 1
+              payload[1] = 1
+              payload.writeUInt32LE(126_418, 4)
+              payload.writeUInt32LE(64, 8)
+              payload.writeUInt32LE(126_354, 12)
+              payload.writeBigUInt64LE(BigInt(126_354 * PAGE_SIZE), 16)
+              payload.writeUInt32LE(2, 28)
+              push(buildAkrsFrame(seq, 0, 0n, payload))
+              return
+            }
+          }
+          if (text.startsWith('LINK_HELLO ')) push(Buffer.from('LINK_CHALLENGE:{"answer":"deadbeef"}\r\n', 'ascii'))
+          else if (text.startsWith('LINK_FINISH ')) push(Buffer.from('LINK_READY:{"ack":"aabbccdd"}\r\n', 'ascii'))
+          else if (text.startsWith('RECL')) push(buildMockJsc1Reply(60))
+          else if (text.startsWith('MAIN')) push(buildMockJsc1Reply(36))
+          else push(buildMockJsc1Reply(28))
+        })
+      },
+    }
+    const rpc: PendantUsbDeviceRpcPort = {
+      environment: () => 'test',
+      async postDeviceBinary<T>(_path: string, _body: Buffer, headers: Record<string, string>): Promise<T> {
+        const seq = Number(headers['X-USB-Bridge-Block-Sequence'])
+        return {
+          reclaim_ticket: `t-${seq}`,
+          block_sequence: seq,
+          physical_block: Number(headers['X-USB-Bridge-Physical-Block']),
+          digest_hex: 'aa'.repeat(32),
+          capture_ids: [captureId],
+          expires_at_ms: Date.now() + 600_000,
+        } as T
+      },
+      async postDevice<T>(path: string, body: Record<string, unknown>): Promise<T> {
+        if (path.endsWith('/begin')) {
+          return { environment: 'test', recorder_id: recorderId, case_id: 'case_1', access_generation: '2', applied_generation: '2', hello_hex: '01', pending_token: 'p' } as T
+        }
+        if (path.endsWith('/finish')) {
+          return { recorder_id: recorderId, finish_hex: '02', expected_ack_hex: 'aabbccdd', session_token: 's', expires_at_ms: Date.now() + 900_000 } as T
+        }
+        if (path.endsWith('/read-step')) {
+          const op = String(body.op)
+          if (op === 'prepare_retention') return { session_token: 's', expires_at_ms: Date.now() + 900_000, server_time_ms: Date.now(), next_frames: [{ kind: 'prepare_retention', address: 0, akrq_seq: 1, frame_b64: Buffer.from('RETN').toString('base64') }] } as T
+          if (op === 'prepare_retention_continue') return { session_token: 's', expires_at_ms: Date.now() + 900_000, server_time_ms: Date.now(), decoded_replies: [{ kind: 'prepare_retention', status: 0, seq: 1, address: 0, generation: 2, volume_id: 'abcdef0123456789abcdef0123456789' }] } as T
+          if (op === 'prepare_export') return { session_token: 's', expires_at_ms: Date.now() + 900_000, server_time_ms: Date.now(), next_frames: [{ kind: 'prepare_export', address: 0, akrq_seq: 2, frame_b64: Buffer.from('PREP').toString('base64') }] } as T
+          if (op === 'prepare_export_continue') return { session_token: 's', expires_at_ms: Date.now() + 900_000, server_time_ms: Date.now(), decoded_replies: [{ kind: 'prepare_export', status: 0, seq: 2, address: 0, completed: 17, total: 17 }] } as T
+        }
+        if (path.endsWith('/control-step')) {
+          const op = String(body.op)
+          if (op === 'reclaim_handoff') {
+            batchNum++
+            return { session_token: 's', expires_at_ms: Date.now() + 900_000, server_time_ms: Date.now(), next_frames: [{ kind: 'reclaim_handoff', address: 0, akrq_seq: 3, frame_b64: Buffer.from('RECL').toString('base64') }] } as T
+          }
+          if (op === 'maintain_batch') {
+            const count = Number(body.maintain_count ?? 4)
+            return { session_token: 's', expires_at_ms: Date.now() + 900_000, server_time_ms: Date.now(), next_frames: Array.from({ length: count }, (_, idx) => ({ kind: 'maintain', address: 0, akrq_seq: 10 + idx, frame_b64: Buffer.from('MAIN').toString('base64') })) } as T
+          }
+          if (op === 'maintain_batch_continue') {
+            const prev = (body.previous_replies as Array<{ kind: string }>) ?? []
+            return { session_token: 's', expires_at_ms: Date.now() + 900_000, server_time_ms: Date.now(), decoded_replies: prev.map((p, idx) => ({ kind: p.kind, status: 0, seq: 10 + idx, address: 0, reclaimed: 0 })) } as T
+          }
+          if (op === 'unseal_only') {
+            const prev = (body.previous_replies as Array<{ kind: string }>) ?? []
+            // Batch 1 succeeds (status=0), Batch 2 fails with hardware error (status=4)!
+            return { session_token: 's', expires_at_ms: Date.now() + 900_000, server_time_ms: Date.now(), decoded_replies: prev.map(p => ({ kind: p.kind, status: batchNum === 2 ? 4 : 0, seq: 3, address: 0 })) } as T
+          }
+        }
+        throw new Error(`unexpected ${path}`)
+      },
+    }
+
+    const owner = new LocalRecorderOwner(
+      dir,
+      {
+        recordingImportUserId: async () => 11,
+        acceptRecordingImport: async () => ({}) as never,
+        recordingImportReceipt: async () => undefined,
+      },
+      serial,
+      true,
+      'test',
+      new LocalUsbPortLease(),
+      rpc,
+    )
+
+    // 1. Open failure MUST clean up pendantJobs and transition live cache to 'failed' (never stuck in 'reclaiming'!).
+    const started1 = await owner.reclaimBoundPendantSpace(recorderId, {}, new AbortController().signal)
+    expect(started1.started).toBe(true)
+    for (let i = 0; i < 40 && owner.hasActiveWork(); i++) {
+      await new Promise(r => setTimeout(r, 15))
+    }
+    expect(owner.hasActiveWork()).toBe(false)
+    const snapAfterOpenErr = await owner.snapshot()
+    expect(snapAfterOpenErr.pendantUsbBySerial?.[recorderId]?.sync?.state).toBe('failed')
+
+    // 2. Partial reclaim: batch 1 (16 blocks) succeeds & checkpoints; batch 2 fails -> only block #17 remains on disk & manifest!
+    failOpen = false
+    const started2 = await owner.reclaimBoundPendantSpace(recorderId, {}, new AbortController().signal)
+    expect(started2.started).toBe(true)
+    for (let i = 0; i < 80 && owner.hasActiveWork(); i++) {
+      await new Promise(r => setTimeout(r, 15))
+    }
+    expect(owner.hasActiveWork()).toBe(false)
+    const snapPartial = await owner.snapshot()
+    expect(snapPartial.pendantUsbBySerial?.[recorderId]?.sync?.state).toBe('failed')
+    expect(snapPartial.pendantUsbBySerial?.[recorderId]?.sync?.detail).toContain('已安全释放 16 个区块')
+    expect(snapPartial.pendantUsbBySerial?.[recorderId]?.sync?.reclaimableBlocks).toBe(1)
+
+    const savedManifest = await loadMirrorManifest(mirrorDir)
+    expect(savedManifest?.blocks).toHaveLength(1)
+    expect(savedManifest?.blocks[0]?.blockSequence).toBe(17)
+    expect(await readdir(blocksDir)).toEqual(['blk_20_17.bin'])
+
+    // 3. Pausing mid-reclaim via stopBoundPendantSync transitions cleanly to 'stopped' without losing remaining block!
+    let releasePauseVerify: (() => void) | null = null
+    const origPostBinary = rpc.postDeviceBinary
+    rpc.postDeviceBinary = async <T>(): Promise<T> => {
+      await new Promise<void>(resolve => { releasePauseVerify = resolve })
+      throw new Error('aborted')
+    }
+    const started3 = await owner.reclaimBoundPendantSpace(recorderId, {}, new AbortController().signal)
+    expect(started3.started).toBe(true)
+    for (let i = 0; i < 40 && !releasePauseVerify; i++) {
+      await new Promise(r => setTimeout(r, 10))
+    }
+    await owner.stopBoundPendantSync(recorderId)
+    releasePauseVerify?.()
+    for (let i = 0; i < 40 && owner.hasActiveWork(); i++) {
+      await new Promise(r => setTimeout(r, 15))
+    }
+    rpc.postDeviceBinary = origPostBinary
+    expect(owner.hasActiveWork()).toBe(false)
+    const snapStopped = await owner.snapshot()
+    expect(snapStopped.pendantUsbBySerial?.[recorderId]?.sync?.state).toBe('stopped')
+    expect((await loadMirrorManifest(mirrorDir))?.blocks).toHaveLength(1)
   })
 })
