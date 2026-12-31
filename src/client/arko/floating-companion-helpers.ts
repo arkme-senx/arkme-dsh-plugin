@@ -76,6 +76,12 @@ export interface FloatingChatTurn {
   role: 'user' | 'assistant'
   content: string
   status: 'streaming' | 'completed' | 'failed' | 'waiting_action'
+  runSessionId?: number | undefined
+  runUid?: string | undefined
+  assistantMsgId?: number | undefined
+  startedAtMillis?: number | undefined
+  reconcileState?: 'tracking' | 'reconnecting' | 'syncing_message' | 'stopped' | undefined
+  statusNotice?: string | undefined
   errorTitle?: string | undefined
   errorMessage?: string | undefined
   suggestModelSettings?: boolean | undefined
@@ -108,6 +114,8 @@ export const MODEL_SETTINGS_ERROR_CODES = new Set([
   'image_input_unsupported',
   'model_image_unsupported',
   'model_capability_unsupported',
+  'model_timeout',
+  'execution_deadline_exceeded',
   'user_model_incompatible',
 ])
 
@@ -208,6 +216,16 @@ export function formatFloatingArkoError(
           canRetry,
           suggestOpenMainChat: false,
         }
+  }
+
+  if (code === 'model_timeout' || code === 'execution_deadline_exceeded') {
+    return {
+      title: '当前模型响应超时',
+      message: rawMessage || '当前模型响应耗时过长已超时，未完成本次操作。建议切换更快的模型，或前往完整对话重试。',
+      suggestModelSettings: true,
+      canRetry: false,
+      suggestOpenMainChat: true,
+    }
   }
 
   const baseMessage = rawMessage || (hasImages ? '图片发送失败，请稍后重试' : '发送失败，请稍后重试')
