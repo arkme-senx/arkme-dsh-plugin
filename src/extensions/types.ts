@@ -13,6 +13,8 @@ export interface ArkmeMiniAppPublishTeamResult {
   extension_id: string
   version: string
   visibility: ArkmeExtensionVisibility
+  ownership_type?: 'person' | 'team'
+  release_state?: 'private' | 'team' | 'public' | 'offline' | 'review' | 'trashed' | 'system'
   age_rating?: string
   publisher_type: 'team' | 'person'
   team_id?: number
@@ -23,11 +25,191 @@ export interface ArkmeMiniAppPublishTeamResult {
   updated_at: number
 }
 
+export interface ArkmeMiniAppPublishPublicResult {
+  extension_id: string
+  version: string
+  visibility: ArkmeExtensionVisibility
+  ownership_type?: 'person' | 'team'
+  release_state?: 'private' | 'team' | 'public' | 'offline' | 'review' | 'trashed' | 'system'
+  age_rating?: string
+  publisher_type?: 'team' | 'person'
+  team_id?: number
+  team_ref?: string
+  latest_stable_version?: string
+  latest_draft_version?: string
+  published: boolean
+  audit_status?: string
+  audit_reason?: string
+}
+
 export interface ArkmeMiniAppUnpublishResult {
   extension_id: string
   visibility: ArkmeExtensionVisibility
+  ownership_type?: 'person' | 'team'
+  release_state?: 'private' | 'team' | 'public' | 'offline' | 'review' | 'trashed' | 'system'
+  publisher_type?: 'team' | 'person'
+  team_id?: number
+  team_ref?: string
   status: string
   updated_at: number
+}
+
+export type ArkmeTeamMiniAppStateFilter = 'all' | 'published' | 'offline' | 'review' | 'trashed'
+
+export interface ArkmeMiniAppCapabilityFlags {
+  can_manage_team?: boolean
+  can_update_team?: boolean
+  can_read_source?: boolean
+  can_edit_metadata?: boolean
+  can_manage_media?: boolean
+  can_push_draft?: boolean
+  can_publish_team?: boolean
+  can_publish_public?: boolean
+  can_unpublish?: boolean
+  can_rotate_share?: boolean
+  can_trash?: boolean
+  can_restore?: boolean
+  can_purge?: boolean
+  can_customize?: boolean
+}
+
+export interface ArkmeMiniAppDetailWire extends ArkmeMiniAppCapabilityFlags {
+  extension_id: string
+  name: string
+  description?: string
+  icon_ref?: string
+  visibility: ArkmeExtensionVisibility | 'system'
+  status: string
+  ownership_type?: 'person' | 'team'
+  release_state?: string
+  visibility_revision?: number
+  publisher_type?: 'person' | 'team'
+  publisher_team_id?: number
+  publisher_team_name?: string
+  latest_version?: string
+  latest_draft_version?: string
+  age_rating?: string
+  is_owner?: boolean
+  moderation_hold?: boolean
+  moderation_hold_reason?: string
+  created_at?: number
+  updated_at?: number
+}
+
+/** Safe projected MiniApp detail view for Renderer UI, DSH Tools, and Public SDK (zero raw publisher_team_id). */
+export interface ArkmeMiniAppDetailView extends Omit<ArkmeMiniAppDetailWire, 'publisher_team_id'> {
+  team_ref?: string
+}
+
+export interface ArkmeTeamManagedMiniAppItemWire extends ArkmeMiniAppCapabilityFlags {
+  extension_id: string
+  name: string
+  description?: string
+  icon_ref?: string
+  visibility: ArkmeExtensionVisibility | 'system'
+  status: string
+  ownership_type: 'person' | 'team'
+  release_state: string
+  trust_tier?: string
+  age_rating?: string
+  publisher_type: 'person' | 'team'
+  publisher_team_id?: number
+  latest_version?: string
+  latest_draft_version?: string
+  visibility_revision?: number
+  moderation_hold?: boolean
+  moderation_hold_reason?: string
+  created_at: number
+  updated_at: number
+  trashed_at?: number
+  purge_after_at?: number
+  remaining_days?: number
+  pending_capability_upgrades?: string[]
+}
+
+export interface ArkmeTeamManagedMiniAppItemView extends Omit<ArkmeTeamManagedMiniAppItemWire, 'publisher_team_id'> {
+  team_ref: string
+}
+
+export interface ArkmeTeamManagedMiniAppsListWire {
+  team_id?: number
+  team_name?: string
+  state_filter: ArkmeTeamMiniAppStateFilter
+  total: number
+  items: ArkmeTeamManagedMiniAppItemWire[]
+  has_more: boolean
+}
+
+export interface ArkmeTeamManagedMiniAppsListResult {
+  team_ref: string
+  team_name?: string
+  state_filter: ArkmeTeamMiniAppStateFilter
+  total: number
+  items: ArkmeTeamManagedMiniAppItemView[]
+  has_more: boolean
+}
+
+export interface ArkmeMiniAppTrashResult {
+  extension_id: string
+  status: string
+  trashed_at?: number
+  purge_after_at?: number
+  remaining_days?: number
+}
+
+export interface ArkmeMiniAppTrashedItemWire {
+  extension_id: string
+  name: string
+  description?: string
+  icon_ref?: string
+  latest_version?: string
+  ownership_type?: 'person' | 'team'
+  publisher_type?: 'person' | 'team'
+  publisher_team_id?: number
+  trashed_at?: number
+  purge_after_at?: number
+  remaining_days?: number
+  created_at?: number
+}
+
+export interface ArkmeMiniAppTrashedItemView extends Omit<ArkmeMiniAppTrashedItemWire, 'publisher_team_id'> {
+  team_ref?: string
+}
+
+export interface ArkmeMiniAppTrashListWire {
+  total: number
+  items: ArkmeMiniAppTrashedItemWire[]
+  has_more?: boolean
+}
+
+export interface ArkmeMiniAppTrashListResult {
+  team_ref?: string
+  total: number
+  items: ArkmeMiniAppTrashedItemView[]
+  has_more: boolean
+}
+
+export interface ArkmeMiniAppRestoreResult {
+  extension_id: string
+  status: string
+  visibility: ArkmeExtensionVisibility
+  ownership_type?: 'person' | 'team'
+  release_state?: string
+  publisher_type?: 'person' | 'team'
+  team_id?: number
+  team_ref?: string
+  restored_at?: number
+}
+
+export interface ArkmeMiniAppPurgeResult {
+  purged_ids: string[]
+  purged: number
+}
+
+export interface ArkmeMiniAppIconRegenerateResult {
+  extension_id: string
+  icon_ref: string
+  updated_at?: number
 }
 
 export interface ArkmeTeamDataSpaceCapabilities {

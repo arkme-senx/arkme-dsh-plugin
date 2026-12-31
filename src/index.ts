@@ -665,6 +665,10 @@ export function apply(ctx: Context, config: Config): void {
     service,
     {
       resolveTeamRefs: async (refs, signal) => await service.resolveMiniAppTeamGrantRefs(refs, signal),
+      currentAccountScope: async () => {
+        const userId = await currentAccountUserId()
+        return userId === undefined ? undefined : `${config.environment}:${String(userId)}`
+      },
     },
   )
   if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, openApiMcpController)

@@ -822,9 +822,63 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
   const [stickerDetailTarget, setStickerDetailTarget] = useState<{ packId: string; packVersion?: string }>()
   const [themeShareTarget, setThemeShareTarget] = useState<{ theme: AppearanceTheme; cardLayout?: MessageCardLayout }>()
   const [publishMiniAppItem, setPublishMiniAppItem] = useState<ArkmeMyExtensionItem>()
+  const [publishMiniAppMeta, setPublishMiniAppMeta] = useState<{
+    initialTeamRef?: string
+    initialAgeRating?: '4+' | '9+' | '12+'
+  }>({})
   const [publishMiniAppBusy, setPublishMiniAppBusy] = useState(false)
   const [publishMiniAppError, setPublishMiniAppError] = useState('')
   const [myTeamsForPublish, setMyTeamsForPublish] = useState<ArkmeTeam[]>([])
+  const publishDetailSeqRef = useRef(0)
+
+  const openPublishMiniAppDialog = useCallback((target: ArkmeMyExtensionItem) => {
+    publishMutationRef.current = undefined
+    setPublishMiniAppError('')
+    setActionError('')
+    const extId = target.published?.artifactKind === 'arkme-miniapp' ? target.published.extensionId : undefined
+    if (!extId) {
+      setPublishMiniAppMeta({})
+      setPublishMiniAppItem(target)
+      return
+    }
+    const seq = ++publishDetailSeqRef.current
+    setBusyMiniAppId(extId)
+    void callArkme<{
+      age_rating?: string
+      team_ref?: string
+      can_publish_public?: boolean
+      can_publish_team?: boolean
+      ownership_type?: string
+      publisher_type?: string
+      is_owner?: boolean
+    }>('miniapps.detail', { extensionId: extId })
+      .then(det => {
+        if (!mountedRef.current || seq !== publishDetailSeqRef.current) return
+        const isTeamOwned = det?.ownership_type === 'team' || det?.publisher_type === 'team'
+        const canGovern = det?.can_publish_public === true || det?.can_publish_team === true || (!isTeamOwned && det?.is_owner === true)
+        if (!canGovern) {
+          setActionError(tr('当前账号无该小程序的上架或范围切换权限'))
+          return
+        }
+        const rawRating = det?.age_rating?.trim()
+        const initialAgeRating = rawRating === '4+' || rawRating === '9+' || rawRating === '12+' ? rawRating : undefined
+        const initialTeamRef = typeof det?.team_ref === 'string' && det.team_ref.trim() !== '' ? det.team_ref.trim() : undefined
+        setPublishMiniAppMeta({
+          ...(initialTeamRef !== undefined ? { initialTeamRef } : {}),
+          ...(initialAgeRating !== undefined ? { initialAgeRating } : {}),
+        })
+        setPublishMiniAppItem(target)
+      })
+      .catch(caught => {
+        if (!mountedRef.current || seq !== publishDetailSeqRef.current) return
+        setActionError(caught instanceof Error ? caught.message : tr('校验小程序发布权限失败，请重试'))
+      })
+      .finally(() => {
+        if (mountedRef.current && seq === publishDetailSeqRef.current) {
+          setBusyMiniAppId(curr => (curr === extId ? undefined : curr))
+        }
+      })
+  }, [])
   const [myTeamsLoadError, setMyTeamsLoadError] = useState('')
   const [myTeamsRetryTick, setMyTeamsRetryTick] = useState(0)
   const [externalAgentModal, setExternalAgentModal] = useState<{ isGame: boolean }>()
@@ -1678,16 +1732,39 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
           : tr('已将「{v0}」发布到团队内部（仅团队成员可见，不上架公开市集）', { v0: value.name || item.name }))
         return
       }
-      // If already published privately and user simply wants to flip to public without new build,
-      // extensions.mine.publish handles versioned release when allowed; if not allowed, use metadata update.
+      // If already published privately/team-internally and user wants to promote to public without new build:
+      // MiniApps MUST use `miniapps.visibility.publish` (never `extensions.metadata.update`); generic extensions keep `extensions.metadata.update`.
       if (!item.publish.allowed && item.published?.extensionId && value.visibility === 'public') {
-        const updated = await callArkme<ArkmeExtensionCatalogItem>('extensions.metadata.update', {
-          extensionId: item.published.extensionId,
-          name: value.name || item.name,
-          description: value.description || item.description,
-          visibility: 'public',
-          clientMutationId: crypto.randomUUID(),
-        })
+        const isMiniAppArtifact = item.published.artifactKind === 'arkme-miniapp'
+        let nextVisibility: 'private' | 'public' | 'unlisted' | 'team' = 'public'
+        let nextName = value.name || item.name
+        if (isMiniAppArtifact) {
+          // For an already team-owned MiniApp, omit publisherType/teamRef unless an authoritative
+          // teamRef was explicitly supplied so the server preserves its real publisher_team_id
+          // instead of accidentally substituting availableTeams[0].
+          const pubRes = await callArkme<{ published?: boolean; visibility?: 'private' | 'public' | 'unlisted' | 'team'; audit_status?: string; audit_reason?: string }>('miniapps.visibility.publish', {
+            extensionId: item.published.extensionId,
+            ...(item.published.version ? { version: item.published.version } : {}),
+            name: nextName,
+            description: value.description || item.description,
+            ...(value.ageRating ? { ageRating: value.ageRating } : {}),
+            ...(value.teamRef ? { publisherType: 'team', teamRef: value.teamRef } : {}),
+          })
+          if (pubRes?.audit_status === 'rejected') {
+            throw new Error(pubRes.audit_reason || tr('公开上架安全审核未通过，请修改后重试'))
+          }
+          nextVisibility = pubRes?.visibility ?? (pubRes?.published ? 'public' : item.published.visibility)
+        } else {
+          const updated = await callArkme<ArkmeExtensionCatalogItem>('extensions.metadata.update', {
+            extensionId: item.published.extensionId,
+            name: nextName,
+            description: value.description || item.description,
+            visibility: 'public',
+            clientMutationId: crypto.randomUUID(),
+          })
+          nextVisibility = updated.visibility ?? 'public'
+          nextName = updated.name || nextName
+        }
         if (value.iconFile !== undefined) {
           try {
             await extensionSdk.setExtensionIcon(item.published.extensionId, value.iconFile)
@@ -1696,11 +1773,11 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
           }
         }
         setPublishMiniAppItem(undefined)
-        if (!wasPublic && updated.visibility === 'public') {
-          jumpToJustPublished({ category: 'miniapp', id: updated.extension_id, title: updated.name || item.name })
+        if (!wasPublic && nextVisibility === 'public') {
+          jumpToJustPublished({ category: 'miniapp', id: item.published.extensionId, title: nextName })
         } else {
           void loadMine({ silent: true })
-          setNotice(tr('小程序「{v0}」已更新', { v0: updated.name || item.name }))
+          setNotice(tr('小程序「{v0}」已更新', { v0: nextName }))
         }
         return
       }
@@ -2862,11 +2939,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
                   onOpen={item => {
                     if (item.published?.extensionId) void openMiniAppExperience(item.published.extensionId, item.published.share?.url)
                   }}
-                  onPublish={item => {
-                    publishMutationRef.current = undefined
-                    setPublishMiniAppError('')
-                    setPublishMiniAppItem(item)
-                  }}
+                  onPublish={item => { openPublishMiniAppDialog(item) }}
                   onUnpublish={item => { void unpublishMyMiniApp(item) }}
                   onOpenDetail={item => {
                     if (item.published?.extensionId) setDetailTarget({ extensionId: item.published.extensionId, isOwned: true })
@@ -3123,11 +3196,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
                   onOpen={target => {
                     if (target.published?.extensionId) void openMiniAppExperience(target.published.extensionId, target.published.share?.url)
                   }}
-                  onPublish={target => {
-                    publishMutationRef.current = undefined
-                    setPublishMiniAppError('')
-                    setPublishMiniAppItem(target)
-                  }}
+                  onPublish={target => { openPublishMiniAppDialog(target) }}
                   onUnpublish={target => { void unpublishMyMiniApp(target) }}
                   onOpenDetail={target => {
                     if (target.published?.extensionId) setDetailTarget({ extensionId: target.published.extensionId, isOwned: true })
@@ -3318,10 +3387,13 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
         busy={publishMiniAppBusy}
         error={publishMiniAppError}
         teams={myTeamsForPublish}
+        {...(publishMiniAppMeta.initialTeamRef !== undefined ? { initialTeamRef: publishMiniAppMeta.initialTeamRef } : {})}
+        {...(publishMiniAppMeta.initialAgeRating !== undefined ? { initialAgeRating: publishMiniAppMeta.initialAgeRating } : {})}
         {...(myTeamsLoadError !== '' ? { teamsLoadError: myTeamsLoadError, onRetryTeams: () => setMyTeamsRetryTick(t => t + 1) } : {})}
         onCancel={() => {
           if (!publishMiniAppBusy) {
             publishMutationRef.current = undefined
+            setPublishMiniAppMeta({})
             setPublishMiniAppItem(undefined)
           }
         }}

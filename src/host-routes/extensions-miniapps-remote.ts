@@ -1,6 +1,7 @@
 import { type HostRouteContext, type HostRouteTable, enrichExtensionAuthors, enrichExtensionPageAuthors, extensionCatalogSortParam, extensionEditableVisibilityParam, extensionVisibilityParam, isSensitiveTeamIdLaunchParamKey, numberParam, requireDesktopQuarantine, requireExtensionInstallTasks, requireExtensionManager, requireExtensionRuntime, requireOwnedExtensionInventory, requireRemoteHost, requiredBooleanParam, resolveMarketReader, sanitizeMiniAppSessionForRenderer, stringListParam, stringParam } from './types.js'
 import { ArkmePluginError } from '../arkme-service.js'
 import { createTeamDataSpaceHostOwner } from '../extensions/team-data-spaces.js'
+import { createTeamMiniAppAdminHostOwner } from '../extensions/team-miniapp-admin.js'
 import type { ArkmeTeamDataSpaceCollectionGrant } from '../extensions/types.js'
 import type { DesktopMiniAppGrantInput } from '../miniapps/desktop-runtime.js'
 import { isOfficialCommonGroupsMiniAppExtensionId } from '../miniapps/official-conversation-tools.js'
@@ -24,6 +25,31 @@ function resolveTeamDataSpaceOwner(ctx: HostRouteContext) {
       }
       return await service.resolveMiniAppTeamGrantRefs(refs, signal)
     },
+    client: reader,
+  })
+}
+
+function resolveTeamMiniAppAdminOwner(ctx: HostRouteContext) {
+  const { service } = ctx
+  const reader = resolveMarketReader(ctx)
+  return createTeamMiniAppAdminHostOwner({
+    resolveTeamRefs: async (refs, signal) => {
+      if (typeof service.resolveMiniAppTeamGrantRefs !== 'function') {
+        throw new ArkmePluginError('miniapp-team-admin-unavailable', '当前桌面服务暂不支持解析团队引用', true, 503)
+      }
+      return await service.resolveMiniAppTeamGrantRefs(refs, signal)
+    },
+    ...(typeof service.projectMiniAppGrantedTeamRefs === 'function'
+      ? {
+        projectTeamId: async (teamId: number, candidateTeamRef?: string, signal?: AbortSignal) => {
+          const projected = await service.projectMiniAppGrantedTeamRefs({
+            grantsByScope: new Map([['owner', [teamId]]]),
+            ...(candidateTeamRef ? { candidateTeamRefs: [candidateTeamRef] } : {}),
+          }, signal)
+          return projected.grantedTeamRefsByScope.owner?.[0]
+        },
+      }
+      : {}),
     client: reader,
   })
 }
@@ -354,60 +380,156 @@ const reader = marketReader()
       ...(expectedUserId === undefined ? {} : { expectedUserId }),
     }, requestSignal)
   },
+  'miniapps.detail': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const hasTeamRef = Object.prototype.hasOwnProperty.call(params, 'teamRef') && params.teamRef !== undefined
+    return await resolveTeamMiniAppAdminOwner(ctx).getMiniAppDetail({
+      extensionId: stringParam(params, 'extensionId'),
+      ...(hasTeamRef ? { teamRef: stringParam(params, 'teamRef') } : {}),
+    }, requestSignal)
+  },
+  'miniapps.team.manage-list': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const stateFilter = stringParam(params, 'stateFilter').trim()
+    const search = stringParam(params, 'search').trim()
+    return await resolveTeamMiniAppAdminOwner(ctx).listTeamManagedMiniApps({
+      teamRef: stringParam(params, 'teamRef'),
+      ...(stateFilter === '' ? {} : { stateFilter }),
+      ...(search === '' ? {} : { search }),
+      ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 50) }),
+      ...(params.offset === undefined ? {} : { offset: numberParam(params, 'offset', 0) }),
+    }, requestSignal)
+  },
   'miniapps.team.publish': async (ctx) => {
-const { service, params, requestSignal } = ctx
-const marketReader = () => resolveMarketReader(ctx)
-const reader = marketReader()
-      const extensionId = stringParam(params, 'extensionId').trim()
-      if (extensionId === '') {
-        throw new ArkmePluginError('miniapp-team-publish-invalid', '小程序 ID 不能为空', false, 400)
-      }
-      const teamRef = stringParam(params, 'teamRef').trim()
-      const directTeamId = numberParam(params, 'teamId', 0)
-      let teamId = 0
-      if (Number.isSafeInteger(directTeamId) && directTeamId > 0) {
-        if (typeof service.resolveMiniAppDeepLinkTeamHint !== 'function') {
-          throw new ArkmePluginError('miniapp-deeplink-team-unavailable', '当前桌面服务暂不支持核验团队权限', true, 503)
-        }
-        const resolvedHint = await service.resolveMiniAppDeepLinkTeamHint({ teamId: directTeamId }, requestSignal)
-        teamId = resolvedHint.teamId
-      } else if (teamRef !== '' && typeof service.resolveMiniAppTeamGrantRefs === 'function') {
-        const resolved = await service.resolveMiniAppTeamGrantRefs([teamRef], requestSignal)
-        teamId = resolved.teamIds[0] ?? 0
-      }
-      if (teamId <= 0) {
-        throw new ArkmePluginError('miniapp-team-publish-team-invalid', '请选择有效的目标团队', false, 400)
-      }
-      const version = stringParam(params, 'version').trim()
-      const name = stringParam(params, 'name').trim()
-      const description = stringParam(params, 'description').trim()
-      const ageRating = stringParam(params, 'ageRating').trim()
-      const result = await reader.publishMiniAppTeam({
-        extension_id: extensionId,
-        team_id: teamId,
+    const { service, params, requestSignal } = ctx
+    const teamRef = stringParam(params, 'teamRef').trim()
+    const version = stringParam(params, 'version').trim()
+    const name = stringParam(params, 'name').trim()
+    const description = stringParam(params, 'description').trim()
+    const ageRating = stringParam(params, 'ageRating').trim()
+    if (teamRef !== '') {
+      return await resolveTeamMiniAppAdminOwner(ctx).publishMiniAppTeam({
+        extensionId: stringParam(params, 'extensionId'),
+        teamRef,
         ...(version === '' ? {} : { version }),
         ...(name === '' ? {} : { name }),
         ...(description === '' ? {} : { description }),
-        ...(ageRating === '' ? {} : { age_rating: ageRating }),
+        ...(ageRating === '' ? {} : { ageRating }),
       }, requestSignal)
-      // Security (R2-F4): Strip raw numeric `team_id` before crossing Host -> Renderer boundary.
-      const { team_id: _omittedTeamId, ...safeResult } = result
-      return {
-        ...safeResult,
-        ...(teamRef === '' ? {} : { team_ref: teamRef }),
+    }
+    const reader = resolveMarketReader(ctx)
+    const extensionId = stringParam(params, 'extensionId').trim()
+    if (extensionId === '') {
+      throw new ArkmePluginError('miniapp-team-publish-invalid', '小程序 ID 不能为空', false, 400)
+    }
+    const directTeamId = numberParam(params, 'teamId', 0)
+    let teamId = 0
+    if (Number.isSafeInteger(directTeamId) && directTeamId > 0) {
+      if (typeof service.resolveMiniAppDeepLinkTeamHint !== 'function') {
+        throw new ArkmePluginError('miniapp-deeplink-team-unavailable', '当前桌面服务暂不支持核验团队权限', true, 503)
       }
+      const resolvedHint = await service.resolveMiniAppDeepLinkTeamHint({ teamId: directTeamId }, requestSignal)
+      teamId = resolvedHint.teamId
+    }
+    if (teamId <= 0) {
+      throw new ArkmePluginError('miniapp-team-publish-team-invalid', '请选择有效的目标团队', false, 400)
+    }
+    const result = await reader.publishMiniAppTeam({
+      extension_id: extensionId,
+      team_id: teamId,
+      ...(version === '' ? {} : { version }),
+      ...(name === '' ? {} : { name }),
+      ...(description === '' ? {} : { description }),
+      ...(ageRating === '' ? {} : { age_rating: ageRating }),
+    }, requestSignal)
+    const { team_id: _omittedTeamId, ...safeResult } = result
+    return safeResult
+  },
+  'miniapps.visibility.publish': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const version = stringParam(params, 'version').trim()
+    const name = stringParam(params, 'name').trim()
+    const description = stringParam(params, 'description').trim()
+    const ageRating = stringParam(params, 'ageRating').trim()
+    const rawPublisherType = stringParam(params, 'publisherType').trim()
+    if (rawPublisherType !== '' && rawPublisherType !== 'person' && rawPublisherType !== 'team') {
+      throw new ArkmePluginError('miniapp-publisher-type-invalid', '发布主体类型仅支持 person 或 team', false, 400)
+    }
+    const hasTeamRef = Object.prototype.hasOwnProperty.call(params, 'teamRef') && params.teamRef !== undefined
+    return await resolveTeamMiniAppAdminOwner(ctx).publishMiniAppPublic({
+      extensionId: stringParam(params, 'extensionId'),
+      ...(version === '' ? {} : { version }),
+      ...(name === '' ? {} : { name }),
+      ...(description === '' ? {} : { description }),
+      ...(ageRating === '' ? {} : { ageRating }),
+      ...(rawPublisherType === 'person' || rawPublisherType === 'team' ? { publisherType: rawPublisherType } : {}),
+      ...(hasTeamRef ? { teamRef: stringParam(params, 'teamRef') } : {}),
+    }, requestSignal)
   },
   'miniapps.visibility.unpublish': async (ctx) => {
-const { params, requestSignal } = ctx
-const marketReader = () => resolveMarketReader(ctx)
-const reader = marketReader()
-      const extensionId = stringParam(params, 'extensionId').trim()
-      if (extensionId === '') {
-        throw new ArkmePluginError('miniapp-unpublish-invalid', '小程序 ID 不能为空', false, 400)
-      }
-      return await reader.unpublishMiniAppToPrivate({
-        extension_id: extensionId,
-      }, requestSignal)
+    const { params, requestSignal } = ctx
+    const hasTeamRef = Object.prototype.hasOwnProperty.call(params, 'teamRef') && params.teamRef !== undefined
+    return await resolveTeamMiniAppAdminOwner(ctx).unpublishMiniApp({
+      extensionId: stringParam(params, 'extensionId'),
+      ...(hasTeamRef ? { teamRef: stringParam(params, 'teamRef') } : {}),
+    }, requestSignal)
+  },
+  'miniapps.trash': async (ctx) => {
+    const { params, requestSignal } = ctx
+    return await resolveTeamMiniAppAdminOwner(ctx).trashMiniApp({
+      extensionId: stringParam(params, 'extensionId'),
+    }, requestSignal)
+  },
+  'miniapps.trash.list': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const hasTeamRef = Object.prototype.hasOwnProperty.call(params, 'teamRef') && params.teamRef !== undefined
+    return await resolveTeamMiniAppAdminOwner(ctx).listTrashedMiniApps({
+      ...(hasTeamRef ? { teamRef: stringParam(params, 'teamRef') } : {}),
+      ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 50) }),
+      ...(params.offset === undefined ? {} : { offset: numberParam(params, 'offset', 0) }),
+    }, requestSignal)
+  },
+  'miniapps.trash.restore': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const hasTeamRef = Object.prototype.hasOwnProperty.call(params, 'teamRef') && params.teamRef !== undefined
+    return await resolveTeamMiniAppAdminOwner(ctx).restoreTrashedMiniApp({
+      extensionId: stringParam(params, 'extensionId'),
+      ...(hasTeamRef ? { teamRef: stringParam(params, 'teamRef') } : {}),
+    }, requestSignal)
+  },
+  'miniapps.trash.purge': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const hasTeamRef = Object.prototype.hasOwnProperty.call(params, 'teamRef') && params.teamRef !== undefined
+    const hasExtId = Object.prototype.hasOwnProperty.call(params, 'extensionId') && params.extensionId !== undefined
+    return await resolveTeamMiniAppAdminOwner(ctx).purgeTrashedMiniApps({
+      ...(hasTeamRef ? { teamRef: stringParam(params, 'teamRef') } : {}),
+      ...(hasExtId ? { extensionId: stringParam(params, 'extensionId') } : {}),
+      ...(params.purgeAll === true ? { purgeAll: true } : {}),
+    }, requestSignal)
+  },
+  'miniapps.metadata.update': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const rawVis = stringParam(params, 'visibility').trim()
+    if (rawVis !== '' && rawVis !== 'private' && rawVis !== 'team' && rawVis !== 'public') {
+      throw new ArkmePluginError('miniapp-visibility-invalid', '可见性参数仅支持 private / team / public', false, 400)
+    }
+    const clientMutationId = stringParam(params, 'clientMutationId').trim()
+    const hasDescription = Object.prototype.hasOwnProperty.call(params, 'description') && params.description !== undefined
+    return await resolveTeamMiniAppAdminOwner(ctx).updateMiniAppMetadata({
+      extensionId: stringParam(params, 'extensionId'),
+      name: stringParam(params, 'name'),
+      ...(hasDescription ? { description: stringParam(params, 'description') } : {}),
+      ...(rawVis === 'private' || rawVis === 'team' || rawVis === 'public' ? { visibility: rawVis } : {}),
+      ...(clientMutationId === '' ? {} : { clientMutationId }),
+    }, requestSignal)
+  },
+  'miniapps.icon.regenerate': async (ctx) => {
+    const { params, requestSignal } = ctx
+    const prompt = stringParam(params, 'prompt').trim()
+    return await resolveTeamMiniAppAdminOwner(ctx).regenerateMiniAppIcon({
+      extensionId: stringParam(params, 'extensionId'),
+      ...(prompt === '' ? {} : { prompt }),
+    }, requestSignal)
   },
   'miniapps.recent.list': async (ctx) => {
 const { params, requestSignal } = ctx
