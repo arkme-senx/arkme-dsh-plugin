@@ -363,6 +363,13 @@ export function createArkmeLocalHardwareOwners(
     undefined,
     `${params.environment}:${params.audioBaseUrl}`,
     sharedPortLease,
+    {
+      environment: () => params.service.cloudDevices.usbDeviceEnvironment(),
+      postDevice: <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) =>
+        params.service.cloudDevices.postUsbDevice<T>(path, body, signal),
+      postDeviceBinary: <T>(path: string, body: Buffer, headers: Record<string, string>, signal?: AbortSignal) =>
+        params.service.cloudDevices.postUsbDeviceBinary<T>(path, body, headers, signal),
+    },
   )
   const localCase = new LocalCaseOwner(
     join(params.stateDirectory, 'local-cases'),

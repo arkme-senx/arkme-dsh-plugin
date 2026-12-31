@@ -433,7 +433,7 @@ export function recordingImportOwnerStatus(
 }
 
 const INBOUND_RECORDING_DEVICE_CHANNELS = new Set(['pc_direct', 'mobile_direct', 'pc_import', 'mobile_import'])
-const OUTBOUND_RECORDING_DEVICE_CHANNELS = new Set(['case_wifi', 'mobile_ble', 'pc_direct', 'mobile_direct', 'pc_import', 'mobile_import', 'unknown'])
+const OUTBOUND_RECORDING_DEVICE_CHANNELS = new Set(['case_wifi', 'mobile_ble', 'desktop_usb', 'pc_direct', 'mobile_direct', 'pc_import', 'mobile_import', 'unknown'])
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object') return false

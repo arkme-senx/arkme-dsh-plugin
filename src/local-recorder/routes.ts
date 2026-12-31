@@ -111,6 +111,49 @@ export async function callLocalRecorder(
         })
         return await owner.importAudioBatch(id, items, { signal })
       }
+      case 'recorders.local.pendant.probe': {
+        const recorderId = typeof params.recorderId === 'string' ? params.recorderId : ''
+        const recSnap = await owner.probeBoundPendant(recorderId, signal)
+        if (!caseOwner) return recSnap
+        const caseSnap = await caseOwner.snapshot()
+        return mergeCaseSnapshot(recSnap, caseSnap)
+      }
+      case 'recorders.local.pendant.sync': {
+        const recorderId = typeof params.recorderId === 'string' ? params.recorderId : ''
+        const tzOffsetMs = typeof params.tzOffsetMs === 'number' && Number.isFinite(params.tzOffsetMs)
+          ? Math.trunc(params.tzOffsetMs)
+          : undefined
+        const recSnap = await owner.startBoundPendantSync(recorderId, tzOffsetMs)
+        if (!caseOwner) return recSnap
+        const caseSnap = await caseOwner.snapshot()
+        return mergeCaseSnapshot(recSnap, caseSnap)
+      }
+      case 'recorders.local.pendant.stop': {
+        const recorderId = typeof params.recorderId === 'string' ? params.recorderId : ''
+        const recSnap = await owner.stopBoundPendantSync(recorderId)
+        if (!caseOwner) return recSnap
+        const caseSnap = await caseOwner.snapshot()
+        return mergeCaseSnapshot(recSnap, caseSnap)
+      }
+      case 'recorders.local.pendant.sync-time': {
+        const recorderId = typeof params.recorderId === 'string' ? params.recorderId : ''
+        const res = await owner.syncBoundPendantTime(recorderId, signal)
+        if (!caseOwner) return res
+        const caseSnap = await caseOwner.snapshot()
+        return { serverTimeMs: res.serverTimeMs, snapshot: mergeCaseSnapshot(res.snapshot, caseSnap) }
+      }
+      case 'recorders.local.pendant.reclaim': {
+        const recorderId = typeof params.recorderId === 'string' ? params.recorderId : ''
+        const allowDeleted = params.allowDeleted === true
+        const res = await owner.reclaimBoundPendantSpace(recorderId, { allowDeleted }, signal)
+        if (!caseOwner) return res
+        const caseSnap = await caseOwner.snapshot()
+        return {
+          acceptedBlocks: res.acceptedBlocks,
+          reclaimedBlocks: res.reclaimedBlocks,
+          snapshot: mergeCaseSnapshot(res.snapshot, caseSnap),
+        }
+      }
       case 'recorders.local.case.refresh': {
         if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
         const caseSnap = await caseOwner.refresh(caseId, signal)

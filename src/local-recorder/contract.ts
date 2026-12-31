@@ -52,6 +52,36 @@ export interface LocalRecorderDevice {
   updatedAtMillis: number
   job: { state: 'syncing' | 'completed' | 'stopped' | 'failed'; blocks: number; detail: string; transfer?: LocalRecorderTransfer } | null
 }
+export interface PendantUsbSyncStatus {
+  recorderId: string
+  state: 'idle' | 'mirroring' | 'uploading' | 'completed' | 'stopped' | 'failed' | 'reclaiming'
+  phase?: 'connecting' | 'mirroring' | 'packaging' | 'uploading' | 'completed' | 'reclaiming'
+  detail: string
+  mirroredBlocks: number
+  totalBlocks: number
+  mirroredBytes: number
+  totalBytes: number
+  bytesPerSec: number | null
+  capturesTotal: number
+  capturesUploaded: number
+  capturesSkipped: number
+  capturesFailed: number
+  reclaimableBlocks: number
+  reclaimableBytes: number
+  lastClockSyncAtMs?: number | null
+  updatedAtMs: number
+}
+
+export interface PendantUsbDeviceState {
+  recorderId: string
+  portPresent: boolean
+  firmwareVersion: string | null
+  storage: LocalRecorderStorage | null
+  audioGain?: LocalRecorderAudioGain | null
+  sync: PendantUsbSyncStatus | null
+  updatedAtMs: number
+}
+
 export interface LocalRecorderSnapshot {
   supported: boolean
   reason?: string
@@ -60,6 +90,10 @@ export interface LocalRecorderSnapshot {
   casePortsPresent?: boolean
   recorderPortsPresent?: boolean
   recoveryPortsPresent?: boolean
+  /** Normalized uppercase 16-hex serials of currently attached Arkme Recorder USB CDC ports (zero serial opens). */
+  presentRecorderSerials?: string[]
+  /** Live & persisted USB bridge state keyed by uppercase 16-hex pendant serial (only fused onto bound cloud pendants). */
+  pendantUsbBySerial?: Record<string, PendantUsbDeviceState>
 }
 export interface LocalRecorderAudio {
   ref: string
@@ -83,6 +117,8 @@ export interface LocalRecorderBatchImportResult {
 export type LocalRecorderOperation =
   | 'recorders.local.snapshot' | 'recorders.local.discover' | 'recorders.local.sync'
   | 'recorders.local.stop' | 'recorders.local.prepare' | 'recorders.local.import' | 'recorders.local.import-batch' | 'recorders.local.recordings'
+  | 'recorders.local.pendant.probe' | 'recorders.local.pendant.sync' | 'recorders.local.pendant.stop'
+  | 'recorders.local.pendant.sync-time' | 'recorders.local.pendant.reclaim'
   | 'recorders.local.case.refresh' | 'recorders.local.case.upgrade' | 'recorders.local.case.diagnostics'
   | 'recorders.local.case.wifi.list' | 'recorders.local.case.wifi.scan'
   | 'recorders.local.case.wifi.set' | 'recorders.local.case.wifi.delete'

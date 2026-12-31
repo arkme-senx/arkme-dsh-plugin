@@ -597,4 +597,128 @@ describe('Stage 1 Cloud Device Center & iOS v3.2 Entity-Proximity UI', () => {
     expect(uiAfterRestricted).not.toContain('请确认 USB 数据线已插牢')
     expect(uiAfterRestricted).toContain('环境不匹配')
   })
+
+  it('displays fused USB 直连 bound pendant and supports sync, time sync, and double-confirmed space reclamation', async () => {
+    const now = 1_767_139_200_000
+    const caseId = 'case_112233445566'
+    const recId = '94FD7F7E57BACD2A'
+    const directOverview = projectDeviceCenterOverview({
+      accountKey: 'prod:11',
+      environment: 'production',
+      nowWallMs: now,
+      nowMonotonicMs: 20_000,
+      desktopUsbSupported: true,
+      cloudInventory: {
+        accountKey: 'production:11',
+        environment: 'production',
+        atomic: true,
+        snapshotAtMs: now,
+        fetchedAtMs: now,
+        boundCases: [{ deviceId: caseId, status: 1, boundAt: 1000, uploading: false, canUnbind: true, bindingRevision: '1' }],
+        hardware: [
+          { deviceId: caseId, deviceType: 'case', status: 1, boundAt: 1000, bindingRevision: '1', caseId: null, accessGeneration: '1', appliedGeneration: '1', firmwareVersion: '1.4.2' },
+          { deviceId: recId, deviceType: 'recorder', status: 1, boundAt: 1000, bindingRevision: '2', caseId, accessGeneration: '2', appliedGeneration: '2', firmwareVersion: '2.5.6' },
+        ],
+        adoptions: [],
+      },
+      cloudError: null,
+      serverTimeMs: now,
+      cloudTelemetryByCaseId: new Map(),
+      pendingRemovalIds: new Set(),
+      localSnapshot: {
+        supported: true,
+        recorderPortsPresent: true,
+        presentRecorderSerials: [recId],
+        pendantUsbBySerial: {
+          [recId]: {
+            recorderId: recId,
+            portPresent: true,
+            firmwareVersion: '2.5.6',
+            storage: {
+              status: 'ready',
+              totalBytes: 517_808_128,
+              usedBytes: 480_080_000,
+              remainingBytes: 37_728_128,
+              remainingSeconds: 1800,
+              generation: 2,
+            },
+            sync: {
+              recorderId: recId,
+              state: 'completed',
+              detail: '全部 3 段已入云转写，可按需释放吊坠空间',
+              mirroredBlocks: 10,
+              totalBlocks: 10,
+              mirroredBytes: 10 * 262144,
+              totalBytes: 10 * 262144,
+              bytesPerSec: null,
+              capturesTotal: 3,
+              capturesUploaded: 3,
+              capturesSkipped: 0,
+              capturesFailed: 0,
+              reclaimableBlocks: 10,
+              reclaimableBytes: 10 * 262144,
+              updatedAtMs: now,
+            },
+            updatedAtMs: now,
+          },
+        },
+        devices: [],
+        cases: [],
+      },
+      localLiveParsedByCaseId: new Map(),
+      syncSettings: null,
+    })
+
+    const invokedOps: Array<{ op: string; params: Record<string, unknown> }> = []
+    mocks.call.mockImplementation(async (operation: string, params: Record<string, unknown>) => {
+      invokedOps.push({ op: operation, params })
+      if (operation === 'devices.hardware.overview') return directOverview
+      if (operation === 'recorders.local.pendant.sync') {
+        return { supported: true, devices: [], cases: [], presentRecorderSerials: [recId] }
+      }
+      if (operation === 'recorders.local.pendant.sync-time') {
+        return { serverTimeMs: now, snapshot: { supported: true, devices: [], cases: [], presentRecorderSerials: [recId] } }
+      }
+      if (operation === 'recorders.local.pendant.reclaim') {
+        return { acceptedBlocks: 10, reclaimedBlocks: 10, snapshot: { supported: true, devices: [], cases: [], presentRecorderSerials: [recId] } }
+      }
+      return directOverview
+    })
+
+    await act(async () => {
+      renderer = create(
+        <LocalRecorderPanel
+          accountKey="prod:11"
+          mediaPath="/arkme-self/api/media"
+          onClose={() => {}}
+          onShowImports={() => {}}
+        />,
+      )
+    })
+
+    // Rail shows fused pendant with USB 直连
+    const pendantRailBtn = renderer!.root.findAllByType('button').find(b => nodeText(b).includes('吊坠 CD2A') && nodeText(b).includes('USB 直连'))!
+    expect(pendantRailBtn).toBeTruthy()
+    await act(async () => { pendantRailBtn.props.onClick() })
+
+    const detailJson = JSON.stringify(renderer!.toJSON())
+    expect(detailJson).toContain('电脑 USB 直连同步')
+    expect(detailJson).toContain('吊坠存储空间')
+    // Must NEVER leak full 16-hex serial in UI copy/about
+    expect(detailJson).not.toContain(recId)
+
+    // 1. Trigger sync & upload
+    await act(async () => { findButton('一键同步并上传云端').props.onClick() })
+    expect(invokedOps.some(e => e.op === 'recorders.local.pendant.sync' && e.params.recorderId === recId)).toBe(true)
+
+    // 2. Trigger time sync
+    await act(async () => { findButton('校准设备时间').props.onClick() })
+    expect(invokedOps.some(e => e.op === 'recorders.local.pendant.sync-time' && e.params.recorderId === recId)).toBe(true)
+
+    // 3. Reclaim requires double-confirmation modal (clicking button alone does NOT fire reclaim RPC!)
+    await act(async () => { findButton('释放吊坠空间').props.onClick() })
+    expect(invokedOps.some(e => e.op === 'recorders.local.pendant.reclaim')).toBe(false)
+    await act(async () => { findButton('确认释放空间').props.onClick() })
+    expect(invokedOps.some(e => e.op === 'recorders.local.pendant.reclaim' && e.params.recorderId === recId)).toBe(true)
+  })
 })

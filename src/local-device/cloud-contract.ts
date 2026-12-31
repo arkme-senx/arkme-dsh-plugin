@@ -1,7 +1,7 @@
 // PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：云端设备中心契约、四组正交事实与用户业务态投影)
 import type { CaseUsbEnvironment, LocalCaseDevice } from '../local-case/contract.js'
 import type { ParsedCaseStatus } from '../local-case/uart-client.js'
-import type { LocalRecorderDevice } from '../local-recorder/contract.js'
+import type { LocalRecorderDevice, LocalRecorderStorage, PendantUsbSyncStatus } from '../local-recorder/contract.js'
 
 export interface CloudBoundCaseEntry {
   deviceId: string
@@ -211,6 +211,14 @@ export interface ProjectedPendantInlineSync {
   tone: 'blue' | 'warn' | 'muted'
 }
 
+export interface ProjectedPendantDirectUsb {
+  portPresent: boolean
+  firmwareVersion: string | null
+  storage: LocalRecorderStorage | null
+  sync: PendantUsbSyncStatus | null
+  updatedAtMs: number
+}
+
 export interface ProjectedPendantView {
   id: string
   shortId: string
@@ -222,6 +230,8 @@ export interface ProjectedPendantView {
   hostCaseShortId: string | null
   borrowedInOtherCase: boolean
   bay: number | null
+  /** Populated when this bound pendant is plugged directly into the computer via USB (or holds a local USB mirror). */
+  directUsb: ProjectedPendantDirectUsb | null
   ownership: DeviceOwnershipFact
   observation: DeviceObservationFact
   authorization: DeviceAuthorizationFact

@@ -315,7 +315,7 @@ export function CloudCaseDetail({
                 onClick={() => onSelectPendant(pendant.id)}
               >
                 <span className={`arkme-case-pendant-glyph is-${pendant.statusTone}`} aria-hidden="true">
-                  <Microphone size={17} />
+                  {!pendant.hostCaseId && pendant.directUsb?.portPresent ? <Plug size={17} /> : <Microphone size={17} />}
                 </span>
                 <div className="arkme-entity-row-copy">
                   <div className="arkme-entity-row-top">
