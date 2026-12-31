@@ -26,7 +26,7 @@ import {
 } from '../src/client/redesign/contacts/ContactWorldList.js'
 
 const worldImageMocks = vi.hoisted(() => ({
-  loadWorldImageDataUrl: vi.fn<(imageRef: string) => Promise<string>>(),
+  loadWorldImageDataUrl: vi.fn<(imageRef: string, reader?: unknown, options?: { thumbnail?: boolean }) => Promise<string>>(),
 }))
 
 vi.mock('../src/client/world-image-cache.js', async importOriginal => ({
@@ -493,7 +493,7 @@ describe('mounted ContactProfileDetail wiring', () => {
       await tick()
     })
 
-    expect(worldImageMocks.loadWorldImageDataUrl).toHaveBeenCalledWith('world-image-ref')
+    expect(worldImageMocks.loadWorldImageDataUrl).toHaveBeenCalledWith('world-image-ref', undefined, { thumbnail: true })
     expect(renderer.root.findByProps({ className: 'arkme-contact-world-image' }).props.src)
       .toBe('data:image/png;base64,d29ybGQtaW1hZ2U=')
     expect(renderer.root.findAllByProps({ className: 'arkme-contact-world-image-error' })).toHaveLength(0)

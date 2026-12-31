@@ -593,23 +593,27 @@ function CachedGalleryMediaImage({
   scopeKeys,
   mimeType,
   hasInlinePreview,
-  src,
-  style,
-  onLoad,
-  onError,
-  ...imgProps
+  imageProps: {
+    src,
+    style,
+    onLoad,
+    onError,
+    ...restImgProps
+  },
 }: {
   cacheKey?: string
   scopeKeys?: readonly string[]
   mimeType?: string
   hasInlinePreview: boolean
-  src: string
-  alt: string
-  loading: 'lazy' | 'eager'
-  decoding: 'async'
-  style: CSSProperties
-  onLoad: (event: { currentTarget: HTMLImageElement }) => void
-  onError: () => void
+  imageProps: {
+    src: string
+    alt: string
+    loading: 'lazy' | 'eager'
+    decoding: 'async'
+    style: CSSProperties
+    onLoad: (event: { currentTarget: HTMLImageElement }) => void
+    onError: () => void
+  }
 }) {
   const scope = useSyncExternalStore(arkmeAuthStore.subscribe, galleryAccountScope, () => undefined)
   const cached = useSyncExternalStore(
@@ -635,7 +639,7 @@ function CachedGalleryMediaImage({
 
   if (useL1 && cached) {
     return <img
-      {...imgProps}
+      {...restImgProps}
       src={cached.src}
       loading="eager"
       style={{ ...style, visibility: undefined }}
@@ -657,7 +661,7 @@ function CachedGalleryMediaImage({
       />
     )}
     {renderAdmittedMediaImage({
-      ...imgProps,
+      ...restImgProps,
       src: effectiveSrc,
       style,
       onLoad: event => {
@@ -784,7 +788,7 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
                 onUnavailable={imageProps.onError}
               />
             : <CachedGalleryMediaImage
-                {...imageProps}
+                imageProps={imageProps}
                 hasInlinePreview={preview !== undefined}
                 {...(stableKey ? { cacheKey: stableKey } : {})}
                 {...(scopeKeys ? { scopeKeys } : {})}

@@ -3,7 +3,7 @@ export interface GalleryImageDimensions { width: number; height: number }
 // Keys may be stable viewer-scoped asset identities or authorized media URLs.
 // Keep only a bounded in-memory size cache; clear on account switch.
 const sizes = new Map<string, GalleryImageDimensions>()
-const maxCachedSizes = 1024
+const maxCachedSizes = 256
 
 export function galleryImageDimensions(key: string): GalleryImageDimensions | undefined {
   return sizes.get(key)

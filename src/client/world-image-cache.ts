@@ -142,7 +142,7 @@ export function loadWorldImageDataUrl(
     estimatedBytes: 0,
     expiresAtMillis: Date.now() + WORLD_IMAGE_CACHE_TTL_MILLIS,
   }
-  const pending = reader(normalized, wantThumb ? { thumbnail: true } : undefined).then(image => {
+  const pending = (wantThumb ? reader(normalized, { thumbnail: true }) : reader(normalized)).then(image => {
     if (scope !== checkWorldImageScope() || entry.revoked) throw new Error('世界图片授权已变化，请重新读取')
     const dataUrl = `data:${image.mediaType};base64,${image.dataBase64}`
     if (worldImageDataUrlCache.get(cacheKey) === entry) {
